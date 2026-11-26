@@ -1,0 +1,14 @@
+[gd_resource type="ShaderMaterial" format=3]
+
+[ext_resource type="Shader" path="res://examples/dissolve/sparks.gdshader" id="shader"]
+[ext_resource type="Texture2D" path="res://examples/dissolve/posed_surface.res" id="anchors"]
+[ext_resource type="Texture2D" path="res://examples/dissolve/edge_samples.png" id="threshold"]
+
+[ext_resource type="Texture2D" path="res://examples/dissolve/combustion_noise.png" id="flow"]
+
+[resource]
+shader = ExtResource("shader")
+shader_parameter/flow_noise = ExtResource("flow")
+shader_parameter/anchors = ExtResource("anchors")
+shader_parameter/by_threshold = ExtResource("threshold")
+

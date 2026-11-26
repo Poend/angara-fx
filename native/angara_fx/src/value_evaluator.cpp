@@ -1,5 +1,6 @@
 #include "value_evaluator.h"
 #include "curve_evaluator.h"
+#include "user_parameters.h"
 #include <godot_cpp/classes/random_number_generator.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
@@ -247,8 +248,10 @@ double NBNativeValues::default_curve_index(const Dictionary &context) {
 Dictionary NBNativeValues::resolve_curve(Variant value, const Dictionary &context) {
     if (value.get_type() == Variant::DICTIONARY) {
         Dictionary d = value;
-        if (d.get("kind", "") == Variant("reference"))
-            value = context.get(name_of(d), Variant());
+        if (d.get("kind", "") == Variant("reference")) {
+            Variant resolved;
+            value = NBNativeUserParameters::lookup_user_parameter(context, name_of(d), resolved) ? resolved : Variant();
+        }
     }
     if (value.get_type() != Variant::DICTIONARY)
         return Dictionary();
@@ -262,8 +265,10 @@ Dictionary NBNativeValues::resolve_vector2_curve(Variant value, const Dictionary
         return NBNativeCurves::default_vector2_curve();
     if (value.get_type() == Variant::DICTIONARY) {
         Dictionary d = value;
-        if (d.get("kind", "") == Variant("reference"))
-            value = context.get(name_of(d), Variant());
+        if (d.get("kind", "") == Variant("reference")) {
+            Variant resolved;
+            value = NBNativeUserParameters::lookup_user_parameter(context, name_of(d), resolved) ? resolved : Variant();
+        }
     }
     return NBNativeCurves::prepare(value, "DI<Vector2DCurve>");
 }
@@ -272,8 +277,10 @@ Dictionary NBNativeValues::resolve_vector3_curve(Variant value, const Dictionary
         return NBNativeCurves::default_vector3_curve();
     if (value.get_type() == Variant::DICTIONARY) {
         Dictionary d = value;
-        if (d.get("kind", "") == Variant("reference"))
-            value = context.get(name_of(d), Variant());
+        if (d.get("kind", "") == Variant("reference")) {
+            Variant resolved;
+            value = NBNativeUserParameters::lookup_user_parameter(context, name_of(d), resolved) ? resolved : Variant();
+        }
     }
     return NBNativeCurves::prepare(value, "DI<VectorCurve>");
 }
@@ -357,7 +364,10 @@ Variant NBNativeValues::evaluate_depth(const Variant &value, const Dictionary &c
     String kind = expression.get("kind", "");
     if (kind == "reference") {
         String name = name_of(expression);
-        return context.get(name, name);
+        Variant resolved;
+        if (NBNativeUserParameters::lookup_user_parameter(context, name, resolved))
+            return resolved;
+        return name;
     }
     if (kind == "curve")
         return curve_sample(expression, default_curve_index(context));
@@ -508,6 +518,33 @@ Variant NBNativeValues::evaluate_depth(const Variant &value, const Dictionary &c
     if (name == "MakeVectorFromLinearColorRGB") {
         Color c = color(eval("Color", Color(0, 0, 0, 1), "/color"));
         return Vector3(c.r, c.g, c.b);
+    }
+    if (name == "Round_Float")
+        return std::round(double(eval("Float", 0., "/float")));
+    if (name == "ClampFloat") {
+        double v = eval("Float", 0., "/float"), lo = eval("Min", 0., "/min"), hi = eval("Max", 1., "/max");
+        return std::clamp(v, lo, hi);
+    }
+    if (name == "MakeCustomFloatFromBool") {
+        bool has_bool = argument("Bool", Variant()).get_type() != Variant::NIL;
+        bool has_true = argument("TrueFloat", Variant()).get_type() != Variant::NIL;
+        bool has_false = argument("FalseFloat", Variant()).get_type() != Variant::NIL;
+        bool cond = eval(has_bool ? "Bool" : "Boolean", false, has_bool ? "/bool" : "/boolean");
+        return cond ? double(eval(has_true ? "TrueFloat" : "TrueValue", 1., has_true ? "/truefloat" : "/truevalue"))
+                    : double(eval(has_false ? "FalseFloat" : "FalseValue", 0., has_false ? "/falsefloat" : "/falsevalue"));
+    }
+    if (name == "LerpLinearColors") {
+        Color a = color(eval("A", Color(1, 1, 1, 1), "/a")), b = color(eval("B", Color(1, 1, 1, 1), "/b"));
+        double alpha = eval("Alpha", 0.5, "/alpha");
+        return a.lerp(b, alpha);
+    }
+    if (name == "HueShiftLinearColor" || name == "HueShiftLinearColor@1.0") {
+        Color c = color(eval("Color", Color(1, 1, 1, 1), "/color"));
+        double angle = double(eval("HueShift", 0., "/hueshift")) * 6.283185307179586;
+        double cs = std::cos(angle), sn = std::sin(angle);
+        Vector3 rgb(c.r, c.g, c.b), k(0.57735027, 0.57735027, 0.57735027);
+        Vector3 r = rgb * cs + k.cross(rgb) * sn + k * k.dot(rgb) * (1.0 - cs);
+        return Color(r.x, r.y, r.z, c.a);
     }
     return Variant();
 }

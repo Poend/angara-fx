@@ -172,7 +172,7 @@ Dictionary NBNativeEditorModels::read_bundle(const String &path, const Ref<Scrip
         data.get("producer", Variant()) != Variant("NiagaraBridge.EffectBundle") ||
         data.get("complete", Variant()) != Variant(true) ||
         data.get("source_packages_saved", Variant()) != Variant(false)) {
-        errors.append("Choose a completed Angara FX automatic export bundle.json.");
+        errors.append("Choose a completed Niagara Bridge automatic export bundle.json.");
         return result;
     }
     Variant systems_v = data.get("systems", Variant()), plans_v = data.get("plans", Variant());

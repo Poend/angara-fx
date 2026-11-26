@@ -108,8 +108,12 @@ Dictionary Context::node_math(const String &op, const Dictionary &n, const Dicti
                    b = input(n, "B", scope, constant(p.get("ConstB", 1.0))),
                    alpha = input(n, "Alpha", scope, constant(p.get("ConstAlpha", 0.5)));
         int channels = common(a, b);
-        if (width(alpha) != 1 && width(alpha) != channels)
-            error("lerp_dimensions", "Lerp alpha must be scalar or match its inputs.");
+        if (width(alpha) != 1 && width(alpha) != channels) {
+            if (channels == 1)
+                channels = width(alpha);
+            else
+                alpha = cast(alpha, 1);
+        }
         value = expression("mix(" + code(cast(a, channels)) + ", " + code(cast(b, channels)) + ", " +
                                code(alpha) + ")",
                            channels);

@@ -1,21 +1,83 @@
 #include "particle_forces.h"
 #include "module_math.h"
+#include "runtime_operation.h"
 #include "value_evaluator.h"
 #include <godot_cpp/classes/random_number_generator.hpp>
 #include <godot_cpp/classes/resource_loader.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <mutex>
+#include <vector>
 namespace godot {
 namespace {
+struct CachedCurlField {
+    Vector3i size;
+    double lo[3] = {0., 0., 0.};
+    double inv_ext[3] = {1., 1., 1.};
+    std::vector<float> xyz;
+    std::atomic<bool> ready{false};
+};
 std::array<Ref<Resource>, 3> fields;
+std::array<CachedCurlField, 3> cached_fields;
 std::mutex fields_mutex;
+
+inline int64_t wrap_index(double v, int64_t dim) {
+    v -= std::floor(v / double(dim)) * double(dim);
+    int64_t i = int64_t(v);
+    if (i < 0)
+        i = 0;
+    else if (i >= dim)
+        i = dim - 1;
+    return i;
+}
+
+Vector3 sample_cached_curl(const CachedCurlField &cf, const Vector3 &p) {
+    if (!p.is_finite() || cf.xyz.empty())
+        return Vector3();
+    const int64_t sx = cf.size.x, sy = cf.size.y, sz = cf.size.z;
+    int64_t a[3], b[3];
+    double f[3];
+    const int64_t dims[3] = {sx, sy, sz};
+    for (int axis = 0; axis < 3; ++axis) {
+        double cell = ((double(p[axis]) - cf.lo[axis]) * cf.inv_ext[axis]) * double(dims[axis]) - 0.5;
+        double base = std::floor(cell);
+        f[axis] = cell - base;
+        a[axis] = wrap_index(base, dims[axis]);
+        b[axis] = wrap_index(base + 1.0, dims[axis]);
+    }
+    const float *ptr = cf.xyz.data();
+    const int64_t sxy = sx * sy;
+    const int64_t o000 = (a[0] + sx * a[1] + sxy * a[2]) * 3;
+    const int64_t o100 = (b[0] + sx * a[1] + sxy * a[2]) * 3;
+    const int64_t o010 = (a[0] + sx * b[1] + sxy * a[2]) * 3;
+    const int64_t o110 = (b[0] + sx * b[1] + sxy * a[2]) * 3;
+    const int64_t o001 = (a[0] + sx * a[1] + sxy * b[2]) * 3;
+    const int64_t o101 = (b[0] + sx * a[1] + sxy * b[2]) * 3;
+    const int64_t o011 = (a[0] + sx * b[1] + sxy * b[2]) * 3;
+    const int64_t o111 = (b[0] + sx * b[1] + sxy * b[2]) * 3;
+    const double fx = f[0], fy = f[1], fz = f[2];
+    Vector3 result;
+    for (int c = 0; c < 3; ++c) {
+        double v000 = ptr[o000 + c], v100 = ptr[o100 + c];
+        double v010 = ptr[o010 + c], v110 = ptr[o110 + c];
+        double v001 = ptr[o001 + c], v101 = ptr[o101 + c];
+        double v011 = ptr[o011 + c], v111 = ptr[o111 + c];
+        double v00 = v000 + fx * (v100 - v000);
+        double v10 = v010 + fx * (v110 - v010);
+        double v01 = v001 + fx * (v101 - v001);
+        double v11 = v011 + fx * (v111 - v011);
+        double v0 = v00 + fy * (v10 - v00);
+        double v1 = v01 + fy * (v11 - v01);
+        result[c] = float(v0 + fz * (v1 - v0));
+    }
+    return result;
+}
+
 Variant raw(const Ref<Resource> &op, const String &key, const Variant &fallback) {
-    if (op.is_null())
-        return fallback;
-    return op->call("get_input", key, fallback);
+    return NBNativeRuntimeOperations::fast_input(op, key, fallback, 0);
 }
 } // namespace
 void NBNativeVectorFields::_bind_methods() {
@@ -101,8 +163,9 @@ Vector3 NBNativeVectorFields::sample_cpu(const Ref<Resource> &field, const Vecto
         a[axis] = index(base, size[axis], tiling[axis] != 0);
         b[axis] = index(base + 1., size[axis], tiling[axis] != 0);
     }
+    const float *ptr = data.ptr();
     auto read = [&](int64_t x, int64_t y, int64_t z, int c) {
-        return double(data[(x + int64_t(size.x) * (y + int64_t(size.y) * z)) * 3 + c]);
+        return double(ptr[(x + int64_t(size.x) * (y + int64_t(size.y) * z)) * 3 + c]);
     };
     Vector3 result;
     for (int c = 0; c < 3; ++c) {
@@ -136,7 +199,7 @@ Variant NBNativeAttractionForces::input(const Ref<Resource> &op, const String &k
     if (op.is_null())
         return fallback;
     return NBNativeValues::evaluate(raw(op, key, fallback), ctx,
-                                    String(op->get("stable_id")) + String("/") + key + String("/0"));
+                                    NBNativeRuntimeOperations::fast_stable_id(op) + String("/") + key + String("/0"));
 }
 Vector3 NBNativeAttractionForces::vector(const Ref<Resource> &op, const String &key, const Variant &fallback,
                                          const Dictionary &ctx) {
@@ -222,8 +285,11 @@ void NBNativeCurlNoise::_bind_methods() {
 }
 void NBNativeCurlNoise::clear_cache() {
     std::lock_guard<std::mutex> guard(fields_mutex);
-    for (auto &field : fields)
-        field.unref();
+    for (int i = 0; i < 3; ++i) {
+        fields[i].unref();
+        cached_fields[i].ready.store(false, std::memory_order_release);
+        cached_fields[i].xyz.clear();
+    }
 }
 int64_t NBNativeCurlNoise::quality(const Ref<Resource> &op) {
     if (op.is_null())
@@ -250,10 +316,48 @@ bool NBNativeCurlNoise::valid_seed(const Variant &v) {
     return (v.get_type() == Variant::FLOAT || v.get_type() == Variant::INT) && std::isfinite(double(v)) &&
            double(v) >= -2147483648. && double(v) <= 2147483647. && double(v) == std::floor(double(v));
 }
+Vector3 NBNativeCurlNoise::sample_cached_quality(int q, const Vector3 &point) {
+    if (q < 0 || q > 2)
+        return Vector3();
+    CachedCurlField &cf = cached_fields[q];
+    if (!cf.ready.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> guard(fields_mutex);
+        if (!cf.ready.load(std::memory_order_relaxed)) {
+            if (fields[q].is_null())
+                fields[q] = ResourceLoader::get_singleton()->load(
+                    String("res://addons/angara_fx/data/vector_fields/TilingCurl") +
+                    String::num_int64(q == 0   ? 16
+                                      : q == 1 ? 32
+                                               : 64) +
+                    String(".tres"));
+            Ref<Resource> f = fields[q];
+            if (f.is_valid() && bool(f->get("allow_cpu_access"))) {
+                Vector3i sz = f->get("size");
+                PackedFloat64Array lo = f->get("bounds_min"), hi = f->get("bounds_max");
+                PackedFloat32Array data = f->get("vectors_xyz");
+                if (sz.x > 0 && sz.y > 0 && sz.z > 0 && lo.size() == 3 && hi.size() == 3 &&
+                    int64_t(sz.x) * sz.y * sz.z * 3 == data.size()) {
+                    cf.size = sz;
+                    for (int a = 0; a < 3; ++a) {
+                        cf.lo[a] = lo[a];
+                        double ext = hi[a] - lo[a];
+                        cf.inv_ext[a] = ext > 1e-8 ? (1.0 / ext) : 0.0;
+                    }
+                    cf.xyz.assign(data.ptr(), data.ptr() + data.size());
+                    cf.ready.store(true, std::memory_order_release);
+                }
+            }
+        }
+    }
+    if (!cf.ready.load(std::memory_order_acquire))
+        return Vector3();
+    return sample_cached_curl(cf, point);
+}
+
 Vector3 NBNativeCurlNoise::force(const Ref<Resource> &op, Dictionary ctx) {
     if (op.is_null())
         return Vector3();
-    String id = op->get("stable_id");
+    String id = NBNativeRuntimeOperations::fast_stable_id(op);
     double random;
     if (ctx.has("source_rng")) {
         Dictionary bindings = ctx["source_rng"];
@@ -270,7 +374,7 @@ Vector3 NBNativeCurlNoise::force(const Ref<Resource> &op, Dictionary ctx) {
         NBNativeValues::vector3(input(op, "RandomizationVector", Vector3(.65, .125, .37), ctx)) * random;
     Vector3 position = NBNativeValues::vector3(
         input(op, "SamplePosition", NBNativeAttractionForces::reference("Particles.Position"), ctx));
-    if (String(op->get("module_name")) == "V2/CurlNoiseForce@1.2") {
+    if (NBNativeRuntimeOperations::fast_module_name(op) == "V2/CurlNoiseForce@1.2") {
         position = NBNativeValues::transform_between(
             position, "World", NBNativeValues::enum_name(raw(op, "CoordinateSpace", "World")), ctx, false,
             true);
@@ -292,19 +396,39 @@ Vector3 NBNativeCurlNoise::force(const Ref<Resource> &op, Dictionary ctx) {
     int q = int(quality(op));
     if (q < 0 || q > 2)
         return Vector3();
-    Ref<Resource> field;
-    {
+    CachedCurlField &cf = cached_fields[q];
+    if (!cf.ready.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> guard(fields_mutex);
-        if (fields[q].is_null())
-            fields[q] = ResourceLoader::get_singleton()->load(
-                String("res://addons/angara_fx/data/vector_fields/TilingCurl") +
-                String::num_int64(q == 0   ? 16
-                                  : q == 1 ? 32
-                                           : 64) +
-                String(".tres"));
-        field = fields[q];
+        if (!cf.ready.load(std::memory_order_relaxed)) {
+            if (fields[q].is_null())
+                fields[q] = ResourceLoader::get_singleton()->load(
+                    String("res://addons/angara_fx/data/vector_fields/TilingCurl") +
+                    String::num_int64(q == 0   ? 16
+                                      : q == 1 ? 32
+                                               : 64) +
+                    String(".tres"));
+            Ref<Resource> f = fields[q];
+            if (f.is_valid() && bool(f->get("allow_cpu_access"))) {
+                Vector3i sz = f->get("size");
+                PackedFloat64Array lo = f->get("bounds_min"), hi = f->get("bounds_max");
+                PackedFloat32Array data = f->get("vectors_xyz");
+                if (sz.x > 0 && sz.y > 0 && sz.z > 0 && lo.size() == 3 && hi.size() == 3 &&
+                    int64_t(sz.x) * sz.y * sz.z * 3 == data.size()) {
+                    cf.size = sz;
+                    for (int a = 0; a < 3; ++a) {
+                        cf.lo[a] = lo[a];
+                        double ext = hi[a] - lo[a];
+                        cf.inv_ext[a] = ext > 1e-8 ? (1.0 / ext) : 0.0;
+                    }
+                    cf.xyz.assign(data.ptr(), data.ptr() + data.size());
+                    cf.ready.store(true, std::memory_order_release);
+                }
+            }
+        }
     }
-    return NBNativeVectorFields::sample_cpu(field, point) *
+    if (!cf.ready.load(std::memory_order_acquire))
+        return Vector3();
+    return sample_cached_curl(cf, point) *
            NBNativeCPUMath::f32(input(op, "NoiseStrength", 10., ctx));
 }
 } // namespace godot

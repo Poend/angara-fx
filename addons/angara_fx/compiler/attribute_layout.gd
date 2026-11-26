@@ -12,6 +12,7 @@ const BUILTINS: Dictionary={
 	"Particles.UVScale":["vec2","",""], "Particles.SpawnGroup":["int","spawn_group","p.spawn_group"],
 	"Particles.Scale":["vec3","mesh_scale","p.mesh_scale"],"Particles.MeshOrientation":["quat","mesh_orientation","p.mesh_orientation"],"Particles.MeshIndex":["int","mesh_index","p.mesh_index"],
 	"Particles.SubImageIndex":["float","subimage_index","p.subimage"],"Particles.MaterialRandom":["float","material_random","p.material_random"],"Particles.CameraOffset":["float","camera_offset","p.camera_offset"],
+	"Particles.OwnerSpeed":["float","","0.0"],"Particles.Initial.OwnerSpeed":["float","","0.0"],
 	"Particles.DynamicMaterialParameter":["vec4","dynamic","p.dynamic_value"],
 	"Particles.DynamicMaterialParameter1":["vec4","dynamic1","p.dynamic_value1"],
 	"Particles.DynamicMaterialParameter2":["vec4","dynamic2","p.dynamic_value2"],

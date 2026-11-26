@@ -1,0 +1,351 @@
+[gd_scene format=3]
+
+[ext_resource type="Script" path="res://examples/dissolve/gallery.gd" id="show"]
+[ext_resource type="Script" path="res://examples/dissolve/station.gd" id="station"]
+[ext_resource type="PackedScene" path="res://examples/dissolve/manny.glb" id="manny"]
+[ext_resource type="Material" path="res://examples/dissolve/orb.tres" id="orb"]
+[ext_resource type="Shader" path="res://examples/dissolve/stage.gdshader" id="ground"]
+[ext_resource type="Texture2D" path="res://examples/dissolve/erosion.png" id="concrete"]
+[ext_resource type="Shader" path="res://examples/dissolve/pool.gdshader" id="pool"]
+[ext_resource type="Resource" path="res://examples/dissolve/edge_sparks.tres" id="fx"]
+[ext_resource type="MultiMesh" path="res://examples/dissolve/editor_embers.tres" id="preview"]
+[ext_resource type="Script" path="res://addons/angara_fx/runtime/effect_player.gd" id="player"]
+
+[ext_resource type="Shader" path="res://examples/dissolve/corona.gdshader" id="mantle"]
+[ext_resource type="Texture2D" path="res://examples/dissolve/orb_erosion.png" id="orb_fields"]
+[ext_resource type="Texture2D" path="res://examples/dissolve/combustion_noise.png" id="flow"]
+
+[sub_resource type="ShaderMaterial" id="corona"]
+shader = ExtResource("mantle")
+shader_parameter/fields = ExtResource("orb_fields")
+shader_parameter/flow_noise = ExtResource("flow")
+
+[sub_resource type="ProceduralSkyMaterial" id="sky_material"]
+sky_top_color = Color(0.15, 0.17, 0.25, 1)
+sky_horizon_color = Color(0.39, 0.36, 0.40, 1)
+ground_bottom_color = Color(0.04, 0.035, 0.04, 1)
+ground_horizon_color = Color(0.20, 0.17, 0.19, 1)
+
+[sub_resource type="Sky" id="sky"]
+sky_material = SubResource("sky_material")
+
+[sub_resource type="Environment" id="studio"]
+background_mode = 1
+background_color = Color(0.014, 0.013, 0.023, 1)
+sky = SubResource("sky")
+ambient_light_source = 2
+ambient_light_color = Color(0.51, 0.54, 0.64, 1)
+ambient_light_energy = 0.20
+reflected_light_source = 2
+tonemap_mode = 2
+glow_enabled = true
+glow_intensity = 0.67
+glow_strength = 1.06
+glow_bloom = 0.035
+glow_hdr_threshold = 1.06
+
+[sub_resource type="ShaderMaterial" id="floor_finish"]
+shader = ExtResource("ground")
+shader_parameter/concrete = ExtResource("concrete")
+
+[sub_resource type="ShaderMaterial" id="wall_finish"]
+shader = ExtResource("ground")
+shader_parameter/concrete = ExtResource("concrete")
+shader_parameter/vertical = true
+
+[sub_resource type="PlaneMesh" id="floor"]
+material = SubResource("floor_finish")
+size = Vector2(70, 55)
+
+[sub_resource type="QuadMesh" id="wall"]
+material = SubResource("wall_finish")
+size = Vector2(32, 12)
+
+[sub_resource type="SphereMesh" id="sphere"]
+material = ExtResource("orb")
+radius = 0.69
+height = 1.38
+radial_segments = 96
+rings = 48
+
+[sub_resource type="ShaderMaterial" id="pool_mat"]
+shader = ExtResource("pool")
+
+[sub_resource type="PlaneMesh" id="bounce_patch"]
+material = SubResource("pool_mat")
+size = Vector2(2.45, 2.45)
+
+[node name="DissolveGallery" type="Node3D"]
+script = ExtResource("show")
+
+[node name="SparkSource" type="Node3D" parent="."]
+script = ExtResource("player")
+effect = ExtResource("fx")
+seed = 17
+fixed_step = 0.0333333333
+max_particles_per_emitter = 18
+
+[node name="Studio" type="WorldEnvironment" parent="."]
+environment = SubResource("studio")
+
+[node name="Backdrop" type="MeshInstance3D" parent="."]
+position = Vector3(0, 5.96, -1.77)
+cast_shadow = 0
+mesh = SubResource("wall")
+
+[node name="Floor" type="MeshInstance3D" parent="."]
+position = Vector3(0, -0.023, 0)
+mesh = SubResource("floor")
+
+[node name="Key" type="DirectionalLight3D" parent="."]
+rotation_degrees = Vector3(-47, -38, -8)
+light_color = Color(1, 0.87, 0.73, 1)
+light_energy = 0.69
+shadow_enabled = true
+directional_shadow_mode = 0
+directional_shadow_max_distance = 14.0
+
+[node name="Rim" type="DirectionalLight3D" parent="."]
+rotation_degrees = Vector3(-31, 142, 0)
+light_color = Color(0.54, 0.65, 0.93, 1)
+light_energy = 0.50
+
+[node name="Camera3D" type="Camera3D" parent="."]
+position = Vector3(0, 1.69, 7.8)
+rotation_degrees = Vector3(-4.8, 0, 0)
+keep_aspect = 0
+fov = 60.0
+current = true
+
+[node name="Furnace" type="Node3D" parent="."]
+position = Vector3(-3.39, 0, 0.28)
+script = ExtResource("station")
+finish = 0
+period = 7.2
+phase = 0.232
+
+[node name="LightPool" type="MeshInstance3D" parent="Furnace"]
+position = Vector3(0, -0.019, 0)
+cast_shadow = 0
+mesh = SubResource("bounce_patch")
+instance_shader_parameters/playback = Vector4(0, 7.2, 0.232, 0)
+
+[node name="Firelight" type="OmniLight3D" parent="Furnace"]
+position = Vector3(0, 0.88, -0.04)
+light_color = Color(1, 0.412, 0.059, 1)
+light_energy = 3.0
+light_specular = 0.23
+omni_range = 2.95
+omni_attenuation = 1.4
+
+[node name="Subject" parent="Furnace" instance=ExtResource("manny")]
+
+[node name="Sparks" type="MultiMeshInstance3D" parent="Furnace"]
+position = Vector3(0, 0, 0)
+cast_shadow = 0
+multimesh = ExtResource("preview")
+custom_aabb = AABB(-2.0, -1.3, -1.95, 4.0, 5.6, 3.9)
+
+[node name="WarmTail" type="MultiMeshInstance3D" parent="Furnace"]
+position = Vector3(0, 0, 0)
+visible = false
+cast_shadow = 0
+multimesh = ExtResource("preview")
+custom_aabb = AABB(-2.0, -1.3, -1.95, 4.0, 5.6, 3.9)
+
+[node name="PolarCaps" type="Node3D" parent="."]
+position = Vector3(-1.67, 0, -0.12)
+script = ExtResource("station")
+finish = 4
+period = 6.35
+phase = 0.322
+
+[node name="LightPool" type="MeshInstance3D" parent="PolarCaps"]
+position = Vector3(0, -0.019, 0)
+cast_shadow = 0
+mesh = SubResource("bounce_patch")
+instance_shader_parameters/playback = Vector4(0, 6.35, 0.322, 4)
+
+[node name="Firelight" type="OmniLight3D" parent="PolarCaps"]
+position = Vector3(0, 0.78, -0.04)
+light_color = Color(1, 0.506, 0.035, 1)
+light_energy = 3.0
+light_specular = 0.23
+omni_range = 2.95
+omni_attenuation = 1.4
+
+[node name="Subject" type="MeshInstance3D" parent="PolarCaps"]
+position = Vector3(0, 0.84, 0)
+mesh = SubResource("sphere")
+instance_shader_parameters/playback = Vector4(0, 6.35, 0.322, 4)
+
+[node name="Corona0" type="MeshInstance3D" parent="PolarCaps/Subject"]
+cast_shadow = 0
+mesh = SubResource("sphere")
+material_override = SubResource("corona")
+extra_cull_margin = 0.22
+instance_shader_parameters/shell_layer = 0.0
+
+[node name="Corona1" type="MeshInstance3D" parent="PolarCaps/Subject"]
+cast_shadow = 0
+mesh = SubResource("sphere")
+material_override = SubResource("corona")
+extra_cull_margin = 0.22
+instance_shader_parameters/shell_layer = 1.0
+
+[node name="Sparks" type="MultiMeshInstance3D" parent="PolarCaps"]
+position = Vector3(0, 0.84, 0)
+cast_shadow = 0
+multimesh = ExtResource("preview")
+custom_aabb = AABB(-2.0, -1.3, -1.95, 4.0, 5.6, 3.9)
+
+[node name="WarmTail" type="MultiMeshInstance3D" parent="PolarCaps"]
+position = Vector3(0, 0.84, 0)
+visible = false
+cast_shadow = 0
+multimesh = ExtResource("preview")
+custom_aabb = AABB(-2.0, -1.3, -1.95, 4.0, 5.6, 3.9)
+
+[node name="Amethyst" type="Node3D" parent="."]
+position = Vector3(0.15, 0, -0.18)
+script = ExtResource("station")
+finish = 1
+period = 7.65
+phase = 0.788
+
+[node name="LightPool" type="MeshInstance3D" parent="Amethyst"]
+position = Vector3(0, -0.019, 0)
+cast_shadow = 0
+mesh = SubResource("bounce_patch")
+instance_shader_parameters/playback = Vector4(0, 7.65, 0.788, 1)
+
+[node name="Firelight" type="OmniLight3D" parent="Amethyst"]
+position = Vector3(0, 0.78, -0.04)
+light_color = Color(0.631, 0.161, 1, 1)
+light_energy = 3.0
+light_specular = 0.23
+omni_range = 2.95
+omni_attenuation = 1.4
+
+[node name="Subject" type="MeshInstance3D" parent="Amethyst"]
+position = Vector3(0, 0.84, 0)
+mesh = SubResource("sphere")
+instance_shader_parameters/playback = Vector4(0, 7.65, 0.788, 1)
+
+[node name="Corona0" type="MeshInstance3D" parent="Amethyst/Subject"]
+cast_shadow = 0
+mesh = SubResource("sphere")
+material_override = SubResource("corona")
+extra_cull_margin = 0.22
+instance_shader_parameters/shell_layer = 0.0
+
+[node name="Corona1" type="MeshInstance3D" parent="Amethyst/Subject"]
+cast_shadow = 0
+mesh = SubResource("sphere")
+material_override = SubResource("corona")
+extra_cull_margin = 0.22
+instance_shader_parameters/shell_layer = 1.0
+
+[node name="Sparks" type="MultiMeshInstance3D" parent="Amethyst"]
+position = Vector3(0, 0.84, 0)
+cast_shadow = 0
+multimesh = ExtResource("preview")
+custom_aabb = AABB(-2.0, -1.3, -1.95, 4.0, 5.6, 3.9)
+
+[node name="WarmTail" type="MultiMeshInstance3D" parent="Amethyst"]
+position = Vector3(0, 0.84, 0)
+visible = false
+cast_shadow = 0
+multimesh = ExtResource("preview")
+custom_aabb = AABB(-2.0, -1.3, -1.95, 4.0, 5.6, 3.9)
+
+[node name="Sulfur" type="Node3D" parent="."]
+position = Vector3(1.97, 0, -0.26)
+script = ExtResource("station")
+finish = 3
+period = 5.55
+phase = 0.254
+
+[node name="LightPool" type="MeshInstance3D" parent="Sulfur"]
+position = Vector3(0, -0.019, 0)
+cast_shadow = 0
+mesh = SubResource("bounce_patch")
+instance_shader_parameters/playback = Vector4(0, 5.55, 0.254, 3)
+
+[node name="Firelight" type="OmniLight3D" parent="Sulfur"]
+position = Vector3(0, 0.78, -0.04)
+light_color = Color(0.773, 1, 0.075, 1)
+light_energy = 3.0
+light_specular = 0.23
+omni_range = 2.95
+omni_attenuation = 1.4
+
+[node name="Subject" type="MeshInstance3D" parent="Sulfur"]
+position = Vector3(0, 0.84, 0)
+mesh = SubResource("sphere")
+instance_shader_parameters/playback = Vector4(0, 5.55, 0.254, 3)
+
+[node name="Corona0" type="MeshInstance3D" parent="Sulfur/Subject"]
+cast_shadow = 0
+mesh = SubResource("sphere")
+material_override = SubResource("corona")
+extra_cull_margin = 0.22
+instance_shader_parameters/shell_layer = 0.0
+
+[node name="Corona1" type="MeshInstance3D" parent="Sulfur/Subject"]
+cast_shadow = 0
+mesh = SubResource("sphere")
+material_override = SubResource("corona")
+extra_cull_margin = 0.22
+instance_shader_parameters/shell_layer = 1.0
+
+[node name="Sparks" type="MultiMeshInstance3D" parent="Sulfur"]
+position = Vector3(0, 0.84, 0)
+cast_shadow = 0
+multimesh = ExtResource("preview")
+custom_aabb = AABB(-2.0, -1.3, -1.95, 4.0, 5.6, 3.9)
+
+[node name="WarmTail" type="MultiMeshInstance3D" parent="Sulfur"]
+position = Vector3(0, 0.84, 0)
+visible = false
+cast_shadow = 0
+multimesh = ExtResource("preview")
+custom_aabb = AABB(-2.0, -1.3, -1.95, 4.0, 5.6, 3.9)
+
+[node name="Ion" type="Node3D" parent="."]
+position = Vector3(3.58, 0, 0.16)
+script = ExtResource("station")
+finish = 2
+period = 8.3
+phase = 0.877
+motion = 1
+
+[node name="LightPool" type="MeshInstance3D" parent="Ion"]
+position = Vector3(0, -0.019, 0)
+cast_shadow = 0
+mesh = SubResource("bounce_patch")
+instance_shader_parameters/playback = Vector4(0, 8.3, 0.877, 2)
+
+[node name="Firelight" type="OmniLight3D" parent="Ion"]
+position = Vector3(0, 0.88, -0.04)
+light_color = Color(0.098, 0.902, 0.804, 1)
+light_energy = 3.0
+light_specular = 0.23
+omni_range = 2.95
+omni_attenuation = 1.4
+
+[node name="Subject" parent="Ion" instance=ExtResource("manny")]
+
+[node name="Sparks" type="MultiMeshInstance3D" parent="Ion"]
+position = Vector3(0, 0, 0)
+cast_shadow = 0
+multimesh = ExtResource("preview")
+custom_aabb = AABB(-2.0, -1.3, -1.95, 4.0, 5.6, 3.9)
+
+[node name="WarmTail" type="MultiMeshInstance3D" parent="Ion"]
+position = Vector3(0, 0, 0)
+visible = false
+cast_shadow = 0
+multimesh = ExtResource("preview")
+custom_aabb = AABB(-2.0, -1.3, -1.95, 4.0, 5.6, 3.9)
+

@@ -15,6 +15,9 @@ class NBNativeEditorOperations : public RefCounted {
     static Dictionary unpack(const Variant &encoded, int64_t depth);
     static TypedArray<Dictionary> timeline(const Ref<Resource> &effect, const Dictionary &dependencies,
                                            const Dictionary &contracts);
+    static TypedArray<Dictionary> timeline_from_compiled(const Ref<Resource> &effect,
+                                                         const Dictionary &compiled);
+    static TypedArray<Dictionary> timeline_fast(const Ref<Resource> &effect);
     static Dictionary snapshot_bounds(const Array &snapshot);
     static Vector3 frame(Camera3D *camera, const AABB &bounds, const Vector2 &viewport_size);
 };

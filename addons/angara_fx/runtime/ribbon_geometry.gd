@@ -4,3 +4,4 @@ extends NBNativeRibbonGeometry
 ## Source references and remaining view/culling limitations are in runtime/README.md.
 const Values = preload("res://addons/angara_fx/runtime/value_evaluator.gd")
 const MIN_SEGMENT_CM: float = 1.0
+

@@ -125,7 +125,15 @@ Dictionary NBNativeRNGContract::extract(const String &hlsl, const String &entry_
                     call["unused_circle_draw"] = true;
             }
         }
-        if (targets.is_empty() && !bool(call.get("verified_tick_seed", false)) && !bool(call.get("unused_circle_draw",false)))
+        if (targets.is_empty() &&
+            nbcompiler::equal(call.get("random_mode", "seeded"), String("seeded")) &&
+            nbcompiler::equal(call.get("seed1_expression", ""), String("-1")) &&
+            nbcompiler::equal(call.get("seed2_expression", ""), String("-1")) &&
+            nbcompiler::equal(call.get("seed3_expression", ""), String("-1")))
+            call["unused_dead_seeded_branch"] = true;
+        if (targets.is_empty() && !bool(call.get("verified_tick_seed", false)) &&
+            !bool(call.get("unused_circle_draw", false)) &&
+            !bool(call.get("unused_dead_seeded_branch", false)))
             error("RNG call has no traceable parameter-map destination.", call["line"]);
     }
     Array curves, values;

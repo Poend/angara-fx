@@ -155,7 +155,7 @@ Dictionary NBNativeRenderPolicy::coverage_configuration(const Ref<Resource> &ren
         Ref<ShaderMaterial> material = renderer->get("material");
         if (material.is_null() || !Array(program->call("validate", material)).is_empty())
             return unknown("Automatic sprite pixel coverage requires a valid imported material blend mode.");
-        Ref<Resource> graph = Dictionary(material->get_meta("angara_fx_material_program"))["graph"];
+        Ref<Resource> graph = Dictionary(material->get_meta("niagara_bridge_material_program"))["graph"];
         String material_blend = UtilityFunctions::str(
             Dictionary(graph->get("material_properties")).get("BlendMode", "BLEND_Opaque"));
         if (material_blend == "BLEND_Translucent")

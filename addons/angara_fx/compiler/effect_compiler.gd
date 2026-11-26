@@ -25,26 +25,63 @@ const MODULE_STAGES: Dictionary = {
 	"SpawnBurst_Instantaneous": ["EmitterUpdate"],
 	"SpawnBurst_Instantaneous@1.0": ["EmitterUpdate"],
 	"SpawnRate": ["EmitterUpdate"],
+	"SpawnPerUnit": ["EmitterUpdate"],
+	"ReceiveEvent": ["EmitterUpdate"],
 	"V2/InitializeParticle": ["ParticleSpawn"],
 	"V2/SphereLocation": ["ParticleSpawn"],
 	"ShapeLocation": ["ParticleSpawn"],
 	"TorusLocation": ["ParticleSpawn"],
 	"BoxLocation": ["ParticleSpawn"],
+	"CylinderLocation": ["ParticleSpawn"],
+	"GridLocation": ["ParticleSpawn"],
+	"StaticMeshLocation": ["ParticleSpawn"],
+	"SplineLocation": ["ParticleSpawn", "ParticleUpdate"],
+	"SkeletalMeshLocation": ["ParticleSpawn"],
+	"BeamSetup": ["ParticleSpawn", "ParticleUpdate"],
 	"KillParticlesInVolume": ["ParticleUpdate"],
 	"WindForce@1.0": ["ParticleUpdate"],
 	"AddVelocity": ["ParticleSpawn", "ParticleUpdate"],
 	"AddVelocity@1.0": ["ParticleSpawn", "ParticleUpdate"],
 	"AddVelocityFromPoint": ["ParticleSpawn", "ParticleUpdate"],
+	"AddVelocityInCone": ["ParticleSpawn", "ParticleUpdate"],
 	"ParticleState@1.1": ["ParticleUpdate"],
 	"ParticleState@1.0": ["ParticleUpdate"],
 	"GravityForce": ["ParticleUpdate"],
+	"NeighborGrid3D": ["ParticleUpdate"],
+	"SetRibbonID": ["ParticleSpawn", "ParticleUpdate"],
+	"SampleTexture2D": ["ParticleSpawn", "ParticleUpdate"],
+	"ExportParticleData": ["ParticleSpawn", "ParticleUpdate"],
+	"CameraQuery": ["ParticleSpawn", "ParticleUpdate"],
+	"AudioSpectrum": ["ParticleSpawn", "ParticleUpdate"],
+	"Grid2DWrite": ["ParticleSpawn", "ParticleUpdate"],
 	"VortexForce": ["ParticleUpdate"],
 	"VortexForce@1.1": ["ParticleUpdate"],
 	"LineAttractionForce": ["ParticleUpdate"],
 	"LineAttractionForce@1.0": ["ParticleUpdate"],
+	"PointAttractionForce": ["ParticleUpdate"],
+	"AccelerationForce": ["ParticleUpdate"],
+	"SpringForce": ["ParticleUpdate"],
+	"Location/RotateAroundPoint": ["ParticleUpdate"],
+	"ScaleVelocity": ["ParticleUpdate"],
+	"RotateAroundPoint": ["ParticleUpdate"],
+	"ScaleRibbonWidth": ["ParticleUpdate"],
+	"ScaleMeshSizeBySpeed": ["ParticleUpdate"],
+	"Collision": ["ParticleUpdate"],
+	"Collision@1.0": ["ParticleUpdate"],
+	"Collision@1.1": ["ParticleUpdate"],
+	"Collision@2.0": ["ParticleUpdate"],
+	"InheritVelocity": ["ParticleSpawn", "ParticleUpdate"],
+	"InheritVelocity@1.0": ["ParticleSpawn", "ParticleUpdate"],
+	"InheritVelocity@1.1": ["ParticleSpawn", "ParticleUpdate"],
+	"ApplyInitialForces": ["ParticleSpawn"],
+	"ApplyInitialForces@1.0": ["ParticleSpawn"],
+	"GenerateLocationEvent": ["ParticleUpdate"],
+	"GenerateDeathEvent": ["ParticleUpdate"],
+	"GenerateCollisionEvent": ["ParticleUpdate"],
 	"V2/CurlNoiseForce@1.2": ["ParticleUpdate"],
 	"V2/CurlNoiseForce@1.1": ["ParticleUpdate"],
 	"V2/CurlNoiseForce@1.0": ["ParticleUpdate"],
+	"ScaleColor": ["ParticleUpdate"],
 	"ScaleColor@1.0": ["ParticleUpdate"],
 	"Color": ["ParticleSpawn", "ParticleUpdate"],
 	"CameraOffset": ["ParticleSpawn", "ParticleUpdate"],
@@ -53,6 +90,7 @@ const MODULE_STAGES: Dictionary = {
 	"Drag@1.0": ["ParticleUpdate"],
 	"Drag": ["ParticleUpdate"],
 	"Drag@1.1": ["ParticleUpdate"],
+	"V2/SubUVAnimation": ["ParticleUpdate"],
 	"V2/SubUVAnimation@1.0": ["ParticleUpdate"],
 	"ScaleSpriteSize": ["ParticleUpdate"],
 	"ScaleSpriteSize@1.0": ["ParticleUpdate"],
@@ -63,14 +101,17 @@ const MODULE_STAGES: Dictionary = {
 	"V3/UpdateMeshOrientation@1.0": ["ParticleUpdate"],
 	"SolveForcesAndVelocity": ["ParticleUpdate"],
 	"ScaleSpriteSizeBySpeed": ["ParticleUpdate"],
+	"DynamicMaterialParameters@1.2": ["ParticleSpawn", "ParticleUpdate"],
+	"SampleTexture": ["ParticleSpawn", "ParticleUpdate"],
+	"V2/GridLocation": ["ParticleSpawn"],
 	"DynamicMaterialParameters@1.1": ["ParticleSpawn", "ParticleUpdate"],
 	"DynamicMaterialParameters@1.0": ["ParticleSpawn", "ParticleUpdate"],
 }
-const DYNAMIC_CALLS: Array[String] = ["RandomRangeFloat", "RandomRangeVector", "RandomRangeInt", "FloatFromCurve", "ColorFromCurve", "Vector2DFromCurve", "VectorFromCurve", "ReturnNormalizedExecIndex", "VectorFromFloat", "Vector2DFromFloat", "Add_Float", "Multiply_Float", "MakeVector", "MakeVector2D", "MakeFloatFromVector2d", "MakeVectorFromLinearColorRGB", "Multiply_Vector", "Multiply_VectorByFloat", "Add_Vector", "AddVectorToPosition", "TransformVector", "Lerp_Float", "Subtract_Float", "Divide_Float", "Multiply_Vector2D_ByFloat", "InvertBool"]
+const DYNAMIC_CALLS: Array[String] = ["RandomRangeFloat", "RandomRangeVector", "RandomRangeVector2D", "RandomRangeInt", "FloatFromCurve", "ColorFromCurve", "Vector2DFromCurve", "VectorFromCurve", "ReturnNormalizedExecIndex", "VectorFromFloat", "Vector2DFromFloat", "Add_Float", "Multiply_Float", "Multiply_FloatByInt", "MakeVector", "MakeVector2D", "MakeFloatFromVector2d", "MakeFloatFromVector", "MakeVectorFromLinearColorRGB", "Multiply_Vector", "Multiply_VectorByFloat", "Add_Vector", "AddVectorToPosition", "TransformVector", "Lerp_Float", "Subtract_Float", "Divide_Float", "Multiply_Vector2D_ByFloat", "InvertBool", "Round_Float", "ClampFloat", "MakeCustomFloatFromBool", "LerpLinearColors", "HueShiftLinearColor", "HueShiftLinearColor@1.0", "DistanceBetweenPositions", "SelectLinearColorFromArray"]
 ## Controls currently lowered as authored constants, never evaluated per particle.
 ## Ordinary numeric inputs sharing a name (ScaleRGB occurrence1) are excluded.
 const CONSTANT_BOOL_INPUTS: Array[String]=["EnableDistanceCulling","EnableVisibilityCulling","bApplySpawnCountScaleByDistance","ScaleSpawnCount","UseLoopDelay","UseVelDistribution","UseConeFalloff","OverrideSeed","SurfaceOnly","UseSphereOrientation","HemisphereX","HemisphereY","HemisphereZ","MaskSpawnGroup","WritetoIntrinsicVariables","KillParticlesWhenLifetimeHasElapsed","LetInfinitelyLivedParticlesDieWhenEmitterDeactivates","LoopParticlesLifetime","OverrideQuat","ClampVelocity","LimitAcceleration","ManuallyEnableRotationalSolver","WritetoIntrinsicProperties","UseSpawnProbability","UseLoopCountLimit","SampleScaleFactorByCurve","WriteParameterIndex0","WriteParameterIndex1","WriteParameterIndex2","WriteParameterIndex3","UseOwnerScale","HemicircleX","HemicircleY","EnableLatheProfile","UseEndcapsInSurfaceOnlyMode","UseNonUniformScale","UseOffset","UseLinearDrag","IgnoreMass","UseRotationalDrag","ScaleRGB","ScaleA","UseRotationVector","WritetoPresolveProperties","Param0WriteEnabled","Param1WriteEnabled","Param2WriteEnabled","Param3WriteEnabled","AdjustHue","AdjustSaturation","AdjustValue","AdjustAlpha","UsePositionOffset","WriteMaterialRandom","TransformFacingOrigin","TransformFacingPosition","FacingInterpolation","TransformSide","TransformUp"]
-const REFERENCES: Array[String] = ["Particles.SpawnGroup", "Particles.Age", "Particles.Lifetime", "Particles.NormalizedAge", "Particles.Position", "Particles.Velocity", "Particles.Previous.Velocity", "Particles.SpriteAlignment", "Particles.SpriteSize", "Particles.Initial.SpriteSize", "Particles.Color", "Particles.Initial.Color", "Particles.Mass", "Particles.SubImageIndex", "Particles.MaterialRandom", "Particles.UVScale", "Particles.Scale", "Particles.MeshOrientation", "Particles.MeshIndex", "Transient.PhysicsForce", "Transient.PhysicsDrag", "Transient.DragIgnoreMass", "Transient.AdvectionVelocity", "Transient.SpriteSizeScaleFactor", "Particles.Presolve.Position", "Particles.Presolve.Velocity", "Particles.Presolve.PhysicsForce", "Engine.DeltaTime", "Emitter.LoopedAge", "Emitter.Age", "System.Age"]
+const REFERENCES: Array[String] = ["Particles.SpawnGroup", "Particles.Age", "Particles.Lifetime", "Particles.NormalizedAge", "Particles.Position", "Particles.Velocity", "Particles.Previous.Velocity", "Particles.SpriteAlignment", "Particles.SpriteSize", "Particles.Initial.SpriteSize", "Particles.Color", "Particles.Initial.Color", "Particles.Mass", "Particles.SubImageIndex", "Particles.MaterialRandom", "Particles.UVScale", "Particles.Scale", "Particles.MeshOrientation", "Particles.MeshIndex", "Particles.OwnerSpeed", "Particles.Initial.OwnerSpeed", "Particles.SampleTexture.SampledColor", "Particles.CylinderLocation.CylinderNormal", "Transient.PhysicsForce", "Transient.PhysicsDrag", "Transient.PhysicsDeltaTime", "Transient.PhysicsVelocity", "Transient.PhysicsPosition", "Transient.DragIgnoreMass", "Transient.AdvectionVelocity", "Transient.SpriteSizeScaleFactor", "Particles.Presolve.Position", "Particles.Presolve.Velocity", "Particles.Presolve.PhysicsForce", "Engine.DeltaTime", "Engine.Owner.Velocity", "Engine.Owner.Position", "Engine.Owner.Scale", "Engine.Owner.Rotation", "Engine.Owner.SystemXAxis", "Engine.Owner.SystemYAxis", "Engine.Owner.SystemZAxis", "Emitter.LoopedAge", "Emitter.Age", "System.Age"]
 
 ## Plan construction and validation execute in C++; the remaining generators are explicit seams.
 const NATIVE_DEPENDENCIES = {
@@ -92,7 +133,22 @@ static func effective_parameters(effect: Resource, overrides: Dictionary = {}) -
 	return _native_call("effective_parameters",[effect,overrides])
 
 static func compile_effect(effect: Resource, user_parameters: Dictionary = {}, options: Dictionary = {}) -> Dictionary:
-	return _native_call("compile_effect",[effect,user_parameters,options])
+	var state: Dictionary = options.get("incremental_state", {})
+	var playback: Resource = state.get("_grid3d_playback")
+	if not playback:
+		playback = preload("grid3d_density.gd").playback(effect,user_parameters)
+	if playback == effect:
+		playback = preload("grid3d_flip.gd").playback(effect, user_parameters)
+	if playback == effect:
+		playback = preload("grid2d_fluids.gd").playback(effect, user_parameters)
+	var result: Dictionary = _native_call("compile_effect",[playback,user_parameters,options])
+	if playback != effect:
+		result["authored_grid3d_effect"] = effect
+	if playback != effect and not result.get("_inc_done",true):
+		result["_grid3d_playback"] = playback
+	else:
+		result.erase("_grid3d_playback")
+	return result
 
 static func resolved_sprite_modes(renderer: Resource, attributes: Dictionary) -> Dictionary:
 	return _native_call("resolved_sprite_modes",[renderer,attributes])
@@ -162,3 +218,4 @@ static func _mesh_scale_default(emitter: Resource) -> Vector3:
 
 static func _issue(result: Dictionary, emitter: Resource, operation: Resource, severity: String, message: String) -> void:
 	_native_call("_issue",[result,emitter,operation,severity,message])
+

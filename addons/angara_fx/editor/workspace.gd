@@ -11,17 +11,11 @@ const Renderer = preload("res://addons/angara_fx/document/nb_renderer.gd")
 const InputResource = preload("res://addons/angara_fx/document/nb_input.gd")
 const Registry = preload("res://addons/angara_fx/modules/module_registry.gd")
 const InputRow = preload("res://addons/angara_fx/editor/input_row.tscn")
-const ParameterCreator = preload("res://addons/angara_fx/editor/parameter_creator.tscn")
-const PARAMETER_TYPES := ["float", "int", "bool", "Vector2", "Vector3", "Vector4", "Color"]
 const EmitterCard = preload("res://addons/angara_fx/editor/emitter_card.tscn")
 const SystemCard = preload("res://addons/angara_fx/editor/system_card.tscn")
 const GraphStage = preload("res://addons/angara_fx/editor/graph_stage.tscn")
 const GraphProperty = preload("res://addons/angara_fx/editor/graph_property_row.tscn")
 const StackRow = preload("res://addons/angara_fx/editor/stack_row.tscn")
-const CurvePlot = preload("res://addons/angara_fx/editor/curve_plot.tscn")
-const StageHeader = preload("res://addons/angara_fx/editor/stage_header.tscn")
-const ModuleActions = preload("res://addons/angara_fx/editor/module_actions.tscn")
-const EmitterActions = preload("res://addons/angara_fx/editor/emitter_actions.tscn")
 const ModuleClipboard = preload("res://addons/angara_fx/editor/module_clipboard.gd")
 const Fingerprint = preload("res://addons/angara_fx/editor/document_fingerprint.gd")
 const TimelineModel = preload("res://addons/angara_fx/editor/timeline_model.gd")
@@ -33,10 +27,21 @@ const MeshEntry = preload("res://addons/angara_fx/document/nb_mesh_entry.gd")
 const MeshEntryEditor = preload("res://addons/angara_fx/editor/mesh_entry_editor.tscn")
 const ResourceAssignment = preload("res://addons/angara_fx/editor/resource_assignment.tscn")
 const DetailsFoldout = preload("res://addons/angara_fx/editor/details_foldout.tscn")
-const DOCUMENT_SCHEMAS={"effect":Effect,"emitter":Emitter,"stage":Stage,"renderer":Renderer,"input":InputResource,"mesh_entry":MeshEntry}
-const SESSION_PATH = "res://.godot/angara_fx/session.cfg"
-const RECOVERY_PATH = "res://.godot/angara_fx/recovery.tres"
-const RECOVERY_MEMORY_KEY = "angara_fx_unsaved_document"
+const NiagaraTheme = preload("res://addons/angara_fx/editor/niagara_theme.gd")
+const Metadata = preload("res://addons/angara_fx/editor/module_metadata.gd")
+const DetailsBuilder = preload("res://addons/angara_fx/editor/details_builder.gd")
+
+const DOCUMENT_SCHEMAS := {"effect": Effect, "emitter": Emitter, "stage": Stage, "renderer": Renderer, "input": InputResource, "mesh_entry": MeshEntry}
+const PARAMETER_TYPES := ["float", "int", "bool", "Vector2", "Vector3", "Vector4", "Color"]
+const PLAYBACK_SPEEDS := [0.1, 0.25, 0.5, 1.0, 2.0]
+const BG_PRESETS := [
+	{"bg": Color("#0e1117"), "ground": Color("#0e1117")},
+	{"bg": Color("#191e28"), "ground": Color("#151a22")},
+	{"bg": Color("#2a313d"), "ground": Color("#222833")},
+]
+const SESSION_PATH := "res://.godot/angara_fx/session.cfg"
+const RECOVERY_PATH := "res://.godot/angara_fx/recovery.tres"
+const RECOVERY_MEMORY_KEY := "angara_fx_unsaved_document"
 
 var effect: Resource
 var document_path: String = ""
@@ -45,8 +50,12 @@ var selected_module: Resource
 var selected_stage: Resource
 var selected_renderer: Resource
 var _selection_kind: String = "properties"
-var _graph_module_buttons: Array[Dictionary] = []
+var _graph_module_rows: Array[Dictionary] = []
+var _emitter_count_labels: Dictionary = {}
 var selected_emitters: Array[Resource] = []
+var _isolated_emitters: Array[Resource] = []
+var _collapsed_stages: Dictionary = {}
+var _collapsed_sections: Dictionary = {}
 var history := UndoRedo.new()
 var saved_version: int = 1
 var _saved_fingerprint: String = ""
@@ -56,6 +65,7 @@ var _tracked_effect: Resource
 var player: Node3D
 var is_playing: bool = false
 var preview_time: float = 0.0
+var _playback_speed: float = 1.0
 var pending_action: Callable
 var editor_mode: bool = false
 var _refreshing: bool = false
@@ -77,12 +87,30 @@ var _workspace_extensions: Array[Control] = []
 var _last_import_plan: String = ""
 var _editor_scale: float = 1.0
 var _timeline_rows: Array[Dictionary] = []
-var _preview_target := Vector3(0.0, 0.1, -0.5)
+var _preview_target := Vector3(0.0, 0.35, 0.0)
+var _bg_preset_idx: int = 0
 var _picker_lists: Dictionary = {}
 var _picker_signatures: Dictionary = {}
-var _session_layout: Dictionary = {"columns": 300, "work": 500, "main": 390, "zoom": 1.0, "pan": Vector2(16, 20)}
+var _session_layout: Dictionary = {"columns": 0, "work": -30, "main": -40, "zoom": 1.0, "pan": Vector2(24, 24)}
+var _context_menu: PopupMenu
+var _context_actions: Dictionary = {}
+var _log_filter: String = "all"
+var _active_curve_entry: Resource = null
+var _active_curve_path: Array = []
+var _active_curve_label: String = ""
+var _syncing_curve_toolbar: bool = false
+var _pending_bind_target: Resource = null
 
 func _ready() -> void:
+	_apply_niagara_theme()
+	_setup_preview_helpers()
+	_setup_menus()
+	_connect_signals()
+	_restore_session()
+	_cache_session_layout()
+	_refresh_all()
+
+func _connect_signals() -> void:
 	%NewEffect.pressed.connect(_request_action.bind(_new_effect))
 	%OpenEffect.pressed.connect(func(): %OpenDialog.popup_centered_ratio(0.8))
 	%SaveEffect.pressed.connect(save_document)
@@ -92,30 +120,83 @@ func _ready() -> void:
 	%FocusWorkspace.pressed.connect(_toggle_workspace_focus)
 	%UndoEdit.pressed.connect(func(): history.undo(); _refresh_all())
 	%RedoEdit.pressed.connect(func(): history.redo(); _refresh_all())
+	%CompileBadge.pressed.connect(func(): %BottomSplit.current_tab = 2)
+
 	%SelectSystem.pressed.connect(_select_emitter.bind(null))
 	%AddEmitter.pressed.connect(_add_emitter)
 	%AddSpriteEmitter.pressed.connect(_add_emitter.bind(true))
 	%StackSearch.text_changed.connect(func(_text): _build_overview())
+	%DetailsSearch.text_changed.connect(func(_text): _build_details())
+	%AutoArrange.pressed.connect(%Overview.auto_arrange)
+	%FrameOverview.pressed.connect(%Overview.frame_all)
+	%Overview.navigation_changed.connect(func(value): %OverviewZoom.text = "%d%%" % int(round(value * 100.0)))
+	%Overview.navigation_changed.connect(func(_value): _cache_session_layout())
+	%Overview.canvas_context_menu_requested.connect(_show_canvas_context_menu)
+	%Overview.canvas_background_clicked.connect(func(): _select_emitter(null))
+
 	%OpenDialog.file_selected.connect(func(path): _request_action(_open_file.bind(path)))
 	%SaveDialog.file_selected.connect(_save_to)
 	%DiscardDialog.confirmed.connect(func(): if preserve_session() and pending_action.is_valid(): pending_action.call())
+
 	%PlayPause.pressed.connect(_toggle_play)
 	%Restart.pressed.connect(_restart)
 	%Step.pressed.connect(_step)
+	%PlaySpeed.item_selected.connect(func(idx: int): _playback_speed = PLAYBACK_SPEEDS[clampi(idx, 0, PLAYBACK_SPEEDS.size() - 1)])
 	%TimeSlider.value_changed.connect(_seek)
 	%Duration.value_changed.connect(_set_preview_range)
+
 	%PreviewContainer.gui_input.connect(_preview_input)
 	%FrameEffect.pressed.connect(frame_effect)
-	%"Emitter Tracks".get_node("Scroll/Timeline").emitter_selected.connect(_select_emitter)
-	%"Emitter Tracks".get_node("Scroll/Timeline").seek_started.connect(func(): is_playing = false)
-	%"Emitter Tracks".get_node("Scroll/Timeline").seek_requested.connect(_seek)
-	%"Emitter Tracks".get_node("DurationControls/Apply").pressed.connect(_apply_loop_duration)
+	%ResetCamera.pressed.connect(_reset_preview_camera)
+	%ToggleGrid.toggled.connect(func(on: bool): %Ground.visible = on)
+	%ToggleAxes.toggled.connect(func(on: bool): %OriginAxes.visible = on)
+	%ToggleBounds.toggled.connect(func(on: bool):
+		%BoundsWireframe.visible = on
+		_update_bounds_wireframe()
+	)
+	%CycleBackground.pressed.connect(_cycle_preview_background)
+
+	var timeline := %"Emitter Tracks".get_node("Scroll/Timeline")
+	timeline.emitter_selected.connect(_select_emitter)
+	timeline.emitter_toggle_requested.connect(func(em: Resource, on: bool): _edit_property(em, "enabled", on, "Toggle emitter"))
+	timeline.emitter_isolate_requested.connect(_toggle_isolate_emitter)
+	timeline.loop_duration_committed.connect(_commit_emitter_loop_duration)
+	timeline.seek_started.connect(func(): is_playing = false; _update_transport())
+	timeline.seek_requested.connect(_seek)
+	var loop_spin: SpinBox = %"Emitter Tracks".get_node("TopBar/DurationControls/LoopDuration")
+	loop_spin.value_changed.connect(func(val: float):
+		if not _refreshing:
+			_apply_loop_duration_value(val)
+	)
+	%"Emitter Tracks".get_node("TopBar/DurationControls/Apply").pressed.connect(_apply_loop_duration)
+
+	%ToggleParamCreator.pressed.connect(func():
+		%ParamCreatorWrap.visible = not %ParamCreatorWrap.visible
+		if %ParamCreatorWrap.visible:
+			%NewParamName.grab_focus()
+		else:
+			_pending_bind_target = null
+	)
+	for label: String in PARAMETER_TYPES:
+		%NewParamType.add_item(label)
+	var add_param := func():
+		var created := _create_user_parameter(%NewParamName.text, %NewParamType.get_item_text(%NewParamType.selected))
+		if created != null:
+			%NewParamName.text = ""
+			%ParamCreatorWrap.visible = false
+			if _pending_bind_target != null:
+				var target := _pending_bind_target
+				_pending_bind_target = null
+				var qual: String = "User." + created.input_name.trim_prefix("User.")
+				_edit_properties(target, {"value": {"kind": "reference", "name": qual, "local_value": target.value}, "has_default": true}, "Bind " + target.input_name)
+	%NewParamAdd.pressed.connect(add_param)
+	%NewParamName.text_submitted.connect(func(_t): add_param.call())
+
 	%ModuleSearch.text_changed.connect(func(_value): _populate_module_menu())
+	%ModuleSearch.text_submitted.connect(func(_value): _add_first_matching_module())
 	%MaterialDialog.file_selected.connect(_set_material)
 	%MeshDialog.file_selected.connect(_set_mesh)
-	%FrameOverview.pressed.connect(%Overview.frame_all)
-	%Overview.navigation_changed.connect(func(value): %OverviewZoom.text = "%d%% · Middle drag to pan · Wheel to zoom" % int(value * 100))
-	%Overview.navigation_changed.connect(func(_value): _cache_session_layout())
+
 	for splitter: SplitContainer in [%Columns, %WorkSplit, %CenterSplit]:
 		splitter.dragged.connect(func(_offset): _cache_session_layout())
 	%RenameEmitterDialog.confirmed.connect(_commit_emitter_name)
@@ -124,9 +205,161 @@ func _ready() -> void:
 	%PickerTooltipTimer.timeout.connect(_refresh_picker_tooltips)
 	for picker: FileDialog in _owned_file_dialogs():
 		picker.about_to_popup.connect(_picker_opening.bind(picker))
-	_restore_session()
-	_cache_session_layout()
-	_update_title()
+
+	# Curves tab signals
+	%MainCurvePlot.curve_committed.connect(_on_main_curve_committed)
+	%MainCurvePlot.key_selected.connect(_on_main_curve_key_selected)
+	%CurveKeyTime.value_changed.connect(func(_v): _on_curve_toolbar_edited())
+	%CurveKeyValue.value_changed.connect(func(_v): _on_curve_toolbar_edited())
+	%CurveKeyInterp.item_selected.connect(func(_idx): _on_curve_toolbar_edited())
+	%CurveDeleteKey.pressed.connect(func(): %MainCurvePlot.delete_selected_key())
+	%CurveFit.pressed.connect(func(): %MainCurvePlot.fit_view())
+
+	# Log filters
+	%LogFilterAll.pressed.connect(func(): _set_log_filter("all"))
+	%LogFilterErrors.pressed.connect(func(): _set_log_filter("error"))
+	%LogFilterWarnings.pressed.connect(func(): _set_log_filter("warning"))
+	%LogFilterInfo.pressed.connect(func(): _set_log_filter("info"))
+
+func _apply_niagara_theme() -> void:
+	theme = NiagaraTheme.build_workspace_theme(_editor_scale)
+	add_theme_stylebox_override("panel", NiagaraTheme.flat_box(NiagaraTheme.BG_DEEP, 0, 0, Color.TRANSPARENT, 4.0, 4.0))
+	%ToolbarBar.add_theme_stylebox_override("panel", NiagaraTheme.flat_box(NiagaraTheme.BG_HEADER, 4, 1, NiagaraTheme.BORDER_SUBTLE, 8.0, 5.0))
+	%OverviewHeaderBar.add_theme_stylebox_override("panel", NiagaraTheme.flat_box(NiagaraTheme.BG_HEADER, 0, 1, NiagaraTheme.BORDER_SUBTLE, 8.0, 5.0))
+	%TransportBar.add_theme_stylebox_override("panel", NiagaraTheme.flat_box(NiagaraTheme.BG_HEADER, 3, 1, NiagaraTheme.BORDER_SUBTLE, 6.0, 4.0))
+	%SelectionHeaderCard.add_theme_stylebox_override("panel", NiagaraTheme.flat_box(NiagaraTheme.BG_HEADER, 3, 1, NiagaraTheme.BORDER_SUBTLE, 8.0, 6.0))
+	%StatusBar.add_theme_stylebox_override("panel", NiagaraTheme.flat_box(NiagaraTheme.BG_RECESSED, 3, 1, NiagaraTheme.BORDER_SUBTLE, 8.0, 3.0))
+	%ParamCreatorWrap.add_theme_stylebox_override("panel", NiagaraTheme.flat_box(NiagaraTheme.BG_PANEL, 4, 1, NiagaraTheme.BORDER_NORMAL, 6.0, 6.0))
+	%PreviewPanel.add_theme_stylebox_override("panel", NiagaraTheme.flat_box(NiagaraTheme.BG_CANVAS, 4, 1, NiagaraTheme.BORDER_SUBTLE, 0.0, 0.0))
+
+	%BrandIcon.texture = NiagaraTheme.icon("system", NiagaraTheme.CAT_SYSTEM, 18)
+	%NewEffect.icon = NiagaraTheme.icon("new", NiagaraTheme.TEXT_PRIMARY, 14)
+	%OpenEffect.icon = NiagaraTheme.icon("open", NiagaraTheme.TEXT_PRIMARY, 14)
+	%SaveEffect.icon = NiagaraTheme.icon("save", NiagaraTheme.TEXT_PRIMARY, 14)
+	%SaveAsEffect.icon = NiagaraTheme.icon("save", NiagaraTheme.TEXT_SECONDARY, 14)
+	%SavePlayerScene.icon = NiagaraTheme.icon("export", NiagaraTheme.TEXT_PRIMARY, 14)
+	%UndoEdit.icon = NiagaraTheme.icon("undo", NiagaraTheme.TEXT_PRIMARY, 14)
+	%RedoEdit.icon = NiagaraTheme.icon("redo", NiagaraTheme.TEXT_PRIMARY, 14)
+	%SelectSystem.icon = NiagaraTheme.icon("system", NiagaraTheme.CAT_SYSTEM, 14)
+	%AutoArrange.icon = NiagaraTheme.icon("layout", NiagaraTheme.TEXT_PRIMARY, 14)
+	%FrameOverview.icon = NiagaraTheme.icon("focus", NiagaraTheme.TEXT_PRIMARY, 14)
+	%Restart.icon = NiagaraTheme.icon("restart", NiagaraTheme.TEXT_PRIMARY, 14)
+	%PlayPause.icon = NiagaraTheme.icon("play", NiagaraTheme.STATUS_OK, 14)
+	%Step.icon = NiagaraTheme.icon("step", NiagaraTheme.TEXT_PRIMARY, 14)
+	%FrameEffect.icon = NiagaraTheme.icon("focus", NiagaraTheme.TEXT_PRIMARY, 13)
+	%ResetCamera.icon = NiagaraTheme.icon("camera", NiagaraTheme.TEXT_PRIMARY, 13)
+	%ToggleGrid.icon = NiagaraTheme.icon("grid", NiagaraTheme.TEXT_PRIMARY, 13)
+	%ToggleAxes.icon = NiagaraTheme.icon("axis", NiagaraTheme.TEXT_PRIMARY, 13)
+	%ToggleBounds.icon = NiagaraTheme.icon("bounds", NiagaraTheme.TEXT_PRIMARY, 13)
+	%ToggleTurntable.icon = NiagaraTheme.icon("turntable", NiagaraTheme.TEXT_PRIMARY, 13)
+	%CycleBackground.icon = NiagaraTheme.icon("eye", NiagaraTheme.TEXT_PRIMARY, 13)
+
+	for btn: Button in [%FrameEffect, %ResetCamera, %ToggleGrid, %ToggleAxes, %ToggleBounds, %ToggleTurntable, %CycleBackground]:
+		btn.text = ""
+		btn.custom_minimum_size = Vector2(24, 22)
+		NiagaraTheme.apply_ghost_button(btn, Color(1, 1, 1, 0.14), 3.0, 2.0)
+
+	NiagaraTheme.apply_pill_button(%AddEmitterMenu, NiagaraTheme.CAT_EMITTER_BG, NiagaraTheme.CAT_EMITTER_BORDER, 8.0, 3.0)
+
+func _setup_menus() -> void:
+	var add_popup: PopupMenu = %AddEmitterMenu.get_popup()
+	add_popup.clear()
+	var presets := Metadata.emitter_presets()
+	for i in range(presets.size()):
+		var p: Dictionary = presets[i]
+		add_popup.add_icon_item(NiagaraTheme.icon("emitter", NiagaraTheme.CAT_EMITTER, 14), p.label, i)
+		add_popup.set_item_tooltip(i, p.description)
+	add_popup.id_pressed.connect(func(id: int):
+		if id >= 0 and id < presets.size():
+			_add_preset_emitter(presets[id].id)
+	)
+
+	var preset_popup: PopupMenu = %CurvePresetMenu.get_popup()
+	preset_popup.clear()
+	var curve_presets := [
+		["linear_up", "Linear Up (0 -> 1)"],
+		["linear_down", "Linear Down (1 -> 0)"],
+		["bell", "Bell (Fade In / Out)"],
+		["ease_out", "Ease Out (1 -> 0)"],
+		["pulse", "Pulse"],
+		["flat", "Constant 1.0"],
+	]
+	for i in range(curve_presets.size()):
+		preset_popup.add_item(curve_presets[i][1], i)
+	preset_popup.id_pressed.connect(func(id: int):
+		if id >= 0 and id < curve_presets.size():
+			%MainCurvePlot.apply_preset(curve_presets[id][0])
+	)
+
+func _setup_preview_helpers() -> void:
+	# Origin XYZ axes gizmo
+	var mesh := ImmediateMesh.new()
+	var mat := StandardMaterial3D.new()
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat.vertex_color_use_as_albedo = true
+	mat.no_depth_test = false
+	mesh.surface_begin(Mesh.PRIMITIVE_LINES, mat)
+	mesh.surface_set_color(NiagaraTheme.AXIS_X)
+	mesh.surface_add_vertex(Vector3.ZERO)
+	mesh.surface_add_vertex(Vector3(0.55, 0.0, 0.0))
+	mesh.surface_set_color(NiagaraTheme.AXIS_Y)
+	mesh.surface_add_vertex(Vector3.ZERO)
+	mesh.surface_add_vertex(Vector3(0.0, 0.55, 0.0))
+	mesh.surface_set_color(NiagaraTheme.AXIS_Z)
+	mesh.surface_add_vertex(Vector3.ZERO)
+	mesh.surface_add_vertex(Vector3(0.0, 0.0, 0.55))
+	mesh.surface_end()
+	%OriginAxes.mesh = mesh
+	%OriginAxes.visible = %ToggleAxes.button_pressed
+
+	var bounds_mesh := ImmediateMesh.new()
+	%BoundsWireframe.mesh = bounds_mesh
+	%BoundsWireframe.visible = false
+	_reset_preview_camera()
+
+func _update_bounds_wireframe() -> void:
+	if not %BoundsWireframe.visible or not is_instance_valid(player):
+		return
+	var mesh := %BoundsWireframe.mesh as ImmediateMesh
+	if mesh == null:
+		return
+	mesh.clear_surfaces()
+	var snap: Array = player.get_particle_snapshot()
+	var res := PreviewFraming.snapshot_bounds(snap)
+	if not res.valid:
+		return
+	var b: AABB = res.bounds
+	var p0 := b.position
+	var p1 := b.end
+	var corners := [
+		Vector3(p0.x, p0.y, p0.z), Vector3(p1.x, p0.y, p0.z),
+		Vector3(p1.x, p0.y, p1.z), Vector3(p0.x, p0.y, p1.z),
+		Vector3(p0.x, p1.y, p0.z), Vector3(p1.x, p1.y, p0.z),
+		Vector3(p1.x, p1.y, p1.z), Vector3(p0.x, p1.y, p1.z),
+	]
+	var edges := [[0,1],[1,2],[2,3],[3,0],[4,5],[5,6],[6,7],[7,4],[0,4],[1,5],[2,6],[3,7]]
+	var mat := StandardMaterial3D.new()
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat.albedo_color = NiagaraTheme.ISOLATED
+	mesh.surface_begin(Mesh.PRIMITIVE_LINES, mat)
+	for e in edges:
+		mesh.surface_add_vertex(corners[e[0]])
+		mesh.surface_add_vertex(corners[e[1]])
+	mesh.surface_end()
+
+func _reset_preview_camera() -> void:
+	_preview_target = Vector3(0.0, 0.35, 0.0)
+	%PreviewCamera.position = Vector3(1.5, 0.95, 1.5)
+	%PreviewCamera.look_at(_preview_target, Vector3.UP)
+
+func _cycle_preview_background() -> void:
+	_bg_preset_idx = (_bg_preset_idx + 1) % BG_PRESETS.size()
+	var preset: Dictionary = BG_PRESETS[_bg_preset_idx]
+	if %Environment.environment != null:
+		%Environment.environment.background_color = preset.bg
+	var ground_mesh := %Ground.mesh as PlaneMesh
+	if ground_mesh != null and ground_mesh.material is ShaderMaterial:
+		ground_mesh.material.set_shader_parameter("ground_color", preset.ground)
 
 func _exit_tree() -> void:
 	if editor_mode and is_node_ready():
@@ -139,10 +372,7 @@ func set_editor_mode(value: bool) -> void:
 	%FocusWorkspace.visible = value
 	if value and Engine.is_editor_hint():
 		_editor_scale = maxf(EditorInterface.get_editor_scale(), 1.0)
-		theme = theme.duplicate()
-		theme.default_font_size = roundi(14.0 * _editor_scale)
-		theme.set_font_size("font_size", "Button", roundi(13.0 * _editor_scale))
-		_scale_control_tree(self)
+		_apply_niagara_theme()
 		_fit_graph_card_widths()
 		%FocusWorkspace.text = "Restore sidebars" if EditorInterface.is_distraction_free_mode_enabled() else "Focus workspace"
 
@@ -171,12 +401,12 @@ func _toggle_workspace_focus() -> void:
 	%FocusWorkspace.text = "Restore sidebars" if EditorInterface.is_distraction_free_mode_enabled() else "Focus workspace"
 
 func _scale_control_tree(node: Node) -> void:
-	if not editor_mode:
+	if not editor_mode or is_equal_approx(_editor_scale, 1.0):
 		return
 	if node is Control and node.has_theme_font_size_override("font_size"):
 		if not node.has_meta("niagara_base_font_size"):
 			node.set_meta("niagara_base_font_size", node.get_theme_font_size("font_size"))
-		var base: int = maxi(12, int(node.get_meta("niagara_base_font_size")))
+		var base: int = maxi(11, int(node.get_meta("niagara_base_font_size")))
 		node.add_theme_font_size_override("font_size", roundi(base * _editor_scale))
 	for child in node.get_children():
 		_scale_control_tree(child)
@@ -214,7 +444,7 @@ func request_open_resource(resource: Resource) -> void:
 	_request_action(_load_document.bind(resource, resource.resource_path))
 
 func _new_effect() -> void:
-	var resource: Resource=NBNativeWorkspaceDocument.new_effect(DOCUMENT_SCHEMAS)
+	var resource: Resource = NBNativeWorkspaceDocument.new_effect(DOCUMENT_SCHEMAS)
 	open_unsaved_effect(resource)
 
 func open_unsaved_effect(resource: Resource) -> void:
@@ -239,11 +469,11 @@ func _capture_selection() -> Dictionary:
 func _swap_document(resource: Resource, selection: Dictionary) -> void:
 	effect = resource
 	_track_document()
-	var restored: Dictionary=NBNativeEditorActions.resolve_selection(effect, selection)
-	selected_emitters=restored.emitters
-	selected_emitter=restored.primary
-	selected_stage=restored.stage
-	selected_module=restored.module
+	var restored: Dictionary = NBNativeEditorActions.resolve_selection(effect, selection)
+	selected_emitters = restored.emitters
+	selected_emitter = restored.primary
+	selected_stage = restored.stage
+	selected_module = restored.module
 	_recovery_version = -999
 	_recovery_fingerprint = ""
 	_document_changed()
@@ -261,8 +491,13 @@ func _load_document(resource: Resource, path: String) -> void:
 	mesh_entry = null
 	_mesh_entry_expanded.clear()
 	_renderer_advanced.clear()
+	_isolated_emitters.clear()
+	_collapsed_stages.clear()
+	_active_curve_entry = null
+	_active_curve_path = []
 	_selection_kind = "properties"
 	selected_emitters.clear()
+	%Overview.clear_positions()
 	_recovery_file = ""
 	_recovery_version = -999
 	_recovery_fingerprint = ""
@@ -313,9 +548,9 @@ func _save_player_scene(path: String) -> void:
 	%Status.text = "Created player scene: " + path if error == OK else "Scene save failed: " + error_string(error)
 
 func _save_to(path: String) -> void:
-	var saved: Dictionary=NBNativeWorkspaceDocument.save_effect(effect, path)
-	path=saved.path
-	var result: Error=saved.error
+	var saved: Dictionary = NBNativeWorkspaceDocument.save_effect(effect, path)
+	path = saved.path
+	var result: Error = saved.error
 	if result != OK:
 		%Status.text = "Save failed (%s). Changes remain in memory." % error_string(result)
 		return
@@ -336,8 +571,10 @@ func _update_title() -> void:
 	%SaveAsEffect.disabled = effect == null
 	%SavePlayerScene.disabled = effect == null
 	%AddEmitter.disabled = effect == null
-	%SelectSystem.disabled = effect == null
 	%AddSpriteEmitter.disabled = effect == null
+	%AddEmitterMenu.disabled = effect == null
+	%SelectSystem.disabled = effect == null
+	%ToggleParamCreator.disabled = effect == null
 	document_state_changed.emit()
 
 func _clear(container: Node) -> void:
@@ -350,124 +587,397 @@ func _clear(container: Node) -> void:
 
 func _refresh_all() -> void:
 	_validate_selection()
+	_prune_isolation()
 	_build_overview()
 	_build_stack()
 	_build_parameters()
+	_build_system_panel()
 	_build_details()
 	_build_tracks()
+	_build_curves_list()
 	_update_title()
 	_update_diagnostics()
 	_scale_control_tree(self)
 
+func _prune_isolation() -> void:
+	if effect == null:
+		_isolated_emitters.clear()
+		return
+	var next: Array[Resource] = []
+	for em in _isolated_emitters:
+		if em in effect.emitters:
+			next.append(em)
+	_isolated_emitters = next
+
+func _toggle_isolate_emitter(emitter: Resource) -> void:
+	if emitter == null or effect == null:
+		return
+	if emitter in _isolated_emitters:
+		_isolated_emitters.erase(emitter)
+	else:
+		_isolated_emitters.append(emitter)
+	_apply_isolation_filter()
+	_refresh_selection_highlight()
+	_build_system_panel()
+
+func _apply_isolation_filter() -> void:
+	if not is_instance_valid(player):
+		return
+	if _isolated_emitters.is_empty():
+		player.set_render_emitter_filter(PackedStringArray(), false)
+		return
+	var names := PackedStringArray()
+	for em in _isolated_emitters:
+		names.append(em.display_name)
+	player.set_render_emitter_filter(names, true)
+
+func _collect_diagnostic_map() -> Dictionary:
+	# Returns {emitter_name: {worst: "error"|"warning", by_module: {module_name: "error"|"warning"}}}
+	var map := {}
+	var entries := []
+	if effect != null:
+		entries.append_array(effect.diagnostics)
+	if is_instance_valid(player):
+		entries.append_array(player.diagnostics)
+	for d in entries:
+		var sev: String = str(d.get("severity", "info")).to_lower()
+		if sev not in ["error", "warning"]:
+			continue
+		var em: String = str(d.get("emitter", ""))
+		var mod: String = str(d.get("module", ""))
+		if not map.has(em):
+			map[em] = {"worst": sev, "by_module": {}}
+		elif sev == "error":
+			map[em]["worst"] = "error"
+		if not mod.is_empty():
+			var prev: String = map[em]["by_module"].get(mod, "")
+			if prev.is_empty() or sev == "error":
+				map[em]["by_module"][mod] = sev
+	return map
+
 func _build_overview() -> void:
 	_clear(%EmitterCards)
-	_graph_module_buttons.clear()
+	_graph_module_rows.clear()
+	_emitter_count_labels.clear()
 	if effect == null:
 		return
-	_append_graph_card(effect, true)
+	var diag_map := _collect_diagnostic_map()
+	_append_graph_card(effect, true, diag_map)
 	for emitter in effect.emitters:
-		_append_graph_card(emitter, false)
+		_append_graph_card(emitter, false, diag_map)
 	_refresh_selection_highlight()
 	_scale_control_tree(%EmitterCards)
 	_fit_graph_card_widths()
-	%OverviewHint.text = "Select a module in its card to edit inputs. Drag modules between compatible stages. Ctrl/Shift-click emitter headers for multiple selection."
+	%Overview.place_cards()
 
-func _append_graph_card(owner: Resource, is_system: bool) -> void:
+func _attach_card_drag_and_menu(btn: Button, card: Control, card_key: String, owner: Resource, is_system: bool) -> void:
+	var state := {"down": false, "start": Vector2.ZERO, "dragging": false}
+	btn.gui_input.connect(func(event: InputEvent):
+		if event is InputEventMouseButton:
+			if event.button_index == MOUSE_BUTTON_RIGHT and not event.pressed:
+				if not is_system:
+					_show_emitter_context_menu(owner, get_global_mouse_position())
+				else:
+					_show_canvas_context_menu(get_global_mouse_position())
+				btn.accept_event()
+			elif event.button_index == MOUSE_BUTTON_LEFT:
+				if event.pressed:
+					if event.double_click and not is_system:
+						_select_emitter(owner)
+						_show_emitter_rename()
+						btn.accept_event()
+						return
+					state.down = true
+					state.start = event.global_position
+					state.dragging = false
+				else:
+					state.down = false
+					state.dragging = false
+		elif event is InputEventMouseMotion and state.down:
+			if not (event.button_mask & MOUSE_BUTTON_MASK_LEFT):
+				state.down = false
+				state.dragging = false
+				return
+			if not state.dragging and event.global_position.distance_to(state.start) > 5.0:
+				state.dragging = true
+				state.down = false
+				%Overview.start_card_drag(card, card_key)
+				btn.accept_event()
+	)
+
+func _append_graph_card(owner: Resource, is_system: bool, diag_map: Dictionary) -> void:
 	var card = SystemCard.instantiate() if is_system else EmitterCard.instantiate()
 	%EmitterCards.add_child(card)
-	card.set_meta("emitter", null if is_system else owner)
+	var card_key: String = "system" if is_system else owner.stable_id
+	card.set_meta("card_key", card_key)
+	if not is_system and owner != null:
+		card.set_meta("emitter", owner)
 	card.set_meta("system", is_system)
-	card.get_node("Content/Header/Title").text = owner.display_name
+	card.set_meta("enabled", true if is_system else owner.enabled)
+
+	var title_btn: Button = card.get_node("Content/HeaderPanel/Header/Title")
+	title_btn.text = owner.display_name
+	title_btn.add_theme_font_size_override("font_size", 13)
+	_attach_card_drag_and_menu(title_btn, card, card_key, owner, is_system)
+
+	var issue_btn: Button = card.get_node("Content/HeaderPanel/Header/IssueBtn")
+	var em_diag: Dictionary = diag_map.get("" if is_system else owner.display_name, {})
+	if not em_diag.is_empty():
+		var worst: String = str(em_diag.get("worst", "warning"))
+		issue_btn.visible = true
+		issue_btn.text = ""
+		issue_btn.icon = NiagaraTheme.icon("error" if worst == "error" else "warning", NiagaraTheme.STATUS_ERROR if worst == "error" else NiagaraTheme.STATUS_WARN, 14)
+		issue_btn.tooltip_text = "Click to open diagnostics log"
+		issue_btn.pressed.connect(func(): %BottomSplit.current_tab = 2)
+
+	var body_inner := card.get_node("Content/Body/Inner")
 	if is_system:
-		card.get_node("Content/Header/Title").pressed.connect(_select_emitter.bind(null))
-		card.get_node("Content/Properties").pressed.connect(_select_emitter.bind(null))
-		card.get_node("Content/Summary").pressed.connect(_show_user_parameters)
+		title_btn.icon = NiagaraTheme.icon("system", NiagaraTheme.CAT_SYSTEM, 14)
+		title_btn.pressed.connect(_select_emitter.bind(null))
+		var props_btn: Button = body_inner.get_node("Properties")
+		props_btn.icon = NiagaraTheme.icon("layout", NiagaraTheme.CAT_SYSTEM, 13)
+		props_btn.pressed.connect(_select_emitter.bind(null))
+		NiagaraTheme.apply_ghost_button(props_btn, NiagaraTheme.BG_HOVER, 5.0, 2.0)
+
+		var params_btn: Button = body_inner.get_node("Summary")
+		params_btn.icon = NiagaraTheme.icon("link", NiagaraTheme.PIN_COLORS["reference"], 13)
+		params_btn.text = "User Parameters (%d)" % effect.user_parameters.size()
+		params_btn.pressed.connect(_show_user_parameters)
+		NiagaraTheme.apply_ghost_button(params_btn, NiagaraTheme.BG_HOVER, 5.0, 2.0)
 	else:
-		card.get_node("Content/Header/Title").pressed.connect(_card_selected.bind(owner))
-		card.get_node("Content/Header/Enabled").set_pressed_no_signal(owner.enabled)
-		card.get_node("Content/Header/Enabled").toggled.connect(func(value): _edit_property(owner, "enabled", value, "Toggle emitter"))
-		var backend: Variant = owner.get_input("SimTarget", "CPU")
-		var backend_name: String = str(backend.get("name", "CPU")) if backend is Dictionary else str(backend)
-		card.get_node("Content/Properties").text = "Properties · " + backend_name
-		card.get_node("Content/Properties").pressed.connect(_select_emitter.bind(owner))
-		card.get_node("Content/Summary").pressed.connect(_show_emitter_summary.bind(owner))
-		card.get_node("Content/AddRenderer").pressed.connect(_graph_add_renderer.bind(owner))
-		card.get_node("Content/AddMeshRenderer").pressed.connect(_graph_add_renderer.bind(owner, "MeshRenderer"))
+		title_btn.pressed.connect(_card_selected.bind(owner))
+		var enabled_cb: CheckBox = card.get_node("Content/HeaderPanel/Header/Enabled")
+		enabled_cb.set_pressed_no_signal(owner.enabled)
+		enabled_cb.toggled.connect(func(value): _edit_property(owner, "enabled", value, "Toggle emitter"))
+
+		var isolate_btn: Button = card.get_node("Content/HeaderPanel/Header/IsolateBtn")
+		isolate_btn.set_pressed_no_signal(owner in _isolated_emitters)
+		isolate_btn.toggled.connect(func(_v): _toggle_isolate_emitter(owner))
+
+		var quick_bar := body_inner.get_node("QuickBar")
+		var props_btn: Button = quick_bar.get_node("Properties")
+		props_btn.pressed.connect(_select_emitter.bind(owner))
+		NiagaraTheme.apply_ghost_button(props_btn, NiagaraTheme.BG_HOVER, 5.0, 2.0)
+
+		var is_local: bool = bool(owner.get_input("LocalSpace", false))
+		var local_btn: Button = quick_bar.get_node("LocalSpaceToggle")
+		local_btn.text = "LOC" if is_local else "WLD"
+		NiagaraTheme.apply_pill_button(local_btn, Color("#153540") if is_local else NiagaraTheme.BG_RECESSED, NiagaraTheme.CAT_SYSTEM if is_local else NiagaraTheme.BORDER_SUBTLE, 5.0, 1.0)
+		local_btn.add_theme_font_size_override("font_size", 10)
+		local_btn.pressed.connect(func(): _set_emitter_setting(owner, "LocalSpace", not is_local, "Toggle Local Space"))
+
+		var raw_target: Variant = owner.get_input("SimTarget", "CPU")
+		var target_name: String = str(raw_target.get("name", "CPU")) if raw_target is Dictionary else str(raw_target)
+		var is_gpu: bool = (target_name == "GPUComputeSim")
+		var target_btn: Button = quick_bar.get_node("SimTargetToggle")
+		target_btn.text = "GPU" if is_gpu else "CPU"
+		NiagaraTheme.apply_pill_button(target_btn, Color("#18331c") if is_gpu else NiagaraTheme.BG_RECESSED, NiagaraTheme.CAT_PARTICLE if is_gpu else NiagaraTheme.BORDER_SUBTLE, 5.0, 1.0)
+		target_btn.add_theme_font_size_override("font_size", 10)
+		target_btn.pressed.connect(func(): _set_emitter_setting(owner, "SimTarget", "CPU" if is_gpu else "GPUComputeSim", "Toggle Sim Target"))
+
+		var cnt_lbl: Label = quick_bar.get_node("CountLabel")
+		_emitter_count_labels[owner.stable_id] = cnt_lbl
+
 	var names: Array = ["SystemSpawn", "SystemUpdate"] if is_system else ["EmitterSpawn", "EmitterUpdate", "ParticleSpawn", "ParticleUpdate"]
 	for stage in owner.stages:
 		if stage.stage_name not in names:
 			names.append(stage.stage_name)
 	for stage_name in names:
-		_append_graph_stage(card.get_node("Content/Stages"), owner, stage_name)
-	if not is_system:
-		for renderer in owner.renderers:
-			var row = GraphProperty.instantiate()
-			card.get_node("Content/Renderers").add_child(row)
-			row.text = "▧  " + _human_title(renderer.renderer_type)
-			row.pressed.connect(_graph_renderer_selected.bind(owner, renderer))
+		_append_graph_stage(body_inner.get_node("Stages"), owner, stage_name, em_diag.get("by_module", {}))
 
-func _append_graph_stage(parent: Node, owner: Resource, stage_name: String) -> void:
+	if not is_system:
+		var render_section := body_inner.get_node("RenderSection")
+		var render_header: PanelContainer = render_section.get_node("RenderHeader")
+		render_header.add_theme_stylebox_override("panel", NiagaraTheme.stage_header_style(NiagaraTheme.CAT_RENDER, false))
+		var render_key: String = owner.stable_id + "|Render"
+		var r_collapsed: bool = _collapsed_stages.get(render_key, false)
+		var r_collapse_btn: Button = render_header.get_node("Row/Collapse")
+		r_collapse_btn.icon = NiagaraTheme.icon("chevron_right" if r_collapsed else "chevron_down", NiagaraTheme.TEXT_SECONDARY, 11)
+		NiagaraTheme.apply_ghost_button(r_collapse_btn, Color(1, 1, 1, 0.08), 1.0, 1.0)
+		var renderers_box: VBoxContainer = render_section.get_node("Renderers")
+		renderers_box.visible = not r_collapsed
+		r_collapse_btn.pressed.connect(func():
+			_collapsed_stages[render_key] = not _collapsed_stages.get(render_key, false)
+			renderers_box.visible = not _collapsed_stages[render_key]
+			r_collapse_btn.icon = NiagaraTheme.icon("chevron_right" if not renderers_box.visible else "chevron_down", NiagaraTheme.TEXT_SECONDARY, 11)
+		)
+
+		var add_menu: MenuButton = render_header.get_node("Row/AddRendererMenu")
+		NiagaraTheme.apply_ghost_button(add_menu, Color(1, 1, 1, 0.1), 5.0, 1.0)
+		var r_popup := add_menu.get_popup()
+		r_popup.clear()
+		r_popup.add_icon_item(NiagaraTheme.icon("sprite", NiagaraTheme.CAT_RENDER, 14), "Sprite Renderer", 0)
+		r_popup.add_icon_item(NiagaraTheme.icon("mesh", NiagaraTheme.CAT_RENDER, 14), "Mesh Renderer", 1)
+		r_popup.add_icon_item(NiagaraTheme.icon("ribbon", NiagaraTheme.CAT_RENDER, 14), "Ribbon Renderer", 2)
+		r_popup.id_pressed.connect(func(id: int):
+			var types := ["SpriteRenderer", "MeshRenderer", "RibbonRenderer"]
+			if id >= 0 and id < types.size():
+				_graph_add_renderer(owner, types[id])
+		)
+
+		for renderer in owner.renderers:
+			var r_panel := PanelContainer.new()
+			var r_sel: bool = (renderer == selected_renderer)
+			r_panel.add_theme_stylebox_override("panel", NiagaraTheme.module_row_style(NiagaraTheme.CAT_RENDER, r_sel))
+			renderers_box.add_child(r_panel)
+
+			var r_hbox := HBoxContainer.new()
+			r_hbox.add_theme_constant_override("separation", 4)
+			r_panel.add_child(r_hbox)
+
+			var r_en := CheckBox.new()
+			r_en.set_pressed_no_signal(renderer.enabled)
+			r_en.toggled.connect(func(v: bool): _edit_property(renderer, "enabled", v, "Toggle renderer"))
+			r_hbox.add_child(r_en)
+
+			var r_btn := Button.new()
+			r_btn.flat = true
+			r_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+			r_btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
+			r_btn.clip_text = true
+			r_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+			r_btn.text = Metadata.human_module_name(renderer.renderer_type)
+			var r_icon := "mesh" if renderer.renderer_type == "MeshRenderer" else ("ribbon" if renderer.renderer_type == "RibbonRenderer" else "sprite")
+			r_btn.icon = NiagaraTheme.icon(r_icon, NiagaraTheme.CAT_RENDER, 13)
+			NiagaraTheme.apply_ghost_button(r_btn, Color(1, 1, 1, 0.06), 3.0, 2.0)
+			r_btn.pressed.connect(_graph_renderer_selected.bind(owner, renderer))
+			r_btn.gui_input.connect(func(ev: InputEvent):
+				if ev is InputEventMouseButton and ev.button_index == MOUSE_BUTTON_RIGHT and not ev.pressed:
+					_show_renderer_context_menu(owner, renderer, get_global_mouse_position())
+					r_btn.accept_event()
+			)
+			r_hbox.add_child(r_btn)
+
+func _append_graph_stage(parent: Node, owner: Resource, stage_name: String, module_diags: Dictionary) -> void:
 	var stage: Resource = owner.get_stage(stage_name)
 	var group = GraphStage.instantiate()
 	parent.add_child(group)
-	var title = group.get_node("Header/Title")
+	var header_panel: PanelContainer = group.get_node("Header")
+	var accent: Color = NiagaraTheme.category_color(stage_name)
+	var is_stage_sel := (_selection_kind == "stage" and selected_stage == stage and stage != null)
+	header_panel.add_theme_stylebox_override("panel", NiagaraTheme.stage_header_style(accent, is_stage_sel))
+
+	var stage_key: String = owner.stable_id + "|" + stage_name
+	var collapsed: bool = _collapsed_stages.get(stage_key, false)
+	var collapse_btn: Button = header_panel.get_node("Row/Collapse")
+	collapse_btn.icon = NiagaraTheme.icon("chevron_right" if collapsed else "chevron_down", NiagaraTheme.TEXT_SECONDARY, 11)
+	NiagaraTheme.apply_ghost_button(collapse_btn, Color(1, 1, 1, 0.08), 1.0, 1.0)
+	var modules_box: VBoxContainer = group.get_node("Modules")
+	modules_box.visible = not collapsed
+	collapse_btn.pressed.connect(func():
+		_collapsed_stages[stage_key] = not _collapsed_stages.get(stage_key, false)
+		modules_box.visible = not _collapsed_stages[stage_key]
+		collapse_btn.icon = NiagaraTheme.icon("chevron_right" if not modules_box.visible else "chevron_down", NiagaraTheme.TEXT_SECONDARY, 11)
+		%Overview.call_deferred("place_cards")
+	)
+
+	var title = header_panel.get_node("Row/Title")
 	title.text = _stage_title(stage_name)
 	title.workspace = self
 	title.stage = stage
-	var color: Color = Color("64c5cf") if stage_name.begins_with("System") else (Color("7abf79") if stage_name.begins_with("Particle") else Color("d5a85d"))
-	title.add_theme_color_override("font_color", color)
+	title.add_theme_color_override("font_color", accent)
+	NiagaraTheme.apply_ghost_button(title, Color(1, 1, 1, 0.06), 2.0, 1.0)
 	title.pressed.connect(_graph_stage_selected.bind(owner, stage_name))
-	group.get_node("Header/Add").visible = not Registry.list_for_stage(stage_name).is_empty()
-	group.get_node("Header/Add").pressed.connect(_graph_add_module.bind(owner, stage_name))
-	group.get_node("Header/Paste").visible = stage != null
-	group.get_node("Header/Paste").text = "Paste"
-	group.get_node("Header/Paste").pressed.connect(_graph_paste_module.bind(owner, stage))
+	title.gui_input.connect(func(ev: InputEvent):
+		if ev is InputEventMouseButton and ev.button_index == MOUSE_BUTTON_RIGHT and not ev.pressed:
+			_show_stage_context_menu(owner, stage_name, stage, get_global_mouse_position())
+			title.accept_event()
+	)
+
+	var add_btn: Button = header_panel.get_node("Row/Add")
+	add_btn.visible = not Registry.list_for_stage(stage_name).is_empty()
+	add_btn.text = ""
+	add_btn.icon = NiagaraTheme.icon("plus", accent, 12)
+	NiagaraTheme.apply_ghost_button(add_btn, Color(1, 1, 1, 0.12), 3.0, 2.0)
+	add_btn.pressed.connect(_graph_add_module.bind(owner, stage_name))
+
+	var paste_btn: Button = header_panel.get_node("Row/Paste")
+	paste_btn.visible = stage != null and not _clipboard_text.is_empty()
+	paste_btn.text = "Paste"
+	NiagaraTheme.apply_ghost_button(paste_btn, Color(1, 1, 1, 0.1), 4.0, 1.0)
+	paste_btn.pressed.connect(_graph_paste_module.bind(owner, stage))
+
 	if stage == null:
 		return
-	var query: String = %StackSearch.text.to_lower()
+	var query: String = %StackSearch.text.to_lower().strip_edges()
 	for module in stage.operations:
-		if not query.is_empty() and not module.module_name.to_lower().contains(query) and not _human_title(module.module_name).to_lower().contains(query):
+		var human := Metadata.human_module_name(module.module_name)
+		if not query.is_empty() and not module.module_name.to_lower().contains(query) and not human.to_lower().contains(query):
 			continue
-		var row = StackRow.instantiate()
-		group.get_node("Modules").add_child(row)
-		var button = row.get_node("Select")
-		button.text = _human_title(module.module_name)
+		var row: PanelContainer = StackRow.instantiate()
+		modules_box.add_child(row)
+		row.add_theme_stylebox_override("panel", NiagaraTheme.module_row_style(accent, module == selected_module))
+
+		var button = row.get_node("Row/Select")
+		button.text = human
+		button.tooltip_text = module.module_name
 		button.workspace = self
 		button.stage = stage
 		button.module = module
+		NiagaraTheme.apply_ghost_button(button, Color(1, 1, 1, 0.05), 3.0, 2.0)
 		button.pressed.connect(_graph_module_selected.bind(owner, stage, module))
-		row.get_node("Enabled").set_pressed_no_signal(module.enabled)
-		row.get_node("Enabled").toggled.connect(func(value): _edit_property(module, "enabled", value, "Toggle module"))
-		row.get_node("Up").hide()
-		row.get_node("Down").hide()
-		_graph_module_buttons.append({"button": button, "module": module})
+		button.gui_input.connect(func(ev: InputEvent):
+			if ev is InputEventMouseButton and ev.button_index == MOUSE_BUTTON_RIGHT and not ev.pressed:
+				_graph_module_selected(owner, stage, module)
+				_show_module_context_menu(owner, stage, module, get_global_mouse_position())
+				button.accept_event()
+		)
+
+		var enabled_cb: CheckBox = row.get_node("Row/Enabled")
+		enabled_cb.set_pressed_no_signal(module.enabled)
+		enabled_cb.toggled.connect(func(value): _edit_property(module, "enabled", value, "Toggle module"))
+
+		_populate_module_badges(row.get_node("Row/Badges"), module, module_diags.get(module.module_name, ""))
+		_graph_module_rows.append({"panel": row, "button": button, "module": module, "accent": accent})
+
+func _populate_module_badges(container: HBoxContainer, module: Resource, diag_sev: String) -> void:
+	var has_ref := false
+	var has_call := false
+	var has_curve := false
+	for inp: Resource in module.inputs:
+		if inp.value is Dictionary:
+			var kind := str(inp.value.get("kind", ""))
+			if kind == "reference":
+				has_ref = true
+			elif kind == "curve":
+				has_curve = true
+			elif kind == "call":
+				has_call = true
+				if str(inp.value.get("name", "")).contains("Curve"):
+					has_curve = true
+	if has_ref:
+		var r_ic := TextureRect.new()
+		r_ic.texture = NiagaraTheme.icon("link", NiagaraTheme.PIN_COLORS["reference"], 12)
+		r_ic.stretch_mode = TextureRect.STRETCH_KEEP_CENTERED
+		r_ic.tooltip_text = "Uses parameter or attribute binding"
+		container.add_child(r_ic)
+	if has_call:
+		var d_ic := TextureRect.new()
+		d_ic.texture = NiagaraTheme.icon("dynamic", NiagaraTheme.PIN_COLORS["call"], 12)
+		d_ic.stretch_mode = TextureRect.STRETCH_KEEP_CENTERED
+		d_ic.tooltip_text = "Uses dynamic input"
+		container.add_child(d_ic)
+	if has_curve:
+		var c_ic := TextureRect.new()
+		c_ic.texture = NiagaraTheme.icon("curve", NiagaraTheme.PIN_COLORS["curve"], 12)
+		c_ic.stretch_mode = TextureRect.STRETCH_KEEP_CENTERED
+		c_ic.tooltip_text = "Uses curve"
+		container.add_child(c_ic)
+	if not diag_sev.is_empty():
+		var s_ic := TextureRect.new()
+		s_ic.texture = NiagaraTheme.icon("error" if diag_sev == "error" else "warning", NiagaraTheme.STATUS_ERROR if diag_sev == "error" else NiagaraTheme.STATUS_WARN, 12)
+		s_ic.stretch_mode = TextureRect.STRETCH_KEEP_CENTERED
+		s_ic.tooltip_text = "Has %s in Log" % diag_sev
+		container.add_child(s_ic)
 
 func _human_title(value: String) -> String:
-	var clean: String = value.get_file().get_slice("@", 0).replace("_", " ")
-	if clean.begins_with("Particles."):
-		clean = "Set " + clean.trim_prefix("Particles.")
-	var pattern := RegEx.new()
-	pattern.compile("([a-z0-9])([A-Z])")
-	return pattern.sub(clean, "$1 $2", true)
+	return Metadata.human_module_name(value)
 
 func _fit_graph_card_widths() -> void:
-	# Labels are measured after theme scaling; only extreme names are clipped.
 	for card in %EmitterCards.get_children():
-		var needed: float = 280.0
-		for group in card.get_node("Content/Stages").get_children():
-			var title: Button = group.get_node("Header/Title")
-			var title_width: float = title.get_theme_font("font").get_string_size(title.text, HORIZONTAL_ALIGNMENT_LEFT, -1, title.get_theme_font_size("font_size")).x
-			var controls: float = 24.0
-			for path in ["Header/Paste", "Header/Add"]:
-				var button: Button = group.get_node(path)
-				if button.visible:
-					controls += button.get_combined_minimum_size().x + 4.0
-			needed = maxf(needed, title_width + controls)
-			for row in group.get_node("Modules").get_children():
-				var button: Button = row.get_node("Select")
-				var width: float = button.get_theme_font("font").get_string_size(button.text, HORIZONTAL_ALIGNMENT_LEFT, -1, button.get_theme_font_size("font_size")).x
-				needed = maxf(needed, width + row.get_node("Enabled").get_combined_minimum_size().x + 30.0)
-		card.custom_minimum_size.x = minf(needed, 360.0 * _editor_scale)
+		var is_system: bool = card.get_meta("system", false)
+		card.custom_minimum_size.x = (256.0 if is_system else 276.0) * _editor_scale
+		card.reset_size()
 
 func _graph_owner_selected(owner: Resource) -> void:
 	selected_emitter = null if owner == effect else owner
@@ -528,12 +1038,6 @@ func _show_user_parameters() -> void:
 	_build_details()
 	_refresh_selection_highlight()
 
-func _show_emitter_summary(emitter: Resource) -> void:
-	_graph_owner_selected(emitter)
-	_selection_kind = "summary"
-	_build_details()
-	_refresh_selection_highlight()
-
 func _card_selected(emitter: Resource) -> void:
 	var additive: bool = Input.is_key_pressed(KEY_CTRL) or Input.is_key_pressed(KEY_META) or Input.is_key_pressed(KEY_SHIFT)
 	if additive:
@@ -554,24 +1058,43 @@ func _card_selected(emitter: Resource) -> void:
 
 func _refresh_selection_highlight() -> void:
 	for card in %EmitterCards.get_children():
-		var style: StyleBoxFlat = card.get_theme_stylebox("panel").duplicate()
 		var system: bool = card.get_meta("system", false)
-		var selected: bool = selected_emitter == null if system else card.get_meta("emitter") in selected_emitters
-		style.border_color = (Color("75e0e8") if selected else Color("357d85")) if system else (Color("efc76f") if selected else Color("66543b"))
-		style.bg_color = Color("25313a") if selected else Color("1d232b")
-		card.add_theme_stylebox_override("panel", style)
-	for item in _graph_module_buttons:
-		if is_instance_valid(item.button):
-			item.button.add_theme_color_override("font_color", Color("ffe0a0") if item.module == selected_module else (Color("d3d9df") if item.module.enabled else Color("6d747d")))
+		var em: Resource = card.get_meta("emitter") if card.has_meta("emitter") else null
+		var selected: bool = (selected_emitter == null) if system else (em in selected_emitters)
+		var isolated: bool = (not system) and (em in _isolated_emitters)
+		var disabled: bool = (not system) and (not em.enabled)
+		card.set_meta("selected", selected)
+		card.set_meta("isolated", isolated)
+		card.add_theme_stylebox_override("panel", NiagaraTheme.node_card_style(system, selected, isolated, disabled))
+		var hp: PanelContainer = card.get_node("Content/HeaderPanel")
+		hp.add_theme_stylebox_override("panel", NiagaraTheme.node_header_style(system, selected, disabled))
+		if not system:
+			var iso_btn: Button = card.get_node("Content/HeaderPanel/Header/IsolateBtn")
+			iso_btn.set_pressed_no_signal(isolated)
+			if isolated:
+				NiagaraTheme.apply_pill_button(iso_btn, NiagaraTheme.ISOLATED, Color("#ffe38a"), 4.0, 1.0)
+				iso_btn.add_theme_color_override("font_color", Color("#11141a"))
+				iso_btn.add_theme_color_override("font_pressed_color", Color("#11141a"))
+			else:
+				NiagaraTheme.apply_ghost_button(iso_btn, Color(1, 1, 1, 0.12), 4.0, 1.0)
+				iso_btn.add_theme_color_override("font_color", NiagaraTheme.TEXT_SECONDARY)
+
+	for item in _graph_module_rows:
+		if is_instance_valid(item.panel) and is_instance_valid(item.button):
+			var is_sel: bool = (item.module == selected_module)
+			item.panel.add_theme_stylebox_override("panel", NiagaraTheme.module_row_style(item.accent, is_sel))
+			item.button.add_theme_color_override("font_color", Color.WHITE if is_sel else (NiagaraTheme.TEXT_PRIMARY if item.module.enabled else NiagaraTheme.TEXT_MUTED))
+
+	%Overview.queue_redraw()
 	_update_timeline_selection()
 
 func _validate_selection() -> void:
-	var state: Dictionary=NBNativeEditorActions.validate_selection(effect, {"emitters":selected_emitters,"primary":selected_emitter,"stage":selected_stage,"module":selected_module,"renderer":selected_renderer})
-	selected_emitters=state.emitters
-	selected_emitter=state.primary
-	selected_stage=state.stage
-	selected_module=state.module
-	selected_renderer=state.renderer
+	var state: Dictionary = NBNativeEditorActions.validate_selection(effect, {"emitters": selected_emitters, "primary": selected_emitter, "stage": selected_stage, "module": selected_module, "renderer": selected_renderer})
+	selected_emitters = state.emitters
+	selected_emitter = state.primary
+	selected_stage = state.stage
+	selected_module = state.module
+	selected_renderer = state.renderer
 
 func _select_emitter(emitter: Resource) -> void:
 	selected_renderer = null
@@ -585,15 +1108,13 @@ func _select_emitter(emitter: Resource) -> void:
 	_build_stack()
 	_build_details()
 	_refresh_selection_highlight()
-	_scale_control_tree(%Details)
 
 func _build_stack() -> void:
-	# The editable stacks live in the system/emitter graph cards.
 	if effect == null:
 		%SelectionTitle.text = "SELECTION"
 		return
 	var owner: Resource = selected_emitter if selected_emitter != null else effect
-	%SelectionTitle.text = owner.display_name
+	%SelectionTitle.text = owner.display_name.to_upper()
 
 func _stage_title(stage_name: String) -> String:
 	return stage_name.replace("System", "System ").replace("Emitter", "Emitter ").replace("Particle", "Particle ").strip_edges()
@@ -604,87 +1125,189 @@ func _select_module(module: Resource) -> void:
 	selected_module = module
 	selected_stage = _selected_stage()
 	_build_details()
-	_scale_control_tree(%Details)
 	_refresh_selection_highlight()
+
+func _populate_selection_actions(kind: String) -> void:
+	_clear(%SelectionActions)
+	if kind == "module" and selected_module != null:
+		var en := CheckBox.new()
+		en.button_pressed = selected_module.enabled
+		en.tooltip_text = "Enable/disable module"
+		en.toggled.connect(func(v: bool): _edit_property(selected_module, "enabled", v, "Toggle module"))
+		%SelectionActions.add_child(en)
+
+		for pair in [
+			["copy", "Copy module (Ctrl+C)", copy_module],
+			["duplicate", "Duplicate module (Ctrl+D)", _duplicate_module],
+			["trash", "Remove module (Delete)", _remove_module],
+		]:
+			var b := Button.new()
+			b.icon = NiagaraTheme.icon(pair[0], NiagaraTheme.STATUS_ERROR if pair[0] == "trash" else NiagaraTheme.TEXT_PRIMARY, 14)
+			b.tooltip_text = pair[1]
+			NiagaraTheme.apply_ghost_button(b, NiagaraTheme.BG_HOVER, 4.0, 3.0)
+			b.pressed.connect(pair[2])
+			%SelectionActions.add_child(b)
+	elif kind == "emitter" and selected_emitter != null:
+		for pair in [
+			["duplicate", "Duplicate emitter (Ctrl+D)", duplicate_emitters],
+			["trash", "Remove emitter (Delete)", remove_emitters],
+		]:
+			var b := Button.new()
+			b.icon = NiagaraTheme.icon(pair[0], NiagaraTheme.STATUS_ERROR if pair[0] == "trash" else NiagaraTheme.TEXT_PRIMARY, 14)
+			b.tooltip_text = pair[1]
+			NiagaraTheme.apply_ghost_button(b, NiagaraTheme.BG_HOVER, 4.0, 3.0)
+			b.pressed.connect(pair[2])
+			%SelectionActions.add_child(b)
+	elif kind == "renderer" and selected_renderer != null:
+		var en := CheckBox.new()
+		en.button_pressed = selected_renderer.enabled
+		en.tooltip_text = "Enable/disable renderer"
+		en.toggled.connect(func(v: bool): _edit_property(selected_renderer, "enabled", v, "Toggle renderer"))
+		%SelectionActions.add_child(en)
+
+		var rm := Button.new()
+		rm.icon = NiagaraTheme.icon("trash", NiagaraTheme.STATUS_ERROR, 14)
+		rm.tooltip_text = "Remove renderer"
+		NiagaraTheme.apply_ghost_button(rm, NiagaraTheme.BG_HOVER, 4.0, 3.0)
+		rm.pressed.connect(func(): _remove_renderer(selected_emitter, selected_renderer))
+		%SelectionActions.add_child(rm)
 
 func _build_details() -> void:
 	_clear(%Details)
+	_populate_selection_actions("")
 	if effect == null:
+		%SelectionTitle.text = "SELECTION"
+		%DetailsTitle.text = "No Effect Open"
+		%SelectionStripe.color = NiagaraTheme.TEXT_MUTED
+		_detail_note("Create a New effect or Open an existing .tres resource from the top toolbar.")
 		return
+
 	if selected_renderer != null:
 		_show_renderer(selected_renderer)
 		return
+
+	var filter_q: String = %DetailsSearch.text.to_lower().strip_edges()
+
 	if _selection_kind == "parameters":
+		%SelectionTitle.text = effect.display_name.to_upper()
 		%DetailsTitle.text = "User Parameters"
-		var creator := ParameterCreator.instantiate()
-		%Details.add_child(creator)
-		var type: OptionButton = creator.get_node("Actions/Type")
-		for label: String in PARAMETER_TYPES:
-			type.add_item(label)
-		var name_field: LineEdit = creator.get_node("Name")
-		var add := func(): _create_user_parameter(name_field.text, type.get_item_text(type.selected))
-		creator.get_node("Actions/Add").pressed.connect(add)
-		name_field.text_submitted.connect(func(_text): add.call())
+		%SelectionStripe.color = NiagaraTheme.PIN_COLORS["reference"]
 		for entry in _user_parameter_entries():
-			_add_value_control(%Details, entry, [], entry.input_name, entry.value)
-	elif _selection_kind == "stage":
-		%DetailsTitle.text = _stage_title(selected_stage.stage_name) if selected_stage != null else "Empty stage"
-		_detail_note("%s operations in execution order. Select a module in the graph to edit its inputs." % (selected_stage.operations.size() if selected_stage != null else 0))
-	elif _selection_kind == "summary" and selected_emitter != null:
-		%DetailsTitle.text = "Emitter Summary · " + selected_emitter.display_name
-		var count: int = 0
-		for stage in selected_emitter.stages:
-			count += stage.operations.size()
-		_detail_note("%s modules across %s authored stages.\n%s renderers.\n%s" % [count, selected_emitter.stages.size(), selected_emitter.renderers.size(), "Enabled" if selected_emitter.enabled else "Disabled"])
-		for renderer in selected_emitter.renderers:
-			var row = GraphProperty.instantiate()
-			%Details.add_child(row)
-			row.text = renderer.renderer_type
-			row.pressed.connect(_show_renderer.bind(renderer))
-	elif selected_module != null:
-		%DetailsTitle.text = selected_module.module_name + " · line " + str(selected_module.line)
-		var actions = ModuleActions.instantiate()
-		%Details.add_child(actions)
-		actions.get_node("Copy").pressed.connect(copy_module)
-		actions.get_node("Duplicate").pressed.connect(_duplicate_module)
-		actions.get_node("Remove").pressed.connect(_remove_module)
-		for entry in selected_module.inputs:
-			_add_value_control(%Details, entry, [], entry.input_name, entry.value, 0, selected_module)
-	else:
+			if not filter_q.is_empty() and not entry.input_name.to_lower().contains(filter_q):
+				continue
+			_add_user_parameter_card(%Details, entry)
+		if _user_parameter_entries().is_empty():
+			_detail_note("No user parameters declared yet. Use + Add in the User Parameters tab.")
+		return
+
+	if _selection_kind == "stage":
+		var st_name: String = selected_stage.stage_name if selected_stage != null else "Stage"
+		%SelectionTitle.text = (selected_emitter.display_name if selected_emitter != null else effect.display_name).to_upper()
+		%DetailsTitle.text = _stage_title(st_name)
+		%SelectionStripe.color = NiagaraTheme.category_color(st_name)
+		var count: int = selected_stage.operations.size() if selected_stage != null else 0
+		_detail_note("%d modules in execution order. Select a module card row to edit its inputs, or click + on the stage header." % count)
+		return
+
+	if selected_module != null:
 		var owner: Resource = selected_emitter if selected_emitter != null else effect
-		%DetailsTitle.text = "DETAILS · " + owner.display_name
-		if selected_emitter != null:
-			var actions = EmitterActions.instantiate()
-			%Details.add_child(actions)
-			actions.get_node("Duplicate").pressed.connect(duplicate_emitters)
-			actions.get_node("Rename").pressed.connect(_show_emitter_rename)
-			actions.get_node("Remove").pressed.connect(remove_emitters)
-			if not selected_emitter.parent_emitter_source.is_empty():
-				_detail_note("Inherited source: " + selected_emitter.parent_emitter_source + "\nThe exported override requires its parent stack to be resolved.")
-				if not selected_emitter.parent_emitter_version.is_empty():
-					_detail_note("Parent version: " + selected_emitter.parent_emitter_version)
-			if not selected_emitter.source_lineage.is_empty():
-				var lineage: Dictionary = selected_emitter.source_lineage
-				_detail_note("Export provenance · " + ("verified source pair" if lineage.get("verified", false) else "unverified source pair"))
-				if not str(lineage.get("parent_path", "")).is_empty():
-					_detail_note("Parent provenance: " + str(lineage.parent_path) + "\nParent version: " + str(lineage.get("parent_version_guid", "")))
-				if not lineage.get("export_complete", true):
-					_detail_note("Source export has gaps. See Niagara Log before execution.")
-		var name_row = InputRow.instantiate()
-		%Details.add_child(name_row)
-		name_row.get_node("InputName").text = "Name"
-		name_row.get_node("String").show()
-		name_row.get_node("String").text = owner.display_name
-		name_row.get_node("String").text_submitted.connect(func(value): _edit_property(owner, "display_name", value, "Rename"))
-		name_row.get_node("String").focus_exited.connect(func(): if not _refreshing and is_instance_valid(name_row) and not name_row.is_queued_for_deletion(): _edit_property(owner, "display_name", name_row.get_node("String").text, "Rename"))
-		for entry in owner.settings:
-			_add_value_control(%Details, entry, [], entry.input_name, entry.value)
-	_scale_control_tree(%Details)
+		var st_name: String = selected_stage.stage_name if selected_stage != null else ""
+		%SelectionTitle.text = "%s  ›  %s" % [owner.display_name.to_upper(), _stage_title(st_name).to_upper()]
+		%DetailsTitle.text = Metadata.human_module_name(selected_module.module_name)
+		%SelectionStripe.color = NiagaraTheme.category_color(st_name)
+		_populate_selection_actions("module")
+
+		var info := Metadata.module_info(selected_module.module_name)
+		_detail_note(info.description)
+
+		var grouped_bodies: Dictionary = {}
+		for entry in selected_module.inputs:
+			var raw_name: String = entry.input_name
+			var human := Metadata.human_input_name(raw_name)
+			if not filter_q.is_empty():
+				if not raw_name.to_lower().contains(filter_q) and not human.to_lower().contains(filter_q):
+					continue
+			elif not Metadata.input_visible_for_module(selected_module, raw_name):
+				continue
+
+			var grp := Metadata.input_group_for_module(selected_module.module_name, raw_name)
+			var target_parent: Node = %Details
+			if not grp.is_empty():
+				if not grouped_bodies.has(grp):
+					var sec_key: String = selected_module.module_name + "|" + grp
+					var exp: bool = _collapsed_sections.get(sec_key, true)
+					grouped_bodies[grp] = DetailsBuilder.build_section_header(%Details, grp.to_upper(), exp, func(on: bool): _collapsed_sections[sec_key] = on)
+				target_parent = grouped_bodies[grp]
+			DetailsBuilder.add_value_control(target_parent, entry, [], raw_name, entry.value, self, 0, selected_module, st_name)
+		return
+
+	# System or Emitter Properties
+	var owner: Resource = selected_emitter if selected_emitter != null else effect
+	if selected_emitter != null:
+		%SelectionTitle.text = effect.display_name.to_upper() + "  ›  EMITTER"
+		%DetailsTitle.text = owner.display_name
+		%SelectionStripe.color = NiagaraTheme.CAT_EMITTER
+		_populate_selection_actions("emitter")
+	else:
+		%SelectionTitle.text = "SYSTEM"
+		%DetailsTitle.text = owner.display_name
+		%SelectionStripe.color = NiagaraTheme.CAT_SYSTEM
+
+	var name_edit := LineEdit.new()
+	name_edit.text = owner.display_name
+	name_edit.text_submitted.connect(func(v): _edit_property(owner, "display_name", v, "Rename"))
+	name_edit.focus_exited.connect(func():
+		if not _refreshing and is_instance_valid(name_edit) and not name_edit.is_queued_for_deletion():
+			_edit_property(owner, "display_name", name_edit.text, "Rename")
+	)
+	DetailsBuilder.add_setting_row(%Details, "Name", "string", name_edit)
+
+	if selected_emitter != null:
+		var en_cb := CheckBox.new()
+		en_cb.button_pressed = owner.enabled
+		en_cb.text = "Enabled" if owner.enabled else "Disabled"
+		en_cb.toggled.connect(func(v: bool): _edit_property(owner, "enabled", v, "Toggle emitter"))
+		DetailsBuilder.add_setting_row(%Details, "Enabled", "bool", en_cb)
+
+		var sim_target := OptionButton.new()
+		var raw_target: Variant = owner.get_input("SimTarget", "CPU")
+		var cur_target := str(raw_target.get("name", "CPU")) if raw_target is Dictionary else str(raw_target)
+		var targets := Metadata.enum_options("", "SimTarget", cur_target)
+		var sel_idx := 0
+		for i in range(targets.size()):
+			sim_target.add_item(targets[i].label)
+			sim_target.set_item_metadata(i, targets[i].value)
+			if targets[i].value == cur_target:
+				sel_idx = i
+		sim_target.select(sel_idx)
+		sim_target.item_selected.connect(func(idx: int):
+			_set_emitter_setting(owner, "SimTarget", str(sim_target.get_item_metadata(idx)), "Change Sim Target")
+		)
+		DetailsBuilder.add_setting_row(%Details, "Sim Target", "enum", sim_target)
+
+		var ls_cb := CheckBox.new()
+		var is_local: bool = bool(owner.get_input("LocalSpace", false))
+		ls_cb.button_pressed = is_local
+		ls_cb.text = "Local Space" if is_local else "World Space"
+		ls_cb.toggled.connect(func(v: bool): _set_emitter_setting(owner, "LocalSpace", v, "Toggle Local Space"))
+		DetailsBuilder.add_setting_row(%Details, "Local Space", "bool", ls_cb)
+
+		if not selected_emitter.parent_emitter_source.is_empty():
+			_detail_note("Inherited source: " + selected_emitter.parent_emitter_source)
+
+	for entry in owner.settings:
+		if selected_emitter != null and entry.input_name in ["SimTarget", "LocalSpace"]:
+			continue
+		if not filter_q.is_empty() and not entry.input_name.to_lower().contains(filter_q):
+			continue
+		DetailsBuilder.add_value_control(%Details, entry, [], entry.input_name, entry.value, self)
 
 func _detail_note(text: String) -> void:
 	var note := Label.new()
 	note.text = text
 	note.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	note.add_theme_color_override("font_color", NiagaraTheme.TEXT_SECONDARY)
+	note.add_theme_font_size_override("font_size", 11)
 	%Details.add_child(note)
 
 func _show_renderer(renderer: Resource) -> void:
@@ -692,7 +1315,12 @@ func _show_renderer(renderer: Resource) -> void:
 	_selection_kind = "renderer"
 	selected_module = null
 	_clear(%Details)
-	%DetailsTitle.text = _human_title(renderer.renderer_type)
+	var owner: Resource = selected_emitter if selected_emitter != null else effect
+	%SelectionTitle.text = (owner.display_name.to_upper() if owner != null else "EMITTER") + "  ›  RENDER"
+	%DetailsTitle.text = Metadata.human_module_name(renderer.renderer_type)
+	%SelectionStripe.color = NiagaraTheme.CAT_RENDER
+	_populate_selection_actions("renderer")
+
 	if renderer.renderer_type == "MeshRenderer" or not renderer.mesh_entries.is_empty():
 		_show_mesh_assets(renderer)
 	var assignment = ResourceAssignment.instantiate()
@@ -705,21 +1333,46 @@ func _show_renderer(renderer: Resource) -> void:
 	if not renderer.properties.is_empty():
 		var advanced = DetailsFoldout.instantiate()
 		%Details.add_child(advanced)
-		var expanded: bool = _renderer_advanced.get(renderer.get_instance_id(),false)
+		var expanded: bool = _renderer_advanced.get(renderer.get_instance_id(), false)
 		advanced.get_node("Toggle").set_pressed_no_signal(expanded)
 		advanced.get_node("Body").visible = expanded
 		advanced.get_node("Toggle").toggled.connect(func(value):
 			_renderer_advanced[renderer.get_instance_id()] = value
 			advanced.get_node("Body").visible = value)
 		for entry in renderer.properties:
-			_add_value_control(advanced.get_node("Body"), entry, [], entry.input_name, entry.value)
-	_scale_control_tree(%Details)
+			DetailsBuilder.add_value_control(advanced.get_node("Body"), entry, [], entry.input_name, entry.value, self)
+
+func _remove_renderer(emitter: Resource, renderer: Resource) -> void:
+	if emitter == null or renderer == null or renderer not in emitter.renderers:
+		return
+	var next: Array[Resource] = emitter.renderers.duplicate()
+	next.erase(renderer)
+	selected_renderer = null
+	_selection_kind = "properties"
+	_edit_property(emitter, "renderers", next, "Remove renderer")
+
+func _set_emitter_setting(emitter: Resource, key: String, value: Variant, action_label: String) -> void:
+	if emitter == null:
+		return
+	for entry: Resource in emitter.settings:
+		if entry.input_name == key:
+			_edit_property(entry, "value", value, action_label)
+			return
+	var entry := InputResource.new()
+	entry.input_name = key
+	entry.value = value
+	entry.provenance = "authored"
+	var settings: Array[Resource] = emitter.settings.duplicate()
+	settings.append(entry)
+	_edit_property(emitter, "settings", settings, action_label)
 
 func _resource_label(resource: Resource) -> String:
 	if resource == null:
 		return "none"
-	if not resource.resource_name.is_empty(): return resource.resource_name
-	if not resource.resource_path.is_empty() and not resource.resource_path.contains("::"): return resource.resource_path.get_file()
+	if not resource.resource_name.is_empty():
+		return resource.resource_name
+	if not resource.resource_path.is_empty() and not resource.resource_path.contains("::"):
+		return resource.resource_path.get_file()
 	return resource.get_class() + " (embedded)"
 
 func _show_mesh_assets(renderer: Resource) -> void:
@@ -802,7 +1455,6 @@ func _assign_mesh(renderer: Resource, entry: Resource, mesh: Mesh) -> void:
 	if not _contains_renderer(renderer) or entry == null or entry not in renderer.mesh_entries:
 		%Status.text = "The mesh entry no longer belongs to this document."
 		return
-	# Source path is provenance, not the chosen Godot asset path.
 	_edit_property(entry, "mesh", mesh, "Assign mesh" if mesh != null else "Clear mesh")
 	%Status.text = "Mesh assigned. Source reference preserved." if mesh != null else "Mesh cleared. Runtime diagnostics show any unresolved binding."
 
@@ -817,6 +1469,13 @@ func _choose_material(renderer: Resource, slot: int = -1) -> void:
 	material_slot = slot
 	%MaterialDialog.title = "Assign surface %s material" % slot if slot >= 0 else "Assign material override"
 	%MaterialDialog.popup_centered_ratio(0.8)
+
+func _set_material(path: String) -> void:
+	var resource: Resource = _load_text_asset(path)
+	if not resource is Material:
+		%Status.text = "Choose a Material saved as a project .tres resource."
+		return
+	_assign_material(material_renderer, material_slot, resource)
 
 func _assign_material(renderer: Resource, slot: int, material: Material) -> void:
 	if not _contains_renderer(renderer):
@@ -857,25 +1516,122 @@ func _load_text_asset(path: String) -> Resource:
 func _user_parameter_entries() -> Array[Resource]:
 	return NBNativeEditorActions.user_entries(effect)
 
+func _add_user_parameter_card(parent: Node, entry: Resource) -> void:
+	var card := VBoxContainer.new()
+	card.add_theme_constant_override("separation", 2)
+	parent.add_child(card)
+	DetailsBuilder.add_value_control(card, entry, [], entry.input_name, entry.value, self)
+	if entry in effect.user_parameters:
+		var row_panel := card.get_child(card.get_child_count() - 1)
+		row_panel.set_meta("parameter_default", entry)
+		var top_hbox := row_panel.get_child(0).get_child(0) as HBoxContainer
+		if top_hbox != null:
+			var rm := Button.new()
+			rm.icon = NiagaraTheme.icon("trash", NiagaraTheme.TEXT_MUTED, 12)
+			rm.tooltip_text = "Remove " + entry.input_name
+			NiagaraTheme.apply_ghost_button(rm, NiagaraTheme.BG_HOVER, 3.0, 2.0)
+			rm.pressed.connect(func(): _remove_user_parameter(entry))
+			top_hbox.get_child(1).add_child(rm)
+
 func _build_parameters() -> void:
 	_clear(%Parameters)
 	if effect == null:
 		return
-	for entry in effect.settings:
-		_add_value_control(%Parameters, entry, [], entry.input_name, entry.value)
+	if effect.user_parameters.is_empty():
+		var empty := Label.new()
+		empty.text = "No user parameters yet.\nClick + Add above to expose controls."
+		empty.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		empty.add_theme_color_override("font_color", NiagaraTheme.TEXT_MUTED)
+		empty.add_theme_font_size_override("font_size", 11)
+		%Parameters.add_child(empty)
+		return
 	for entry in effect.user_parameters:
-		_add_value_control(%Parameters, entry, [], entry.input_name, entry.value)
-	_scale_control_tree(%Parameters)
+		_add_user_parameter_card(%Parameters, entry)
 
-func _create_user_parameter(raw_name: String, type: String) -> void:
+func _build_system_panel() -> void:
+	_clear(%SystemPanel)
+	if effect == null:
+		return
+	var sys_title := Label.new()
+	sys_title.text = "SYSTEM SETTINGS"
+	sys_title.add_theme_color_override("font_color", NiagaraTheme.TEXT_SECONDARY)
+	sys_title.add_theme_font_size_override("font_size", 11)
+	%SystemPanel.add_child(sys_title)
+	if effect.settings.is_empty():
+		var none := Label.new()
+		none.text = "No system settings authored."
+		none.add_theme_color_override("font_color", NiagaraTheme.TEXT_MUTED)
+		none.add_theme_font_size_override("font_size", 11)
+		%SystemPanel.add_child(none)
+	else:
+		for entry in effect.settings:
+			DetailsBuilder.add_value_control(%SystemPanel, entry, [], entry.input_name, entry.value, self)
+
+	var out_title := Label.new()
+	out_title.text = "EMITTERS OUTLINER"
+	out_title.add_theme_color_override("font_color", NiagaraTheme.TEXT_SECONDARY)
+	out_title.add_theme_font_size_override("font_size", 11)
+	%SystemPanel.add_child(out_title)
+
+	for em in effect.emitters:
+		var row := PanelContainer.new()
+		row.add_theme_stylebox_override("panel", NiagaraTheme.flat_box(NiagaraTheme.BG_PANEL, 3, 1, NiagaraTheme.BORDER_SUBTLE, 6.0, 3.0))
+		%SystemPanel.add_child(row)
+		var hbox := HBoxContainer.new()
+		hbox.add_theme_constant_override("separation", 4)
+		row.add_child(hbox)
+		var cb := CheckBox.new()
+		cb.set_pressed_no_signal(em.enabled)
+		cb.toggled.connect(func(v: bool): _edit_property(em, "enabled", v, "Toggle emitter"))
+		hbox.add_child(cb)
+		var btn := Button.new()
+		btn.flat = true
+		btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
+		btn.clip_text = true
+		btn.text = em.display_name
+		NiagaraTheme.apply_ghost_button(btn, NiagaraTheme.BG_HOVER, 3.0, 1.0)
+		btn.pressed.connect(_select_emitter.bind(em))
+		hbox.add_child(btn)
+		var iso := Button.new()
+		iso.text = "S"
+		iso.toggle_mode = true
+		iso.set_pressed_no_signal(em in _isolated_emitters)
+		if em in _isolated_emitters:
+			NiagaraTheme.apply_pill_button(iso, NiagaraTheme.ISOLATED, Color("#ffe38a"), 5.0, 1.0)
+			iso.add_theme_color_override("font_color", Color("#11141a"))
+		else:
+			NiagaraTheme.apply_ghost_button(iso, NiagaraTheme.BG_HOVER, 5.0, 1.0)
+		iso.toggled.connect(func(_v): _toggle_isolate_emitter(em))
+		hbox.add_child(iso)
+
+func focus_user_parameter(param_name: String) -> void:
+	%LeftTabs.current_tab = 0
+	%Status.text = "Bound to " + param_name
+
+func _prompt_user_param_for_input(entry: Resource, pin_type: String) -> void:
+	_pending_bind_target = entry
+	%LeftTabs.current_tab = 0
+	%ParamCreatorWrap.visible = true
+	var type_map := {"float": "float", "int": "int", "bool": "bool", "vec2": "Vector2", "vec3": "Vector3", "vec4": "Vector4", "color": "Color"}
+	var want: String = type_map.get(pin_type, "float")
+	for i in range(%NewParamType.item_count):
+		if %NewParamType.get_item_text(i) == want:
+			%NewParamType.select(i)
+			break
+	%NewParamName.text = entry.input_name.get_file()
+	%NewParamName.grab_focus()
+	%NewParamName.select_all()
+
+func _create_user_parameter(raw_name: String, type: String) -> Resource:
 	var name_key := NBNativeUserParameters.qualified_name(raw_name)
 	if name_key.is_empty() or not type in PARAMETER_TYPES:
 		%Status.text = "Enter a parameter name such as Speed or User.Speed."
-		return
+		return null
 	for existing in _user_parameter_entries():
 		if name_key == "User." + existing.input_name.trim_prefix("User."):
 			%Status.text = "Parameter already exists: " + name_key
-			return
+			return null
 	var entry := InputResource.new()
 	entry.input_name = name_key
 	entry.target_type = type
@@ -884,127 +1640,14 @@ func _create_user_parameter(raw_name: String, type: String) -> void:
 	var declarations: Array[Resource] = effect.user_parameters.duplicate()
 	declarations.append(entry)
 	_edit_property(effect, "user_parameters", declarations, "Add " + name_key)
+	return entry
 
-func _add_binding_picker(row: Control, module: Resource, entry: Resource, value: Variant) -> bool:
-	var pin_type := Registry.live_input_type(module, entry)
-	if pin_type.is_empty():
-		return false
-	var current: String = ""
-	if value is Dictionary and value.get("kind") == "reference":
-		current = str(value.get("name", ""))
-		if not current.begins_with("User."):
-			current = ""
-	var choices := PackedStringArray()
-	for declaration: Resource in effect.user_parameters:
-		var type := NBNativeAttributeValues.type_name(declaration.target_type)
-		if NBNativeAttributeValues.compatible(pin_type, type) or (pin_type == "float" and type == "int"):
-			choices.append("User." + declaration.input_name.trim_prefix("User."))
-	if current.is_empty() and choices.is_empty():
-		return false
-	var picker := OptionButton.new()
-	picker.name = "Binding"
-	picker.accessibility_name = "Binding for " + entry.input_name
-	row.add_child(picker)
-	row.move_child(picker, 1)
-	picker.add_item("Local value")
-	for choice in choices:
-		picker.add_item(choice)
-		if choice == current:
-			picker.select(picker.item_count - 1)
-	if not current.is_empty() and not choices.has(current):
-		picker.add_item(current + " (unavailable)")
-		picker.select(picker.item_count - 1)
-		picker.set_item_disabled(picker.selected, true)
-	picker.item_selected.connect(func(index: int):
-		var fallback: Variant = entry.value
-		var has_local_default: bool = entry.has_default
-		if not current.is_empty():
-			var previous := NBNativeUserParameters.declaration(effect, current)
-			fallback = entry.value.get("local_value", previous.value if previous != null and previous.has_default else NBNativeAttributeValues.zero(pin_type))
-			has_local_default = entry.value.get("local_has_default", true)
-		var next: Variant = fallback if index == 0 else {"kind":"reference", "name":choices[index - 1], "local_value":fallback}
-		if index != 0 and not has_local_default:
-			next["local_has_default"] = false
-		_edit_properties(entry, {"value": next, "has_default": index != 0 or has_local_default}, "Change binding for " + entry.input_name)
-	)
-	return not current.is_empty()
-
-func _add_value_control(parent: Node, entry: Resource, path: Array, label: String, value: Variant, depth: int = 0, module: Resource = null) -> void:
-	var row = InputRow.instantiate()
-	parent.add_child(row)
-	if path.is_empty() and entry in effect.user_parameters:
-		row.set_meta("parameter_default", entry)
-	row.get_node("InputName").text = label
-	if module != null and _add_binding_picker(row, module, entry, value):
+func _remove_user_parameter(entry: Resource) -> void:
+	if effect == null or not entry in effect.user_parameters:
 		return
-	if path.is_empty() and not entry.target_type.is_empty():
-		row.get_node("InputName").text += " · " + entry.target_type
-	if path.is_empty() and not entry.has_default:
-		row.get_node("Summary").show()
-		row.get_node("Summary").text = "No authored default"
-		return
-	if value is bool:
-		row.get_node("Boolean").show()
-		row.get_node("Boolean").set_pressed_no_signal(value)
-		row.get_node("Boolean").toggled.connect(func(new_value): _edit_value(entry, path, new_value))
-	elif value is float or value is int:
-		var spin: SpinBox = row.get_node("Number")
-		spin.show()
-		spin.step = 1.0 if value is int else 0.001
-		spin.set_value_no_signal(value)
-		spin.value_changed.connect(func(new_value): _edit_value(entry, path, int(new_value) if value is int else new_value))
-	elif value is String:
-		row.get_node("String").show()
-		row.get_node("String").text = value
-		row.get_node("String").text_submitted.connect(func(new_value): _edit_value(entry, path, new_value))
-		row.get_node("String").focus_exited.connect(func(): if not _refreshing and is_instance_valid(row) and not row.is_queued_for_deletion(): _edit_value(entry, path, row.get_node("String").text))
-	elif value is Vector2 or value is Vector3 or value is Vector4 or value is Color:
-		var labels := "RGBA" if value is Color else ("XY" if value is Vector2 else ("XYZ" if value is Vector3 else "XYZW"))
-		for axis in labels.length():
-			var component := HBoxContainer.new()
-			var title := Label.new()
-			title.text = labels[axis]
-			var spin := SpinBox.new()
-			spin.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-			spin.allow_greater = true
-			spin.allow_lesser = true
-			spin.step = 0.001
-			spin.set_value_no_signal(value[axis])
-			component.add_child(title)
-			component.add_child(spin)
-			row.get_node("Children").add_child(component)
-			spin.value_changed.connect(func(number: float):
-				var edited: Variant = entry.value
-				for key in path:
-					edited = edited[key]
-				edited[axis] = number
-				_edit_value(entry, path, edited)
-			)
-	elif value is Dictionary and depth < 10:
-		var kind: String = str(value.get("kind", ""))
-		row.get_node("Summary").show()
-		row.get_node("Summary").text = str(value.get("name", kind))
-		if kind == "curve":
-			var plot = CurvePlot.instantiate()
-			row.get_node("Children").add_child(plot)
-			plot.set_curve(value)
-			_curve_plots.append({"plot": plot, "entry": entry, "path": path.duplicate()})
-			plot.curve_committed.connect(func(new_value): _edit_value(entry, path, new_value); _build_details())
-		if kind == "call":
-			var arguments: Array = value.get("arguments", [])
-			for i in arguments.size():
-				_add_value_control(row.get_node("Children"), entry, path + ["arguments", i, "value"], str(arguments[i].get("name", "Input")), arguments[i].get("value"), depth + 1)
-		else:
-			for key in value:
-				if key in ["kind", "line", "column", "source", "raw"]:
-					continue
-				_add_value_control(row.get_node("Children"), entry, path + [key], str(key), value[key], depth + 1)
-	elif value is Array and depth < 10:
-		for i in value.size():
-			_add_value_control(row.get_node("Children"), entry, path + [i], "[%s]" % i, value[i], depth + 1)
-	else:
-		row.get_node("Summary").show()
-		row.get_node("Summary").text = _resource_label(value) if value is Resource else str(value)
+	var declarations: Array[Resource] = effect.user_parameters.duplicate()
+	declarations.erase(entry)
+	_edit_property(effect, "user_parameters", declarations, "Remove " + entry.input_name)
 
 func _edit_value(entry: Resource, path: Array, new_value: Variant) -> void:
 	var edited: Variant = NBNativeEditorActions.edited_value(entry.value, path, new_value)
@@ -1014,22 +1657,36 @@ func _edit_value(entry: Resource, path: Array, new_value: Variant) -> void:
 		return
 	_edit_property(entry, "value", edited, "Edit " + entry.input_name, false)
 
+func _edit_value_and_rebuild(entry: Resource, path: Array, new_value: Variant) -> void:
+	var edited: Variant = NBNativeEditorActions.edited_value(entry.value, path, new_value)
+	_edit_property(entry, "value", edited, "Edit " + entry.input_name, true)
+
 func _sync_parameter_default(entry: Resource) -> void:
-	# Both the system panel and the selected parameter details can display the
-	# same declaration. Update the controls in place so edits retain focus.
 	for container: Node in [%Parameters, %Details]:
-		for row in container.get_children():
+		for card in container.get_children():
+			var row: Node = card
+			if not row.has_meta("parameter_default") and card.get_child_count() > 0:
+				var last_child := card.get_child(card.get_child_count() - 1)
+				if last_child.has_meta("parameter_default"):
+					row = last_child
 			if not row.has_meta("parameter_default") or row.get_meta("parameter_default") != entry:
 				continue
 			var value: Variant = entry.value
-			if value is int or value is float:
-				row.get_node("Number").set_value_no_signal(value)
-			elif value is bool:
-				row.get_node("Boolean").set_pressed_no_signal(value)
-			elif value is Vector2 or value is Vector3 or value is Vector4 or value is Color:
-				var channels := row.get_node("Children")
-				for axis in channels.get_child_count():
-					channels.get_child(axis).get_child(1).set_value_no_signal(value[axis])
+			if row.has_meta("value_widget") and (value is int or value is float):
+				row.get_meta("value_widget").set_value_no_signal(float(value))
+			elif row.has_meta("bool_widget") and value is bool:
+				var cb: CheckBox = row.get_meta("bool_widget")
+				cb.set_pressed_no_signal(value)
+				cb.text = "Enabled" if value else "Disabled"
+			elif row.has_meta("color_picker") and value is Color:
+				row.get_meta("color_picker").color = value
+			elif row.has_meta("vector_strip") and (value is Vector2 or value is Vector3 or value is Vector4):
+				var strip: HBoxContainer = row.get_meta("vector_strip")
+				var axis := 0
+				for child in strip.get_children():
+					if child is SpinBox:
+						child.set_value_no_signal(float(value[axis]))
+						axis += 1
 
 func _parameter_default_changed(entry: Resource) -> void:
 	_sync_parameter_default(entry)
@@ -1060,9 +1717,13 @@ func _document_changed(rebuild: bool = true) -> void:
 		_update_title()
 		_refresh_curve_plots()
 		_build_tracks()
+		_update_diagnostics()
 	_restart()
 	if not _restoring:
 		%RecoveryTimer.start()
+
+func _register_curve_plot(plot: Control, entry: Resource, path: Array) -> void:
+	_curve_plots.append({"plot": plot, "entry": entry, "path": path.duplicate()})
 
 func _refresh_curve_plots() -> void:
 	var remaining: Array[Dictionary] = []
@@ -1072,30 +1733,200 @@ func _refresh_curve_plots() -> void:
 		var value: Variant = info.entry.value
 		for key in info.path:
 			value = value[key]
-		info.plot.set_curve(value)
+		if value is Dictionary:
+			info.plot.set_curve(value)
 		remaining.append(info)
 	_curve_plots = remaining
+
+func _scan_curves_in_value(found: Array[Dictionary], em_name: String, mod_name: String, entry: Resource, path: Array, val: Variant, label_base: String) -> void:
+	if val is Dictionary:
+		var kind := str(val.get("kind", ""))
+		if kind == "curve":
+			found.append({
+				"label": "%s › %s › %s" % [em_name, Metadata.human_module_name(mod_name), Metadata.human_input_name(label_base)],
+				"entry": entry,
+				"path": path.duplicate(),
+			})
+		elif kind == "call":
+			var args: Array = val.get("arguments", [])
+			for i in range(args.size()):
+				var arg_name := str(args[i].get("name", ""))
+				_scan_curves_in_value(found, em_name, mod_name, entry, path + ["arguments", i, "value"], args[i].get("value"), label_base + " · " + arg_name)
+
+func _collect_effect_curves() -> Array[Dictionary]:
+	var found: Array[Dictionary] = []
+	if effect == null:
+		return found
+	for em in effect.emitters:
+		for st in em.stages:
+			for mod in st.operations:
+				for inp in mod.inputs:
+					_scan_curves_in_value(found, em.display_name, mod.module_name, inp, [], inp.value, inp.input_name)
+	return found
+
+func _build_curves_list() -> void:
+	_clear(%CurveList)
+	var curves := _collect_effect_curves()
+	if curves.is_empty():
+		var empty := Label.new()
+		empty.text = "No curves in effect.\nAdd Scale Sprite Size or bind a pin to Float from Curve."
+		empty.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		empty.add_theme_color_override("font_color", NiagaraTheme.TEXT_MUTED)
+		empty.add_theme_font_size_override("font_size", 11)
+		%CurveList.add_child(empty)
+		%CurveTargetLabel.text = "No curve selected"
+		%MainCurvePlot.set_curve({})
+		return
+	var matched := false
+	for item in curves:
+		var is_active: bool = (_active_curve_entry == item.entry and _active_curve_path == item.path)
+		if is_active:
+			matched = true
+		var b := Button.new()
+		b.flat = true
+		b.alignment = HORIZONTAL_ALIGNMENT_LEFT
+		b.clip_text = true
+		b.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+		b.text = item.label
+		b.tooltip_text = item.label
+		b.icon = NiagaraTheme.icon("curve", NiagaraTheme.PIN_COLORS["curve"], 13)
+		if is_active:
+			NiagaraTheme.apply_pill_button(b, NiagaraTheme.SELECT_BG, NiagaraTheme.SELECT_BORDER, 6.0, 4.0)
+		else:
+			NiagaraTheme.apply_ghost_button(b, NiagaraTheme.BG_HOVER, 6.0, 4.0)
+		b.pressed.connect(func(): _select_curve(item.entry, item.path, item.label))
+		%CurveList.add_child(b)
+	if not matched:
+		var first: Dictionary = curves[0]
+		_select_curve(first.entry, first.path, first.label)
+	else:
+		_select_curve(_active_curve_entry, _active_curve_path, _active_curve_label)
+
+func _select_curve(entry: Resource, path: Array, label: String) -> void:
+	_active_curve_entry = entry
+	_active_curve_path = path.duplicate()
+	_active_curve_label = label
+	%CurveTargetLabel.text = label
+	var val: Variant = DetailsBuilder._value_at(entry.value, path) if entry != null else null
+	if val is Dictionary:
+		%MainCurvePlot.set_curve(val)
+	else:
+		%MainCurvePlot.set_curve({})
+
+func _open_curve_in_tab(entry: Resource, path: Array, label: String) -> void:
+	_active_curve_entry = entry
+	_active_curve_path = path.duplicate()
+	_active_curve_label = label
+	%BottomSplit.current_tab = 1
+	_build_curves_list()
+
+func _sync_main_curve_plot(entry: Resource, path: Array, new_value: Dictionary) -> void:
+	if _active_curve_entry == entry and _active_curve_path == path:
+		%MainCurvePlot.set_curve(new_value)
+
+func _on_main_curve_committed(new_value: Dictionary) -> void:
+	if _active_curve_entry == null:
+		return
+	_edit_value(_active_curve_entry, _active_curve_path, new_value)
+	_build_details()
+
+func _on_main_curve_key_selected(_index: int, key_data: Dictionary) -> void:
+	_syncing_curve_toolbar = true
+	%CurveKeyTime.set_value_no_signal(float(key_data.get("time", 0.0)))
+	%CurveKeyValue.set_value_no_signal(float(key_data.get("value", 0.0)))
+	var interp := str(key_data.get("interp", "Linear"))
+	for i in range(%CurveKeyInterp.item_count):
+		if %CurveKeyInterp.get_item_text(i) == interp:
+			%CurveKeyInterp.select(i)
+			break
+	_syncing_curve_toolbar = false
+
+func _on_curve_toolbar_edited() -> void:
+	if _syncing_curve_toolbar or _active_curve_entry == null:
+		return
+	var interp: String = %CurveKeyInterp.get_item_text(%CurveKeyInterp.selected)
+	%MainCurvePlot.set_selected_key_fields(%CurveKeyTime.value, %CurveKeyValue.value, interp)
 
 func _show_module_menu(stage: Resource) -> void:
 	module_stage = stage
 	selected_stage = stage
-	%ModuleDialog.title = "Add module · " + stage.stage_name
+	%ModuleDialog.title = "Add Module  ·  " + _stage_title(stage.stage_name)
 	%ModuleSearch.text = ""
 	_populate_module_menu()
-	%ModuleDialog.popup_centered(Vector2i(480, 420))
+	%ModuleDialog.popup_centered(Vector2i(520, 480))
+	%ModuleSearch.grab_focus()
 
 func _populate_module_menu() -> void:
 	_clear(%ModuleOptions)
 	if module_stage == null:
 		return
+	var q: String = %ModuleSearch.text.to_lower().strip_edges()
+	var grouped := {}
 	for descriptor in Registry.list_for_stage(module_stage.stage_name):
-		if not descriptor.name.to_lower().contains(%ModuleSearch.text.to_lower()):
-			continue
-		var button := Button.new()
-		button.text = descriptor.name
-		button.alignment = HORIZONTAL_ALIGNMENT_LEFT
-		button.pressed.connect(_add_module.bind(descriptor.name))
-		%ModuleOptions.add_child(button)
+		var info := Metadata.module_info(descriptor.name)
+		if not q.is_empty():
+			if not descriptor.name.to_lower().contains(q) and not info.title.to_lower().contains(q) and not info.category.to_lower().contains(q):
+				continue
+		if not grouped.has(info.category):
+			grouped[info.category] = []
+		grouped[info.category].append({"descriptor": descriptor, "info": info})
+
+	if grouped.is_empty():
+		var empty := Label.new()
+		empty.text = "No matching modules for this stage."
+		empty.add_theme_color_override("font_color", NiagaraTheme.TEXT_MUTED)
+		%ModuleOptions.add_child(empty)
+		return
+
+	var categories := grouped.keys()
+	categories.sort()
+	for cat: String in categories:
+		var cat_lbl := Label.new()
+		cat_lbl.text = cat.to_upper()
+		cat_lbl.add_theme_color_override("font_color", NiagaraTheme.category_color(module_stage.stage_name))
+		cat_lbl.add_theme_font_size_override("font_size", 11)
+		%ModuleOptions.add_child(cat_lbl)
+		for item in grouped[cat]:
+			var desc: Dictionary = item.descriptor
+			var info: Dictionary = item.info
+			var row_panel := PanelContainer.new()
+			row_panel.add_theme_stylebox_override("panel", NiagaraTheme.flat_box(NiagaraTheme.BG_PANEL, 3, 1, NiagaraTheme.BORDER_SUBTLE, 6.0, 4.0))
+			%ModuleOptions.add_child(row_panel)
+
+			var btn := Button.new()
+			btn.flat = true
+			btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
+			btn.text = info.title
+			btn.tooltip_text = "%s\n\n%s" % [desc.name, info.description]
+			btn.set_meta("module_name", desc.name)
+			NiagaraTheme.apply_ghost_button(btn, NiagaraTheme.SELECT_BG, 6.0, 4.0)
+			btn.pressed.connect(_add_module.bind(desc.name))
+
+			var hbox := HBoxContainer.new()
+			hbox.add_theme_constant_override("separation", 6)
+			row_panel.add_child(hbox)
+			btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+			hbox.add_child(btn)
+
+			var tech := Label.new()
+			tech.text = desc.name
+			tech.add_theme_color_override("font_color", NiagaraTheme.TEXT_MUTED)
+			tech.add_theme_font_size_override("font_size", 10)
+			hbox.add_child(tech)
+
+			var sub := Label.new()
+			sub.text = "GPU" if info.gpu_supported else "CPU"
+			sub.add_theme_color_override("font_color", NiagaraTheme.CAT_PARTICLE if info.gpu_supported else NiagaraTheme.TEXT_MUTED)
+			sub.add_theme_font_size_override("font_size", 10)
+			hbox.add_child(sub)
+
+func _add_first_matching_module() -> void:
+	for child in %ModuleOptions.get_children():
+		if child is PanelContainer and child.get_child_count() > 0:
+			var hbox := child.get_child(0)
+			if hbox.get_child_count() > 0 and hbox.get_child(0).has_meta("module_name"):
+				_add_module(str(hbox.get_child(0).get_meta("module_name")))
+				return
 
 func _add_module(name: String) -> void:
 	var module = Registry.create_module(name)
@@ -1112,7 +1943,7 @@ func _selected_stage() -> Resource:
 
 func _duplicate_module() -> void:
 	var stage := _selected_stage()
-	if stage == null:
+	if stage == null or selected_module == null:
 		return
 	var copy: Resource = _clone_authored(selected_module)
 	var operations: Array[Resource] = stage.operations.duplicate()
@@ -1122,34 +1953,31 @@ func _duplicate_module() -> void:
 
 func _remove_module() -> void:
 	var stage := _selected_stage()
-	if stage == null:
+	if stage == null or selected_module == null:
 		return
 	var operations: Array[Resource] = stage.operations.duplicate()
 	operations.erase(selected_module)
 	selected_module = null
+	_selection_kind = "properties"
 	_edit_property(stage, "operations", operations, "Remove module")
 
 func _add_renderer(renderer_type: String = "SpriteRenderer") -> void:
 	if selected_emitter == null:
 		return
-	var renderer: Resource=NBNativeWorkspaceDocument.new_renderer(renderer_type, DOCUMENT_SCHEMAS)
+	var renderer: Resource = NBNativeWorkspaceDocument.new_renderer(renderer_type, DOCUMENT_SCHEMAS)
 	var renderers: Array[Resource] = selected_emitter.renderers.duplicate()
 	renderers.append(renderer)
-	_edit_property(selected_emitter, "renderers", renderers, "Add " + _human_title(renderer_type))
+	_edit_property(selected_emitter, "renderers", renderers, "Add " + Metadata.human_module_name(renderer_type))
 	_show_renderer(renderer)
 
-func _set_material(path: String) -> void:
-	var resource: Resource = _load_text_asset(path)
-	if not resource is Material:
-		%Status.text = "Choose a Material saved as a project .tres resource."
-		return
-	_assign_material(material_renderer, material_slot, resource)
-
 func _move_module(stage: Resource, index: int, offset: int) -> void:
+	var target := index + offset
+	if target < 0 or target >= stage.operations.size():
+		return
 	var next: Array[Resource] = stage.operations.duplicate()
 	var module: Resource = next[index]
 	next.remove_at(index)
-	next.insert(index + offset, module)
+	next.insert(target, module)
 	_edit_property(stage, "operations", next, "Move module")
 
 func can_drop_module(data: Variant, target_stage: Resource) -> bool:
@@ -1172,7 +2000,7 @@ func move_module_to(module: Resource, source_stage: Resource, target_stage: Reso
 	var data := {"type": "niagara_module", "workspace": self, "stage": source_stage, "module": module}
 	if not can_drop_module(data, target_stage):
 		return false
-	var moved: Dictionary=NBNativeEditorActions.move_module(history, source_stage, target_stage, module, index, _document_changed)
+	var moved: Dictionary = NBNativeEditorActions.move_module(history, source_stage, target_stage, module, index, _document_changed)
 	if not moved.changed:
 		return true
 	selected_stage = target_stage
@@ -1186,7 +2014,7 @@ func move_module_to(module: Resource, source_stage: Resource, target_stage: Reso
 	_build_details()
 	_refresh_selection_highlight()
 	_update_title()
-	%Status.text = "Moved " + module.module_name + " to " + _stage_title(target_stage.stage_name)
+	%Status.text = "Moved " + Metadata.human_module_name(module.module_name) + " to " + _stage_title(target_stage.stage_name)
 	return true
 
 func _owner_of_stage(stage: Resource) -> Resource:
@@ -1199,7 +2027,8 @@ func copy_module() -> void:
 	_clipboard_text = ModuleClipboard.encode(selected_module, stage.stage_name)
 	if DisplayServer.has_feature(DisplayServer.FEATURE_CLIPBOARD):
 		DisplayServer.clipboard_set(_clipboard_text)
-	%Status.text = "Copied " + selected_module.module_name + ". Paste into a compatible stage."
+	_build_overview()
+	%Status.text = "Copied " + Metadata.human_module_name(selected_module.module_name) + ". Paste into a compatible stage."
 
 func paste_module(stage: Resource = null) -> bool:
 	if stage == null:
@@ -1208,6 +2037,8 @@ func paste_module(stage: Resource = null) -> bool:
 		%Status.text = "Select a target stage before pasting a module."
 		return false
 	var text: String = DisplayServer.clipboard_get() if DisplayServer.has_feature(DisplayServer.FEATURE_CLIPBOARD) else _clipboard_text
+	if text.is_empty():
+		text = _clipboard_text
 	var decoded: Dictionary = ModuleClipboard.decode(text)
 	if decoded.has("error"):
 		%Status.text = str(decoded.error)
@@ -1223,7 +2054,7 @@ func paste_module(stage: Resource = null) -> bool:
 	operations.insert(index, module)
 	_edit_property(stage, "operations", operations, "Paste module")
 	_select_module(module)
-	%Status.text = "Pasted " + module.module_name
+	%Status.text = "Pasted " + Metadata.human_module_name(module.module_name)
 	return true
 
 func _clone_authored(source: Resource) -> Resource:
@@ -1232,12 +2063,12 @@ func _clone_authored(source: Resource) -> Resource:
 func duplicate_emitters() -> void:
 	if effect == null or selected_emitters.is_empty():
 		return
-	var duplicated: Dictionary=NBNativeEditorActions.duplicate_emitters(effect, selected_emitters)
+	var duplicated: Dictionary = NBNativeEditorActions.duplicate_emitters(effect, selected_emitters)
 	_edit_property(effect, "emitters", duplicated.emitters, "Duplicate emitters")
-	selected_emitters=duplicated.copies
-	selected_emitter=selected_emitters.back()
-	selected_module=null
-	selected_stage=null
+	selected_emitters = duplicated.copies
+	selected_emitter = selected_emitters.back()
+	selected_module = null
+	selected_stage = null
 	_refresh_all()
 
 func remove_emitters() -> void:
@@ -1266,20 +2097,12 @@ func _commit_emitter_name() -> void:
 	_edit_property(selected_emitter, "display_name", name, "Rename emitter")
 
 func _add_emitter(with_sprites: bool = false) -> void:
+	_add_preset_emitter("sprite_basic" if with_sprites else "empty")
+
+func _add_preset_emitter(preset_id: String) -> void:
 	if effect == null:
 		return
-	var emitter: Resource=NBNativeWorkspaceDocument.new_emitter(effect.emitters.size(), DOCUMENT_SCHEMAS)
-	if with_sprites:
-		var stack := {
-			"EmitterUpdate": ["EmitterState", "SpawnRate"],
-			"ParticleSpawn": ["V2/InitializeParticle", "AddVelocity"],
-			"ParticleUpdate": ["ParticleState@1.1", "SolveForcesAndVelocity"],
-		}
-		for stage_name: String in stack:
-			var stage: Resource = emitter.get_stage(stage_name)
-			for module_name: String in stack[stage_name]:
-				stage.operations.append(Registry.create_module(module_name))
-		emitter.renderers.append(NBNativeWorkspaceDocument.new_renderer("SpriteRenderer", DOCUMENT_SCHEMAS))
+	var emitter := Metadata.build_preset_emitter(preset_id, effect.emitters.size(), DOCUMENT_SCHEMAS)
 	var emitters: Array[Resource] = effect.emitters.duplicate()
 	emitters.append(emitter)
 	_edit_property(effect, "emitters", emitters, "Add emitter")
@@ -1290,8 +2113,10 @@ func _new_id() -> String:
 
 func _build_tracks() -> void:
 	_timeline_rows = TimelineModel.build(effect)
-	%"Emitter Tracks".get_node("Scroll/Timeline").set_rows(_timeline_rows)
-	%"Emitter Tracks".get_node("Scroll/Timeline").set_range(%Duration.value)
+	var timeline := %"Emitter Tracks".get_node("Scroll/Timeline")
+	timeline.set_rows(_timeline_rows)
+	timeline.set_range(%Duration.value)
+	timeline.set_isolated_emitters(_isolated_emitters)
 	_update_timeline_selection()
 
 func _selected_timeline_row() -> Dictionary:
@@ -1301,25 +2126,36 @@ func _selected_timeline_row() -> Dictionary:
 	return {}
 
 func _update_timeline_selection() -> void:
-	%"Emitter Tracks".get_node("Scroll/Timeline").set_selection(selected_emitters)
+	var timeline := %"Emitter Tracks".get_node("Scroll/Timeline")
+	timeline.set_selection(selected_emitters)
+	timeline.set_isolated_emitters(_isolated_emitters)
 	var row: Dictionary = _selected_timeline_row()
-	%"Emitter Tracks".get_node("DurationControls").visible = not row.is_empty()
-	var duration: SpinBox = %"Emitter Tracks".get_node("DurationControls/LoopDuration")
+	%"Emitter Tracks".get_node("TopBar/DurationControls").visible = not row.is_empty()
+	var duration: SpinBox = %"Emitter Tracks".get_node("TopBar/DurationControls/LoopDuration")
 	duration.editable = not row.is_empty() and row.editable
-	%"Emitter Tracks".get_node("DurationControls/Apply").disabled = not duration.editable
+	%"Emitter Tracks".get_node("TopBar/DurationControls/Apply").disabled = not duration.editable
 	if row.is_empty():
-		%"Emitter Tracks".get_node("Lifecycle").text = "Select an emitter. Click the ruler or a bar to seek."
+		%"Emitter Tracks".get_node("TopBar/Lifecycle").text = "Select an emitter. Click ruler or bar to seek; drag bar edge to resize loop."
 		return
 	var authored: Variant = row.state.get_input("LoopDuration", 1.0) if row.state != null else 1.0
 	if authored is int or authored is float:
+		var prev_ref := _refreshing
+		_refreshing = true
 		duration.set_value_no_signal(float(authored))
-	%"Emitter Tracks".get_node("Lifecycle").text = row.emitter.display_name + " · " + row.caption + (" · add Emitter State to edit" if row.state == null else "") + ". Particles may outlive a spawning cycle."
+		_refreshing = prev_ref
+	%"Emitter Tracks".get_node("TopBar/Lifecycle").text = row.emitter.display_name + " · " + row.caption + (" · add Emitter State to edit" if row.state == null else "")
+
+func _commit_emitter_loop_duration(emitter: Resource, value: float) -> void:
+	_select_emitter(emitter)
+	_apply_loop_duration_value(value)
 
 func _apply_loop_duration() -> void:
+	_apply_loop_duration_value(%"Emitter Tracks".get_node("TopBar/DurationControls/LoopDuration").value)
+
+func _apply_loop_duration_value(value: float) -> void:
 	var row: Dictionary = _selected_timeline_row()
 	if row.is_empty() or not row.editable:
 		return
-	var value: float = %"Emitter Tracks".get_node("DurationControls/LoopDuration").value
 	if row.duration_input != null:
 		_edit_property(row.duration_input, "value", value, "Change emitter loop duration")
 	else:
@@ -1340,7 +2176,7 @@ func _ensure_player() -> void:
 		return
 	var path := "res://addons/angara_fx/runtime/effect_player.gd"
 	if not ResourceLoader.exists(path):
-		%PreviewStatus.text = "Runtime is not available yet; document editing is active."
+		%PreviewStatus.text = "Runtime unavailable"
 		return
 	var script = load(path)
 	if script == null or not script.can_instantiate():
@@ -1357,6 +2193,7 @@ func _restart() -> void:
 	if is_instance_valid(player):
 		player.effect = effect
 		player.restart()
+		_apply_isolation_filter()
 	_update_transport()
 	_update_diagnostics()
 
@@ -1376,7 +2213,6 @@ func _seek(value: float) -> void:
 		return
 	preview_time = value
 	if is_instance_valid(player):
-		# Pixel coordinates are float32; snap to the nearest simulation frame.
 		player.seek(snappedf(value, maxf(player.fixed_step, 0.001)))
 		preview_time = player.simulation_time
 	_update_transport()
@@ -1385,8 +2221,13 @@ func _seek(value: float) -> void:
 func _process(delta: float) -> void:
 	if not is_visible_in_tree() or effect == null or not is_instance_valid(player):
 		return
+	if %ToggleTurntable.button_pressed:
+		var cam: Camera3D = %PreviewCamera
+		var offset: Vector3 = (cam.global_position - _preview_target).rotated(Vector3.UP, delta * 0.45)
+		cam.global_position = _preview_target + offset
+		cam.look_at(_preview_target, Vector3.UP)
 	if is_playing:
-		player.advance(minf(delta, 0.1))
+		player.advance(minf(delta * _playback_speed, 0.1))
 	preview_time = player.simulation_time
 	if is_playing and preview_time >= %Duration.value:
 		if %Loop.button_pressed:
@@ -1396,21 +2237,35 @@ func _process(delta: float) -> void:
 	_update_transport()
 
 func _update_transport() -> void:
-	%PlayPause.text = "Ⅱ Pause" if is_playing else "▶ Play"
-	%TimeLabel.text = "%.3f s" % preview_time
+	%PlayPause.text = "Pause" if is_playing else "Play"
+	%PlayPause.icon = NiagaraTheme.icon("pause" if is_playing else "play", NiagaraTheme.STATUS_WARN if is_playing else NiagaraTheme.STATUS_OK, 14)
+	var frame_idx := int(round(preview_time * 60.0))
+	%TimeLabel.text = "%.3f s · f%d" % [preview_time, frame_idx]
 	%TimeSlider.set_value_no_signal(preview_time)
-	%"Emitter Tracks".get_node("Scroll/Timeline").set_time(preview_time)
+	var timeline := %"Emitter Tracks".get_node("Scroll/Timeline")
+	timeline.set_time(preview_time)
 	if is_instance_valid(player):
-		%PreviewStatus.text = "%s particles · %.3f s · %s\nRight drag: orbit · Wheel: zoom" % [player.get_particle_count(), preview_time, _preview_backend_label()]
+		var counts: Dictionary = player.get_emitter_particle_counts()
+		var stable_counts := {}
+		if effect != null:
+			for em in effect.emitters:
+				var c: int = int(counts.get(em.display_name, 0))
+				stable_counts[em.stable_id] = c
+				if _emitter_count_labels.has(em.stable_id) and is_instance_valid(_emitter_count_labels[em.stable_id]):
+					_emitter_count_labels[em.stable_id].text = str(c)
+		timeline.set_particle_counts(stable_counts)
+		var iso_note := (" · SOLO %d" % _isolated_emitters.size()) if not _isolated_emitters.is_empty() else ""
+		%PreviewStatus.text = "%d particles · %.2fs · %s%s" % [player.get_particle_count(), preview_time, _preview_backend_label(), iso_note]
+		_update_bounds_wireframe()
 
 func _preview_backend_label() -> String:
 	var backends: Array[String] = []
 	if player.has_method("get_backend_statistics"):
 		for entry: Dictionary in player.get_backend_statistics():
-			var label: String = {"cpu": "CPU", "cpu_fallback": "CPU fallback", "gpu_compute": "GPU compute + CPU readback/render"}.get(entry.backend, str(entry.backend))
+			var label: String = {"cpu": "CPU", "cpu_fallback": "CPU fallback", "gpu_compute": "GPU"}.get(entry.backend, str(entry.backend))
 			if label not in backends:
 				backends.append(label)
-	return " / ".join(backends) if not backends.is_empty() else "No active preview backend"
+	return "/".join(backends) if not backends.is_empty() else "Idle"
 
 func _picker_opening(picker: FileDialog) -> void:
 	_picker_signatures.erase(picker.get_instance_id())
@@ -1436,7 +2291,6 @@ func _clear_picker_tooltips(node: Node, lists: Array) -> void:
 		_clear_picker_tooltips(child, lists)
 
 func _refresh_picker_tooltips() -> void:
-	# Only owned open pickers are checked. No per-frame traversal of editor UI.
 	var active: bool = false
 	for picker: FileDialog in _owned_file_dialogs():
 		if not picker.visible:
@@ -1468,49 +2322,223 @@ func frame_effect() -> bool:
 		%Status.text = "Frame effect: no live particles at this time. Play or seek to a visible part of the effect."
 		return false
 	_preview_target = PreviewFraming.frame(%PreviewCamera, result.bounds, Vector2(%PreviewViewport.size))
-	%Status.text = "Framed current particle bounds, including sprite size."
+	%Status.text = "Framed current particle bounds."
 	return true
 
 func _preview_input(event: InputEvent) -> void:
 	var camera: Camera3D = %PreviewCamera
 	var target: Vector3 = _preview_target
-	if event is InputEventMouseMotion and event.button_mask & MOUSE_BUTTON_MASK_RIGHT:
-		var offset: Vector3 = (camera.global_position - target).rotated(Vector3.UP, -event.relative.x * 0.005)
-		var pitched: Vector3 = offset.rotated(camera.global_basis.x.normalized(), -event.relative.y * 0.005)
-		if absf(pitched.normalized().dot(Vector3.UP)) < 0.97:
-			offset = pitched
-		camera.global_position = target + offset
-		camera.look_at(target, Vector3.UP)
+	if event is InputEventMouseMotion:
+		var pan_drag: bool = (event.button_mask & MOUSE_BUTTON_MASK_MIDDLE) != 0 or ((event.button_mask & MOUSE_BUTTON_MASK_RIGHT) != 0 and Input.is_key_pressed(KEY_SHIFT))
+		if pan_drag:
+			var dist := maxf(camera.global_position.distance_to(target), 0.1)
+			var delta_world: Vector3 = (-camera.global_basis.x * event.relative.x + camera.global_basis.y * event.relative.y) * dist * 0.0018
+			_preview_target += delta_world
+			camera.global_position += delta_world
+		elif event.button_mask & MOUSE_BUTTON_MASK_RIGHT:
+			var offset: Vector3 = (camera.global_position - target).rotated(Vector3.UP, -event.relative.x * 0.005)
+			var pitched: Vector3 = offset.rotated(camera.global_basis.x.normalized(), -event.relative.y * 0.005)
+			if absf(pitched.normalized().dot(Vector3.UP)) < 0.97:
+				offset = pitched
+			camera.global_position = target + offset
+			camera.look_at(target, Vector3.UP)
 	elif event is InputEventMouseButton and event.pressed:
 		if event.button_index == MOUSE_BUTTON_WHEEL_UP:
-			camera.global_position = target + (camera.global_position - target).normalized() * maxf(camera.global_position.distance_to(target) * 0.9, 0.005)
+			camera.global_position = target + (camera.global_position - target).normalized() * maxf(camera.global_position.distance_to(target) * 0.88, 0.02)
 		elif event.button_index == MOUSE_BUTTON_WHEEL_DOWN:
-			camera.global_position = target + (camera.global_position - target) * 1.1
+			camera.global_position = target + (camera.global_position - target) * 1.12
+
+func _set_log_filter(filter_name: String) -> void:
+	_log_filter = filter_name
+	%LogFilterAll.set_pressed_no_signal(filter_name == "all")
+	%LogFilterErrors.set_pressed_no_signal(filter_name == "error")
+	%LogFilterWarnings.set_pressed_no_signal(filter_name == "warning")
+	%LogFilterInfo.set_pressed_no_signal(filter_name == "info")
+	_update_diagnostics()
+
+func _jump_to_diagnostic(emitter_name: String, module_name: String) -> void:
+	if effect == null:
+		return
+	for em in effect.emitters:
+		if em.display_name == emitter_name:
+			for st in em.stages:
+				for mod in st.operations:
+					if mod.module_name == module_name:
+						_graph_module_selected(em, st, mod)
+						return
+			_select_emitter(em)
+			return
 
 func _update_diagnostics() -> void:
 	%Diagnostics.clear()
+	_clear(%LogRows)
 	if effect == null:
 		%Diagnostics.append_text("Create or open an effect.")
+		%CompileBadge.text = "No Effect"
+		%CompileBadge.icon = null
+		NiagaraTheme.apply_pill_button(%CompileBadge, NiagaraTheme.BG_RECESSED, NiagaraTheme.BORDER_SUBTLE, 7.0, 2.0)
+		%LogCountLabel.text = "0 messages"
 		return
+
 	var entries: Array = effect.diagnostics.duplicate()
 	if is_instance_valid(player):
 		entries.append_array(player.diagnostics)
+
+	var seen := {}
+	var err_count := 0
+	var warn_count := 0
+	var info_count := 0
+	var shown_count := 0
+
+	for diagnostic in entries:
+		var severity: String = str(diagnostic.get("severity", "info")).to_lower()
+		var message: String = str(diagnostic.get("message", diagnostic.get("reason", diagnostic)))
+		var emitter_name: String = str(diagnostic.get("emitter", ""))
+		var module_name: String = str(diagnostic.get("module", ""))
+		var line: int = int(diagnostic.get("line", 0))
+		var context: String = emitter_name + (" / " + module_name if not module_name.is_empty() else "")
+		var text := "%s  %s%s  %s\n" % [severity.to_upper(), context, (" :%s" % line) if line > 0 else "", message]
+		if seen.has(text):
+			continue
+		seen[text] = true
+		%Diagnostics.add_text(text)
+
+		if severity == "error":
+			err_count += 1
+		elif severity == "warning":
+			warn_count += 1
+		else:
+			info_count += 1
+
+		if _log_filter != "all" and severity != _log_filter:
+			continue
+		shown_count += 1
+		var row := PanelContainer.new()
+		var col := NiagaraTheme.STATUS_ERROR if severity == "error" else (NiagaraTheme.STATUS_WARN if severity == "warning" else NiagaraTheme.CAT_SYSTEM)
+		row.add_theme_stylebox_override("panel", NiagaraTheme.flat_box(NiagaraTheme.BG_PANEL, 3, 1, Color(col.r, col.g, col.b, 0.35), 6.0, 4.0))
+		%LogRows.add_child(row)
+
+		var btn := Button.new()
+		btn.flat = true
+		btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
+		btn.clip_text = true
+		btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+		btn.icon = NiagaraTheme.icon("error" if severity == "error" else ("warning" if severity == "warning" else "ok"), col, 13)
+		btn.text = "%s%s — %s" % [("[%s] " % context) if not context.is_empty() else "", severity.to_upper(), message]
+		btn.tooltip_text = btn.text
+		NiagaraTheme.apply_ghost_button(btn, NiagaraTheme.BG_HOVER, 3.0, 2.0)
+		btn.pressed.connect(func(): _jump_to_diagnostic(emitter_name, module_name))
+		row.add_child(btn)
+
 	if entries.is_empty():
 		%Diagnostics.append_text("No reported diagnostics.")
-	var shown: Dictionary = {}
-	for diagnostic in entries:
-		var severity: String = str(diagnostic.get("severity", "info")).to_upper()
-		var message: String = str(diagnostic.get("message", diagnostic.get("reason", diagnostic)))
-		var context: String = str(diagnostic.get("emitter", "")) + " / " + str(diagnostic.get("module", ""))
-		var line: int = int(diagnostic.get("line", 0))
-		var text := "%s  %s%s  %s\n" % [severity, context, (" :%s" % line) if line > 0 else "", message]
-		if not shown.has(text):
-			%Diagnostics.add_text(text)
-			shown[text] = true
+		var ok_lbl := Label.new()
+		ok_lbl.text = "No compiler or runtime diagnostics."
+		ok_lbl.add_theme_color_override("font_color", NiagaraTheme.STATUS_OK)
+		ok_lbl.add_theme_font_size_override("font_size", 11)
+		%LogRows.add_child(ok_lbl)
+
+	var total := err_count + warn_count + info_count
+	%LogCountLabel.text = "%d shown (%d total)" % [shown_count, total]
+	if err_count > 0:
+		%CompileBadge.text = "%d Error%s" % [err_count, "s" if err_count > 1 else ""]
+		%CompileBadge.icon = NiagaraTheme.icon("error", NiagaraTheme.STATUS_ERROR, 13)
+		NiagaraTheme.apply_pill_button(%CompileBadge, Color("#3d181c"), NiagaraTheme.STATUS_ERROR, 7.0, 2.0)
+	elif warn_count > 0:
+		%CompileBadge.text = "%d Warn" % warn_count
+		%CompileBadge.icon = NiagaraTheme.icon("warning", NiagaraTheme.STATUS_WARN, 13)
+		NiagaraTheme.apply_pill_button(%CompileBadge, Color("#3a2b12"), NiagaraTheme.STATUS_WARN, 7.0, 2.0)
+	else:
+		%CompileBadge.text = "Ready"
+		%CompileBadge.icon = NiagaraTheme.icon("ok", NiagaraTheme.STATUS_OK, 13)
+		NiagaraTheme.apply_pill_button(%CompileBadge, Color("#122e22"), NiagaraTheme.STATUS_OK, 7.0, 2.0)
+
+	%BottomSplit.set_tab_title(2, "Log (%d)" % total if total > 0 else "Log")
+
+func _ensure_context_menu() -> PopupMenu:
+	if _context_menu == null:
+		_context_menu = PopupMenu.new()
+		add_child(_context_menu)
+		_context_menu.id_pressed.connect(func(id: int):
+			if _context_actions.has(id):
+				var cb: Callable = _context_actions[id]
+				if cb.is_valid():
+					cb.call()
+		)
+	_context_menu.clear()
+	_context_actions.clear()
+	return _context_menu
+
+func _add_ctx_item(menu: PopupMenu, id: int, label: String, cb: Callable, icon_name: String = "", color: Color = NiagaraTheme.TEXT_PRIMARY) -> void:
+	if icon_name.is_empty():
+		menu.add_item(label, id)
+	else:
+		menu.add_icon_item(NiagaraTheme.icon(icon_name, color, 14), label, id)
+	_context_actions[id] = cb
+
+func _show_canvas_context_menu(global_pos: Vector2) -> void:
+	if effect == null:
+		return
+	var m := _ensure_context_menu()
+	var presets := Metadata.emitter_presets()
+	for i in range(presets.size()):
+		_add_ctx_item(m, i, "Add Emitter: " + presets[i].label, _add_preset_emitter.bind(presets[i].id), "emitter", NiagaraTheme.CAT_EMITTER)
+	m.add_separator()
+	_add_ctx_item(m, 100, "Auto-Arrange Graph", %Overview.auto_arrange, "layout")
+	_add_ctx_item(m, 101, "Frame All Nodes", %Overview.frame_all, "focus")
+	_add_ctx_item(m, 102, "Reset Zoom (100%)", %Overview.reset_view, "reset")
+	m.position = Vector2i(global_pos)
+	m.popup()
+
+func _show_emitter_context_menu(emitter: Resource, global_pos: Vector2) -> void:
+	if emitter == null:
+		return
+	var m := _ensure_context_menu()
+	_add_ctx_item(m, 1, "Enable / Disable Emitter", func(): _edit_property(emitter, "enabled", not emitter.enabled, "Toggle emitter"))
+	_add_ctx_item(m, 2, "Un-isolate Emitter" if emitter in _isolated_emitters else "Isolate Emitter (Solo)", _toggle_isolate_emitter.bind(emitter), "isolate", NiagaraTheme.ISOLATED)
+	m.add_separator()
+	_add_ctx_item(m, 3, "Rename Emitter (F2)", func(): _select_emitter(emitter); _show_emitter_rename())
+	_add_ctx_item(m, 4, "Duplicate Emitter (Ctrl+D)", func(): _select_emitter(emitter); duplicate_emitters(), "duplicate")
+	_add_ctx_item(m, 5, "Delete Emitter", func(): _select_emitter(emitter); remove_emitters(), "trash", NiagaraTheme.STATUS_ERROR)
+	m.position = Vector2i(global_pos)
+	m.popup()
+
+func _show_stage_context_menu(owner: Resource, stage_name: String, stage: Resource, global_pos: Vector2) -> void:
+	var m := _ensure_context_menu()
+	if not Registry.list_for_stage(stage_name).is_empty():
+		_add_ctx_item(m, 1, "Add Module…", _graph_add_module.bind(owner, stage_name), "plus", NiagaraTheme.category_color(stage_name))
+	if stage != null:
+		_add_ctx_item(m, 2, "Paste Module", _graph_paste_module.bind(owner, stage), "copy")
+	var stage_key: String = owner.stable_id + "|" + stage_name
+	var collapsed: bool = _collapsed_stages.get(stage_key, false)
+	_add_ctx_item(m, 3, "Expand Stage" if collapsed else "Collapse Stage", func(): _collapsed_stages[stage_key] = not collapsed; _build_overview())
+	m.position = Vector2i(global_pos)
+	m.popup()
+
+func _show_module_context_menu(_owner: Resource, stage: Resource, module: Resource, global_pos: Vector2) -> void:
+	var m := _ensure_context_menu()
+	var idx: int = stage.operations.find(module)
+	_add_ctx_item(m, 1, "Disable Module" if module.enabled else "Enable Module", func(): _edit_property(module, "enabled", not module.enabled, "Toggle module"))
+	m.add_separator()
+	_add_ctx_item(m, 2, "Copy Module (Ctrl+C)", copy_module, "copy")
+	_add_ctx_item(m, 3, "Duplicate Module (Ctrl+D)", _duplicate_module, "duplicate")
+	if idx > 0:
+		_add_ctx_item(m, 4, "Move Up", _move_module.bind(stage, idx, -1))
+	if idx >= 0 and idx < stage.operations.size() - 1:
+		_add_ctx_item(m, 5, "Move Down", _move_module.bind(stage, idx, 1))
+	m.add_separator()
+	_add_ctx_item(m, 6, "Remove Module (Delete)", _remove_module, "trash", NiagaraTheme.STATUS_ERROR)
+	m.position = Vector2i(global_pos)
+	m.popup()
+
+func _show_renderer_context_menu(emitter: Resource, renderer: Resource, global_pos: Vector2) -> void:
+	var m := _ensure_context_menu()
+	_add_ctx_item(m, 1, "Disable Renderer" if renderer.enabled else "Enable Renderer", func(): _edit_property(renderer, "enabled", not renderer.enabled, "Toggle renderer"))
+	_add_ctx_item(m, 2, "Remove Renderer", _remove_renderer.bind(emitter, renderer), "trash", NiagaraTheme.STATUS_ERROR)
+	m.position = Vector2i(global_pos)
+	m.popup()
 
 func _cache_session_layout() -> void:
-	# During plugin/editor shutdown, children may already have left the tree.
-	# Keep the last live layout while still preserving the authored document.
 	for key: String in {"columns": "%Columns", "work": "%WorkSplit", "main": "%CenterSplit"}:
 		var path: String = {"columns": "%Columns", "work": "%WorkSplit", "main": "%CenterSplit"}[key]
 		var splitter: SplitContainer = get_node_or_null(path) as SplitContainer
@@ -1525,14 +2553,14 @@ func preserve_session() -> bool:
 	if not is_node_ready() or _restoring:
 		return true
 	_cache_session_layout()
-	var saved: Dictionary=NBNativeWorkspaceDocument.preserve_session(effect, {"document_path":document_path,"dirty":is_dirty(),"last_import_plan":_last_import_plan,"recovery_file":_recovery_file,"recovery_version":_recovery_version,"recovery_fingerprint":_recovery_fingerprint,"current_fingerprint":_document_fingerprint(),"history_version":history.get_version()}, _session_layout, SESSION_PATH)
-	_recovery_file=saved.recovery_file
-	_recovery_version=saved.recovery_version
-	_recovery_fingerprint=saved.recovery_fingerprint
+	var saved: Dictionary = NBNativeWorkspaceDocument.preserve_session(effect, {"document_path": document_path, "dirty": is_dirty(), "last_import_plan": _last_import_plan, "recovery_file": _recovery_file, "recovery_version": _recovery_version, "recovery_fingerprint": _recovery_fingerprint, "current_fingerprint": _document_fingerprint(), "history_version": history.get_version()}, _session_layout, SESSION_PATH)
+	_recovery_file = saved.recovery_file
+	_recovery_version = saved.recovery_version
+	_recovery_fingerprint = saved.recovery_fingerprint
 	if not saved.ok:
 		return _recovery_failed(saved.error)
-	recovery_error=""
-	if Engine.has_meta(RECOVERY_MEMORY_KEY) and Engine.get_meta(RECOVERY_MEMORY_KEY).get("effect")==effect:
+	recovery_error = ""
+	if Engine.has_meta(RECOVERY_MEMORY_KEY) and Engine.get_meta(RECOVERY_MEMORY_KEY).get("effect") == effect:
 		Engine.remove_meta(RECOVERY_MEMORY_KEY)
 	return true
 
@@ -1547,37 +2575,39 @@ func _recovery_failed(message: String) -> bool:
 	return false
 
 func _restore_session() -> void:
-	var memory: Dictionary=Engine.get_meta(RECOVERY_MEMORY_KEY,{})
-	var restored: Dictionary=NBNativeWorkspaceDocument.restore_session(SESSION_PATH,RECOVERY_PATH,Effect,memory)
+	var memory: Dictionary = Engine.get_meta(RECOVERY_MEMORY_KEY, {})
+	var restored: Dictionary = NBNativeWorkspaceDocument.restore_session(SESSION_PATH, RECOVERY_PATH, Effect, memory)
 	if not restored.available:
 		return
-	_restoring=true
-	if restored.kind=="memory":
-		_load_document(restored.effect,restored.path)
-		saved_version=-1
-		_saved_fingerprint=""
-		_restoring=false
-		%Status.text="Restored unsaved effect from this editor session after recovery write failure. Save to a writable location."
+	_restoring = true
+	if restored.kind == "memory":
+		_load_document(restored.effect, restored.path)
+		saved_version = -1
+		_saved_fingerprint = ""
+		_restoring = false
+		%Status.text = "Restored unsaved effect from this editor session after recovery write failure. Save to a writable location."
 		return
-	_last_import_plan=restored.last_import_plan
-	%Columns.split_offset=restored.layout.columns
-	%WorkSplit.split_offset=restored.layout.work
-	%CenterSplit.split_offset=restored.layout.main
-	if restored.kind in ["recovery","saved"]:
-		_load_document(restored.effect,restored.path)
-		if restored.kind=="recovery":
-			saved_version=-1
-			_saved_fingerprint=""
-			_recovery_file=restored.recovery_file
-			_recovery_version=history.get_version()
-			_recovery_fingerprint=_document_fingerprint()
-			%Status.text="Recovered unsaved changes from a text resource. Save to keep them in the project."
-	%Overview.set_navigation(restored.layout.zoom,restored.layout.pan)
-	_restoring=false
+	_last_import_plan = restored.last_import_plan
+	%Columns.split_offset = restored.layout.columns
+	%WorkSplit.split_offset = restored.layout.work
+	%CenterSplit.split_offset = restored.layout.main
+	if restored.kind in ["recovery", "saved"]:
+		_load_document(restored.effect, restored.path)
+		if restored.kind == "recovery":
+			saved_version = -1
+			_saved_fingerprint = ""
+			_recovery_file = restored.recovery_file
+			_recovery_version = history.get_version()
+			_recovery_fingerprint = _document_fingerprint()
+			%Status.text = "Recovered unsaved changes from a text resource. Save to keep them in the project."
+	%Overview.set_navigation(restored.layout.zoom, restored.layout.pan)
+	_restoring = false
 
 func _unhandled_key_input(event: InputEvent) -> void:
 	if not is_visible_in_tree() or not event is InputEventKey or not event.pressed or event.echo:
 		return
+	var focus: Control = get_viewport().gui_get_focus_owner()
+	var typing := focus is LineEdit or focus is TextEdit
 	if event.ctrl_pressed or event.meta_pressed:
 		if event.keycode == KEY_S:
 			save_document()
@@ -1589,10 +2619,11 @@ func _unhandled_key_input(event: InputEvent) -> void:
 				history.undo()
 			_refresh_all()
 			get_viewport().set_input_as_handled()
-		elif event.keycode in [KEY_C, KEY_V, KEY_D]:
-			var focus: Control = get_viewport().gui_get_focus_owner()
-			if focus is LineEdit or focus is TextEdit:
-				return
+		elif event.keycode == KEY_Y:
+			history.redo()
+			_refresh_all()
+			get_viewport().set_input_as_handled()
+		elif not typing and event.keycode in [KEY_C, KEY_V, KEY_D]:
 			if event.keycode == KEY_C:
 				copy_module()
 			elif event.keycode == KEY_V:
@@ -1602,3 +2633,29 @@ func _unhandled_key_input(event: InputEvent) -> void:
 			else:
 				duplicate_emitters()
 			get_viewport().set_input_as_handled()
+		return
+	if typing:
+		return
+	if event.keycode == KEY_SPACE:
+		_toggle_play()
+		get_viewport().set_input_as_handled()
+	elif event.keycode == KEY_R:
+		_restart()
+		get_viewport().set_input_as_handled()
+	elif event.keycode == KEY_F:
+		if %Overview.get_global_rect().has_point(get_global_mouse_position()):
+			%Overview.frame_all()
+		else:
+			frame_effect()
+		get_viewport().set_input_as_handled()
+	elif event.keycode == KEY_F2 and selected_emitter != null:
+		_show_emitter_rename()
+		get_viewport().set_input_as_handled()
+	elif event.keycode == KEY_DELETE:
+		if selected_module != null:
+			_remove_module()
+		elif selected_renderer != null:
+			_remove_renderer(selected_emitter, selected_renderer)
+		elif not selected_emitters.is_empty():
+			remove_emitters()
+		get_viewport().set_input_as_handled()

@@ -1,5 +1,6 @@
 #include "material_programs.h"
 #include "raster_material_program.h"
+#include "effect_revision.h"
 #include <godot_cpp/classes/file_access.hpp>
 #include <godot_cpp/classes/reg_ex.hpp>
 #include <godot_cpp/classes/reg_ex_match.hpp>
@@ -9,9 +10,15 @@
 namespace godot {
 using namespace nbmaterial;
 String NBNativeRasterProgram::source_key(const Ref<ShaderMaterial> &material) {
-    bool system = material->has_meta("angara_fx_system_program");
+    if (auto *revision = NBNativeEffectRevision::current_revision) {
+        uint64_t id = material.is_valid() ? material->get_instance_id() : 0;
+        auto found = revision->saved_source_keys.find(id);
+        if (found != revision->saved_source_keys.end())
+            return found->second;
+    }
+    bool system = material->has_meta("niagara_bridge_system_program");
     Dictionary data =
-        material->get_meta(system ? "angara_fx_system_program" : "angara_fx_material_program");
+        material->get_meta(system ? "niagara_bridge_system_program" : "niagara_bridge_material_program");
     String source = text(data, system ? "context_sha256" : "graph_sha256");
     Array formats;
     if (system) {
@@ -19,13 +26,17 @@ String NBNativeRasterProgram::source_key(const Ref<ShaderMaterial> &material) {
         for (int64_t i = 0; i < contexts.size(); ++i) {
             Dictionary context = contexts[i];
             Ref<ShaderMaterial> source = context["material"];
-            Dictionary program = source->get_meta("angara_fx_material_program");
+            Dictionary program = source->get_meta("niagara_bridge_material_program");
             formats.append(program["native_texture_formats"]);
         }
     } else
         formats.append(data["native_texture_formats"]);
-    return NBNativeMaterialPrograms::shader_code_sha256(material->get_shader()) + ":" + source + String(":") +
-           UtilityFunctions::var_to_str(formats).sha256_text();
+    String key = NBNativeMaterialPrograms::shader_code_sha256(material->get_shader()) + ":" + source +
+                 String(":") + UtilityFunctions::var_to_str(formats).sha256_text();
+    if (auto *revision = NBNativeEffectRevision::current_revision)
+        if (material.is_valid())
+            revision->saved_source_keys[material->get_instance_id()] = key;
+    return key;
 }
 Dictionary NBNativeRasterProgram::lower(const Dictionary &compiled, bool batch, const String &epilogue,
                                         const String &extra_header, const String &vertex_epilogue) {

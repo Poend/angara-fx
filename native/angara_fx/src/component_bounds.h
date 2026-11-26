@@ -32,6 +32,8 @@ public:
   void reset();
   Dictionary step(const Array &snapshots, const Transform3D &owner,
                   double delta, bool system_tick, bool component_tick);
+  Dictionary step_from_emitters(const Array &runtime_emitters,
+                                const Transform3D &owner, double delta);
   static Dictionary simulation_bounds(const Dictionary &source,
                                       const Dictionary &snapshot,
                                       const Transform3D &owner);

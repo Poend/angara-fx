@@ -61,6 +61,7 @@
     "ConfigFile",
     "Compositor",
     "ResourceUID",
-    "Crypto"
+    "Crypto",
+    "Texture2DRD"
   ]
 }

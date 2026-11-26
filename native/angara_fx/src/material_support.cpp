@@ -18,21 +18,24 @@ Dictionary Context::shader_support() {
             uniforms.merge(dict({{"nb_dynamic_parameter_valid_mask", 0},
                                  {"nb_subimage_size", Vector2(1, 1)},
                                  {"nb_subimage_blend", false},
-                                 {"nb_renderer_kind", 0}}));
+                                 {"nb_renderer_kind", 0},
+                                 {"nb_instance_id_modulo", 0}}));
         if (batch)
             header.append("#define NB_PARTICLE_CONTEXT_FROM_GEOMETRY");
         header.append(shader_text::particle_include);
         header.append(shader_text::dynamic_uniforms);
         for (int i = 1; i < 4; ++i)
             header.append("varying vec4 nb_dynamic_values" + String::num_int64(i) + ";");
-        header.append(batch ? "varying vec4 nb_particle_color;" : "uniform int nb_renderer_kind = 0;");
+        header.append(batch ? "varying vec4 nb_particle_color;" : "uniform int nb_renderer_kind = 0;\nuniform int nb_instance_id_modulo = 0;");
         header.append(shader_text::sprite_uv);
         if (features.has("particle_subuv")) {
             header.append(shader_text::source_subuv);
             header.append(shader_text::subuv_lerp);
         }
+        if (!batch)
+            vertex.append("int nb_inst_id = (nb_instance_id_modulo > 0) ? (INSTANCE_ID % nb_instance_id_modulo) : INSTANCE_ID;");
         vertex.append(batch ? "nb_attributes = nb_read_attributes(int(CUSTOM1.y));"
-                            : "nb_attributes = nb_read_attributes(INSTANCE_ID);");
+                            : "nb_attributes = nb_read_attributes(nb_inst_id);");
         vertex.append(batch ? "nb_dynamic_values = CUSTOM0;"
                             : "nb_dynamic_values = nb_use_vertex_custom ? CUSTOM0 : INSTANCE_CUSTOM;");
         for (int i = 1; i < 4; ++i) {
@@ -40,7 +43,7 @@ Dictionary Context::shader_support() {
             vertex.append("nb_dynamic_values" + field + " = " +
                           (batch ? "nb_read_attribute_record(int(CUSTOM1.y)," + field + ")"
                                  : "(nb_use_vertex_custom ? CUSTOM" + field +
-                                       " : nb_read_attribute_record(INSTANCE_ID," + field + "))") +
+                                       " : nb_read_attribute_record(nb_inst_id," + field + "))") +
                           ";");
         }
         if (batch) {
@@ -56,7 +59,9 @@ Dictionary Context::shader_support() {
         int record = batch ? 9 : 4;
         uniforms["nb_particle_relative_time_record"] = record;
         header.append(String(shader_text::relative_time_header).replace("%d", String::num_int64(record)));
-        String index = batch ? "int(CUSTOM1.y)" : "(nb_renderer_kind == 2 ? VERTEX_ID : INSTANCE_ID)";
+        String index = batch ? "int(CUSTOM1.y)"
+                             : (features.has("particle") ? "(nb_renderer_kind == 2 ? VERTEX_ID : nb_inst_id)"
+                                                         : "(nb_renderer_kind == 2 ? VERTEX_ID : INSTANCE_ID)");
         vertex.append(String(shader_text::relative_time_vertex).replace("%s", index));
     }
     if (batch && features.has("instance_transform"))
@@ -81,6 +86,10 @@ Dictionary Context::shader_support() {
         header.append(shader_text::world_helpers);
         vertex.append(shader_text::world_position_vertex);
         vertex.append(shader_text::world_normal_vertex);
+    }
+    if (features.has("local_position")) {
+        header.append("varying vec3 nb_local_position;");
+        vertex.append("nb_local_position = VERTEX;");
     }
     if (features.has("fragment_world_to_local") || features.has("fragment_local_to_world")) {
         bool forward = features.has("fragment_local_to_world");

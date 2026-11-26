@@ -5,6 +5,7 @@
 #include <atomic>
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 using namespace godot;
 static bool uint_word(const Variant &v) {
     if (v.get_type() != Variant::INT && v.get_type() != Variant::FLOAT)
@@ -58,14 +59,61 @@ bool NBNativeVMRandom::initialize_from_entropy(const Array &cycles, int64_t seco
     counters = {uint32_t(increment), uint32_t(increment >> 32), uint32_t(state), uint32_t(state >> 32)};
     return ready = true;
 }
+namespace {
+std::atomic<uint64_t> g_vm_random_nonce{1};
+bool deterministic_seed_enabled() {
+    static const bool enabled = []() {
+        const char *fixed_env = std::getenv("NB_DETERMINISTIC_TEST_SEED");
+        return fixed_env && fixed_env[0] != '\0' && fixed_env[0] != '0';
+    }();
+    return enabled;
+}
+void init_words_from_raw(std::array<uint32_t, 20> &words, std::array<uint32_t, 4> &counters,
+                         uint32_t c0, uint32_t c1, uint32_t second, uint32_t nonce) {
+    uint64_t state = uint64_t(c0) | (uint64_t(c1 ^ second) << 32);
+    uint64_t increment = UINT64_C(0xd15ea5e5) | (uint64_t(nonce ^ 0xcafef00d) << 32);
+    for (auto &word : words) {
+        uint64_t old = state;
+        state = old * UINT64_C(0x5851f42d4c957f2d) + increment;
+        uint32_t shifted = uint32_t(((old >> 18) ^ old) >> 27), rotation = uint32_t(old >> 59);
+        word = (shifted >> rotation) | (shifted << ((-rotation) & 31));
+    }
+    counters = {uint32_t(increment), uint32_t(increment >> 32), uint32_t(state), uint32_t(state >> 32)};
+}
+} // namespace
+uint64_t NBNativeVMRandom::next_runtime_nonce() {
+    return g_vm_random_nonce.fetch_add(1);
+}
+void NBNativeVMRandom::initialize_runtime_pod_with_nonce(std::array<uint32_t, 20> &out_words,
+                                                         std::array<uint32_t, 4> &out_counters, uint64_t n) {
+    const uint64_t tick = deterministic_seed_enabled()
+                              ? (UINT64_C(0x123456789abcdef0) + n * UINT64_C(0x9e3779b97f4a7c15))
+                              : uint64_t(std::chrono::steady_clock::now().time_since_epoch().count());
+    init_words_from_raw(out_words, out_counters, uint32_t(tick), uint32_t(tick >> 32),
+                        uint32_t(tick ^ n), uint32_t(n * 0x9e3779b9) & 0xfffffff0);
+}
+void NBNativeVMRandom::initialize_runtime_pod(std::array<uint32_t, 20> &out_words,
+                                              std::array<uint32_t, 4> &out_counters) {
+    initialize_runtime_pod_with_nonce(out_words, out_counters, g_vm_random_nonce.fetch_add(1));
+}
+bool NBNativeVMRandom::next_pod(std::array<uint32_t, 20> &words, std::array<uint32_t, 4> &counters,
+                                std::array<uint32_t, 4> &result) {
+    for (int lane = 0; lane < 4; lane++) {
+        uint32_t t = words[16 + lane], s = words[lane];
+        for (int i = 4; i > 0; i--)
+            words[i * 4 + lane] = words[(i - 1) * 4 + lane];
+        t ^= t >> 2;
+        t ^= t << 1;
+        t ^= s << 4;
+        words[lane] = t;
+        counters[lane] += 362437;
+        result[lane] = t + counters[lane];
+    }
+    return true;
+}
 bool NBNativeVMRandom::initialize_runtime() {
-    static std::atomic<uint64_t> nonce{1};
-    uint64_t tick = uint64_t(std::chrono::steady_clock::now().time_since_epoch().count()),
-             n = nonce.fetch_add(1);
-    Array cycles;
-    cycles.append(int64_t(uint32_t(tick)));
-    cycles.append(int64_t(uint32_t(tick >> 32)));
-    return initialize_from_entropy(cycles, uint32_t(tick ^ n), uint32_t(n * 0x9e3779b9) & 0xfffffff0);
+    initialize_runtime_pod(words, counters);
+    return ready = true;
 }
 bool NBNativeVMRandom::next(std::array<uint32_t, 4> &result) {
     if (!ready)
@@ -222,6 +270,22 @@ Dictionary NBNativeVMIDs::acquire(int count) {
     result["ids"] = ids;
     return result;
 }
+bool NBNativeVMIDs::acquire_native(int count, uint32_t *out_ids, uint32_t *out_tags, String &error) {
+    if (count < 0 || size_t(count) > free_ids.size()) {
+        error = "Persistent ID free table exhausted.";
+        return false;
+    }
+    const uint32_t tag = uint32_t(acquire_tag);
+    spawned.insert(spawned.begin(), count, 0);
+    for (int i = 0; i < count; i++) {
+        int id = free_ids.back();
+        free_ids.pop_back();
+        out_ids[i] = uint32_t(id);
+        out_tags[i] = tag;
+        spawned[i] = id;
+    }
+    return true;
+}
 TypedArray<String> NBNativeVMIDs::update(const Array &ids, const Array &kept, int output_start) {
     TypedArray<String> problems;
     for (int i = 0; i < ids.size(); i++) {
@@ -243,6 +307,39 @@ TypedArray<String> NBNativeVMIDs::update(const Array &ids, const Array &kept, in
     for (int lane = 0; lane < kept.size(); lane++)
         max_used = std::max(max_used, int32_t(int64_t(ids[lane])));
     return problems;
+}
+bool NBNativeVMIDs::update_native(const uint32_t *ids, int count, const std::vector<int> &kept,
+                                  int output_start, String &error) {
+    const int64_t table_size = int64_t(table.size());
+    for (int i = 0; i < count; i++) {
+        int32_t id = nbvm::signed_word(ids[i]);
+        if (id < 0 || int64_t(id) >= table_size) {
+            error = "Persistent ID outside allocated table.";
+            return false;
+        }
+    }
+    size_t out = 0;
+    for (int lane = 0; lane < count; lane++) {
+        int32_t id = nbvm::signed_word(ids[lane]);
+        if (out < kept.size() && kept[out] == lane) {
+            table[id] = output_start + int32_t(out);
+            out++;
+        } else
+            free_ids.push_back(id);
+    }
+    for (size_t lane = 0; lane < kept.size(); lane++)
+        max_used = std::max(max_used, nbvm::signed_word(ids[lane]));
+    return true;
+}
+Ref<NBNativeVMIDs> NBNativeVMIDs::duplicate_ids() const {
+    Ref<NBNativeVMIDs> copy;
+    copy.instantiate();
+    copy->table = table;
+    copy->free_ids = free_ids;
+    copy->spawned = spawned;
+    copy->acquire_tag = acquire_tag;
+    copy->max_used = max_used;
+    return copy;
 }
 Dictionary NBNativeVMIDs::snapshot() const {
     Dictionary d;

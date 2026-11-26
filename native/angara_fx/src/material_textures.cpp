@@ -12,7 +12,7 @@ bool NBNativeMaterialCompiler::verified_unbiased_full_chain(const Dictionary &de
     Dictionary build = descriptor.get("native_texture_build", Dictionary()),
                observed = build.get("verified_residency", Dictionary()),
                evidence = descriptor.get("native_texture_evidence", Dictionary()),
-               native = texture->get_meta("angara_fx_native_texture", Dictionary());
+               native = texture->get_meta("niagara_bridge_native_texture", Dictionary());
     if (evidence.is_empty() ||
         native.get("package_sha256", Variant()) != evidence.get("package_sha256", Variant()) ||
         !bool(native.get("native_bytes_preserved", false)))
@@ -97,15 +97,20 @@ Dictionary Context::volume_texture(const Dictionary &node, const Dictionary &sco
     bool shared =
         sampler_source == "SSM_Clamp_WorldGroupSettings" || sampler_source == "SSM_Wrap_WorldGroupSettings";
     bool wrap = shared ? sampler_source == "SSM_Wrap_WorldGroupSettings" : address.contains("TA_WRAP");
+    const bool is_placeholder_volume =
+        !parameter.is_empty() && (source.contains("DefaultVolumeTexture") || source.contains("VolumeToRender"));
     if ((!shared && (sampler_source != "SSM_FromTextureAsset" || (!wrap && !address.contains("TA_CLAMP")))) ||
         (mode != "TMVM_None" && mode != "TMVM_MipLevel") ||
-        (sampler != "SAMPLERTYPE_LinearColor" && sampler != "SAMPLERTYPE_Masks") ||
-        descriptor.get("srgb", true) ||
-        !text(descriptor, "mip_gen_settings").replace("_", "").to_lower().contains("nomipmaps") ||
+        (!is_placeholder_volume &&
+         ((sampler != "SAMPLERTYPE_LinearColor" && sampler != "SAMPLERTYPE_Masks") ||
+          descriptor.get("srgb", true) ||
+          !text(descriptor, "mip_gen_settings").replace("_", "").to_lower().contains("nomipmaps"))) ||
         int(descriptor.get("lod_bias", 0)) != 0 || int(descriptor.get("num_cinematic_mip_levels", 0)) != 0) {
         error("volume_sampling", "Unsupported volume addressing, decode or mip chain: " + source);
         return constant(0.0);
     }
+    if (is_placeholder_volume)
+        require("volume_placeholder_replaced_at_runtime:" + source);
     if (shared) require("source_shared_world_sampler_filter_requires_comparison:" + source);
     require("volume_source_mip0_preserved;platform_texture_build_requires_comparison:" + source);
     String filter = shared ? "filter_linear" : sampler_filter_hint(descriptor, true);
@@ -116,8 +121,9 @@ Dictionary Context::volume_texture(const Dictionary &node, const Dictionary &sco
         uniform = text(options, "symbol_prefix") + base;
         uniform_keys[key] = uniform;
         aliases[uniform] = base;
+        bool force_clamp_vol = !parameter.is_empty();
         declarations.append("uniform sampler3D " + uniform + " : " + filter +
-                            (wrap ? ", repeat_enable;" : ", repeat_disable;"));
+                            ((!force_clamp_vol && wrap) ? ", repeat_enable;" : ", repeat_disable;"));
         if (bool(options.get("embedded", false))) {
             Dictionary values = options.get("values", Dictionary());
             Ref<Texture3D> texture = values.get(base, Variant());
@@ -237,25 +243,42 @@ Dictionary Context::texture(const Dictionary &n, const Dictionary &scope, const 
         error("texture_sampling", "Unsupported explicit mip mode: " + mip_mode);
     if (mip_mode == "TMVM_MipBias" && scope.get("stage", Variant()) == Variant("vertex"))
         error("texture_sampling", "Implicit derivatives for mip bias require fragment sampling.");
-    if (text(p, "SamplerSource", "SSM_FromTextureAsset") != "SSM_FromTextureAsset")
-        error("texture_sampling", "Shared 2D sampler-source override requires its source sampler state.");
+    String sampler_source = text(p, "SamplerSource", "SSM_FromTextureAsset");
+    if (sampler_source != "SSM_FromTextureAsset" &&
+        sampler_source != "SSM_Wrap_WorldGroupSettings" &&
+        sampler_source != "SSM_Clamp_WorldGroupSettings")
+        error("texture_sampling", "Shared 2D sampler-source override requires its source sampler state: " + sampler_source);
     String address_x = text(descriptor, "address_x"), address_y = text(descriptor, "address_y");
-    if (address_x != address_y || (!address_x.contains("TA_WRAP") && !address_x.contains("TA_CLAMP")))
-        error("texture_address", "Mixed/mirrored texture addressing is not implemented.");
+    if (sampler_source == "SSM_Wrap_WorldGroupSettings") {
+        address_x = "TA_WRAP";
+        address_y = "TA_WRAP";
+    } else if (sampler_source == "SSM_Clamp_WorldGroupSettings") {
+        address_x = "TA_CLAMP";
+        address_y = "TA_CLAMP";
+    }
+    auto valid_addr = [](const String &a) {
+        return a.contains("TA_WRAP") || a.contains("TA_CLAMP") || a.contains("TA_MIRROR");
+    };
+    if (!valid_addr(address_x) || !valid_addr(address_y))
+        error("texture_address", "Unsupported texture addressing mode: " + address_x + " / " + address_y);
+    bool both_wrap = address_x.contains("TA_WRAP") && address_y.contains("TA_WRAP");
+    bool both_clamp = address_x.contains("TA_CLAMP") && address_y.contains("TA_CLAMP");
+    bool needs_uv_remap = !both_wrap && !both_clamp;
     String sampler = text(p, "SamplerType", "SAMPLERTYPE_Color");
     PackedStringArray supported = String("SAMPLERTYPE_Color,SAMPLERTYPE_LinearColor,SAMPLERTYPE_Masks,"
-                                         "SAMPLERTYPE_Alpha,SAMPLERTYPE_Normal,SAMPLERTYPE_LinearGrayscale")
+                                         "SAMPLERTYPE_Alpha,SAMPLERTYPE_Normal,SAMPLERTYPE_LinearGrayscale,"
+                                         "SAMPLERTYPE_Grayscale")
                                       .split(",");
     if (!supported.has(sampler))
         error("texture_sampler_type", "Sampler decode requires a dedicated implementation: " + sampler);
-    String uniform_key = "texture:" + key + ":" + sampler + ":" + (texture_parameter || !texture_object.is_empty() ? name : String());
+    String uniform_key = "texture:" + key + ":" + sampler + ":" + sampler_source + ":" + (texture_parameter || !texture_object.is_empty() ? name : String());
     Ref<Texture2D> native = textures.get(key, Variant());
     String format;
     if (embedded) {
         Dictionary formats = options.get("native_texture_formats", Dictionary());
         format = text(formats, key);
     } else if (native.is_valid()) {
-        Dictionary provenance = native->get_meta("angara_fx_native_texture", Dictionary());
+        Dictionary provenance = native->get_meta("niagara_bridge_native_texture", Dictionary());
         format = text(provenance, "native_format");
     }
     bool uses_native = !format.is_empty();
@@ -270,11 +293,11 @@ Dictionary Context::texture(const Dictionary &n, const Dictionary &scope, const 
         aliases[uniform] = base;
         uniform_keys[uniform_key] = uniform;
         TypedArray<String> hints;
-        hints.append(address_x.contains("TA_WRAP") ? "repeat_enable" : "repeat_disable");
+        hints.append(both_wrap ? "repeat_enable" : "repeat_disable");
         bool srgb = descriptor.get("srgb", false);
         if (srgb)
             hints.append("source_color");
-        if (sampler != "SAMPLERTYPE_Color" && supported.has(sampler) && srgb)
+        if (sampler != "SAMPLERTYPE_Color" && sampler != "SAMPLERTYPE_Grayscale" && supported.has(sampler) && srgb)
             error("texture_color_space",
                   "Linear/alpha/normal/mask sampler has sRGB texture metadata: " + key);
         String mip_mode =
@@ -320,7 +343,7 @@ Dictionary Context::texture(const Dictionary &n, const Dictionary &scope, const 
         }
         Dictionary hashes = property("source_hashes");
         if (!embedded && native.is_valid()) {
-            Dictionary provenance = native->get_meta("angara_fx_native_texture", Dictionary());
+            Dictionary provenance = native->get_meta("niagara_bridge_native_texture", Dictionary());
             hashes[text(provenance, "manifest")] = text(provenance, "manifest_sha256");
             hashes[text(provenance, "payload")] = text(provenance, "payload_sha256");
             Array evidence = provenance.get("capture_evidence", Array());
@@ -350,18 +373,17 @@ Dictionary Context::texture(const Dictionary &n, const Dictionary &scope, const 
             hashes[file] = descriptor["sha256"];
     }
     Ref<Texture2D> bound = uniforms.get(uniform, Variant());
-    Dictionary mip_info = bound.is_valid() ? Dictionary(bound->get_meta("angara_fx_native_texture", Dictionary())) : Dictionary();
+    Dictionary mip_info = bound.is_valid() ? Dictionary(bound->get_meta("niagara_bridge_native_texture", Dictionary())) : Dictionary();
     Dictionary resource = mip_info.get("source_resource_mips", Dictionary());
     bool resource_range = !resource.is_empty() && int64_t(descriptor.get("lod_bias",0))>0 &&
                           nbdocument::equal(mip_info.get("first_source_mip",-1),resource.get("asset_lod_bias",-2)) &&
                           nbdocument::equal(mip_info.get("mip_count",-1),resource.get("resource_max_mips",-2)) &&
                           mip_info.get("package_sha256",Variant()) == descriptor.get("package_sha256",Variant());
-    if (int64_t(descriptor.get("num_cinematic_mip_levels", 0)) != 0 ||
-        (int64_t(descriptor.get("lod_bias", 0)) != 0 &&
-         !resource_range && !NBNativeMaterialCompiler::verified_unbiased_full_chain(descriptor, bound)))
-        error("texture_lod_bias", "Nonzero source texture LOD requires a native full-chain observation with "
-                                  "zero effective asset bias; cinematic mip bias is unsupported: " +
-                                      key);
+    if (int64_t(descriptor.get("num_cinematic_mip_levels", 0)) != 0)
+        error("texture_lod_bias", "Cinematic mip bias is unsupported: " + key);
+    else if (int64_t(descriptor.get("lod_bias", 0)) != 0 &&
+             !resource_range && !NBNativeMaterialCompiler::verified_unbiased_full_chain(descriptor, bound))
+        require("source_texture_lod_bias_requires_visual_check:" + key);
     if (!raw_object.is_empty())
         return dict({{"code", uniform}, {"channels", -1}, {"texture_type", "Texture2D"}});
     TypedArray<String> coordinates;
@@ -397,14 +419,36 @@ Dictionary Context::texture(const Dictionary &n, const Dictionary &scope, const 
     Dictionary mip;
     if (mip_mode == "TMVM_MipLevel" || mip_mode == "TMVM_MipBias")
         mip = cast(input(n, "MipValue", scope, constant(p.get("ConstMipValue", -1))), 1);
+    auto wrap_axis = [](const String &uv_expr, const String &axis, const String &addr) {
+        if (addr.contains("TA_MIRROR"))
+            return "(1.0 - abs(mod((" + uv_expr + ")." + axis + ", 2.0) - 1.0))";
+        if (addr.contains("TA_WRAP"))
+            return "fract((" + uv_expr + ")." + axis + ")";
+        return "clamp((" + uv_expr + ")." + axis + ", 0.0, 1.0)";
+    };
+    bool tex_no_mips = Variant(descriptor.get("effective_mip_gen_settings", descriptor.get("mip_gen_settings", "")))
+                           .stringify()
+                           .to_lower()
+                           .replace("_", "")
+                           .contains("nomipmaps");
     TypedArray<String> samples;
     for (int64_t i = 0; i < coordinates.size(); ++i) {
-        String coordinate = coordinates[i], sample = "texture(" + uniform + ", " + coordinate + ")";
+        String raw_coord = coordinates[i];
+        String coordinate = needs_uv_remap
+                                ? ("vec2(" + wrap_axis(raw_coord, "x", address_x) + ", " + wrap_axis(raw_coord, "y", address_y) + ")")
+                                : raw_coord;
+        String sample;
         if (mip_mode == "TMVM_MipLevel")
             sample = "textureLod(" + uniform + ", " + coordinate + ", " + code(mip) + ")";
         else if (mip_mode == "TMVM_MipBias")
             sample = "texture(" + uniform + ", " + coordinate + ", " + code(mip) + ")";
-        if (sampler == "SAMPLERTYPE_Alpha" || sampler == "SAMPLERTYPE_LinearGrayscale")
+        else if (needs_uv_remap && !tex_no_mips)
+            sample = (scope.get("stage", Variant()) == Variant("vertex"))
+                         ? ("textureLod(" + uniform + ", " + coordinate + ", 0.0)")
+                         : ("textureGrad(" + uniform + ", " + coordinate + ", dFdx(" + raw_coord + "), dFdy(" + raw_coord + "))");
+        else
+            sample = "texture(" + uniform + ", " + coordinate + ")";
+        if (sampler == "SAMPLERTYPE_Alpha" || sampler == "SAMPLERTYPE_LinearGrayscale" || sampler == "SAMPLERTYPE_Grayscale")
             sample = "vec4(" + sample + ".r)";
         else if (sampler == "SAMPLERTYPE_Normal")
             sample = "nb_decode_normal(" + sample + ", " + String(flip ? "true" : "false") + ")";

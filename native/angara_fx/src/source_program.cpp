@@ -111,8 +111,13 @@ Dictionary NBNativeSourceProgram::build(const Ref<Resource> &effect, const Dicti
         errors.append("Source execution requires a paired compiled source contract.");
         return result;
     }
-    if (!equal(packet.get("source_hash", ""), effect->get("source_hash")) ||
-        !equal(packet.get("document_fingerprint", ""), fingerprint(emitter)))
+    // A translated particle stack binds the original compiled calls to its
+    // lowered modules. Check provenance against the authored stack.
+    Ref<Resource> source_document = emitter;
+    if (emitter->has_meta("niagara_particle_source_document"))
+        source_document = emitter->get_meta("niagara_particle_source_document");
+    if (source_document.is_null() || !equal(packet.get("source_hash", ""), effect->get("source_hash")) ||
+        !equal(packet.get("document_fingerprint", ""), fingerprint(source_document)))
         errors.append(
             "Compiled RNG contract does not match this effect source/document; re-extract after edits.");
     if (!named(packet.get("seed_mode", ""),

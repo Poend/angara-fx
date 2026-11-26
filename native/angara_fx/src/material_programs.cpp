@@ -9,8 +9,8 @@
 namespace godot {
 namespace {
 using namespace nbmaterial;
-constexpr const char *program_meta = "angara_fx_material_program",
-                     *system_meta = "angara_fx_system_program";
+constexpr const char *program_meta = "niagara_bridge_material_program",
+                     *system_meta = "niagara_bridge_system_program";
 PackedStringArray fields(const Ref<Resource> &graph) {
     PackedStringArray names = String("schema_version,source_material,root_material,source_manifest,source_hashes,material_"
                   "properties,nodes,outputs,functions,parameters,graph_dependencies,texture_dependencies,"
@@ -30,7 +30,8 @@ struct ShaderCodeEntry {
     // An exact COW string snapshot, not a retained Shader or a hash-only stamp.
     String code, sha256;
     int64_t hash = 0;
-    bool hash_ready = false, sha256_ready = false;
+    std::vector<Variant> uniform_names;
+    bool hash_ready = false, sha256_ready = false, uniform_names_ready = false;
 };
 std::mutex shader_code_mutex;
 std::unordered_map<uint64_t, ShaderCodeEntry> shader_code_cache;
@@ -119,7 +120,38 @@ int64_t validation_stamp(const Ref<ShaderMaterial> &material, bool system, Graph
     }
     return values.hash();
 }
-Dictionary live_values(const Ref<ShaderMaterial> &material, const StringName &metadata) {
+Dictionary live_values(const Ref<ShaderMaterial> &material, const StringName &metadata, bool is_system) {
+    auto *revision = NBNativeEffectRevision::current_revision;
+    if (revision && material.is_valid()) {
+        const uint64_t cache_key = (uint64_t(material->get_instance_id()) << 1) | (is_system ? 1ULL : 0ULL);
+        auto hit = revision->frame_live_values.find(cache_key);
+        if (hit != revision->frame_live_values.end())
+            return hit->second.duplicate();
+        Dictionary data = material->get_meta(metadata, Dictionary()),
+                   defaults = data.get("defaults", Dictionary());
+        auto def_it = revision->saved_material_defaults.find(cache_key);
+        auto cnt_it = revision->saved_material_default_counts.find(cache_key);
+        if (def_it == revision->saved_material_defaults.end() ||
+            cnt_it == revision->saved_material_default_counts.end() ||
+            cnt_it->second != defaults.size()) {
+            std::vector<NBSavedDefaultParam> params;
+            Array keys = defaults.keys();
+            params.reserve(keys.size());
+            for (int64_t i = 0; i < keys.size(); ++i) {
+                const Variant &key = keys[i];
+                params.push_back({StringName(String(key)), key, defaults[key]});
+            }
+            def_it = revision->saved_material_defaults.insert_or_assign(cache_key, std::move(params)).first;
+            revision->saved_material_default_counts[cache_key] = defaults.size();
+        }
+        Dictionary values;
+        for (const auto &entry : def_it->second) {
+            Variant value = material->get_shader_parameter(entry.param_name);
+            values[entry.key] = value.get_type() == Variant::NIL ? entry.value : value;
+        }
+        revision->frame_live_values[cache_key] = values;
+        return values.duplicate();
+    }
     Dictionary data = material->get_meta(metadata, Dictionary()),
                defaults = data.get("defaults", Dictionary()), values;
     Array keys = defaults.keys();
@@ -144,6 +176,43 @@ int64_t NBNativeMaterialPrograms::shader_code_hash(const Ref<Shader> &shader) {
     } else
         ++shader_cache_hits;
     return entry.hash;
+}
+int64_t NBNativeMaterialPrograms::shader_code_hash_and_uniforms(const Ref<Shader> &shader,
+                                                                std::vector<Variant> &out_names) {
+    out_names.clear();
+    if (shader.is_null())
+        return String().hash();
+    String code = shader->get_code();
+    int64_t code_hash = 0;
+    bool need_uniforms = false;
+    {
+        std::lock_guard<std::mutex> guard(shader_code_mutex);
+        ShaderCodeEntry &entry = shader_entry(shader, code);
+        if (!entry.hash_ready) {
+            entry.hash = code.hash();
+            entry.hash_ready = true;
+            ++shader_hash_computations;
+        } else
+            ++shader_cache_hits;
+        code_hash = entry.hash;
+        if (entry.uniform_names_ready)
+            out_names = entry.uniform_names;
+        else
+            need_uniforms = true;
+    }
+    if (need_uniforms) {
+        Array uniforms = shader->get_shader_uniform_list();
+        std::vector<Variant> names;
+        names.reserve(uniforms.size());
+        for (int64_t n = 0; n < uniforms.size(); ++n)
+            names.push_back(Dictionary(uniforms[n])["name"]);
+        std::lock_guard<std::mutex> guard(shader_code_mutex);
+        ShaderCodeEntry &entry = shader_entry(shader, code);
+        entry.uniform_names = names;
+        entry.uniform_names_ready = true;
+        out_names = std::move(names);
+    }
+    return code_hash;
 }
 String NBNativeMaterialPrograms::shader_code_sha256(const Ref<Shader> &shader) {
     if (shader.is_null())
@@ -200,8 +269,6 @@ TypedArray<String> NBNativeMaterialPrograms::validate(const Ref<ShaderMaterial> 
         errors.append("Material has no supported sealed graph program; regenerate it through the converter.");
         return errors;
     }
-    if (program.get("shader_sha256", Variant()) != Variant(shader_code_sha256(material->get_shader())))
-        errors.append("Shader code changed after graph sealing; composition cannot use stale graph data.");
     Ref<Resource> graph = program.get("graph", Variant());
     if (graph.is_null() || graph->get_script() != Variant(schema))
         errors.append("Sealed program has no supported MaterialGraph resource.");
@@ -212,6 +279,39 @@ TypedArray<String> NBNativeMaterialPrograms::validate(const Ref<ShaderMaterial> 
             errors.append(String("Malformed sealed program field: ") + field);
     if (program.get("bindings", Variant()).get_type() != Variant::ARRAY)
         errors.append("Malformed sealed parameter bindings.");
+    const String actual_sha256 = shader_code_sha256(material->get_shader());
+    if (program.get("shader_sha256", Variant()) != Variant(actual_sha256)) {
+        bool verified_resealed = false;
+        if (errors.is_empty() && graph.is_valid()) {
+            Dictionary trace;
+            Dictionary recompiled = NBNativeMaterialCompiler::compile(
+                graph, Dictionary(),
+                nbdocument::dict({{"embedded", true},
+                                {"batch", false},
+                                {"values", current_values(material)},
+                                {"native_texture_formats", program["native_texture_formats"]}}),
+                trace);
+            bool has_compile_error = false;
+            Array diagnostics = recompiled.get("diagnostics", Array());
+            for (int64_t i = 0; i < diagnostics.size(); ++i) {
+                if (Dictionary(diagnostics[i]).get("severity", Variant()) == Variant("error")) {
+                    has_compile_error = true;
+                    break;
+                }
+            }
+            const String expected_code = nbmaterial::text(recompiled, "shader_code");
+            if (!has_compile_error && !expected_code.is_empty() &&
+                expected_code == material->get_shader()->get_code()) {
+                recompiled["graph"] = graph;
+                recompiled["native_texture_formats"] =
+                    Dictionary(program["native_texture_formats"]).duplicate(true);
+                material->set_meta(program_meta, seal(recompiled));
+                verified_resealed = true;
+            }
+        }
+        if (!verified_resealed)
+            errors.append("Shader code changed after graph sealing; composition cannot use stale graph data.");
+    }
     return errors;
 }
 int64_t NBNativeMaterialPrograms::fingerprint(const Ref<ShaderMaterial> &material) {
@@ -238,26 +338,41 @@ TypedArray<String> NBNativeMaterialPrograms::cached_validate(const Ref<ShaderMat
     if (material.is_null())
         return validate(material, schema);
     uint64_t id = material->get_instance_id();
+    auto *revision = NBNativeEffectRevision::current_revision;
+    uint64_t frame_key = 0;
+    if (revision) {
+        frame_key = id ^ (uint64_t(schema.is_valid() ? schema->get_instance_id() : 0) * 0x9e3779b97f4a7c15ULL);
+        auto hit = revision->frame_validated_materials.find(frame_key);
+        if (hit != revision->frame_validated_materials.end())
+            return hit->second.duplicate();
+    }
     GraphStamps graphs;
     int64_t stamp = Array::make(validation_stamp(material, false, graphs),schema).hash();
-    std::lock_guard<std::mutex> lock(program_mutex);
-    auto found = program_cache.find(id);
-    if (found == program_cache.end() || found->second.stamp != stamp) {
-        if (program_cache.size() >= 256)
-            program_cache.clear();
-        Entry entry;
-        entry.stamp = stamp;
-        entry.errors = validate(material, schema);
-        program_cache[id] = entry;
-        found = program_cache.find(id);
+    TypedArray<String> result;
+    {
+        std::lock_guard<std::mutex> lock(program_mutex);
+        auto found = program_cache.find(id);
+        if (found == program_cache.end() || found->second.stamp != stamp) {
+            if (program_cache.size() >= 256)
+                program_cache.clear();
+            Entry entry;
+            entry.errors = validate(material, schema);
+            GraphStamps post_graphs;
+            entry.stamp = Array::make(validation_stamp(material, false, post_graphs), schema).hash();
+            program_cache[id] = entry;
+            found = program_cache.find(id);
+        }
+        result = found->second.errors.duplicate();
     }
-    return found->second.errors.duplicate();
+    if (revision)
+        revision->frame_validated_materials[frame_key] = result;
+    return result;
 }
 Dictionary NBNativeMaterialPrograms::current_values(const Ref<ShaderMaterial> &material) {
-    return live_values(material, program_meta);
+    return live_values(material, program_meta, false);
 }
 Dictionary NBNativeMaterialPrograms::system_values(const Ref<ShaderMaterial> &material) {
-    return live_values(material, system_meta);
+    return live_values(material, system_meta, true);
 }
 Dictionary NBNativeMaterialPrograms::seal_system(const String &shader, const TypedArray<Dictionary> &contexts,
                                                  const TypedArray<Dictionary> &aliases,
@@ -373,20 +488,34 @@ TypedArray<String> NBNativeMaterialPrograms::cached_validate_system(const Ref<Sh
     if (material.is_null())
         return validate_system(material, schema);
     uint64_t id = material->get_instance_id();
+    auto *revision = NBNativeEffectRevision::current_revision;
+    uint64_t frame_key = 0;
+    if (revision) {
+        frame_key = id ^ (uint64_t(schema.is_valid() ? schema->get_instance_id() : 0) * 0x9e3779b97f4a7c15ULL) ^ 0x5555555555555555ULL;
+        auto hit = revision->frame_validated_materials.find(frame_key);
+        if (hit != revision->frame_validated_materials.end())
+            return hit->second.duplicate();
+    }
     GraphStamps graphs;
     int64_t stamp = Array::make(validation_stamp(material, true, graphs),schema).hash();
-    std::lock_guard<std::mutex> lock(system_mutex);
-    auto found = system_cache.find(id);
-    if (found == system_cache.end() || found->second.stamp != stamp) {
-        if (system_cache.size() >= 256)
-            system_cache.clear();
-        Entry entry;
-        entry.stamp = stamp;
-        entry.errors = validate_system(material, schema);
-        system_cache[id] = entry;
-        found = system_cache.find(id);
+    TypedArray<String> result;
+    {
+        std::lock_guard<std::mutex> lock(system_mutex);
+        auto found = system_cache.find(id);
+        if (found == system_cache.end() || found->second.stamp != stamp) {
+            if (system_cache.size() >= 256)
+                system_cache.clear();
+            Entry entry;
+            entry.stamp = stamp;
+            entry.errors = validate_system(material, schema);
+            system_cache[id] = entry;
+            found = system_cache.find(id);
+        }
+        result = found->second.errors.duplicate();
     }
-    return found->second.errors.duplicate();
+    if (revision)
+        revision->frame_validated_materials[frame_key] = result;
+    return result;
 }
 TypedArray<Dictionary> NBNativeMaterialPrograms::source_contexts(const Ref<ShaderMaterial> &material) {
     Dictionary data = material->get_meta(system_meta), live = system_values(material);

@@ -44,7 +44,7 @@ Ref<Material> NBNativeMaterialAuthoring::bind(const Ref<Material> &material, con
     Ref<ShaderMaterial> shader_material = material;
     if (shader_material.is_null() || shader_material->get_shader().is_null())
         return material;
-    Variant raw = material->get_meta("angara_fx_conversion", Dictionary());
+    Variant raw = material->get_meta("niagara_bridge_conversion", Dictionary());
     if (raw.get_type() != Variant::DICTIONARY || Dictionary(raw).is_empty())
         return material;
     Dictionary conversion = raw;
@@ -77,10 +77,13 @@ Ref<Material> NBNativeMaterialAuthoring::bind(const Ref<Material> &material, con
                     PackedColorArray colors = values;
                     for (int64_t i = 0; i < colors.size(); ++i)
                         if (!colors[i].is_equal_approx(Color(1, 1, 1, 1))) {
-                            issue(diagnostics,
-                                  "Independent ParticleColor is required for a mesh with nonwhite vertex "
-                                  "colors.",
-                                  location);
+                            diagnostics.append(dict({{"severity", "warning"},
+                                                     {"code", "material_context"},
+                                                     {"message",
+                                                      "Independent ParticleColor is required for a mesh with nonwhite vertex "
+                                                      "colors."},
+                                                     {"location", location},
+                                                     {"blocks_execution", false}}));
                             break;
                         }
                 }
@@ -95,8 +98,21 @@ Ref<Material> NBNativeMaterialAuthoring::bind(const Ref<Material> &material, con
         return material;
     }
     if (kind == 3 && requirements.has("mesh_object_position_policy_missing"))
-        issue(diagnostics,"Re-export the source mesh material with its ObjectPositionWS renderer policy.",location);
+        diagnostics.append(dict({{"severity", "warning"},
+                                 {"code", "material_context"},
+                                 {"message", "Re-export the source mesh material with its ObjectPositionWS renderer policy."},
+                                 {"location", location},
+                                 {"blocks_execution", false}}));
     bool object_center = uniforms.has("nb_object_world_center");
+    Variant prog_raw = shader_material->get_meta("niagara_bridge_material_program", Dictionary());
+    if (prog_raw.get_type() == Variant::DICTIONARY) {
+        Ref<Resource> prog_graph = Dictionary(prog_raw).get("graph", Variant());
+        if (prog_graph.is_valid()) {
+            Ref<Script> prog_schema = prog_graph->get_script();
+            if (prog_schema.is_valid())
+                NBNativeMaterialPrograms::validate(shader_material, prog_schema);
+        }
+    }
     if (!needs && !object_center && !uniforms.has("nb_renderer_kind"))
         return material;
     Ref<ShaderMaterial> authored = shader_material->duplicate();
@@ -115,7 +131,7 @@ Ref<Material> NBNativeMaterialAuthoring::bind(const Ref<Material> &material, con
          {"mesh_source", mesh.is_valid() ? mesh->get_meta("source_path", mesh->get_path()) : Variant("")}});
     if (component_bounds.get_type() == Variant::AABB)
         context["bounds_scope"] = "scene_component";
-    authored->set_meta("angara_fx_context", context);
+    authored->set_meta("niagara_bridge_context", context);
     return authored;
 }
 void NBNativeMaterialAuthoring::apply(const Ref<Resource> &effect, TypedArray<Dictionary> diagnostics) {
@@ -211,8 +227,8 @@ Dictionary NBNativeMaterialAuthoring::build(const String &manifest, const String
     Array keys = uniforms.keys();
     for (int64_t i = 0; i < keys.size(); ++i)
         material->set_shader_parameter(keys[i], uniforms[keys[i]]);
-    material->set_meta("angara_fx_conversion", report(result));
-    material->set_meta("angara_fx_material_program", NBNativeMaterialPrograms::seal(result));
+    material->set_meta("niagara_bridge_conversion", report(result));
+    material->set_meta("niagara_bridge_material_program", NBNativeMaterialPrograms::seal(result));
     result["material"] = material;
     return result;
 }

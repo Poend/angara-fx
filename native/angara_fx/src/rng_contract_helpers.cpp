@@ -92,8 +92,56 @@ String NBNativeRNGContract::resolve(const String &expression, const Dictionary &
 }
 String NBNativeRNGContract::constant_literal(const String &expression, const Dictionary &environment) {
     String value = expression.strip_edges();
+    while (value.begins_with("(") && value.ends_with(")")) {
+        String inner = value.substr(1, value.length() - 2).strip_edges();
+        if (inner.contains("(") || inner.contains(")"))
+            break;
+        value = inner;
+    }
     if (value == "true" || value == "false" || value.is_valid_int())
         return value;
+    if (value.begins_with("NiagaraAll(") && value.ends_with(")")) {
+        String inner = value.substr(11, value.length() - 12).strip_edges();
+        return constant_literal(inner, environment);
+    }
+    if (value.begins_with("!")) {
+        String inner = constant_literal(value.substr(1), environment);
+        if (inner == "true") return "false";
+        if (inner == "false") return "true";
+        return String();
+    }
+    int or_pos = value.find("||");
+    if (or_pos > 0) {
+        String lhs = constant_literal(value.substr(0, or_pos), environment);
+        String rhs = constant_literal(value.substr(or_pos + 2), environment);
+        if (lhs == "true" || rhs == "true") return "true";
+        if (lhs == "false" && rhs == "false") return "false";
+        return String();
+    }
+    int and_pos = value.find("&&");
+    if (and_pos > 0) {
+        String lhs = constant_literal(value.substr(0, and_pos), environment);
+        String rhs = constant_literal(value.substr(and_pos + 2), environment);
+        if (lhs == "false" || rhs == "false") return "false";
+        if (lhs == "true" && rhs == "true") return "true";
+        return String();
+    }
+    int eq_pos = value.find("==");
+    if (eq_pos > 0) {
+        String lhs = constant_literal(value.substr(0, eq_pos), environment);
+        String rhs = constant_literal(value.substr(eq_pos + 2), environment);
+        if (!lhs.is_empty() && !rhs.is_empty())
+            return lhs == rhs ? "true" : "false";
+        return String();
+    }
+    int ne_pos = value.find("!=");
+    if (ne_pos > 0) {
+        String lhs = constant_literal(value.substr(0, ne_pos), environment);
+        String rhs = constant_literal(value.substr(ne_pos + 2), environment);
+        if (!lhs.is_empty() && !rhs.is_empty())
+            return lhs != rhs ? "true" : "false";
+        return String();
+    }
     Dictionary scope = value.begins_with("Context.") ? globals : environment;
     return scope.has(value) ? Dictionary(scope[value]).get("constant", "").stringify() : String();
 }

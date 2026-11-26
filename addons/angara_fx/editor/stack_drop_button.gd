@@ -2,6 +2,8 @@
 extends Button
 
 const DragPreview = preload("res://addons/angara_fx/editor/drag_preview.tscn")
+const Metadata = preload("res://addons/angara_fx/editor/module_metadata.gd")
+
 var workspace: Control
 var stage: Resource
 var module: Resource
@@ -12,7 +14,7 @@ func _get_drag_data(_at_position: Vector2) -> Variant:
 	if module == null or stage == null:
 		return null
 	var preview = DragPreview.instantiate()
-	preview.get_node("Label").text = module.module_name
+	preview.get_node("Label").text = Metadata.human_module_name(module.module_name)
 	set_drag_preview(preview)
 	return {"type": "niagara_module", "workspace": workspace, "stage": stage, "module": module}
 
@@ -39,5 +41,5 @@ func _notification(what: int) -> void:
 
 func _draw() -> void:
 	if _drop_valid and get_viewport().gui_is_dragging():
-		var y: float = size.y - 2 if _drop_after else 1
-		draw_line(Vector2(0, y), Vector2(size.x, y), Color("f0c879"), 2.0)
+		var y: float = size.y - 2.0 if _drop_after else 1.0
+		draw_line(Vector2(0.0, y), Vector2(size.x, y), Color("#3898ff"), 2.0)

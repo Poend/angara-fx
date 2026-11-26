@@ -2,6 +2,7 @@
 #include "attribute_values.h"
 #include "module_math.h"
 #include "particle_forces.h"
+#include "runtime_operation.h"
 #include "value_evaluator.h"
 #include <godot_cpp/core/class_db.hpp>
 #include <algorithm>
@@ -9,16 +10,16 @@
 namespace godot {
 namespace {
 Variant input(const Ref<Resource> &op, const String &name, const Variant &fallback, int occurrence = 0) {
-    return op->call("get_input", name, fallback, occurrence);
+    return NBNativeRuntimeOperations::fast_input(op, name, fallback, occurrence);
 }
 Variant value(const Ref<Resource> &op, const String &name, const Variant &fallback, const Dictionary &ctx,
               int occurrence = 0) {
     return NBNativeValues::evaluate(input(op, name, fallback, occurrence), ctx,
-                                    String(op->get("stable_id")) + String("/") + name + String("/") +
+                                    NBNativeRuntimeOperations::fast_stable_id(op) + String("/") + name + String("/") +
                                         String::num_int64(occurrence));
 }
 Dictionary curve(const Ref<Resource> &op, const String &name, const Dictionary &ctx) {
-    String key = String(op->get("stable_id")) + String("/") + name + String("/0");
+    String key = NBNativeRuntimeOperations::fast_stable_id(op) + String("/") + name + String("/0");
     Dictionary curves = ctx.get("source_curves", Dictionary());
     if (curves.has(key))
         return curves[key];
@@ -44,19 +45,20 @@ bool NBNativeParticleModules::execute(const Ref<Resource> &op, Dictionary p, Dic
                                       const Dictionary &builtins) {
     if (op.is_null())
         return false;
-    if (String(op->get("operation_kind")) == "assignment") {
+    if (NBNativeRuntimeOperations::fast_operation_kind(op) == "assignment") {
         Array inputs = op->get("inputs");
         if (!inputs.is_empty()) {
             Ref<Resource> first = inputs[0];
             Variant v = NBNativeValues::evaluate(first->get("value"), ctx,
-                                                 String(op->get("stable_id")) + String("/assignment"));
+                                                 NBNativeRuntimeOperations::fast_stable_id(op) + String("/assignment"));
             NBNativeAttributeValues::write_particle(
-                p, op->get("module_name"), NBNativeAttributeValues::type_name(op->get("target_type")), v,
+                p, NBNativeRuntimeOperations::fast_module_name(op),
+                NBNativeAttributeValues::type_name(op->get("target_type")), v,
                 builtins);
         }
         return true;
     }
-    String name = op->get("module_name");
+    String name = NBNativeRuntimeOperations::fast_module_name(op);
     if (name == "V2/CurlNoiseForce@1.0" || name == "V2/CurlNoiseForce@1.1" ||
         name == "V2/CurlNoiseForce@1.2") {
         p["force"] = Vector3(p.get("force", Vector3())) + NBNativeCurlNoise::force(op, ctx);
@@ -64,7 +66,7 @@ bool NBNativeParticleModules::execute(const Ref<Resource> &op, Dictionary p, Dic
     }
     if (name == "VortexForce" || name == "VortexForce@1.1") {
         Vector3 force = NBNativeAttractionForces::vortex(op, ctx);
-        String alias = op->get("alias_name");
+        String alias = NBNativeRuntimeOperations::fast_alias_name(op);
         if (alias.is_empty())
             alias = "VortexForce";
         ctx[String("Output.") + alias + String(".VortexForce")] = force;
@@ -146,11 +148,22 @@ bool NBNativeParticleModules::execute(const Ref<Resource> &op, Dictionary p, Dic
             p["rotational_drag"] = number(p, "rotational_drag") * .01;
         return true;
     }
-    if (name == "V2/SubUVAnimation@1.0") {
+    if (name == "V2/SubUVAnimation@1.0" || name == "V2/SubUVAnimation@1.1" || name == "V2/SubUVAnimation") {
         double first = v("StartFrame", 0), last = v("EndFrame", 63),
                index = v("SubUVLookupIndex", ctx.get("Particles.NormalizedAge", 0.)),
                loops = v("SubUVLoopCount", 1.);
-        p["subimage_index"] = Math::lerp(first, last, std::fmod(index * loops, 1.));
+        String sub_mode = NBNativeValues::enum_name(raw("SubUVAnimationMode", "Linear"));
+        if (sub_mode == "Random") {
+            double r = std::fmod(std::abs(double(p.get("material_random", 0.0)) + double(p.get("id", 0)) * 0.61803398875), 1.0);
+            p["subimage_index"] = Math::lerp(first, last, r);
+        } else if (sub_mode == "InfiniteLoop") {
+            double fps = double(v("FramesPerSecond", 24.0));
+            double age = double(ctx.get("Particles.Age", 0.0));
+            double span = std::max(last - first, 1.0);
+            p["subimage_index"] = first + std::fmod(std::max(age * fps, 0.0), span);
+        } else {
+            p["subimage_index"] = Math::lerp(first, last, std::fmod(index * loops, 1.));
+        }
         return true;
     }
     if (name == "SolveForcesAndVelocity") {
@@ -160,7 +173,7 @@ bool NBNativeParticleModules::execute(const Ref<Resource> &op, Dictionary p, Dic
                 force = NBNativeValues::vector3(v("Force", p.get("force", Vector3())));
         double mass = f(std::max(double(v("Mass", p.get("mass", 1.))), .000001));
         Dictionary scopes = ctx.get("source_cpu_math", Dictionary());
-        String id = op->get("stable_id");
+        String id = NBNativeRuntimeOperations::fast_stable_id(op);
         bool folded = scopes.has(id) && !Dictionary(scopes[id]).has("rcp");
         double inverse = folded ? f(1. / mass) : NBNativeCPUMath::reciprocal(mass);
         if (bool(raw("WritetoPresolveProperties", true))) {
@@ -169,15 +182,42 @@ bool NBNativeParticleModules::execute(const Ref<Resource> &op, Dictionary p, Dic
             p["presolve_force"] = force;
         }
         p["previous_velocity"] = velocity;
-        Vector3 after = velocity + force * inverse * dt;
+        Vector3 accel = force * inverse;
+        if (bool(raw("LimitAcceleration", false))) {
+            double max_acc = double(v("MaxAcceleration", 0.));
+            if (max_acc > 0.0 && accel.length_squared() > max_acc * max_acc)
+                accel = accel.normalized() * max_acc;
+        }
+        Vector3 after = velocity + accel * dt;
         double drag = std::max(bool(p.get("drag_ignore_mass", true)) ? number(p, "drag")
                                                                      : f(number(p, "drag") * inverse),
                                0.),
                denominator = f(1. + f(drag * dt));
         Vector3 advection = p.get("advection_velocity", Vector3());
         Vector3 solved = (after - advection) / denominator + advection;
+        if (bool(raw("ClampVelocity", false))) {
+            double max_vel = double(v("MaxVelocity", 0.));
+            if (max_vel > 0.0 && solved.length_squared() > max_vel * max_vel)
+                solved = solved.normalized() * max_vel;
+        }
         p["velocity"] = solved;
         p["position"] = position + solved * dt;
+        if (bool(raw("ManuallyEnableRotationalSolver", false))) {
+            Vector3 ang_vel = NBNativeValues::vector3(v("AngularVelocity", p.get("angular_velocity", Vector3(0, 0, 180))));
+            double rdrag = std::max(0.0, number(p, "rotational_drag"));
+            ang_vel /= (1.0 + rdrag * dt);
+            p["angular_velocity"] = ang_vel;
+            double speed_deg = ang_vel.length();
+            if (speed_deg > 1e-6) {
+                Vector3 axis = ang_vel / speed_deg;
+                double angle_rad = Math::deg_to_rad(speed_deg * dt);
+                Quaternion dq(axis, angle_rad);
+                Quaternion cur_q = p.get("mesh_orientation", Quaternion());
+                p["mesh_orientation"] = (dq * cur_q).normalized();
+                p["rotation"] = double(p.get("rotation", 0.0)) + angle_rad;
+            }
+            p["rotational_drag"] = 0.;
+        }
         p["force"] = Vector3();
         p["drag"] = 0.;
         return true;
@@ -247,7 +287,8 @@ bool NBNativeParticleModules::execute(const Ref<Resource> &op, Dictionary p, Dic
             NBNativeValues::vector2(v("InitialSpriteSize", p.get("initial_size", Vector2(1, 1)))) * factor;
         return true;
     }
-    if (name == "DynamicMaterialParameters@1.0" || name == "DynamicMaterialParameters@1.1") {
+    if (name == "DynamicMaterialParameters@1.0" || name == "DynamicMaterialParameters@1.1" ||
+        name == "DynamicMaterialParameters@1.2") {
         for (int index = 0; index < 4; ++index) {
             String slot = String::num_int64(index);
             if (!bool(raw(String("WriteParameterIndex") + slot, index == 0)))

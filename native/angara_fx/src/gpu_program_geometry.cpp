@@ -87,8 +87,12 @@ String Builder::vortex() {
         code += "pull-=axis*dot(direction,axis);\n";
     code += cat({"vec3 force=(cross(direction,axis)*", input("VortexForceAmount", 200.0), "+pull*",
                  input("OriginPullAmount", 0.0), ")*influence;\n"});
-    if (flag("WritetoIntrinsicParameters", true))
-        code += "p.force+=force;\n";
+    if (flag("WritetoIntrinsicParameters", true)) {
+        if (flag("MaskSpawnGroup", false))
+            code += cat({"if(p.spawn_group==", input("SpawnGroupMask", 0, "int"), ") p.force+=force;\n"});
+        else
+            code += "p.force+=force;\n";
+    }
     String alias = operation->get("alias_name");
     if (alias.is_empty())
         alias = "VortexForce";

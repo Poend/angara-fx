@@ -9,7 +9,399 @@
 #include <godot_cpp/classes/shader_material.hpp>
 #include <godot_cpp/classes/shader.hpp>
 #include <godot_cpp/classes/image_texture.hpp>
+#include <godot_cpp/classes/array_mesh.hpp>
+#include <godot_cpp/classes/rendering_server.hpp>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+#include <cmath>
+#include <algorithm>
 namespace godot {
+namespace {
+static inline uint64_t make_edge_key(int32_t a, int32_t b) {
+    const uint32_t lo = static_cast<uint32_t>(a < b ? a : b);
+    const uint32_t hi = static_cast<uint32_t>(a < b ? b : a);
+    return (uint64_t(lo) << 32) | uint64_t(hi);
+}
+
+static inline uint64_t hash_pos_key(const Vector3 &p) {
+    const int64_t ix = static_cast<int64_t>(std::llround(double(p.x) * 2000.0));
+    const int64_t iy = static_cast<int64_t>(std::llround(double(p.y) * 2000.0));
+    const int64_t iz = static_cast<int64_t>(std::llround(double(p.z) * 2000.0));
+    uint64_t h = static_cast<uint64_t>(ix) * 73856093ULL;
+    h ^= static_cast<uint64_t>(iy) * 19349663ULL;
+    h ^= static_cast<uint64_t>(iz) * 83492791ULL;
+    return h;
+}
+
+static bool collapse_preserves_mesh(int32_t a, int32_t b, const Vector3 *vp, const Vector2 *uvp, bool has_uv,
+                                    const std::vector<int32_t> &tris, const std::vector<int32_t> &v_off,
+                                    const std::vector<int32_t> &v_adj) {
+    const int32_t start = v_off[static_cast<size_t>(a)];
+    const int32_t end = v_off[static_cast<size_t>(a + 1)];
+    for (int32_t k = start; k < end; ++k) {
+        const int32_t ti = v_adj[static_cast<size_t>(k)];
+        const int32_t i0 = tris[static_cast<size_t>(ti) * 3 + 0];
+        const int32_t i1 = tris[static_cast<size_t>(ti) * 3 + 1];
+        const int32_t i2 = tris[static_cast<size_t>(ti) * 3 + 2];
+        if (i0 == b || i1 == b || i2 == b)
+            continue;
+        const Vector3 &p0 = vp[i0], &p1 = vp[i1], &p2 = vp[i2];
+        const Vector3 c_old = (p1 - p0).cross(p2 - p0);
+        const float old_l2 = float(c_old.length_squared());
+        const Vector3 &n0 = (i0 == a) ? vp[b] : p0;
+        const Vector3 &n1 = (i1 == a) ? vp[b] : p1;
+        const Vector3 &n2 = (i2 == a) ? vp[b] : p2;
+        const Vector3 c_new = (n1 - n0).cross(n2 - n0);
+        const float new_l2 = float(c_new.length_squared());
+        if (new_l2 < 1e-14f)
+            return false;
+        if (old_l2 > 1e-14f) {
+            const float cos_a = float(c_old.dot(c_new)) / std::sqrt(old_l2 * new_l2);
+            if (cos_a < 0.45f)
+                return false;
+        }
+        if (has_uv) {
+            const Vector2 &u0 = uvp[i0], &u1 = uvp[i1], &u2 = uvp[i2];
+            const float uv_old = float((u1.x - u0.x) * (u2.y - u0.y) - (u1.y - u0.y) * (u2.x - u0.x));
+            const Vector2 &nu0 = (i0 == a) ? uvp[b] : u0;
+            const Vector2 &nu1 = (i1 == a) ? uvp[b] : u1;
+            const Vector2 &nu2 = (i2 == a) ? uvp[b] : u2;
+            const float uv_new = float((nu1.x - nu0.x) * (nu2.y - nu0.y) - (nu1.y - nu0.y) * (nu2.x - nu0.x));
+            if ((uv_old > 1e-10f && uv_new <= 1e-10f) || (uv_old < -1e-10f && uv_new >= -1e-10f))
+                return false;
+        }
+    }
+    return true;
+}
+
+// Topology-preserving, UV-seam-safe, normal-flip-guarded progressive edge-collapse decimator.
+// Produces progressive LOD index buffers without holes, jagged seams, or flattened silhouettes.
+static void build_progressive_lods(const PackedVector3Array &verts, const PackedVector3Array &normals,
+                                   const PackedVector2Array &uvs, const PackedInt32Array &indices, float diag,
+                                   Dictionary &out_lods) {
+    const int64_t vc = verts.size();
+    const int64_t ic = indices.size();
+    if (vc <= 0 || ic < 12)
+        return;
+    const Vector3 *vp = verts.ptr();
+    const bool has_uv = (uvs.size() == vc);
+    const Vector2 *uvp = has_uv ? uvs.ptr() : nullptr;
+
+    std::vector<Vector3> nrm;
+    nrm.resize(static_cast<size_t>(vc), Vector3(0, 0, 0));
+    if (normals.size() == vc) {
+        const Vector3 *np = normals.ptr();
+        for (int64_t i = 0; i < vc; ++i)
+            nrm[static_cast<size_t>(i)] = np[i].length_squared() > 1e-10f ? np[i].normalized() : Vector3(0, 1, 0);
+    } else {
+        const int32_t *ip = indices.ptr();
+        for (int64_t t = 0; t + 2 < ic; t += 3) {
+            const int32_t a = ip[t], b = ip[t + 1], c = ip[t + 2];
+            if (a < 0 || a >= vc || b < 0 || b >= vc || c < 0 || c >= vc)
+                continue;
+            Vector3 fn = (vp[b] - vp[a]).cross(vp[c] - vp[a]);
+            nrm[static_cast<size_t>(a)] += fn;
+            nrm[static_cast<size_t>(b)] += fn;
+            nrm[static_cast<size_t>(c)] += fn;
+        }
+        for (int64_t i = 0; i < vc; ++i)
+            nrm[static_cast<size_t>(i)] =
+                nrm[static_cast<size_t>(i)].length_squared() > 1e-10f ? nrm[static_cast<size_t>(i)].normalized() : Vector3(0, 1, 0);
+    }
+
+    std::vector<int32_t> tris;
+    tris.reserve(static_cast<size_t>(ic));
+    const int32_t *ip = indices.ptr();
+    for (int64_t t = 0; t + 2 < ic; t += 3) {
+        const int32_t a = ip[t], b = ip[t + 1], c = ip[t + 2];
+        if (a >= 0 && a < vc && b >= 0 && b < vc && c >= 0 && c < vc && a != b && b != c && c != a) {
+            tris.push_back(a);
+            tris.push_back(b);
+            tris.push_back(c);
+        }
+    }
+    const int64_t orig_tris = static_cast<int64_t>(tris.size()) / 3;
+    if (orig_tris <= 4096)
+        return;
+
+    struct TargetSpec {
+        float ratio;
+        float err_mul;
+    };
+    const TargetSpec targets[3] = {{0.25f, 0.020f}, {0.10f, 0.055f}, {0.05f, 0.130f}};
+    int next_target = 0;
+    int64_t prev_emitted_tris = orig_tris;
+
+    std::vector<int32_t> v_cnt, v_off, v_adj, remap, seam_partner;
+    std::vector<uint8_t> is_border, locked;
+    v_cnt.resize(static_cast<size_t>(vc));
+    v_off.resize(static_cast<size_t>(vc) + 1);
+    remap.resize(static_cast<size_t>(vc));
+    seam_partner.resize(static_cast<size_t>(vc));
+    is_border.resize(static_cast<size_t>(vc));
+    locked.resize(static_cast<size_t>(vc));
+
+    struct Candidate {
+        int32_t a, b;
+        int32_t pa, pb;
+        float cost;
+    };
+    std::vector<Candidate> cands;
+    std::vector<int32_t> next_tris;
+    const float uv_weight = diag * diag * 0.04f;
+
+    for (int pass = 0; pass < 36 && next_target < 3; ++pass) {
+        const int64_t cur_tris = static_cast<int64_t>(tris.size()) / 3;
+        while (next_target < 3) {
+            const int64_t tgt_tris = std::max<int64_t>(1024, static_cast<int64_t>(double(orig_tris) * targets[next_target].ratio));
+            if (cur_tris > tgt_tris)
+                break;
+            if (cur_tris < (prev_emitted_tris * 85) / 100) {
+                PackedInt32Array li;
+                li.resize(static_cast<int64_t>(tris.size()));
+                std::memcpy(li.ptrw(), tris.data(), tris.size() * sizeof(int32_t));
+                out_lods[double(diag * targets[next_target].err_mul)] = li;
+                prev_emitted_tris = cur_tris;
+            }
+            ++next_target;
+        }
+        if (next_target >= 3)
+            break;
+        const int64_t goal_tris = std::max<int64_t>(1024, static_cast<int64_t>(double(orig_tris) * targets[next_target].ratio));
+
+        // 1. Build CSR vertex->triangle adjacency & edge reference counts.
+        std::fill(v_cnt.begin(), v_cnt.end(), 0);
+        std::unordered_map<uint64_t, uint8_t> edge_refs;
+        edge_refs.reserve(static_cast<size_t>(cur_tris) * 2);
+        for (int64_t t = 0; t < cur_tris; ++t) {
+            const int32_t a = tris[static_cast<size_t>(t) * 3 + 0];
+            const int32_t b = tris[static_cast<size_t>(t) * 3 + 1];
+            const int32_t c = tris[static_cast<size_t>(t) * 3 + 2];
+            ++v_cnt[static_cast<size_t>(a)];
+            ++v_cnt[static_cast<size_t>(b)];
+            ++v_cnt[static_cast<size_t>(c)];
+            uint8_t &e0 = edge_refs[make_edge_key(a, b)];
+            if (e0 < 3) ++e0;
+            uint8_t &e1 = edge_refs[make_edge_key(b, c)];
+            if (e1 < 3) ++e1;
+            uint8_t &e2 = edge_refs[make_edge_key(c, a)];
+            if (e2 < 3) ++e2;
+        }
+        v_off[0] = 0;
+        for (int64_t i = 0; i < vc; ++i)
+            v_off[static_cast<size_t>(i) + 1] = v_off[static_cast<size_t>(i)] + v_cnt[static_cast<size_t>(i)];
+        v_adj.resize(static_cast<size_t>(v_off[static_cast<size_t>(vc)]));
+        std::vector<int32_t> cur_off = v_off;
+        for (int64_t t = 0; t < cur_tris; ++t) {
+            const int32_t a = tris[static_cast<size_t>(t) * 3 + 0];
+            const int32_t b = tris[static_cast<size_t>(t) * 3 + 1];
+            const int32_t c = tris[static_cast<size_t>(t) * 3 + 2];
+            v_adj[static_cast<size_t>(cur_off[static_cast<size_t>(a)]++)] = static_cast<int32_t>(t);
+            v_adj[static_cast<size_t>(cur_off[static_cast<size_t>(b)]++)] = static_cast<int32_t>(t);
+            v_adj[static_cast<size_t>(cur_off[static_cast<size_t>(c)]++)] = static_cast<int32_t>(t);
+        }
+
+        // 2. Identify boundary / UV-seam vertices & pair matching UV-seam vertices by 3D position.
+        std::fill(is_border.begin(), is_border.end(), 0);
+        for (const auto &kv : edge_refs) {
+            if (kv.second == 1) {
+                is_border[static_cast<size_t>(kv.first >> 32)] = 1;
+                is_border[static_cast<size_t>(kv.first & 0xFFFFFFFFULL)] = 1;
+            }
+        }
+        std::fill(seam_partner.begin(), seam_partner.end(), -1);
+        std::unordered_map<uint64_t, int32_t> pos_to_border;
+        for (int64_t i = 0; i < vc; ++i) {
+            if (!is_border[static_cast<size_t>(i)] || v_cnt[static_cast<size_t>(i)] == 0)
+                continue;
+            const uint64_t pk = hash_pos_key(vp[i]);
+            auto it = pos_to_border.find(pk);
+            if (it == pos_to_border.end()) {
+                pos_to_border.emplace(pk, static_cast<int32_t>(i));
+            } else if (vp[it->second].distance_squared_to(vp[i]) < 1e-6f && seam_partner[static_cast<size_t>(it->second)] < 0) {
+                seam_partner[static_cast<size_t>(it->second)] = static_cast<int32_t>(i);
+                seam_partner[static_cast<size_t>(i)] = it->second;
+            }
+        }
+
+        // 3. Collect valid collapse candidates.
+        cands.clear();
+        cands.reserve(edge_refs.size());
+        for (const auto &kv : edge_refs) {
+            const int32_t u = static_cast<int32_t>(kv.first >> 32);
+            const int32_t v = static_cast<int32_t>(kv.first & 0xFFFFFFFFULL);
+            const bool bu = is_border[static_cast<size_t>(u)] != 0;
+            const bool bv = is_border[static_cast<size_t>(v)] != 0;
+            int32_t a = u, b = v, pa = -1, pb = -1;
+            if (!bu && !bv) {
+                a = u; b = v;
+            } else if (!bu && bv) {
+                a = u; b = v;
+            } else if (bu && !bv) {
+                a = v; b = u;
+            } else {
+                // Both on border/seam: only collapse along an actual border/seam edge.
+                if (kv.second != 1)
+                    continue;
+                const int32_t pu = seam_partner[static_cast<size_t>(u)];
+                const int32_t pv = seam_partner[static_cast<size_t>(v)];
+                if (pu >= 0 && pv >= 0) {
+                    // Paired UV seam edge: collapse both sides simultaneously in lockstep!
+                    auto pit = edge_refs.find(make_edge_key(pu, pv));
+                    if (pit == edge_refs.end() || pit->second != 1)
+                        continue;
+                    if (u > pu)
+                        continue; // Keep only one canonical side of the seam pair.
+                    a = u; b = v; pa = pu; pb = pv;
+                } else {
+                    // Preserve open mesh caps/boundaries completely intact!
+                    continue;
+                }
+            }
+            const float len2 = float(vp[a].distance_squared_to(vp[b]));
+            const float ndiff = 1.0f - CLAMP(float(nrm[static_cast<size_t>(a)].dot(nrm[static_cast<size_t>(b)])), -1.0f, 1.0f);
+            const float uv2 = has_uv ? float(uvp[a].distance_squared_to(uvp[b])) : 0.0f;
+            const float cost = len2 * (1.0f + 8.0f * ndiff) + uv2 * uv_weight;
+            cands.push_back({a, b, pa, pb, cost});
+        }
+        std::sort(cands.begin(), cands.end(), [](const Candidate &x, const Candidate &y) { return x.cost < y.cost; });
+
+        // 4. Greedily collapse disjoint edges with flip/fold protection.
+        for (int64_t i = 0; i < vc; ++i)
+            remap[static_cast<size_t>(i)] = static_cast<int32_t>(i);
+        std::fill(locked.begin(), locked.end(), 0);
+        auto lock_ring = [&](int32_t v) {
+            locked[static_cast<size_t>(v)] = 1;
+            const int32_t s = v_off[static_cast<size_t>(v)];
+            const int32_t e = v_off[static_cast<size_t>(v + 1)];
+            for (int32_t k = s; k < e; ++k) {
+                const int32_t ti = v_adj[static_cast<size_t>(k)];
+                locked[static_cast<size_t>(tris[static_cast<size_t>(ti) * 3 + 0])] = 1;
+                locked[static_cast<size_t>(tris[static_cast<size_t>(ti) * 3 + 1])] = 1;
+                locked[static_cast<size_t>(tris[static_cast<size_t>(ti) * 3 + 2])] = 1;
+            }
+        };
+
+        int64_t est_tris = cur_tris;
+        int64_t collapsed = 0;
+        for (const auto &c : cands) {
+            if (est_tris <= goal_tris)
+                break;
+            if (locked[static_cast<size_t>(c.a)] || locked[static_cast<size_t>(c.b)])
+                continue;
+            if (c.pa >= 0 && (locked[static_cast<size_t>(c.pa)] || locked[static_cast<size_t>(c.pb)]))
+                continue;
+            if (!collapse_preserves_mesh(c.a, c.b, vp, uvp, has_uv, tris, v_off, v_adj))
+                continue;
+            if (c.pa >= 0 && !collapse_preserves_mesh(c.pa, c.pb, vp, uvp, has_uv, tris, v_off, v_adj))
+                continue;
+            remap[static_cast<size_t>(c.a)] = c.b;
+            lock_ring(c.a);
+            lock_ring(c.b);
+            if (c.pa >= 0) {
+                remap[static_cast<size_t>(c.pa)] = c.pb;
+                lock_ring(c.pa);
+                lock_ring(c.pb);
+                est_tris -= 4;
+            } else {
+                est_tris -= 2;
+            }
+            ++collapsed;
+        }
+        if (collapsed == 0)
+            break;
+
+        next_tris.clear();
+        next_tris.reserve(tris.size());
+        for (int64_t t = 0; t < cur_tris; ++t) {
+            const int32_t a = remap[static_cast<size_t>(tris[static_cast<size_t>(t) * 3 + 0])];
+            const int32_t b = remap[static_cast<size_t>(tris[static_cast<size_t>(t) * 3 + 1])];
+            const int32_t c = remap[static_cast<size_t>(tris[static_cast<size_t>(t) * 3 + 2])];
+            if (a != b && b != c && c != a) {
+                next_tris.push_back(a);
+                next_tris.push_back(b);
+                next_tris.push_back(c);
+            }
+        }
+        const int64_t new_tris = static_cast<int64_t>(next_tris.size()) / 3;
+        if (new_tris >= (cur_tris * 98) / 100)
+            break;
+        tris.swap(next_tris);
+    }
+
+    // Emit any remaining final LOD level if meaningful reduction occurred.
+    const int64_t final_tris = static_cast<int64_t>(tris.size()) / 3;
+    if (next_target < 3 && final_tris > 0 && final_tris < (prev_emitted_tris * 85) / 100) {
+        PackedInt32Array li;
+        li.resize(static_cast<int64_t>(tris.size()));
+        std::memcpy(li.ptrw(), tris.data(), tris.size() * sizeof(int32_t));
+        out_lods[double(diag * targets[next_target].err_mul)] = li;
+    }
+}
+
+static Ref<Mesh> get_or_build_auto_lod_mesh(const Ref<Mesh> &original) {
+    if (original.is_null())
+        return original;
+    Ref<ArrayMesh> am = original;
+    if (am.is_null())
+        return original;
+    static const StringName kAutoLodMeta("_nb_auto_lod_mesh");
+    if (original->has_meta(kAutoLodMeta)) {
+        Variant cached = original->get_meta(kAutoLodMeta);
+        Ref<Mesh> cached_mesh = cached;
+        return cached_mesh.is_valid() ? cached_mesh : original;
+    }
+    const int scount = am->get_surface_count();
+    bool needs_lod = false;
+    RenderingServer *rs = RenderingServer::get_singleton();
+    for (int s = 0; s < scount; ++s) {
+        if (am->surface_get_primitive_type(s) != Mesh::PRIMITIVE_TRIANGLES)
+            continue;
+        const int64_t ilen = am->surface_get_array_index_len(s);
+        if (ilen / 3 > 4096) {
+            if (rs) {
+                Dictionary sd = rs->mesh_get_surface(am->get_rid(), s);
+                if (Array(sd.get("lods", Array())).is_empty()) {
+                    needs_lod = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (!needs_lod) {
+        original->set_meta(kAutoLodMeta, Variant());
+        return original;
+    }
+    Ref<ArrayMesh> rebuilt;
+    rebuilt.instantiate();
+    for (int s = 0; s < scount; ++s) {
+        Array arrays = am->surface_get_arrays(s);
+        const Mesh::PrimitiveType ptype = am->surface_get_primitive_type(s);
+        Dictionary lods;
+        if (ptype == Mesh::PRIMITIVE_TRIANGLES && arrays.size() > Mesh::ARRAY_INDEX) {
+            PackedVector3Array verts = arrays[Mesh::ARRAY_VERTEX];
+            PackedVector3Array norms = arrays.size() > Mesh::ARRAY_NORMAL && arrays[Mesh::ARRAY_NORMAL].get_type() == Variant::PACKED_VECTOR3_ARRAY
+                                           ? PackedVector3Array(arrays[Mesh::ARRAY_NORMAL])
+                                           : PackedVector3Array();
+            PackedVector2Array uvs = arrays.size() > Mesh::ARRAY_TEX_UV && arrays[Mesh::ARRAY_TEX_UV].get_type() == Variant::PACKED_VECTOR2_ARRAY
+                                         ? PackedVector2Array(arrays[Mesh::ARRAY_TEX_UV])
+                                         : PackedVector2Array();
+            PackedInt32Array idx = arrays[Mesh::ARRAY_INDEX];
+            if (idx.size() / 3 > 4096 && !verts.is_empty()) {
+                AABB box = am->get_aabb();
+                const float diag = std::max(float(box.size.length()), 0.5f);
+                build_progressive_lods(verts, norms, uvs, idx, diag, lods);
+            }
+        }
+        rebuilt->add_surface_from_arrays(ptype, arrays, TypedArray<Array>(), lods);
+        if (am->surface_get_material(s).is_valid())
+            rebuilt->surface_set_material(s, am->surface_get_material(s));
+    }
+    original->set_meta(kAutoLodMeta, rebuilt);
+    return rebuilt;
+}
+} // namespace
 Dictionary NBNativeRendererGeometry::create_renderer(Node3D *host, const Ref<Resource> &renderer,
                                                      int64_t index, const Dictionary &binding,
                                                      int64_t dynamic_mask) {
@@ -31,20 +423,45 @@ Dictionary NBNativeRendererGeometry::create_renderer(Node3D *host, const Ref<Res
         result["last_tick"] = -1;
         return result;
     }
+    if (kind == "DecalRenderer" || kind == "ComponentRenderer") {
+        auto *container = memnew(Node3D);
+        container->set_name((kind == "ComponentRenderer" ? "Components_" : "Decals_") + String::num_int64(index));
+        host->add_child(container);
+        container->set_as_top_level(true);
+        container->set_global_transform(Transform3D());
+        result["source"] = renderer;
+        result["instance"] = container;
+        result["materials"] = Array();
+        if (kind == "ComponentRenderer")
+            result["component_pool"] = Array();
+        else
+            result["decal_pool"] = Array();
+        result["dynamic_mask"] = dynamic_mask;
+        return result;
+    }
     Ref<Mesh> mesh;
     TypedArray<Material> materials;
     auto material_copy = [&](const Ref<Material> &selected) -> Ref<Material> {
         return selected.is_valid() ? Ref<Material>(selected->duplicate())
                                    : Ref<Material>(host->call("_diagnostic_material"));
     };
+    bool use_mesh_override = false;
     if (kind == "MeshRenderer") {
         Ref<Mesh> original = binding["mesh"];
-        mesh = original->duplicate();
+        Ref<Mesh> base_mesh = get_or_build_auto_lod_mesh(original);
         Array selected = binding["materials"];
-        for (int slot = 0; slot < selected.size(); ++slot) {
-            Ref<Material> material = material_copy(selected[slot]);
-            materials.append(material);
-            mesh->surface_set_material(slot, material);
+        if (selected.size() == 1 && base_mesh.is_valid() && base_mesh->get_surface_count() == 1) {
+            // Share single immutable LOD-enabled mesh across all player instances via material_override!
+            mesh = base_mesh;
+            materials.append(material_copy(selected[0]));
+            use_mesh_override = true;
+        } else {
+            mesh = base_mesh.is_valid() ? Ref<Mesh>(base_mesh->duplicate()) : original->duplicate();
+            for (int slot = 0; slot < selected.size(); ++slot) {
+                Ref<Material> material = material_copy(selected[slot]);
+                materials.append(material);
+                mesh->surface_set_material(slot, material);
+            }
         }
     } else {
         Ref<QuadMesh> quad;
@@ -53,7 +470,7 @@ Dictionary NBNativeRendererGeometry::create_renderer(Node3D *host, const Ref<Res
         mesh = quad;
         materials.append(material_copy(renderer->get("material")));
     }
-    mesh->set_meta("angara_fx_immutable_geometry", true);
+    mesh->set_meta("niagara_bridge_immutable_geometry", true);
     Ref<MultiMesh> multimesh;
     multimesh.instantiate();
     multimesh->set_transform_format(MultiMesh::TRANSFORM_3D);
@@ -64,7 +481,13 @@ Dictionary NBNativeRendererGeometry::create_renderer(Node3D *host, const Ref<Res
     instance->set_name("Particles_" + String::num_int64(index));
     instance->set_multimesh(multimesh);
     instance->set_cast_shadows_setting(GeometryInstance3D::SHADOW_CASTING_SETTING_OFF);
-    if (kind == "SpriteRenderer")
+    Variant lod_bias_v = host->get("mesh_lod_bias");
+    if (lod_bias_v.get_type() == Variant::FLOAT || lod_bias_v.get_type() == Variant::INT) {
+        const float lb = CLAMP(float(double(lod_bias_v)), 0.05f, 4.0f);
+        if (lb != 1.0f)
+            instance->set_lod_bias(lb);
+    }
+    if (kind == "SpriteRenderer" || use_mesh_override)
         instance->set_material_override(materials[0]);
     host->add_child(instance);
     instance->set_as_top_level(true);
@@ -100,6 +523,12 @@ Dictionary NBNativeRendererGeometry::create_renderer(Node3D *host, const Ref<Res
             NBNativeValues::vector2(NBNativeRendererFilter::input(renderer, "SubImageSize", Vector2(1, 1))));
         material->set_shader_parameter(
             "nb_subimage_blend", bool(NBNativeRendererFilter::input(renderer, "bSubImageBlend", false)));
+        Variant mv_str = NBNativeRendererFilter::input(renderer, "MotionVectorStrength", 0.0);
+        if (mv_str.get_type() == Variant::FLOAT || mv_str.get_type() == Variant::INT)
+            material->set_shader_parameter("nb_motion_vector_strength", double(mv_str));
+        Variant mv_tex = NBNativeRendererFilter::input(renderer, "MotionVectorTexture", Variant());
+        if (mv_tex.get_type() == Variant::OBJECT)
+            material->set_shader_parameter("nb_motion_vector_texture", mv_tex);
     }
     result["source"] = renderer;
     result["instance"] = instance;

@@ -50,6 +50,10 @@ void Compiler::renderer(const Ref<Resource> &effect, const Ref<Resource> &emitte
         renderers.append(source);
         return;
     }
+    if (kind == "DecalRenderer" || kind == "ComponentRenderer") {
+        renderers.append(source);
+        return;
+    }
     Dictionary types = plan["attribute_types"], parameter_types = plan["renderer_parameter_types"],
                layout = plan["attribute_layout"];
     errors(camera_errors(source, types, p, layout));

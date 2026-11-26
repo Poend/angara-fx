@@ -86,7 +86,8 @@ Dictionary module_programs(const Dictionary &plan, const Dictionary &packet, Dic
                 for (const char *field : {"Radius", "U", "V"})
                     bind(calls, used, bindings, id + "/$Torus" + field, "Local." + alias + ".Random" + field,
                          1, errors);
-            if (module == "AddVelocityFromPoint") {
+            if (module == "AddVelocityFromPoint" ||
+                (module == "AddVelocity" && Compiler::mode(op, "VelocityMode", "Linear") == "FromPoint")) {
                 bind_intrinsic(calls, used, bindings, id + "/$PointDirection", alias, "RandomUnitVector_", 2,
                                1, errors);
                 bind_intrinsic(calls, used, bindings, id + "/$PointUnused", alias, "RandomUnitVector_", 1, 1,
@@ -101,6 +102,10 @@ Dictionary module_programs(const Dictionary &plan, const Dictionary &packet, Dic
                 bind_orientation(calls, used, bindings, op, alias, errors);
             if (module == "V2/InitializeParticle") {
                 Array required;
+                if (Compiler::mode(op, "ColorMode", "DirectSet") == "RandomRange") {
+                    required.append(Array::make("ColorRGB", 1, "Particles.Color.r"));
+                    required.append(Array::make("ColorAlpha", 1, "Particles.Color.a"));
+                }
                 if (Compiler::mode(op, "ColorMode", "DirectSet") == "RandomHue/Saturation/Value")
                     for (const char *component : {"Hue", "Saturation", "Value", "Alpha"})
                         if (bool(Compiler::input(op, String("Adjust") + component,
@@ -167,6 +172,17 @@ Dictionary module_programs(const Dictionary &plan, const Dictionary &packet, Dic
         }
         for (int i = 0; i < calls.size(); ++i) {
             Dictionary call = calls[i];
+            // Unreal emits both seeded rand(range, -1, -1, -1) and unseeded rand(range) inside
+            // RandomRange before selecting via if (UseDeterministicRandoms). When deterministic
+            // randoms are statically false, the (-1, -1, -1) seeded call is dead (0 targets) and
+            // stateless (does not advance the unseeded GPU RNG stream).
+            bool dead_unused_seeded = equal(call.get("random_mode", "seeded"), String("seeded")) &&
+                                      Array(call.get("semantic_targets", Array())).is_empty() &&
+                                      equal(call.get("seed1_expression", ""), String("-1")) &&
+                                      equal(call.get("seed2_expression", ""), String("-1")) &&
+                                      equal(call.get("seed3_expression", ""), String("-1"));
+            if (dead_unused_seeded)
+                continue;
             if (!used.has(i) && !bool(call.get("unused_circle_draw",false)))
                 errors.append("Unmapped compiled RNG call at line " + call.get("line", 0).stringify() +
                               " in " + stage_name);

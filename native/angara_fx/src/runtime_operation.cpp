@@ -1,8 +1,61 @@
 #include "runtime_operation.h"
 #include "curve_evaluator.h"
+#include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
 namespace godot {
+namespace {
+thread_local const NBCachedOp *g_tl_active_op = nullptr;
+} // namespace
+
+NBCachedOpScope::NBCachedOpScope(const NBCachedOp *cur) : prev(g_tl_active_op) {
+    g_tl_active_op = cur;
+}
+
+NBCachedOpScope::~NBCachedOpScope() {
+    g_tl_active_op = prev;
+}
+
+Variant NBNativeRuntimeOperations::fast_input(const Ref<Resource> &op, const String &key,
+                                              const Variant &fallback, int64_t occurrence) {
+    if (op.is_null())
+        return fallback;
+    if (g_tl_active_op && g_tl_active_op->op == op.ptr() && g_tl_active_op->has_indexed)
+        return input_value(g_tl_active_op->indexed, key, fallback, occurrence);
+    return op->call("get_input", key, fallback, occurrence);
+}
+
+String NBNativeRuntimeOperations::fast_stable_id(const Ref<Resource> &op) {
+    if (op.is_null())
+        return String();
+    if (g_tl_active_op && g_tl_active_op->op == op.ptr())
+        return g_tl_active_op->stable_id;
+    return op->get("stable_id");
+}
+
+String NBNativeRuntimeOperations::fast_module_name(const Ref<Resource> &op) {
+    if (op.is_null())
+        return String();
+    if (g_tl_active_op && g_tl_active_op->op == op.ptr())
+        return g_tl_active_op->module_name;
+    return op->get("module_name");
+}
+
+String NBNativeRuntimeOperations::fast_alias_name(const Ref<Resource> &op) {
+    if (op.is_null())
+        return String();
+    if (g_tl_active_op && g_tl_active_op->op == op.ptr())
+        return g_tl_active_op->alias_name;
+    return op->get("alias_name");
+}
+
+String NBNativeRuntimeOperations::fast_operation_kind(const Ref<Resource> &op) {
+    if (op.is_null())
+        return String();
+    if (g_tl_active_op && g_tl_active_op->op == op.ptr())
+        return g_tl_active_op->operation_kind;
+    return op->get("operation_kind");
+}
 void NBNativeRuntimeOperations::_bind_methods() {
     ClassDB::bind_static_method(
         "NBNativeRuntimeOperations",
@@ -20,16 +73,31 @@ void NBNativeRuntimeOperations::_bind_methods() {
     ClassDB::bind_static_method("NBNativeRuntimeOperations",
                                 D_METHOD("input_value", "indexed", "key", "fallback", "occurrence"),
                                 &NBNativeRuntimeOperations::input_value, DEFVAL(Variant()), DEFVAL(0));
+    ClassDB::bind_static_method("NBNativeRuntimeOperations",
+                                D_METHOD("grid2d_step_stamp", "prev", "scratch", "alpha"),
+                                &NBNativeRuntimeOperations::grid2d_step_stamp);
+    ClassDB::bind_static_method("NBNativeRuntimeOperations",
+                                D_METHOD("grid2d_step_wave", "curr", "prev", "w", "h", "c2", "damp"),
+                                &NBNativeRuntimeOperations::grid2d_step_wave);
+    ClassDB::bind_static_method("NBNativeRuntimeOperations",
+                                D_METHOD("grid2d_step_diffusion", "curr", "w", "h", "diff", "damp"),
+                                &NBNativeRuntimeOperations::grid2d_step_diffusion);
+    ClassDB::bind_static_method("NBNativeRuntimeOperations",
+                                D_METHOD("grid2d_pack_rgba", "curr", "w", "h"),
+                                &NBNativeRuntimeOperations::grid2d_pack_rgba);
 }
 void NBNativeRuntimeOperations::refresh_emitters(const Array &emitters, const Ref<Script> &runtime_script,
                                                  const Ref<Script> &input_script, const Dictionary &writes) {
     if (runtime_script.is_null() || input_script.is_null())
         return;
+    const bool is_editor = Engine::get_singleton() && Engine::get_singleton()->is_editor_hint();
     for (int n = 0; n < emitters.size(); ++n) {
         Dictionary emitter = emitters[n];
         if (emitter.has("native_vm") || emitter.has("gpu"))
             continue;
         Dictionary plan = emitter["plan"], stages = plan["stages"];
+        if (!is_editor && plan.has("runtime_source_stages"))
+            continue;
         bool changed = false;
         if (!plan.has("runtime_source_stages"))
             plan["runtime_source_stages"] = stages.duplicate();
@@ -207,7 +275,109 @@ Variant NBNativeRuntimeOperations::prepare_depth(const Variant &value, const Str
 }
 Variant NBNativeRuntimeOperations::input_value(const Dictionary &indexed, const String &key,
                                                const Variant &fallback, int64_t occurrence) {
-    Array values = indexed.get(key, Array());
+    if (!indexed.has(key))
+        return fallback;
+    Array values = indexed[key];
     return occurrence >= 0 && occurrence < values.size() ? values[occurrence] : fallback;
+}
+
+PackedFloat32Array NBNativeRuntimeOperations::grid2d_step_stamp(const PackedFloat32Array &prev,
+                                                                const PackedFloat32Array &scratch,
+                                                                double alpha) {
+    const int64_t n = std::min(prev.size(), scratch.size());
+    PackedFloat32Array out;
+    out.resize(n);
+    const float *p = prev.ptr();
+    const float *s = scratch.ptr();
+    float *o = out.ptrw();
+    const float a = float(alpha);
+    for (int64_t i = 0; i < n; ++i)
+        o[i] = p[i] + (s[i] - p[i]) * a;
+    return out;
+}
+
+PackedFloat32Array NBNativeRuntimeOperations::grid2d_step_wave(const PackedFloat32Array &curr,
+                                                               const PackedFloat32Array &prev,
+                                                               int64_t w, int64_t h,
+                                                               double c2_in, double damp_in) {
+    const int64_t n = w * h;
+    PackedFloat32Array out;
+    out.resize(n);
+    if (curr.size() < n || prev.size() < n || w < 3 || h < 3)
+        return out;
+    const float *c = curr.ptr();
+    const float *p = prev.ptr();
+    float *o = out.ptrw();
+    std::fill(o, o + n, 0.0f);
+    const float c2 = float(c2_in);
+    const float damp = float(damp_in);
+    for (int64_t y = 1; y < h - 1; ++y) {
+        const int64_t row = y * w;
+        for (int64_t x = 1; x < w - 1; ++x) {
+            const int64_t idx = row + x;
+            const float lap = c[idx - 1] + c[idx + 1] + c[idx - w] + c[idx + w] - 4.0f * c[idx];
+            const float nxt = (2.0f * c[idx] - p[idx] + c2 * lap) * damp;
+            o[idx] = nxt < -2.0f ? -2.0f : (nxt > 2.0f ? 2.0f : nxt);
+        }
+    }
+    return out;
+}
+
+PackedFloat32Array NBNativeRuntimeOperations::grid2d_step_diffusion(const PackedFloat32Array &curr,
+                                                                    int64_t w, int64_t h,
+                                                                    double diff_in, double damp_in) {
+    const int64_t n = w * h;
+    PackedFloat32Array out;
+    out.resize(n);
+    if (curr.size() < n || w < 3 || h < 3)
+        return out;
+    const float *c = curr.ptr();
+    float *o = out.ptrw();
+    std::fill(o, o + n, 0.0f);
+    const float diff = float(diff_in);
+    const float damp = float(damp_in);
+    for (int64_t y = 1; y < h - 1; ++y) {
+        const int64_t row = y * w;
+        for (int64_t x = 1; x < w - 1; ++x) {
+            const int64_t idx = row + x;
+            const float avg = (c[idx - 1] + c[idx + 1] + c[idx - w] + c[idx + w]) * 0.25f;
+            const float nxt = (c[idx] + (avg - c[idx]) * diff) * damp;
+            o[idx] = nxt < 0.0f ? 0.0f : (nxt > 2.0f ? 2.0f : nxt);
+        }
+    }
+    return out;
+}
+
+PackedByteArray NBNativeRuntimeOperations::grid2d_pack_rgba(const PackedFloat32Array &curr,
+                                                            int64_t w, int64_t h) {
+    const int64_t n = w * h;
+    PackedByteArray out;
+    out.resize(n * 4);
+    if (curr.size() < n || w < 1 || h < 1)
+        return out;
+    const float *c = curr.ptr();
+    uint8_t *rgba = out.ptrw();
+    auto to_u8 = [](float v) -> uint8_t {
+        int iv = int((v * 0.5f + 0.5f) * 255.0f);
+        return uint8_t(iv < 0 ? 0 : (iv > 255 ? 255 : iv));
+    };
+    for (int64_t y = 0; y < h; ++y) {
+        const int64_t row = y * w;
+        const int64_t ym = (y > 0 ? y - 1 : 0) * w;
+        const int64_t yp = (y + 1 < h ? y + 1 : h - 1) * w;
+        for (int64_t x = 0; x < w; ++x) {
+            const int64_t idx = row + x;
+            const int64_t xm = x > 0 ? x - 1 : 0;
+            const int64_t xp = x + 1 < w ? x + 1 : w - 1;
+            const float gx = (c[row + xp] - c[row + xm]) * 0.5f;
+            const float gy = (c[yp + x] - c[ym + x]) * 0.5f;
+            const int64_t b = idx * 4;
+            rgba[b + 0] = to_u8(gx);
+            rgba[b + 1] = to_u8(gy);
+            rgba[b + 2] = to_u8(c[idx]);
+            rgba[b + 3] = 255;
+        }
+    }
+    return out;
 }
 } // namespace godot

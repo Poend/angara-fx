@@ -1,18 +1,39 @@
 #include "effect_controller.h"
 #include "effect_revision.h"
+#include "user_parameters.h"
 #include "curve_evaluator.h"
 #include "gpu_backend.h"
 #include "spawn_scheduler.h"
 #include "particle_view.h"
 #include "vm_program.h"
+#include "vm_datasets.h"
+#include <godot_cpp/classes/random_number_generator.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
 namespace godot {
+namespace {
+void inject_runtime_di_overrides(Node *player, Dictionary &values) {
+    if (!player)
+        return;
+    Variant skel = player->get("skeleton_override");
+    if (skel.get_type() == Variant::OBJECT && Object::cast_to<Object>(skel) != nullptr)
+        values["__angara_skeleton_override"] = skel;
+    Variant spl = player->get("spline_override");
+    if (spl.get_type() == Variant::OBJECT && Object::cast_to<Object>(spl) != nullptr)
+        values["__angara_spline_override"] = spl;
+    Variant hf = player->get("heightfield_texture");
+    if (hf.get_type() == Variant::OBJECT && Object::cast_to<Object>(hf) != nullptr)
+        values["__angara_heightfield_texture"] = hf;
+}
+} // namespace
 Dictionary NBNativeEffectRevision::parameters(Node *player, const Ref<Script> &compiler) {
     Ref<Resource> effect = player->get("effect");
     Dictionary overrides = player->get("user_parameters");
     Ref<NBNativeEffectRevision> revision = player->get("_saved_revision");
-    if (revision.is_null())
-        return compiler->call("effective_parameters", effect, overrides);
+    if (revision.is_null()) {
+        Dictionary direct = compiler->call("effective_parameters", effect, overrides);
+        inject_runtime_di_overrides(player, direct);
+        return direct;
+    }
     if (!revision->parameter_defaults) {
         revision->parameter_defaults = Dictionary(compiler->call("effective_parameters", effect, Dictionary()));
         Array declarations = effect->get("user_parameters");
@@ -28,14 +49,33 @@ Dictionary NBNativeEffectRevision::parameters(Node *player, const Ref<Script> &c
     }
     Dictionary values = revision->parameter_defaults->duplicate();
     Array keys = overrides.keys();
+    Array default_keys = values.keys();
     for (int64_t i = 0; i < keys.size(); ++i) {
         const Variant &key = keys[i];
         Variant value = overrides[key];
-        Array types = revision->parameter_types.get(key, Array());
-        for (int64_t j = 0; j < types.size(); ++j)
-            value = NBNativeCurves::prepare(value, types[j]);
+        Variant type_entry;
+        if (key.get_type() == Variant::STRING &&
+            NBNativeUserParameters::lookup_user_parameter(revision->parameter_types, String(key), type_entry) &&
+            type_entry.get_type() == Variant::ARRAY) {
+            Array types = type_entry;
+            for (int64_t j = 0; j < types.size(); ++j)
+                value = NBNativeCurves::prepare(value, types[j]);
+        }
         values[key] = value;
+        if (key.get_type() == Variant::STRING) {
+            String sk = key;
+            if (sk.begins_with("User.")) {
+                for (int64_t d = 0; d < default_keys.size(); ++d) {
+                    if (default_keys[d].get_type() != Variant::STRING)
+                        continue;
+                    String dk = default_keys[d];
+                    if (dk != sk && dk.begins_with("User.") && dk.nocasecmp_to(sk) == 0)
+                        values[dk] = value;
+                }
+            }
+        }
     }
+    inject_runtime_di_overrides(player, values);
     return values;
 }
 void NBNativeEffectController::collect_curve_parameters(Node *player, const Variant &value,
@@ -59,6 +99,25 @@ void NBNativeEffectController::collect_curve_parameters(Node *player, const Vari
             collect_curve_parameters(player, Dictionary(arguments[n]).get("value", Variant()), result);
     }
 }
+namespace {
+void collect_stage_reference_names(const Variant &value, Dictionary &seen, Array &names) {
+    if (value.get_type() != Variant::DICTIONARY)
+        return;
+    Dictionary expression = value;
+    String kind = expression.get("kind", "");
+    if (kind == "reference") {
+        String name = UtilityFunctions::str(expression.get("name", ""));
+        if (!name.is_empty() && !seen.has(name)) {
+            seen[name] = true;
+            names.append(name);
+        }
+    } else if (kind == "call") {
+        Array arguments = expression.get("arguments", Array());
+        for (int n = 0; n < arguments.size(); ++n)
+            collect_stage_reference_names(Dictionary(arguments[n]).get("value", Variant()), seen, names);
+    }
+}
+} // namespace
 Dictionary NBNativeEffectController::curve_parameters(Node *player, const Dictionary &plan) {
     Dictionary result, parameters = player->get("_instance_parameters");
     if (bool(plan.get("native_vm_requested", false))) {
@@ -105,6 +164,52 @@ Dictionary NBNativeEffectController::curve_parameters(Node *player, const Dictio
         }
         return result;
     }
+    constexpr const char *stage_refs_key = "_saved_stage_reference_names";
+    if (plan.has(stage_refs_key)) {
+        Array names = plan[stage_refs_key];
+        for (int64_t i = 0; i < names.size(); ++i) {
+            const Variant &name = names[i];
+            Variant resolved = parameters.get(name, Variant());
+            if (resolved.get_type() != Variant::DICTIONARY)
+                continue;
+            String type = Dictionary(resolved).get("kind", "");
+            if (type == "curve_di" || type == "color_curve_di" || type == "vector2_curve_di" ||
+                type == "vector3_curve_di")
+                result[name] = resolved.hash();
+        }
+        return result;
+    }
+    if (player->get("_saved_revision").get_validated_object()) {
+        Dictionary seen;
+        Array names;
+        Array stages = Dictionary(plan["stages"]).values();
+        for (int n = 0; n < stages.size(); ++n) {
+            Array operations = stages[n];
+            for (int slot = 0; slot < operations.size(); ++slot) {
+                Ref<Resource> operation = operations[slot];
+                if (!bool(operation->get("enabled")))
+                    continue;
+                Array inputs = operation->get("inputs");
+                for (int index = 0; index < inputs.size(); ++index) {
+                    Ref<Resource> input = inputs[index];
+                    collect_stage_reference_names(input->get("value"), seen, names);
+                }
+            }
+        }
+        Dictionary stored_plan = plan;
+        stored_plan[stage_refs_key] = names;
+        for (int64_t i = 0; i < names.size(); ++i) {
+            const Variant &name = names[i];
+            Variant resolved = parameters.get(name, Variant());
+            if (resolved.get_type() != Variant::DICTIONARY)
+                continue;
+            String type = Dictionary(resolved).get("kind", "");
+            if (type == "curve_di" || type == "color_curve_di" || type == "vector2_curve_di" ||
+                type == "vector3_curve_di")
+                result[name] = resolved.hash();
+        }
+        return result;
+    }
     Array stages = Dictionary(plan["stages"]).values();
     for (int n = 0; n < stages.size(); ++n) {
         Array operations = stages[n];
@@ -122,11 +227,23 @@ Dictionary NBNativeEffectController::curve_parameters(Node *player, const Dictio
     return result;
 }
 void NBNativeEffectController::refresh_curves(Node *player, const Ref<Script> &gpu_program) {
+    auto *rev = NBNativeEffectRevision::current_revision;
+    const int64_t up_hash = rev ? Dictionary(player->get("user_parameters")).hash() : 0;
+    if (rev && rev->has_curves_clean && rev->curves_clean_hash == up_hash)
+        return;
     Array emitters = player->get("_emitters"), diagnostics = player->get("diagnostics");
     Dictionary parameters = player->get("_instance_parameters");
+    const bool stock_curve_fn = NBNativeParticleView::stock_player_method(player, "_curve_parameter_values");
     for (int n = 0; n < emitters.size(); ++n) {
         Dictionary emitter = emitters[n], plan = emitter["plan"];
-        Dictionary values = player->call("_curve_parameter_values", plan);
+        if (stock_curve_fn) {
+            if (bool(plan.get("native_vm_requested", false)) && plan.has("_saved_curve_parameter_names") &&
+                Array(plan["_saved_curve_parameter_names"]).is_empty() &&
+                Dictionary(emitter.get("curve_parameters", Dictionary())).is_empty())
+                continue;
+        }
+        Dictionary values = stock_curve_fn ? curve_parameters(player, plan)
+                                           : Dictionary(player->call("_curve_parameter_values", plan));
         if (values == Dictionary(emitter.get("curve_parameters", Dictionary())))
             continue;
         emitter["curve_parameters"] = values;
@@ -180,6 +297,10 @@ void NBNativeEffectController::refresh_curves(Node *player, const Ref<Script> &g
             diagnostics.append(row);
         }
     }
+    if (rev && stock_curve_fn) {
+        rev->curves_clean_hash = up_hash;
+        rev->has_curves_clean = true;
+    }
 }
 namespace {
 void capacity_warning(Node *player, Dictionary emitter, const String &message) {
@@ -198,9 +319,16 @@ void capacity_warning(Node *player, Dictionary emitter, const String &message) {
 void NBNativeEffectController::schedule_spawn(Node *player, Dictionary emitter, double delta,
                                               bool include_initial) {
     Dictionary plan = emitter["plan"];
+    Transform3D step_start = player->get("_step_source_start");
+    Transform3D step_end = player->get("_step_source_end");
+    emitter["_step_distance_cm"] = double(step_start.origin.distance_to(step_end.origin)) * 100.0;
     if (plan.has("lifecycle")) {
-        if (!include_initial)
-            player->call("_schedule_source_spawn", emitter, delta);
+        if (!include_initial) {
+            if (NBNativeParticleView::stock_player_method(player, "_schedule_source_spawn"))
+                schedule_source(player, emitter, delta);
+            else
+                player->call("_schedule_source_spawn", emitter, delta);
+        }
         return;
     }
     Dictionary scheduled = NBNativeSpawnScheduler::legacy(
@@ -215,23 +343,354 @@ void NBNativeEffectController::schedule_spawn(Node *player, Dictionary emitter, 
                                           player->call("_particle_schema"), player->get("_step_source_start"),
                                           player->get("_step_source_end"));
 }
+void NBNativeEffectController::schedule_source_stock(Node *player, Dictionary emitter, double delta,
+                                                     double step_distance_cm, double lifecycle_delta,
+                                                     NBNativeVMSystem *native_sys, NBNativeVMDataset *sys_layout,
+                                                     const NBRawPodColumns *sys_raw, int64_t system_exec,
+                                                     int64_t max_particles, int emitter_index) {
+    auto *rev = NBNativeEffectRevision::current_revision;
+    NBNativeEffectRevision::CachedLCWords *lc_cache =
+        (rev && emitter_index >= 0 && size_t(emitter_index) < rev->cached_emitter_lc_words.size())
+            ? &rev->cached_emitter_lc_words[size_t(emitter_index)]
+            : nullptr;
+    if (!lc_cache || lc_cache->last_step_dist_cm != step_distance_cm) {
+        emitter["_step_distance_cm"] = step_distance_cm;
+        if (lc_cache)
+            lc_cache->last_step_dist_cm = step_distance_cm;
+    }
+    const bool has_nvm = (lc_cache && lc_cache->sched_ready) ? lc_cache->has_native_vm : emitter.has("native_vm");
+    const bool pure_hot_pod =
+        lc_cache && lc_cache->sched_ready && lc_cache->fast_spawn_ok && lc_cache->hot_ready &&
+        lc_cache->pod_meta_ready && lc_cache->has_native_vm && !lc_cache->hot_has_gpu;
+    if (pure_hot_pod) {
+        lc_cache->hot_pod_spawns.clear();
+        if (!lc_cache->hot_spawn_batches.is_empty())
+            lc_cache->hot_spawn_batches.clear();
+    } else if (has_nvm) {
+        Array batches = emitter["vm_spawn_batches"];
+        if (!batches.is_empty())
+            batches.clear();
+    }
+    if (lifecycle_delta < 0.)
+        return;
+    if (native_sys && sys_layout && sys_raw && has_nvm) {
+        const int64_t emitter_exec =
+            (lc_cache && lc_cache->valid && lc_cache->has_word[6])
+                ? int64_t(int32_t(lc_cache->words[6]))
+                : int64_t(Dictionary(emitter.get("lifecycle", Dictionary())).get("ExecutionState", 0));
+        if (emitter_exec != 0 || system_exec != 0)
+            return;
+        if (lc_cache && lc_cache->sched_ready && lc_cache->fast_spawn_ok) {
+            if (lc_cache->cached_max_particles != max_particles) {
+                lc_cache->cached_em_capacity = NBNativeParticleView::emitter_capacity(emitter["plan"], max_particles);
+                lc_cache->cached_max_particles = max_particles;
+            }
+            const int64_t maximum = lc_cache->cached_em_capacity;
+            int64_t pending_fast_births = 0;
+            bool capacity_reached = false;
+            TypedArray<String> errs;
+            const auto &slots = lc_cache->spawn_slots;
+            const int64_t cur_particles =
+                lc_cache->hot_particle_count_valid ? lc_cache->hot_particle_count
+                                                   : NBNativeParticleView::particle_count(emitter);
+            Ref<RandomNumberGenerator> stream =
+                lc_cache->hot_rng.is_valid() ? Ref<RandomNumberGenerator>(lc_cache->hot_rng)
+                                             : Ref<RandomNumberGenerator>(emitter.get("rng", Variant()));
+            if (stream.is_valid() && lc_cache->hot_rng.is_null())
+                lc_cache->hot_rng = stream;
+            for (size_t n = 0; n < slots.size(); ++n) {
+                int count = 0, group = 0;
+                double start_dt = 0., interval = 0.;
+                String err;
+                if (!sys_layout->read_spawn_event_raw(*sys_raw, slots[n], count, start_dt, interval, group, err)) {
+                    errs.append(err);
+                    break;
+                }
+                if (count <= 0)
+                    continue;
+                int64_t available = std::max(int64_t(0), maximum - cur_particles - pending_fast_births);
+                int64_t created_count = std::min<int64_t>(count, available);
+                if (count > available)
+                    capacity_reached = true;
+                if (created_count > 0) {
+                    if (created_count > 1000000) {
+                        errs.append("Invalid native spawn template count.");
+                        break;
+                    }
+                    if (stream.is_null()) {
+                        errs.append("Native spawn templates require the emitter RNG.");
+                        break;
+                    }
+                    for (int64_t i = 0; i < created_count; ++i)
+                        stream->randi();
+                    if (pure_hot_pod) {
+                        if (!lc_cache->hot_emitted_valid) {
+                            lc_cache->hot_emitted = int64_t(emitter.get("emitted", 0));
+                            lc_cache->hot_emitted_valid = true;
+                        }
+                        const int64_t first = lc_cache->hot_emitted;
+                        lc_cache->hot_emitted = first + created_count;
+                        pending_fast_births += created_count;
+                        lc_cache->hot_pod_spawns.push_back(
+                            {int(created_count), first, int64_t(group), interval, start_dt});
+                    } else {
+                        if (!emitter.has("_fast_spawn_meta")) {
+                            Dictionary adapters = emitter["native_vm"];
+                            Ref<NBNativeVMParticles> fsa = adapters.get("ParticleSpawn", Variant());
+                            emitter["_fast_spawn_meta"] = NBNativeVMParticles::build_fast_spawn_meta(emitter, fsa);
+                        }
+                        int64_t first = int64_t(emitter.get("emitted", 0));
+                        Dictionary batch;
+                        batch["total"] = first;
+                        batch["interval"] = interval;
+                        batch["start_dt"] = start_dt;
+                        batch["group"] = group;
+                        batch["fast_count"] = created_count;
+                        emitter["emitted"] = first + created_count;
+                        lc_cache->hot_emitted = first + created_count;
+                        lc_cache->hot_emitted_valid = true;
+                        pending_fast_births += created_count;
+                        Array batches = emitter["vm_spawn_batches"];
+                        batches.append(batch);
+                    }
+                }
+            }
+            if (!errs.is_empty()) {
+                player->call("_native_vm_failure", emitter, errs);
+                return;
+            }
+            if (capacity_reached)
+                capacity_warning(player, emitter,
+                                 "Particle capacity limits source SpawnInfo count; source population is truncated.");
+            return;
+        }
+        if (!emitter.has("_compiled_spawn_attrs")) {
+            Ref<Resource> source = Dictionary(emitter["plan"])["source"];
+            emitter["_compiled_spawn_attrs"] =
+                Dictionary(source->get("source_lineage"))["compiled_spawn_attributes"];
+        }
+        Array spawn_attrs = emitter["_compiled_spawn_attrs"];
+        PackedInt32Array spawn_slots = emitter.get("_compiled_spawn_slots", PackedInt32Array());
+        if (spawn_slots.size() != spawn_attrs.size()) {
+            spawn_slots.resize(spawn_attrs.size());
+            int32_t *sp = spawn_slots.ptrw();
+            for (int n = 0; n < spawn_attrs.size(); ++n)
+                sp[n] = spawn_attrs[n].get_type() == Variant::STRING
+                            ? sys_layout->find_slot(String(spawn_attrs[n]))
+                            : -1;
+            emitter["_compiled_spawn_slots"] = spawn_slots;
+        }
+        Dictionary adapters = emitter["native_vm"];
+        Ref<NBNativeVMParticles> fast_spawn_adapter = adapters.get("ParticleSpawn", Variant());
+        const bool fast_sp_ok = fast_spawn_adapter.is_valid() && !fast_spawn_adapter->get_capture_execution() &&
+                                !fast_spawn_adapter->has_dataset0_inputs();
+        if (lc_cache) {
+            lc_cache->has_native_vm = true;
+            lc_cache->fast_spawn_ok = fast_sp_ok;
+            lc_cache->spawn_slots.assign(spawn_slots.ptr(), spawn_slots.ptr() + spawn_slots.size());
+            lc_cache->cached_em_capacity = NBNativeParticleView::emitter_capacity(emitter["plan"], max_particles);
+            lc_cache->cached_max_particles = max_particles;
+            lc_cache->sched_ready = true;
+        }
+        if (fast_sp_ok) {
+            const int32_t *sp = spawn_slots.ptr();
+            const int64_t maximum = NBNativeParticleView::emitter_capacity(emitter["plan"], max_particles);
+            int64_t pending_fast_births = 0;
+            bool capacity_reached = false;
+            TypedArray<String> errs;
+            for (int n = 0; n < spawn_slots.size(); ++n) {
+                int count = 0, group = 0;
+                double start_dt = 0., interval = 0.;
+                String err;
+                if (!sys_layout->read_spawn_event_raw(*sys_raw, sp[n], count, start_dt, interval, group, err)) {
+                    errs.append(err);
+                    break;
+                }
+                if (count <= 0)
+                    continue;
+                int64_t available = std::max(
+                    int64_t(0), maximum - NBNativeParticleView::particle_count(emitter) - pending_fast_births);
+                int64_t created_count = std::min<int64_t>(count, available);
+                if (count > available)
+                    capacity_reached = true;
+                if (created_count > 0) {
+                    if (created_count > 1000000) {
+                        errs.append("Invalid native spawn template count.");
+                        break;
+                    }
+                    Ref<RandomNumberGenerator> stream = emitter.get("rng", Variant());
+                    if (stream.is_null()) {
+                        errs.append("Native spawn templates require the emitter RNG.");
+                        break;
+                    }
+                    for (int64_t i = 0; i < created_count; ++i)
+                        stream->randi();
+                    if (!emitter.has("_fast_spawn_meta"))
+                        emitter["_fast_spawn_meta"] =
+                            NBNativeVMParticles::build_fast_spawn_meta(emitter, fast_spawn_adapter);
+                    int64_t first = int64_t(emitter.get("emitted", 0));
+                    Dictionary batch;
+                    batch["total"] = first;
+                    batch["interval"] = interval;
+                    batch["start_dt"] = start_dt;
+                    batch["group"] = group;
+                    batch["fast_count"] = created_count;
+                    emitter["emitted"] = first + created_count;
+                    pending_fast_births += created_count;
+                    Array batches = emitter["vm_spawn_batches"];
+                    batches.append(batch);
+                }
+            }
+            if (!errs.is_empty()) {
+                player->call("_native_vm_failure", emitter, errs);
+                return;
+            }
+            if (capacity_reached)
+                capacity_warning(player, emitter,
+                                 "Particle capacity limits source SpawnInfo count; source population is truncated.");
+            return;
+        }
+    }
+    schedule_source(player, emitter, delta);
+}
 void NBNativeEffectController::schedule_source(Node *player, Dictionary emitter, double delta) {
     if (emitter.has("native_vm")) {
         Array batches = emitter["vm_spawn_batches"];
-        batches.clear();
+        if (!batches.is_empty())
+            batches.clear();
     }
     if (double(player->get("_lifecycle_delta")) < 0.)
         return;
     Ref<RefCounted> system = player->get("_native_system");
     if (system.is_valid()) {
-        Ref<Resource> source = Dictionary(emitter["plan"])["source"];
-        Dictionary events = system->call(
-            "spawn_events", Dictionary(source->get("source_lineage"))["compiled_spawn_attributes"]);
+        // In Unreal Niagara (FNiagaraEmitterInstanceImpl::Tick), emitters only spawn new
+        // particles while both the emitter and system ExecutionState are Active (0).
+        // Inactive (1) / InactiveClear (2) / Complete (3) / Disabled (4) suppress new births
+        // even if the EmitterUpdate script wrote a SpawnInfo struct on the boundary tick.
+        int64_t emitter_exec = int64_t(Dictionary(emitter.get("lifecycle", Dictionary())).get("ExecutionState", 0));
+        int64_t system_exec = int64_t(Dictionary(player->get("_system_state")).get("ExecutionState", 0));
+        if (emitter_exec != 0 || system_exec != 0)
+            return;
+        if (!emitter.has("_compiled_spawn_attrs")) {
+            Ref<Resource> source = Dictionary(emitter["plan"])["source"];
+            emitter["_compiled_spawn_attrs"] =
+                Dictionary(source->get("source_lineage"))["compiled_spawn_attributes"];
+        }
+        Array spawn_attrs = emitter["_compiled_spawn_attrs"];
+        if (auto *native_sys = Object::cast_to<NBNativeVMSystem>(system.ptr())) {
+            Ref<NBNativeVMDataset> sys_layout = native_sys->get_update_layout();
+            const std::shared_ptr<NBRawPodColumns> sys_raw = native_sys->get_raw_state();
+            Dictionary packed_sys = (sys_raw != nullptr) ? Dictionary() : native_sys->get_packed_state();
+            if ((sys_raw != nullptr || !packed_sys.is_empty()) && sys_layout.is_valid() && emitter.has("native_vm") &&
+                NBNativeParticleView::stock_player_method(player, "_spawn_events")) {
+                PackedInt32Array spawn_slots = emitter.get("_compiled_spawn_slots", PackedInt32Array());
+                if (spawn_slots.size() != spawn_attrs.size()) {
+                    spawn_slots.resize(spawn_attrs.size());
+                    int32_t *sp = spawn_slots.ptrw();
+                    for (int n = 0; n < spawn_attrs.size(); ++n)
+                        sp[n] = spawn_attrs[n].get_type() == Variant::STRING
+                                    ? sys_layout->find_slot(String(spawn_attrs[n]))
+                                    : -1;
+                    emitter["_compiled_spawn_slots"] = spawn_slots;
+                }
+                Array sys_floats = sys_raw ? Array() : Array(packed_sys.get("float32", Array()));
+                Array sys_ints = sys_raw ? Array() : Array(packed_sys.get("int32", Array()));
+                const int32_t *sp = spawn_slots.ptr();
+                Dictionary adapters = emitter["native_vm"];
+                Ref<NBNativeVMParticles> fast_spawn_adapter = adapters.get("ParticleSpawn", Variant());
+                const bool fast_spawn_ready = fast_spawn_adapter.is_valid() &&
+                                              !fast_spawn_adapter->get_capture_execution() &&
+                                              !fast_spawn_adapter->has_dataset0_inputs();
+                if (fast_spawn_ready) {
+                    const int64_t maximum =
+                        NBNativeParticleView::emitter_capacity(emitter["plan"], player->get("max_particles_per_emitter"));
+                    int64_t pending_fast_births = 0;
+                    bool capacity_reached = false;
+                    TypedArray<String> errs;
+                    for (int n = 0; n < spawn_slots.size(); ++n) {
+                        int count = 0, group = 0;
+                        double start_dt = 0., interval = 0.;
+                        String err;
+                        bool read_ok = sys_raw
+                                           ? sys_layout->read_spawn_event_raw(*sys_raw, sp[n], count, start_dt,
+                                                                              interval, group, err)
+                                           : sys_layout->read_spawn_event_pod(sys_floats, sys_ints, sp[n], count,
+                                                                              start_dt, interval, group, err);
+                        if (!read_ok) {
+                            errs.append(err);
+                            break;
+                        }
+                        if (count <= 0)
+                            continue;
+                        int64_t available = std::max(
+                            int64_t(0), maximum - NBNativeParticleView::particle_count(emitter) - pending_fast_births);
+                        int64_t created_count = std::min<int64_t>(count, available);
+                        if (count > available)
+                            capacity_reached = true;
+                        if (created_count > 0) {
+                            if (created_count > 1000000) {
+                                errs.append("Invalid native spawn template count.");
+                                break;
+                            }
+                            Ref<RandomNumberGenerator> stream = emitter.get("rng", Variant());
+                            if (stream.is_null()) {
+                                errs.append("Native spawn templates require the emitter RNG.");
+                                break;
+                            }
+                            for (int64_t i = 0; i < created_count; ++i)
+                                stream->randi();
+                            if (!emitter.has("_fast_spawn_meta"))
+                                emitter["_fast_spawn_meta"] =
+                                    NBNativeVMParticles::build_fast_spawn_meta(emitter, fast_spawn_adapter);
+                            int64_t first = int64_t(emitter.get("emitted", 0));
+                            Dictionary batch;
+                            batch["total"] = first;
+                            batch["interval"] = interval;
+                            batch["start_dt"] = start_dt;
+                            batch["group"] = group;
+                            batch["fast_count"] = created_count;
+                            emitter["emitted"] = first + created_count;
+                            pending_fast_births += created_count;
+                            Array batches = emitter["vm_spawn_batches"];
+                            batches.append(batch);
+                        }
+                    }
+                    if (!errs.is_empty()) {
+                        player->call("_native_vm_failure", emitter, errs);
+                        return;
+                    }
+                    if (capacity_reached)
+                        capacity_warning(player, emitter,
+                                         "Particle capacity limits source SpawnInfo count; source population is truncated.");
+                    return;
+                }
+            }
+            Dictionary events = native_sys->spawn_events(spawn_attrs);
+            if (!Array(events["errors"]).is_empty()) {
+                player->call("_native_vm_failure", emitter, events["errors"]);
+                return;
+            }
+            Array ev_list = events["events"];
+            if (ev_list.is_empty())
+                return;
+            if (NBNativeParticleView::stock_player_method(player, "_spawn_events"))
+                spawn_events(player, emitter, ev_list, delta);
+            else
+                player->call("_spawn_events", emitter, ev_list, delta);
+            return;
+        }
+        Dictionary events = system->call("spawn_events", spawn_attrs);
         if (!Array(events["errors"]).is_empty()) {
             player->call("_native_vm_failure", emitter, events["errors"]);
             return;
         }
-        player->call("_spawn_events", emitter, events["events"], delta);
+        Array ev_list = events["events"];
+        if (ev_list.is_empty())
+            return;
+        if (NBNativeParticleView::stock_player_method(player, "_spawn_events"))
+            spawn_events(player, emitter, ev_list, delta);
+        else
+            player->call("_spawn_events", emitter, ev_list, delta);
         return;
     }
     Dictionary scheduled = NBNativeSpawnScheduler::source(
@@ -258,9 +717,18 @@ void NBNativeEffectController::schedule_source(Node *player, Dictionary emitter,
 }
 void NBNativeEffectController::spawn_events(Node *player, Dictionary emitter, const Array &events,
                                             double delta) {
+    if (events.is_empty())
+        return;
+    Dictionary ctx_frame, schema;
+    if (!emitter.has("native_vm")) {
+        ctx_frame = player->call("_context_frame");
+        schema = player->call("_particle_schema");
+    } else {
+        ctx_frame["simulation_time"] = player->get("simulation_time");
+    }
     Dictionary result = NBNativeSpawnScheduler::append_events(
-        emitter, events, delta, NBNativeParticleView::emitter_capacity(emitter["plan"], player->get("max_particles_per_emitter")), player->call("_context_frame"),
-        player->call("_particle_schema"), player->get("_step_source_start"), player->get("_step_source_end"));
+        emitter, events, delta, NBNativeParticleView::emitter_capacity(emitter["plan"], player->get("max_particles_per_emitter")), ctx_frame,
+        schema, player->get("_step_source_start"), player->get("_step_source_end"));
     if (bool(result["capacity_reached"]))
         capacity_warning(player, emitter,
                          "Particle capacity limits source SpawnInfo count; source population is truncated.");

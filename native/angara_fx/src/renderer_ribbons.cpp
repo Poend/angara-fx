@@ -1,4 +1,5 @@
 #include "renderer_geometry.h"
+#include "player_runtime_state.h"
 #include "renderer_filter.h"
 #include "ribbon_geometry.h"
 #include <godot_cpp/classes/mesh_instance3d.hpp>
@@ -25,9 +26,10 @@ Ref<ImageTexture> NBNativeRendererGeometry::vertex_colors(const Ref<ImageTexture
         texture->set_image(image);
     return texture;
 }
-void NBNativeRendererGeometry::synchronize_ribbon(Node3D *host, Dictionary emitter, Dictionary renderer,
-                                                  const Array &particles, Camera3D *camera,
-                                                  const Transform3D &space) {
+namespace {
+void synchronize_ribbon_impl(Node3D *host, Dictionary emitter, Dictionary renderer,
+                             const Array &particles, const NBRendererRows *resident_rows,
+                             Camera3D *camera, const Transform3D &space) {
     Ref<Resource> source = renderer["source"];
     Ref<Material> selected = source->get("material");
     Variant raw = NBNativeRendererFilter::input(source, "MaterialUserParamBinding", Dictionary());
@@ -102,16 +104,23 @@ void NBNativeRendererGeometry::synchronize_ribbon(Node3D *host, Dictionary emitt
         instance->set_material_override(material);
     }
     host->call("_sync_renderer_primitive_bounds", renderer);
+    const auto *pst_rib = NBPlayerStateStore::find(host);
+    const double mat_time = (pst_rib && pst_rib->has_resolved_material_time)
+                                ? pst_rib->resolved_material_time
+                                : double(host->get("simulation_time"));
     for (int n = 0; n < materials.size(); ++n) {
         Ref<ShaderMaterial> material = materials[n];
         if (material.is_valid())
-            material->set_shader_parameter("simulation_time", host->get("simulation_time"));
+            material->set_shader_parameter("simulation_time", mat_time);
     }
     instance->set_visible(bool(source->get("enabled")) &&
                           bool(host->call("_render_emitter_visible", emitter)) &&
                           !bool(emitter.get("curve_parameters_invalid", false)));
     Dictionary geometry =
-        NBNativeRibbonGeometry::build(particles, source, space, camera, renderer["history"], false);
+        resident_rows
+            ? NBNativeRibbonGeometry::build_resident(*resident_rows, source, space, camera,
+                                                     renderer["history"], false)
+            : NBNativeRibbonGeometry::build(particles, source, space, camera, renderer["history"], false);
     renderer["last_tick"] = host->get("_tick");
     Dictionary stats;
     for (const char *key : {"points", "segments", "subdivisions"})
@@ -122,15 +131,18 @@ void NBNativeRendererGeometry::synchronize_ribbon(Node3D *host, Dictionary emitt
         diagnostic("error", geometry["error"]);
     renderer["geometry_error"] = geometry.get("error", "");
     Array arrays = geometry["arrays"];
+    Ref<ArrayMesh> mesh = renderer.get("ribbon_mesh", Variant());
     if (arrays.is_empty()) {
+        if (mesh.is_valid())
+            mesh->clear_surfaces();
         instance->set_mesh(Ref<Mesh>());
         return;
     }
     if (bool(renderer.get("relative_time_supported", false)))
         host->call("_sync_ribbon_relative_times", renderer, geometry["relative_times"]);
     if (bool(renderer.get("float_vertex_colors", false))) {
-        Ref<ImageTexture> texture =
-            vertex_colors(renderer.get("vertex_colors_texture", Variant()), arrays[Mesh::ARRAY_COLOR]);
+        Ref<ImageTexture> texture = NBNativeRendererGeometry::vertex_colors(
+            renderer.get("vertex_colors_texture", Variant()), arrays[Mesh::ARRAY_COLOR]);
         renderer["vertex_colors_texture"] = texture;
         for (int n = 0; n < materials.size(); ++n) {
             Ref<ShaderMaterial> material = materials[n];
@@ -138,14 +150,31 @@ void NBNativeRendererGeometry::synchronize_ribbon(Node3D *host, Dictionary emitt
             material->set_shader_parameter("nb_vertex_colors_enabled", true);
         }
     }
-    Ref<ArrayMesh> mesh;
-    mesh.instantiate();
-    mesh->set_meta("angara_fx_immutable_geometry", true);
+    if (mesh.is_null()) {
+        mesh.instantiate();
+        mesh->set_meta("niagara_bridge_immutable_geometry", true);
+        renderer["ribbon_mesh"] = mesh;
+    } else {
+        mesh->clear_surfaces();
+    }
     uint64_t flags = 0;
     for (int shift : {Mesh::ARRAY_FORMAT_CUSTOM0_SHIFT, Mesh::ARRAY_FORMAT_CUSTOM1_SHIFT,
                       Mesh::ARRAY_FORMAT_CUSTOM2_SHIFT, Mesh::ARRAY_FORMAT_CUSTOM3_SHIFT})
         flags |= uint64_t(Mesh::ARRAY_CUSTOM_RGBA_FLOAT) << shift;
     mesh->add_surface_from_arrays(Mesh::PRIMITIVE_TRIANGLES, arrays, Array(), Dictionary(), flags);
-    instance->set_mesh(mesh);
+    if (instance->get_mesh() != mesh)
+        instance->set_mesh(mesh);
+}
+} // namespace
+void NBNativeRendererGeometry::synchronize_ribbon(Node3D *host, Dictionary emitter, Dictionary renderer,
+                                                  const Array &particles, Camera3D *camera,
+                                                  const Transform3D &space) {
+    synchronize_ribbon_impl(host, emitter, renderer, particles, nullptr, camera, space);
+}
+void NBNativeRendererGeometry::synchronize_ribbon_resident(Node3D *host, Dictionary emitter,
+                                                           Dictionary renderer,
+                                                           const NBRendererRows &rows, Camera3D *camera,
+                                                           const Transform3D &space) {
+    synchronize_ribbon_impl(host, emitter, renderer, Array(), &rows, camera, space);
 }
 } // namespace godot

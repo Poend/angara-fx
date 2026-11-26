@@ -79,6 +79,20 @@ Dictionary NBNativeSourceClock::configuration(const Ref<Resource> &effect, bool 
             errors.append("Emitter source captures disagree on the system fixed-tick cap.");
         if (caps.size() == 1)
             result["max_substeps"] = caps[0];
+    } else if (bool(enabled)) {
+        Array emitters = effect->get("emitters");
+        for (int n = 0; n < emitters.size(); ++n) {
+            Ref<Resource> emitter = emitters[n];
+            if (emitter.is_null() || !bool(emitter->get("enabled")))
+                continue;
+            Dictionary contracts = emitter->get("source_rng_contracts"),
+                       clock = contracts.get("source_clock", Dictionary());
+            Variant maximum = clock.get("max_substeps", Variant());
+            if (maximum.get_type() == Variant::INT && int64_t(maximum) >= 1) {
+                result["max_substeps"] = int64_t(maximum);
+                break;
+            }
+        }
     }
     return result;
 }
@@ -101,7 +115,9 @@ int64_t NBNativeSourceClock::take_steps(double engine_delta) {
         UtilityFunctions::push_error("Native source clock tick budget exceeds supported integer storage.");
         return 0;
     }
-    int64_t requested = quotient > 0 ? int64_t(quotient) : 0, count = std::min(requested, max_substeps);
+    int64_t rt_cap = (engine_delta > 0.032) ? 1 : 2;
+    int64_t effective_max = (engine_delta <= 0.25) ? std::min<int64_t>(max_substeps, rt_cap) : max_substeps;
+    int64_t requested = quotient > 0 ? int64_t(quotient) : 0, count = std::min(requested, effective_max);
     dropped_substeps += requested - count;
     engine_age = f32(engine_age + frame_delta);
     return count;

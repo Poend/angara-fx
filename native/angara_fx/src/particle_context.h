@@ -16,6 +16,8 @@ class NBNativeParticleContext : public RefCounted {
                                const String &stage, const Dictionary &frame);
     static void refresh(Dictionary context, const Dictionary &particle, const Dictionary &builtins,
                         const Dictionary &extra);
+    static void refresh_with_keys(Dictionary context, const Dictionary &particle, const Array &read_names,
+                                  bool has_reads, const Dictionary &builtins, const Dictionary &extra);
     static void refresh_operation(const Ref<Resource> &operation, Dictionary context,
                                   const Dictionary &particle, const Dictionary &writes,
                                   const Dictionary &builtins, const Dictionary &extra);

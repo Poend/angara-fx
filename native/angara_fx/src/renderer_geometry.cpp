@@ -248,6 +248,7 @@ void NBNativeRendererGeometry::_bind_methods() {
     ClassDB::bind_static_method("NBNativeRendererGeometry", D_METHOD("refresh_dynamic_masks", "host"), &NBNativeRendererGeometry::refresh_dynamic_masks);
     ClassDB::bind_static_method("NBNativeRendererGeometry", D_METHOD("renderer_view", "host", "emitter", "source", "builtins"), &NBNativeRendererGeometry::renderer_view);
     ClassDB::bind_static_method("NBNativeRendererGeometry", D_METHOD("refresh_coverage", "host", "policy"), &NBNativeRendererGeometry::refresh_coverage);
+    ClassDB::bind_static_method("NBNativeRendererGeometry", D_METHOD("render_camera","host"), &NBNativeRendererGeometry::render_camera);
     ClassDB::bind_static_method("NBNativeRendererGeometry", D_METHOD("validate_temporal", "host"), &NBNativeRendererGeometry::validate_temporal);
     ClassDB::bind_static_method("NBNativeRendererGeometry", D_METHOD("diagnostic_material"), &NBNativeRendererGeometry::diagnostic_material);
     ClassDB::bind_static_method("NBNativeRendererGeometry", D_METHOD("release_lights", "host"), &NBNativeRendererGeometry::release_lights);
@@ -268,6 +269,18 @@ void NBNativeRendererGeometry::_bind_methods() {
                                 &NBNativeRendererGeometry::synchronize_ribbon);
     ClassDB::bind_static_method("NBNativeRendererGeometry", D_METHOD("synchronize_player", "host", "compiler","builtins"),
                                 &NBNativeRendererGeometry::synchronize_player,DEFVAL(Dictionary()));
+    ClassDB::bind_static_method("NBNativeRendererGeometry", D_METHOD("is_aabb_in_camera_frustum", "camera", "aabb"),
+                                &NBNativeRendererGeometry::is_aabb_in_camera_frustum);
+    ClassDB::bind_static_method("NBNativeRendererGeometry", D_METHOD("is_player_in_frustum", "host", "camera", "margin"),
+                                &NBNativeRendererGeometry::is_player_in_frustum, DEFVAL(4.0));
+    ClassDB::bind_static_method("NBNativeRendererGeometry", D_METHOD("pack_shared_transforms", "dst", "transforms"),
+                                &NBNativeRendererGeometry::pack_shared_transforms);
+    ClassDB::bind_static_method("NBNativeRendererGeometry", D_METHOD("pack_shared_multimesh", "dst", "src", "transforms"),
+                                &NBNativeRendererGeometry::pack_shared_multimesh);
+    ClassDB::bind_static_method(
+        "NBNativeRendererGeometry",
+        D_METHOD("pack_shared_attributes", "dst_tex", "dst_img", "src_img", "vcount", "follower_count", "stride"),
+        &NBNativeRendererGeometry::pack_shared_attributes, DEFVAL(5));
     ClassDB::bind_static_method("NBNativeRendererGeometry",
                                 D_METHOD("opaque_sections", "renderer", "sections"),
                                 &NBNativeRendererGeometry::opaque_sections);
@@ -320,12 +333,20 @@ Dictionary NBNativeRendererGeometry::coverage(const Dictionary &config, const Ve
     result["color_scale"] = sample.color_scale;
     return result;
 }
+double NBNativeRendererGeometry::coverage_raster_width(Viewport *viewport) {
+    // A stretched window reports its logical canvas extent. Niagara uses the
+    // width of the 3D pass; a SubViewport's size is independent of its canvas override.
+    double width = viewport->is_class("SubViewport")
+        ? double(Vector2i(viewport->get("size")).x)
+        : viewport->get_visible_rect().size.x * viewport->get_stretch_transform().columns[0].length();
+    return std::round(width * viewport->get_scaling_3d_scale());
+}
 NBCoverageFrame NBNativeRendererGeometry::prepare_coverage(const Dictionary &config,Camera3D *camera) {
     NBCoverageFrame frame;
     if(!bool(config.get("enabled",false)) || !camera || camera->get_projection()==Camera3D::PROJECTION_ORTHOGONAL)
         return frame;
     Viewport *viewport=camera->get_viewport();if(!viewport) return frame;
-    frame.width=viewport->get_visible_rect().size.x;
+    frame.width=coverage_raster_width(viewport);
     frame.scale=camera->get_camera_projection().columns[0].x;
     if(frame.width<=0. || frame.scale<=0.) return frame;
     frame.enabled=true;frame.camera_position=camera->get_global_position();
@@ -346,25 +367,7 @@ NBCoverageSample NBNativeRendererGeometry::coverage_prepared(const NBCoverageFra
 }
 NBCoverageSample NBNativeRendererGeometry::coverage_sample(const Dictionary &config, const Vector2 &size,
                                                            const Vector3 &position, Camera3D *camera) {
-    NBCoverageSample result;
-    if (!bool(config.get("enabled", false)) || !camera ||
-        camera->get_projection() == Camera3D::PROJECTION_ORTHOGONAL)
-        return result;
-    double half = std::max(std::abs(double(size.x)), std::abs(double(size.y))) * .005;
-    Viewport *viewport = camera->get_viewport();
-    if (half <= 0. || !viewport)
-        return result;
-    double width = viewport->get_visible_rect().size.x, scale = camera->get_camera_projection().columns[0].x;
-    if (width <= 0. || scale <= 0.)
-        return result;
-    double depth = (position - camera->get_global_position())
-                       .dot(-camera->get_global_basis().get_column(2).normalized()),
-           pixel = std::max(2. * depth / (width * scale), half),
-           amount = std::clamp(2. * half / pixel, 0., 1.);
-    result.size_ratio = pixel / half;
-    amount *= amount;
-    result.color_scale = Color(1, 1, 1, 1) + Color(config["blend"]) * (amount - 1.);
-    return result;
+    return coverage_prepared(prepare_coverage(config, camera), size, position);
 }
 NBSpriteFrame NBNativeRendererGeometry::prepare_sprite_frame(const Dictionary &renderer, Camera3D *camera,
                                                              const Transform3D &space) {
@@ -402,13 +405,25 @@ NBSpriteColumns NBNativeRendererGeometry::sprite_columns(const NBSpriteFrame &fr
                                                          const Ref<NBNativeParticleView> &view) {
     NBSpriteColumns result;
     result.view = view;
-    result.position = view->field_handle("position"); result.size = view->field_handle("size");
-    result.alignment = view->field_handle("alignment"); result.velocity = view->field_handle("velocity");
-    result.rotation = view->field_handle("rotation"); result.uv_x = view->field_handle("uv_flip");
-    result.uv_y = view->field_handle("uv_flip_y"); result.pivot = view->attribute_handle("Particles.PivotOffset");
-    result.custom_facing = view->attribute_handle(frame.facing_attribute.get_type() == Variant::NIL ? String() : String(frame.facing_attribute));
-    result.custom_alignment = view->attribute_handle(frame.alignment_attribute.get_type() == Variant::NIL ? String() : String(frame.alignment_attribute));
-    result.custom_velocity = view->attribute_handle(frame.velocity_attribute.get_type() == Variant::NIL ? String() : String(frame.velocity_attribute));
+    const auto &ch = view->common_handles();
+    result.position = ch.position;
+    result.size = ch.size;
+    result.alignment = ch.alignment;
+    result.velocity = ch.velocity;
+    result.rotation = ch.rotation;
+    result.uv_x = ch.uv_x;
+    result.uv_y = ch.uv_y;
+    static const String k_pivot_attr("Particles.PivotOffset");
+    result.pivot = view->attribute_handle(k_pivot_attr);
+    result.custom_facing = frame.facing_attribute.get_type() == Variant::NIL
+                               ? -1
+                               : view->attribute_handle(String(frame.facing_attribute));
+    result.custom_alignment = frame.alignment_attribute.get_type() == Variant::NIL
+                                  ? -1
+                                  : view->attribute_handle(String(frame.alignment_attribute));
+    result.custom_velocity = frame.velocity_attribute.get_type() == Variant::NIL
+                                 ? -1
+                                 : view->attribute_handle(String(frame.velocity_attribute));
     return result;
 }
 NBSpriteRow NBNativeRendererGeometry::sprite_resident_row(const NBSpriteFrame &frame,

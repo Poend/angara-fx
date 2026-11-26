@@ -45,7 +45,8 @@ String Builder::shape() {
     String code = cat(
                {"vec3 shape_scale=", input("NonUniformScale", Array::make(1, 1, 1), "vec3"), "; vec3 v;\n"}),
            id = operation->get("stable_id");
-    if (mode("ShapePrimitive", "Sphere") == "Sphere") {
+    String prim = mode("ShapePrimitive", "Sphere");
+    if (prim == "Sphere") {
         code += cat({"float radius=max(abs(", input("SphereRadius", 100.0),
                      "),0.00001); float distribution=max(", input("SphereSurfaceDistribution", 0.0),
                      ",0.0); float radial=distribution==1.0?1.0:pow(nb_range(p,distribution,1.0),0.333333); "
@@ -60,6 +61,18 @@ String Builder::shape() {
                          "); c=cos(theta); s=sin(theta); phi=",
                          native_range(id + "/$ShapeSphere/2", {"0.0", "6.283185307179586"}, "float"),
                          "; v=(vec3(cos(phi)*s,sin(phi)*s,c)*radial)*radius;\n"});
+    } else if (prim == "Ring/Disc" || prim == "Ring" || prim == "Disc") {
+        String r_pin = operation->call("get_input", "DiscRadius", Variant()).get_type() != Variant::NIL
+                           ? "DiscRadius"
+                           : "RingRadius";
+        code += cat({"float disc_r=max(abs(", input(r_pin, 100.0),
+                     "),0.00001); float inner_r=clamp(", input("DiscInnerRadius", 0.0), ",0.0,disc_r);"
+                     "float u_rad=nb_range(p,0.0,1.0); float rr=sqrt(mix(inner_r*inner_r,disc_r*disc_r,u_rad));"
+                     "float ang=nb_range(p,0.0,6.283185307179586)*clamp(", input("DiscCoverage", 1.0), ",0.0,1.0);"
+                     "v=vec3(cos(ang)*rr,sin(ang)*rr,0.0);\n"});
+    } else if (prim == "Box/Plane" || prim == "Box" || prim == "Plane") {
+        code += cat({"vec3 bsz=", input("BoxSize", Array::make(100, 100, 100), "vec3"),
+                     "; v=(vec3(nb_random(p),nb_random(p),nb_random(p))-0.5)*bsz;\n"});
     } else {
         code += cat({"float radius=", input("CylinderRadius", 100.0),
                      "; float height=", input("CylinderHeight", 100.0),
@@ -151,8 +164,11 @@ String Builder::point_velocity() {
                        "){strength*=normalized;}p.velocity+=v*strength;"});
 }
 String Builder::velocity() {
+    String vmode = mode("VelocityMode", "Linear");
+    if (vmode == "FromPoint" || vmode == "NewEnumerator2")
+        return point_velocity();
     String value;
-    if (mode("VelocityMode", "Linear") == "InCone") {
+    if (vmode == "InCone" || vmode == "NewEnumerator1") {
         value = cat({"nb_cone(p,", input("ConeAngle", 0.0), ",", input("InnerConeAngle", 0.0), ",",
                      input("ConeAxis", Array::make(0, 0, 1), "vec3"), ",", input("VelocitySpeed", 0.0), ")"});
         if (!source_rng.is_empty()) {

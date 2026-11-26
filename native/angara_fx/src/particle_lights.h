@@ -1,4 +1,5 @@
 #pragma once
+#include "particle_view.h"
 #include <godot_cpp/classes/ref_counted.hpp>
 #include <godot_cpp/classes/resource.hpp>
 namespace godot {
@@ -18,6 +19,9 @@ class NBNativeParticleLights : public RefCounted {
     static TypedArray<String> translucency_configuration_errors(const Dictionary &config);
     static Dictionary generate(const Dictionary &config, const Array &particles, const Dictionary &parameters,
                                const Transform3D &owner, bool local, int64_t primitive_id = 0);
+    static Dictionary generate_resident(const Dictionary &config, const Ref<NBNativeParticleView> &view,
+                                        const Dictionary &parameters, const Transform3D &owner, bool local,
+                                        int64_t primitive_id = 0);
     static double exposure_scale(double exposure, double inverse_blend);
     static Dictionary translucency_lights(const Array &records, double exposure);
 };

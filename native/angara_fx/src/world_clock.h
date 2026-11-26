@@ -15,6 +15,8 @@ class NBNativeWorldClock : public Node {
     NBNativeWorldClock();
     void _process(double delta) override;
     Dictionary snapshot() const;
+    void read_snapshot(float &out_time, float &out_real_time) const;
     static Dictionary values(Node *host);
+    static void read_times(Node *host, float &out_time, float &out_real_time);
 };
 } // namespace godot

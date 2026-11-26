@@ -1,7 +1,9 @@
 #include "gpu_buffers.h"
+#include "gpu_backend.h"
 #include "value_evaluator.h"
 #include <godot_cpp/classes/worker_thread_pool.hpp>
 #include <godot_cpp/core/class_db.hpp>
+#include <godot_cpp/core/object.hpp>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -208,7 +210,99 @@ void NBNativeGPUParticleBuffer::_bind_methods() {
     ClassDB::bind_method(D_METHOD("dispatch_bytes"), &NBNativeGPUParticleBuffer::dispatch_bytes);
     ClassDB::bind_method(D_METHOD("get_statistics"), &NBNativeGPUParticleBuffer::get_statistics);
 }
+bool NBNativeGPUParticleBuffer::init_empty_layout(const Dictionary &program) {
+    int width = stride(program);
+    if (!width)
+        return false;
+    Dictionary schema;
+    schema["stride_vec4"] = width / 4;
+    schema["attribute_layout"] = Array(program.get("attribute_layout", Array())).duplicate(true);
+    cached_view.unref();
+    bytes.clear();
+    metadata = Array();
+    layout = schema;
+    stride_bytes = width * 4;
+    executed_rows.clear();
+    tick_rows.clear();
+    gpu_ahead = false;
+    persistent_backend_id = 0;
+    synced_generation = 0;
+    persistent_births.clear();
+    return true;
+}
+void NBNativeGPUParticleBuffer::record_persistent_births(const Array &births) {
+    const Variant id_key = String("id");
+    for (int64_t n = 0; n < births.size(); ++n) {
+        if (births[n].get_type() != Variant::DICTIONARY)
+            continue;
+        Dictionary p = births[n];
+        uint32_t pid = uint32_t(int64_t(p.get(id_key, 0)));
+        persistent_births[pid] = p;
+    }
+}
+void NBNativeGPUParticleBuffer::mark_persistent_ahead(uint64_t backend_id, uint64_t generation) {
+    cached_view.unref();
+    persistent_backend_id = backend_id;
+    gpu_ahead = true;
+    synced_generation = generation;
+}
+int64_t NBNativeGPUParticleBuffer::get_count() const {
+    if (gpu_ahead && persistent_backend_id != 0) {
+        if (auto *backend = Object::cast_to<NBNativeGPUBackend>(ObjectDB::get_instance(persistent_backend_id)))
+            return backend->get_persistent_alive_count();
+    }
+    return metadata.size();
+}
+void NBNativeGPUParticleBuffer::sync_from_persistent() const {
+    if (!gpu_ahead)
+        return;
+    gpu_ahead = false;
+    cached_view.unref();
+    auto *backend = persistent_backend_id
+                        ? Object::cast_to<NBNativeGPUBackend>(ObjectDB::get_instance(persistent_backend_id))
+                        : nullptr;
+    if (!backend || !stride_bytes)
+        return;
+    PackedByteArray rb_bytes;
+    int64_t rb_count = 0;
+    if (!backend->readback_persistent(rb_bytes, rb_count))
+        return;
+    Array next_meta;
+    next_meta.resize(rb_count);
+    std::unordered_map<uint32_t, Dictionary> next_map;
+    next_map.reserve(size_t(rb_count));
+    const uint8_t *data = rb_bytes.ptr();
+    const Variant id_key = String("id");
+    for (int64_t n = 0; n < rb_count; ++n) {
+        const uint8_t *row = data + n * stride_bytes;
+        uint32_t pid = uint32_t(std::llround(double(number(row, 47))));
+        auto it = persistent_births.find(pid);
+        if (it != persistent_births.end()) {
+            next_meta[n] = it->second;
+            next_map.emplace(pid, it->second);
+        } else {
+            Dictionary fallback;
+            fallback[id_key] = int64_t(pid);
+            fallback["birth_time"] = double(number(row, 43));
+            fallback["attributes"] = Dictionary();
+            next_meta[n] = fallback;
+            next_map.emplace(pid, fallback);
+        }
+    }
+    persistent_births.swap(next_map);
+    bytes = rb_bytes;
+    metadata = next_meta;
+    executed_rows.resize(rb_count);
+    executed_rows.fill(1);
+    tick_rows.resize(rb_count);
+    tick_rows.fill(1);
+    synced_generation = backend->get_persistent_generation();
+}
 TypedArray<String> NBNativeGPUParticleBuffer::import_particles(const Dictionary &program, const Array &particles) {
+    gpu_ahead = false;
+    persistent_backend_id = 0;
+    synced_generation = 0;
+    persistent_births.clear();
     TypedArray<String> errors;
     int width = stride(program);
     PackedByteArray packed = NBNativeGPUBuffers::pack(particles, program);
@@ -235,6 +329,7 @@ bool NBNativeGPUParticleBuffer::matches_layout(const Dictionary &program) const 
     return Array(program.get("attribute_layout", Array())) == Array(layout["attribute_layout"]);
 }
 TypedArray<String> NBNativeGPUParticleBuffer::append_particles(const Array &particles) {
+    sync_from_persistent();
     TypedArray<String> errors;
     if (!stride_bytes || particles.size() > INT32_MAX / stride_bytes - metadata.size()) {
         errors.append("Uninitialized or oversized resident GPU particle append.");
@@ -262,6 +357,7 @@ TypedArray<String> NBNativeGPUParticleBuffer::append_particles(const Array &part
     return errors;
 }
 TypedArray<String> NBNativeGPUParticleBuffer::commit_output(const PackedByteArray &output, bool compact) {
+    sync_from_persistent();
     TypedArray<String> errors;
     const int64_t count = metadata.size();
     if (!stride_bytes || output.size() != count * stride_bytes) {
@@ -298,11 +394,14 @@ TypedArray<String> NBNativeGPUParticleBuffer::commit_output(const PackedByteArra
     // unpack() leaves these CPU-owned values untouched; the next pack() writes
     // them from metadata again. Preserve the exact original ABI words directly.
     const uint8_t *before = bytes.ptr();
-    auto preserve_cpu_words=[](uint8_t *row,const uint8_t *prior) {
-        for(int offset:{43,47}) std::memcpy(row+offset*4,prior+offset*4,4);
-        for(int offset=60;offset<84;++offset)
-            if(offset!=63 && offset!=67) std::memcpy(row+offset*4,prior+offset*4,4);
-        std::memcpy(row+184*4,prior+184*4,16);
+    auto preserve_cpu_words = [](uint8_t *row, const uint8_t *prior) {
+        std::memcpy(row + 43 * 4, prior + 43 * 4, 4);
+        std::memcpy(row + 47 * 4, prior + 47 * 4, 4);
+        std::memcpy(row + 60 * 4, prior + 60 * 4, 12);
+        std::memcpy(row + 64 * 4, prior + 64 * 4, 12);
+        std::memcpy(row + 68 * 4, prior + 68 * 4, 12);
+        std::memcpy(row + 72 * 4, prior + 72 * 4, 48);
+        std::memcpy(row + 184 * 4, prior + 184 * 4, 16);
     };
     if (!compact) {
         PackedByteArray normalized=output;
@@ -338,6 +437,7 @@ TypedArray<String> NBNativeGPUParticleBuffer::commit_output(const PackedByteArra
     return errors;
 }
 PackedByteArray NBNativeGPUParticleBuffer::dispatch_bytes() const {
+    sync_from_persistent();
     PackedByteArray result = bytes;
     if (!stride_bytes || metadata.is_empty())
         return result;
@@ -381,6 +481,7 @@ PackedByteArray NBNativeGPUParticleBuffer::dispatch_bytes() const {
     return result;
 }
 void NBNativeGPUParticleBuffer::prepare_tick_metadata() {
+    sync_from_persistent();
     cached_view.unref();
     if (!stride_bytes)
         return;
@@ -394,6 +495,7 @@ void NBNativeGPUParticleBuffer::prepare_tick_metadata() {
     tick_rows.fill(1);
 }
 Ref<NBNativeParticleView> NBNativeGPUParticleBuffer::get_view() const {
+    sync_from_persistent();
     if (cached_view.is_valid()) return cached_view;
     cached_view.instantiate();
     cached_view->initialize(metadata);
@@ -424,20 +526,29 @@ Ref<NBNativeParticleView> NBNativeGPUParticleBuffer::get_view() const {
     for(auto field:scalars) {
         if(field.offset==43 || field.offset==47 || field.offset==151) continue;
         cached_view->add_native_field<double>(field.name,[retained,data,width,offset=field.offset](int64_t lane){return double(number(data+lane*width,offset));});
+        cached_view->set_fast_gpu_column<double>(field.name, data, width, field.offset);
     }
-    for (auto field : vectors)
+    for (auto field : vectors) {
         cached_view->add_native_field<Vector3>(field.name, [retained, data, width, offset = field.offset](int64_t lane) { return vector(data + lane * width, offset); });
-    for (auto field : colors)
+        cached_view->set_fast_gpu_column<Vector3>(field.name, data, width, field.offset);
+    }
+    for (auto field : colors) {
         cached_view->add_native_field<Color>(field.name, [retained, data, width, offset = field.offset](int64_t lane) { return color(data + lane * width, offset); });
-    for (auto field : rotations)
+        cached_view->set_fast_gpu_column<Color>(field.name, data, width, field.offset);
+    }
+    for (auto field : rotations) {
         cached_view->add_native_field<Quaternion>(field.name, [retained, data, width, offset = field.offset](int64_t lane) {
             const uint8_t *p = data + lane * width;
             return Quaternion(number(p, offset), number(p, offset + 1), number(p, offset + 2), number(p, offset + 3));
         });
-    for (auto field : pairs)
+        cached_view->set_fast_gpu_column<Quaternion>(field.name, data, width, field.offset);
+    }
+    for (auto field : pairs) {
         cached_view->add_native_field<Vector2>(field.name, [retained, data, width, offset = field.offset](int64_t lane) {
             const uint8_t *p = data + lane * width; return Vector2(number(p, offset), number(p, offset + 1));
         });
+        cached_view->set_fast_gpu_column<Vector2>(field.name, data, width, field.offset);
+    }
     for (const auto &field : std::array<Field, 3>{{{"alive",39},{"drag_ignore_mass",55},{"first_frame",171}}})
         cached_view->add_field(field.name, [retained, data, width, offset = field.offset](int64_t lane) { return number(data + lane * width, offset) > .5f; });
     for (const auto &field : std::array<Field, 2>{{{"gpu_seed",58},{"gpu_cache_mask",59}}})
@@ -461,6 +572,7 @@ Ref<NBNativeParticleView> NBNativeGPUParticleBuffer::get_view() const {
     return cached_view;
 }
 Dictionary NBNativeGPUParticleBuffer::snapshot() const {
+    sync_from_persistent();
     Dictionary result;
     TypedArray<String> errors;
     Array particles;
@@ -489,6 +601,7 @@ Dictionary NBNativeGPUParticleBuffer::snapshot() const {
     return result;
 }
 Array NBNativeGPUParticleBuffer::metadata_rows() const {
+    sync_from_persistent();
     Array rows;rows.resize(metadata.size());
     const Variant id_key=String("id"),zero=int64_t(0);
     for(int64_t i=0;i<metadata.size();++i) {
@@ -498,6 +611,7 @@ Array NBNativeGPUParticleBuffer::metadata_rows() const {
     return rows;
 }
 TypedArray<String> NBNativeGPUParticleBuffer::project_into(const Array &particles) const {
+    sync_from_persistent();
     TypedArray<String> errors;
     if (!stride_bytes || particles.size() != metadata.size() ||
         !NBNativeGPUBuffers::unpack(bytes, particles, layout))
@@ -505,6 +619,7 @@ TypedArray<String> NBNativeGPUParticleBuffer::project_into(const Array &particle
     return errors;
 }
 Ref<NBNativeGPUParticleBuffer> NBNativeGPUParticleBuffer::duplicate_buffer() const {
+    sync_from_persistent();
     Ref<NBNativeGPUParticleBuffer> result;
     result.instantiate();
     result->bytes = bytes;
@@ -516,6 +631,7 @@ Ref<NBNativeGPUParticleBuffer> NBNativeGPUParticleBuffer::duplicate_buffer() con
     return result;
 }
 Dictionary NBNativeGPUParticleBuffer::get_statistics() const {
+    sync_from_persistent();
     Dictionary result;
     result["particles"] = metadata.size();
     result["byte_count"] = bytes.size();

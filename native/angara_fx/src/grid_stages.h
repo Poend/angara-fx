@@ -1,4 +1,5 @@
 #pragma once
+#include "grid_fluids_gas3d.h"
 #include <godot_cpp/classes/rendering_device.hpp>
 #include <godot_cpp/classes/resource.hpp>
 #include <godot_cpp/classes/texture3drd.hpp>
@@ -7,6 +8,7 @@
 namespace godot {
 namespace nbgrid {
 bool declaration(const Ref<Resource> &op);
+bool rt_declaration(const Ref<Resource> &op);
 bool reader_declaration(const Ref<Resource> &op);
 // Returns the first unsupported source operation. No partial stage can be scheduled.
 String compile(const Ref<Resource> &emitter, Dictionary &result);
@@ -55,8 +57,11 @@ class Execution {
 class NBNativeGridVolumes : public RefCounted {
     GDCLASS(NBNativeGridVolumes, RefCounted)
     nbgrid::Execution execution;
+    nbgrid::Gas3DExecution gas3d;
+    bool is_gas3d = false;
     static void prepare(Ref<NBNativeGridVolumes> job, Dictionary program, Dictionary receipt);
     static void advance(Ref<NBNativeGridVolumes> job, Array parameters);
+    static void advance_gas3d(Ref<NBNativeGridVolumes> job, Dictionary frame_data);
     static void read(Ref<NBNativeGridVolumes> job, Dictionary receipt);
     static void release(Ref<NBNativeGridVolumes> job);
 
@@ -66,6 +71,9 @@ class NBNativeGridVolumes : public RefCounted {
   public:
     String initialize(const Dictionary &program, Dictionary &textures);
     void step(const Array &parameters);
+    void step_gas3d(const Dictionary &frame_data);
+    bool consume_gas3d_textures_dirty() { return is_gas3d && gas3d.consume_textures_dirty(); }
+    Dictionary get_gas3d_textures() const { return is_gas3d ? gas3d.textures() : Dictionary(); }
     Dictionary snapshot();
     void dispose();
 };

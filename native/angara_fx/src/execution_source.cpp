@@ -225,6 +225,8 @@ Dictionary NBNativeExecutionSource::apply(const Ref<Resource> &effect, const Str
         packet["emitter_seed"] = int64_t(setting["random_seed"]);
         if (source.has("grid3d_settings"))
             packet["grid3d_settings"] = source["grid3d_settings"];
+        if (setting.get("gpu_dispatch_schedule", Variant()).get_type() == Variant::DICTIONARY)
+            packet["gpu_dispatch_schedule"] = setting["gpu_dispatch_schedule"];
         if (setting.has("max_instance_count")) {
             Variant count = setting["max_instance_count"];
             if (!NBNativeProgramSchema::unsigned_integer(count)) {

@@ -1,0 +1,1439 @@
+#include "grid2d_stages.h"
+#include <godot_cpp/classes/rd_sampler_state.hpp>
+#include <godot_cpp/classes/rd_shader_source.hpp>
+#include <godot_cpp/classes/rd_shader_spirv.hpp>
+#include <godot_cpp/classes/rd_texture_format.hpp>
+#include <godot_cpp/classes/rd_texture_view.hpp>
+#include <godot_cpp/classes/rd_uniform.hpp>
+#include <godot_cpp/classes/rendering_server.hpp>
+#include <godot_cpp/core/class_db.hpp>
+#include <godot_cpp/variant/callable_method_pointer.hpp>
+#include <algorithm>
+#include <cmath>
+
+namespace godot::nbgrid2d {
+
+bool declaration(const Ref<Resource> &op) {
+    return String(op->get("operation_kind")) == "assignment" &&
+           String(op->get("target_type")) == "DI<Grid2DCollection>";
+}
+bool rt_declaration(const Ref<Resource> &op) {
+    return String(op->get("operation_kind")) == "assignment" &&
+           String(op->get("target_type")) == "DI<RenderTarget2D>";
+}
+
+namespace {
+RID create_image_2d(RenderingDevice *rd, Vector2i sz, RenderingDevice::DataFormat fmt, const Color &clear_col) {
+    Ref<RDTextureFormat> tf;
+    tf.instantiate();
+    tf->set_texture_type(RenderingDevice::TEXTURE_TYPE_2D);
+    tf->set_format(fmt);
+    tf->set_width(sz.x);
+    tf->set_height(sz.y);
+    tf->set_depth(1);
+    tf->set_usage_bits(RenderingDevice::TEXTURE_USAGE_STORAGE_BIT |
+                       RenderingDevice::TEXTURE_USAGE_SAMPLING_BIT |
+                       RenderingDevice::TEXTURE_USAGE_CAN_COPY_FROM_BIT |
+                       RenderingDevice::TEXTURE_USAGE_CAN_COPY_TO_BIT);
+    Ref<RDTextureView> view;
+    view.instantiate();
+    RID tex = rd->texture_create(tf, view);
+    if (tex.is_valid() && rd->texture_clear(tex, clear_col, 0, 1, 0, 1) != OK) {
+        rd->free_rid(tex);
+        return RID();
+    }
+    return tex;
+}
+
+Ref<RDUniform> img_uniform(int binding, RID rid) {
+    Ref<RDUniform> u;
+    u.instantiate();
+    u->set_uniform_type(RenderingDevice::UNIFORM_TYPE_IMAGE);
+    u->set_binding(binding);
+    u->add_id(rid);
+    return u;
+}
+
+Ref<RDUniform> samp_uniform(int binding, RID sampler, RID rid) {
+    Ref<RDUniform> u;
+    u.instantiate();
+    u->set_uniform_type(RenderingDevice::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE);
+    u->set_binding(binding);
+    u->add_id(sampler);
+    u->add_id(rid);
+    return u;
+}
+
+// --- 2D Gas Compute Shaders (RGBA16F, local_size = 8x8) ---
+const char *kGasInjectGLSL = R"GLSL(
+#version 450
+layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
+layout(set=0,binding=0,rgba16f) uniform readonly image2D vel_in;
+layout(set=0,binding=1,rgba16f) uniform writeonly image2D vel_out;
+layout(set=0,binding=2,rgba16f) uniform readonly image2D sc_in;
+layout(set=0,binding=3,rgba16f) uniform writeonly image2D sc_out;
+layout(push_constant,std430) uniform Push {
+    vec4 pos_rad_dt;     // xy=uv center, z=radius_uv, w=dt
+    vec4 imp_d_t_vx_vy;  // x=density, y=temp, z=vx, w=vy
+    vec4 buoy;           // x=buoy_density, y=buoy_temp, z=dx, w=vorticity
+} pc;
+void main() {
+    ivec2 sz = imageSize(vel_in);
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, sz))) return;
+    vec2 uv = (vec2(p) + 0.5) / vec2(sz);
+    vec4 vel = imageLoad(vel_in, p);
+    vec4 sc = imageLoad(sc_in, p);
+    float dt = pc.pos_rad_dt.w;
+    float r = max(pc.pos_rad_dt.z, 1e-5);
+    float d = length(uv - pc.pos_rad_dt.xy);
+    float falloff = smoothstep(r, 0.0, d);
+    sc.x += pc.imp_d_t_vx_vy.x * falloff * dt;
+    sc.y += pc.imp_d_t_vx_vy.y * falloff * dt;
+    vel.xy += pc.imp_d_t_vx_vy.zw * falloff * dt;
+    // Buoyancy along +Y
+    float force_y = (pc.buoy.y * sc.y - pc.buoy.x * sc.x);
+    vel.y += force_y * dt;
+    imageStore(vel_out, p, vel);
+    imageStore(sc_out, p, sc);
+}
+)GLSL";
+
+const char *kGasCurlVortGLSL = R"GLSL(
+#version 450
+layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
+layout(set=0,binding=0,rgba16f) uniform readonly image2D vel_in;
+layout(set=0,binding=1,rgba16f) uniform writeonly image2D vel_out;
+layout(push_constant,std430) uniform Push {
+    vec4 params; // x=dt, y=dx, z=vorticity, w=0
+} pc;
+vec2 rd(ivec2 p, ivec2 sz) { return imageLoad(vel_in, clamp(p, ivec2(0), sz - 1)).xy; }
+float curl_at(ivec2 p, ivec2 sz, float inv2dx) {
+    float dvdx = (rd(p + ivec2(1,0), sz).y - rd(p - ivec2(1,0), sz).y) * inv2dx;
+    float dudy = (rd(p + ivec2(0,1), sz).x - rd(p - ivec2(0,1), sz).x) * inv2dx;
+    return dvdx - dudy;
+}
+void main() {
+    ivec2 sz = imageSize(vel_in);
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, sz))) return;
+    vec4 v = imageLoad(vel_in, p);
+    float dx = max(pc.params.y, 1e-5);
+    float inv2dx = 0.5 / dx;
+    float cL = abs(curl_at(p - ivec2(1,0), sz, inv2dx));
+    float cR = abs(curl_at(p + ivec2(1,0), sz, inv2dx));
+    float cD = abs(curl_at(p - ivec2(0,1), sz, inv2dx));
+    float cU = abs(curl_at(p + ivec2(0,1), sz, inv2dx));
+    float cC = curl_at(p, sz, inv2dx);
+    vec2 grad = vec2(cR - cL, cU - cD) * inv2dx;
+    float glen = length(grad);
+    if (glen > 1e-5) {
+        vec2 N = grad / glen;
+        vec2 force = vec2(N.y * cC, -N.x * cC) * dx * pc.params.z;
+        v.xy += force * pc.params.x;
+    }
+    imageStore(vel_out, p, v);
+}
+)GLSL";
+
+const char *kGasAdvectVelGLSL = R"GLSL(
+#version 450
+layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
+layout(set=0,binding=0) uniform sampler2D vel_samp;
+layout(set=0,binding=1,rgba16f) uniform writeonly image2D vel_out;
+layout(push_constant,std430) uniform Push {
+    vec4 params; // x=dt, y=dx, z=dissipation, w=0
+} pc;
+void main() {
+    ivec2 sz = imageSize(vel_out);
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, sz))) return;
+    vec2 uv = (vec2(p) + 0.5) / vec2(sz);
+    vec2 v = textureLod(vel_samp, uv, 0.0).xy;
+    vec2 prev_uv = (vec2(p) - (pc.params.x / max(pc.params.y, 1e-5)) * v + 0.5) / vec2(sz);
+    vec2 adv = textureLod(vel_samp, prev_uv, 0.0).xy;
+    adv /= (1.0 + max(0.0, pc.params.z * pc.params.x));
+    imageStore(vel_out, p, vec4(adv, 0.0, 0.0));
+}
+)GLSL";
+
+const char *kGasDivergenceGLSL = R"GLSL(
+#version 450
+layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
+layout(set=0,binding=0,rgba16f) uniform readonly image2D vel_in;
+layout(set=0,binding=1,rgba16f) uniform writeonly image2D aux_out;
+layout(push_constant,std430) uniform Push {
+    vec4 params; // x=dt, y=dx, z=0, w=0
+} pc;
+vec2 rd(ivec2 p, ivec2 sz) { return imageLoad(vel_in, clamp(p, ivec2(0), sz - 1)).xy; }
+void main() {
+    ivec2 sz = imageSize(vel_in);
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, sz))) return;
+    float inv2dx = 0.5 / max(pc.params.y, 1e-5);
+    float div = (rd(p + ivec2(1,0), sz).x - rd(p - ivec2(1,0), sz).x +
+                 rd(p + ivec2(0,1), sz).y - rd(p - ivec2(0,1), sz).y) * inv2dx;
+    imageStore(aux_out, p, vec4(div, 0.0, 0.0, 0.0));
+}
+)GLSL";
+
+const char *kGasPressureGLSL = R"GLSL(
+#version 450
+layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
+layout(set=0,binding=0,rgba16f) uniform readonly image2D aux_in;
+layout(set=0,binding=1,rgba16f) uniform writeonly image2D aux_out;
+layout(push_constant,std430) uniform Push {
+    vec4 params; // x=dt, y=dx, z=relaxation, w=iteration
+} pc;
+float rdp(ivec2 p, ivec2 sz) {
+    if (any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p, sz))) return 0.0;
+    return imageLoad(aux_in, p).y;
+}
+void main() {
+    ivec2 sz = imageSize(aux_in);
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, sz))) return;
+    vec4 cur = imageLoad(aux_in, p);
+    float div = cur.x;
+    float center = cur.y;
+    float dx = max(pc.params.y, 1e-5);
+    float dt = max(pc.params.x, 1e-5);
+    float neighbors = rdp(p + ivec2(1,0), sz) + rdp(p - ivec2(1,0), sz) +
+                      rdp(p + ivec2(0,1), sz) + rdp(p - ivec2(0,1), sz);
+    float next_p = (neighbors - dx * dx * div / dt) * 0.25;
+    float r = clamp(pc.params.z, 0.0, 1.0);
+    int iter = int(pc.params.w);
+    float w = r < 1e-6 ? 1.0 : float((p.x + p.y + iter + 1) & 1) * min(1.93, 1.0 + r);
+    cur.y = (1.0 - w) * center + w * next_p;
+    imageStore(aux_out, p, cur);
+}
+)GLSL";
+
+const char *kGasProjectGLSL = R"GLSL(
+#version 450
+layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
+layout(set=0,binding=0,rgba16f) uniform readonly image2D vel_in;
+layout(set=0,binding=1,rgba16f) uniform readonly image2D aux_in;
+layout(set=0,binding=2,rgba16f) uniform writeonly image2D vel_out;
+layout(push_constant,std430) uniform Push {
+    vec4 params; // x=dt, y=dx, z=0, w=0
+} pc;
+float rdp(ivec2 p, ivec2 sz) {
+    if (any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p, sz))) return 0.0;
+    return imageLoad(aux_in, p).y;
+}
+void main() {
+    ivec2 sz = imageSize(vel_in);
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, sz))) return;
+    vec4 v = imageLoad(vel_in, p);
+    float inv2dx = 0.5 / max(pc.params.y, 1e-5);
+    vec2 grad_p = vec2(rdp(p + ivec2(1,0), sz) - rdp(p - ivec2(1,0), sz),
+                       rdp(p + ivec2(0,1), sz) - rdp(p - ivec2(0,1), sz)) * inv2dx;
+    v.xy -= pc.params.x * grad_p;
+    imageStore(vel_out, p, v);
+}
+)GLSL";
+
+const char *kGasAdvectScalarGLSL = R"GLSL(
+#version 450
+layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
+layout(set=0,binding=0) uniform sampler2D vel_samp;
+layout(set=0,binding=1) uniform sampler2D sc_samp;
+layout(set=0,binding=2,rgba16f) uniform writeonly image2D sc_out;
+layout(set=0,binding=3,rgba16f) uniform writeonly image2D rt_out;
+layout(push_constant,std430) uniform Push {
+    vec4 params; // x=dt, y=dx, z=density_diss, w=temp_diss
+} pc;
+void main() {
+    ivec2 sz = imageSize(sc_out);
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, sz))) return;
+    vec2 uv = (vec2(p) + 0.5) / vec2(sz);
+    vec2 v = textureLod(vel_samp, uv, 0.0).xy;
+    vec2 prev_uv = (vec2(p) - (pc.params.x / max(pc.params.y, 1e-5)) * v + 0.5) / vec2(sz);
+    vec4 sc = textureLod(sc_samp, prev_uv, 0.0);
+    sc.x /= (1.0 + max(0.0, pc.params.z * pc.params.x));
+    sc.y /= (1.0 + max(0.0, pc.params.w * pc.params.x));
+    imageStore(sc_out, p, sc);
+    imageStore(rt_out, p, vec4(sc.x, sc.y, v.x, v.y));
+}
+)GLSL";
+
+// --- 2D Shallow Water (Saint-Venant heightfield + velocity + foam + normals) ---
+const char *kShallowWaterStepGLSL = R"GLSL(
+#version 450
+layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
+layout(set=0,binding=0) uniform sampler2D sw_samp;
+layout(set=0,binding=1,rgba16f) uniform writeonly image2D sw_out;
+layout(set=0,binding=2,rgba16f) uniform writeonly image2D rt_out;
+layout(push_constant,std430) uniform Push {
+    vec4 pos_rad_dt;   // xy=uv center, z=radius_uv, w=dt
+    vec4 sw_params;    // x=gravity, y=dx, z=damping, w=rest_height
+    vec4 impulse;      // x=height_delta, y=vx, z=vy, w=foam_decay
+} pc;
+vec4 rds(ivec2 p, ivec2 sz) {
+    ivec2 c = clamp(p, ivec2(0), sz - 1);
+    return textureLod(sw_samp, (vec2(c) + 0.5) / vec2(sz), 0.0);
+}
+void main() {
+    ivec2 sz = imageSize(sw_out);
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, sz))) return;
+    vec2 uv = (vec2(p) + 0.5) / vec2(sz);
+    float dt = pc.pos_rad_dt.w;
+    float dx = max(pc.sw_params.y, 1e-5);
+    float g = pc.sw_params.x;
+    float damp = pc.sw_params.z;
+    float h0 = pc.sw_params.w;
+
+    vec4 cur = rds(p, sz);
+    // Semi-Lagrangian self-advection of (h, vx, vy, foam)
+    vec2 prev_uv = (vec2(p) - (dt / dx) * cur.yz + 0.5) / vec2(sz);
+    vec4 adv = textureLod(sw_samp, prev_uv, 0.0);
+
+    // 3x3 neighborhood for isotropic Sobel operators & collocated Nyquist anti-checkerboard smoothing
+    vec4 s00 = rds(p + ivec2(-1,-1), sz), s10 = rds(p + ivec2(0,-1), sz), s20 = rds(p + ivec2(1,-1), sz);
+    vec4 s01 = rds(p + ivec2(-1, 0), sz),                              s21 = rds(p + ivec2(1, 0), sz);
+    vec4 s02 = rds(p + ivec2(-1, 1), sz), s12 = rds(p + ivec2(0, 1), sz), s22 = rds(p + ivec2(1, 1), sz);
+
+    float h_avg = (s10.x + s01.x + s21.x + s12.x) * 0.15 + (s00.x + s20.x + s02.x + s22.x) * 0.10;
+    vec2 v_avg = (s10.yz + s01.yz + s21.yz + s12.yz) * 0.15 + (s00.yz + s20.yz + s02.yz + s22.yz) * 0.10;
+    float h = max(0.01, mix(adv.x, h_avg, 0.085));
+    vec2 vel = mix(adv.yz, v_avg, 0.065);
+    float foam = adv.w;
+
+    // Isotropic 3x3 Sobel height gradient drives velocity (momentum equation)
+    float inv8dx = 1.0 / (8.0 * dx);
+    vec2 grad_h = vec2(
+        (s20.x + 2.0 * s21.x + s22.x) - (s00.x + 2.0 * s01.x + s02.x),
+        (s02.x + 2.0 * s12.x + s22.x) - (s00.x + 2.0 * s10.x + s20.x)
+    ) * inv8dx;
+    vel -= g * grad_h * dt;
+
+    // Smooth Gaussian bell impulse so drops excite zero grid-scale ringing
+    float r = max(pc.pos_rad_dt.z, 1e-5);
+    float u = clamp(length(uv - pc.pos_rad_dt.xy) / r, 0.0, 1.0);
+    float falloff = exp(-4.5 * u * u) * (1.0 - u * u);
+    h += pc.impulse.x * falloff * dt;
+    vel += pc.impulse.yz * falloff * dt;
+
+    // Isotropic 3x3 Sobel velocity divergence drives height (continuity equation)
+    float dvx_dx = (s20.y + 2.0 * s21.y + s22.y) - (s00.y + 2.0 * s01.y + s02.y);
+    float dvy_dy = (s02.z + 2.0 * s12.z + s22.z) - (s00.z + 2.0 * s10.z + s20.z);
+    float div_v = (dvx_dx + dvy_dy) * inv8dx;
+    h = max(0.01, h - h * div_v * dt);
+
+    // Damping toward rest height & foam accumulation from wave steepness
+    h = mix(h0, h, 1.0 / (1.0 + max(0.0, damp * dt)));
+    vel /= (1.0 + max(0.0, damp * dt));
+    float steep = length(grad_h);
+    foam = clamp(foam * exp(-pc.impulse.w * dt) + max(0.0, steep - 0.14) * dt * 2.2, 0.0, 1.0);
+
+    // Reflective boundaries
+    if (p.x == 0 || p.x == sz.x - 1) vel.x = 0.0;
+    if (p.y == 0 || p.y == sz.y - 1) vel.y = 0.0;
+
+    imageStore(sw_out, p, vec4(h, vel.x, vel.y, foam));
+    vec3 nrm = normalize(vec3(-grad_h.x, -grad_h.y, 1.0));
+    imageStore(rt_out, p, vec4(nrm.x * 0.5 + 0.5, nrm.y * 0.5 + 0.5, h - h0, foam));
+}
+)GLSL";
+
+const char *kSwImpulseGLSL = R"GLSL(
+#version 450
+layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
+layout(set=0,binding=0,rgba16f) uniform image2D sw_io;
+layout(push_constant,std430) uniform Push {
+    vec4 pos_rad_dt;   // xy=uv center, z=radius_uv, w=dt
+    vec4 impulse;      // x=height_delta, y=vx, z=vy, w=0
+} pc;
+void main() {
+    ivec2 sz = imageSize(sw_io);
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, sz))) return;
+    vec2 uv = (vec2(p) + 0.5) / vec2(sz);
+    float r = max(pc.pos_rad_dt.z, 1e-5);
+    float d = length(uv - pc.pos_rad_dt.xy);
+    if (d >= r) return;
+    float u = clamp(d / r, 0.0, 1.0);
+    float falloff = exp(-4.5 * u * u) * (1.0 - u * u);
+    vec4 cur = imageLoad(sw_io, p);
+    float dt = pc.pos_rad_dt.w;
+    cur.x = max(0.01, cur.x + pc.impulse.x * falloff * dt);
+    cur.yz += pc.impulse.yz * falloff * dt;
+    imageStore(sw_io, p, cur);
+}
+)GLSL";
+
+// --- 2D FLIP Liquid Compute Shaders ---
+const char *kFlip2DP2GGLSL = R"GLSL(
+#version 450
+layout(local_size_x=64,local_size_y=1,local_size_z=1) in;
+layout(set=0,binding=0,std430) readonly buffer Particles { vec4 p[]; } parts; // xy=pos_m, zw=vel_mps
+layout(set=0,binding=1,std430) buffer Accum { int a[]; } accum; // 4 ints/cell: vx,vy,w,0 (*4096)
+layout(push_constant,std430) uniform Push {
+    vec4 dom_cnt; // xy=world_wh, z=particle_count, w=0
+    ivec4 gsize;  // xy=grid_size
+} pc;
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= uint(pc.dom_cnt.z)) return;
+    vec2 pos = parts.p[idx].xy;
+    vec2 vel = parts.p[idx].zw;
+    vec2 uv = clamp(pos / max(pc.dom_cnt.xy, vec2(1e-4)), vec2(0.0), vec2(0.9999));
+    vec2 gp = uv * vec2(pc.gsize.xy) - 0.5;
+    ivec2 base = ivec2(floor(gp));
+    vec2 f = gp - vec2(base);
+    ivec2 sz = pc.gsize.xy;
+    const float SCALE = 4096.0;
+    for (int dy = 0; dy <= 1; ++dy) {
+        int iy = clamp(base.y + dy, 0, sz.y - 1);
+        float wy = dy == 0 ? (1.0 - f.y) : f.y;
+        for (int dx = 0; dx <= 1; ++dx) {
+            int ix = clamp(base.x + dx, 0, sz.x - 1);
+            float wx = dx == 0 ? (1.0 - f.x) : f.x;
+            float w = wx * wy;
+            if (w < 1e-5) continue;
+            int cell = (ix + sz.x * iy) * 4;
+            atomicAdd(accum.a[cell + 0], int(round(clamp(vel.x, -80.0, 80.0) * w * SCALE)));
+            atomicAdd(accum.a[cell + 1], int(round(clamp(vel.y, -80.0, 80.0) * w * SCALE)));
+            atomicAdd(accum.a[cell + 2], int(round(w * SCALE)));
+        }
+    }
+}
+)GLSL";
+
+const char *kFlip2DNormGLSL = R"GLSL(
+#version 450
+layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
+layout(set=0,binding=0,std430) readonly buffer Accum { int a[]; } accum;
+layout(set=0,binding=1,std430) writeonly buffer VelOut { vec4 v[]; } vout;
+layout(set=0,binding=2,std430) writeonly buffer VelOld { vec4 v[]; } vold;
+layout(push_constant,std430) uniform Push {
+    vec4 params; // x=grav_y, y=dt, z=open_flags, w=col_rad_uv
+    vec4 dom_col; // xy=world_wh, zw=col_uv
+    ivec4 gsize;  // xy=grid_size
+} pc;
+void main() {
+    ivec2 sz = pc.gsize.xy;
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, sz))) return;
+    int cell = p.x + sz.x * p.y;
+    int b = cell * 4;
+    float w = float(accum.a[b + 2]) / 4096.0;
+    int oflags = int(pc.params.z);
+    bool wall = (p.x == 0 && (oflags & 1) == 0) || (p.x == sz.x - 1 && (oflags & 2) == 0) ||
+                (p.y == 0 && (oflags & 4) == 0) || (p.y == sz.y - 1 && (oflags & 8) == 0);
+    if (!wall && pc.params.w > 0.001) {
+        vec2 uv = (vec2(p) + 0.5) / vec2(sz);
+        if (length(uv - pc.dom_col.zw) <= pc.params.w) wall = true;
+    }
+    vec2 v = vec2(0.0);
+    float ctype = 2.0; // Air
+    if (wall) {
+        ctype = 1.0; // Solid
+    } else if (w > 1e-4) {
+        vec2 vp = vec2(float(accum.a[b + 0]), float(accum.a[b + 1])) / (4096.0 * w);
+        vold.v[cell] = vec4(vp, 0.0, 0.0);
+        v = vp + vec2(0.0, pc.params.x * pc.params.y);
+        ctype = 0.0; // Fluid
+    }
+    if (ctype != 0.0) vold.v[cell] = vec4(0.0, 0.0, ctype, 0.0);
+    vout.v[cell] = vec4(v, ctype, min(w, 1.0));
+}
+)GLSL";
+
+const char *kFlip2DDivGLSL = R"GLSL(
+#version 450
+layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
+layout(set=0,binding=0,std430) readonly buffer VelIn { vec4 v[]; } vin;
+layout(set=0,binding=1,std430) writeonly buffer PressOut { vec2 p[]; } pout;
+layout(push_constant,std430) uniform Push {
+    vec4 params; // x=dt, y=dx
+    ivec4 gsize;
+} pc;
+vec2 rdv(ivec2 q, ivec2 sz) {
+    ivec2 c = clamp(q, ivec2(0), sz - 1);
+    vec4 v = vin.v[c.x + sz.x * c.y];
+    return v.z == 1.0 ? vec2(0.0) : v.xy;
+}
+void main() {
+    ivec2 sz = pc.gsize.xy;
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, sz))) return;
+    int cell = p.x + sz.x * p.y;
+    float inv2dx = 0.5 / max(pc.params.y, 1e-5);
+    float div = ((rdv(p + ivec2(1,0), sz).x - rdv(p - ivec2(1,0), sz).x) +
+                 (rdv(p + ivec2(0,1), sz).y - rdv(p - ivec2(0,1), sz).y)) * inv2dx;
+    pout.p[cell] = vec2(div, 0.0);
+}
+)GLSL";
+
+const char *kFlip2DPressGLSL = R"GLSL(
+#version 450
+layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
+layout(set=0,binding=0,std430) readonly buffer VelIn { vec4 v[]; } vin;
+layout(set=0,binding=1,std430) readonly buffer PressIn { vec2 p[]; } pin;
+layout(set=0,binding=2,std430) writeonly buffer PressOut { vec2 p[]; } pout;
+layout(push_constant,std430) uniform Push {
+    vec4 params; // x=dt, y=dx, z=relaxation, w=iteration
+    ivec4 gsize;
+} pc;
+void main() {
+    ivec2 sz = pc.gsize.xy;
+    ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(pos, sz))) return;
+    int cell = pos.x + sz.x * pos.y;
+    vec2 cur = pin.p[cell];
+    if (vin.v[cell].z > 0.5) { pout.p[cell] = vec2(cur.x, 0.0); return; }
+    float neighbors = 0.0;
+    int divisor = 4;
+    const ivec2 offs[4] = ivec2[4](ivec2(1,0), ivec2(-1,0), ivec2(0,1), ivec2(0,-1));
+    for (int i = 0; i < 4; ++i) {
+        ivec2 q = pos + offs[i];
+        if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, sz))) { --divisor; continue; }
+        int qidx = q.x + sz.x * q.y;
+        float qt = vin.v[qidx].z;
+        if (qt == 1.0) --divisor;
+        else if (qt == 0.0) neighbors += pin.p[qidx].y;
+    }
+    if (divisor <= 0) { pout.p[cell] = vec2(cur.x, 0.0); return; }
+    float dx = max(pc.params.y, 1e-5);
+    float dt = max(pc.params.x, 1e-5);
+    float next_p = (neighbors - dx * dx * cur.x / dt) / float(divisor);
+    float r = clamp(pc.params.z, 0.0, 1.0);
+    int iter = int(pc.params.w);
+    float w = r < 1e-6 ? 1.0 : float((pos.x + pos.y + iter + 1) & 1) * min(1.93, 1.0 + r);
+    pout.p[cell] = vec2(cur.x, (1.0 - w) * cur.y + w * next_p);
+}
+)GLSL";
+
+const char *kFlip2DProjGLSL = R"GLSL(
+#version 450
+layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
+layout(set=0,binding=0,std430) readonly buffer VelIn { vec4 v[]; } vin;
+layout(set=0,binding=1,std430) readonly buffer PressIn { vec2 p[]; } pin;
+layout(set=0,binding=2,std430) writeonly buffer VelOut { vec4 v[]; } vout;
+layout(push_constant,std430) uniform Push {
+    vec4 params; // x=dt, y=dx
+    ivec4 gsize;
+} pc;
+float rdp(ivec2 q, ivec2 sz, float cp) {
+    if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, sz))) return 0.0;
+    vec4 v = vin.v[q.x + sz.x * q.y];
+    if (v.z == 1.0) return cp;
+    if (v.z == 2.0) return 0.0;
+    return pin.p[q.x + sz.x * q.y].y;
+}
+void main() {
+    ivec2 sz = pc.gsize.xy;
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, sz))) return;
+    int cell = p.x + sz.x * p.y;
+    vec4 v = vin.v[cell];
+    if (v.z == 0.0) {
+        float cp = pin.p[cell].y;
+        float inv2dx = 0.5 / max(pc.params.y, 1e-5);
+        vec2 grad_p = vec2(rdp(p + ivec2(1,0), sz, cp) - rdp(p - ivec2(1,0), sz, cp),
+                           rdp(p + ivec2(0,1), sz, cp) - rdp(p - ivec2(0,1), sz, cp)) * inv2dx;
+        v.xy -= pc.params.x * grad_p;
+    } else if (v.z == 1.0) {
+        v.xy = vec2(0.0);
+    }
+    vout.v[cell] = v;
+}
+)GLSL";
+
+const char *kFlip2DG2PGLSL = R"GLSL(
+#version 450
+layout(local_size_x=64,local_size_y=1,local_size_z=1) in;
+layout(set=0,binding=0,std430) buffer Particles { vec4 p[]; } parts;
+layout(set=0,binding=1,std430) readonly buffer VelNew { vec4 v[]; } vnew;
+layout(set=0,binding=2,std430) readonly buffer VelOld { vec4 v[]; } vold;
+layout(push_constant,std430) uniform Push {
+    vec4 dom_dt; // xy=world_wh, z=dt, w=particle_count
+    vec4 col_cfg; // x=flip_ratio, y=col_rad_uv, zw=col_uv
+    ivec4 gsize;  // xy=grid_size
+} pc;
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= uint(pc.dom_dt.w)) return;
+    vec2 pos = parts.p[idx].xy;
+    vec2 vel = parts.p[idx].zw;
+    vec2 ext = max(pc.dom_dt.xy, vec2(1e-4));
+    vec2 uv = clamp(pos / ext, vec2(0.0), vec2(0.9999));
+    vec2 gp = uv * vec2(pc.gsize.xy) - 0.5;
+    ivec2 base = ivec2(floor(gp));
+    vec2 f = gp - vec2(base);
+    ivec2 sz = pc.gsize.xy;
+    vec2 pic_v = vec2(0.0), old_v = vec2(0.0);
+    for (int dy = 0; dy <= 1; ++dy) {
+        int iy = clamp(base.y + dy, 0, sz.y - 1);
+        float wy = dy == 0 ? (1.0 - f.y) : f.y;
+        for (int dx = 0; dx <= 1; ++dx) {
+            int ix = clamp(base.x + dx, 0, sz.x - 1);
+            float wx = dx == 0 ? (1.0 - f.x) : f.x;
+            float w = wx * wy;
+            int cell = ix + sz.x * iy;
+            pic_v += vnew.v[cell].xy * w;
+            old_v += vold.v[cell].xy * w;
+        }
+    }
+    vel = mix(pic_v, vel + (pic_v - old_v), clamp(pc.col_cfg.x, 0.0, 1.0));
+    pos += vel * pc.dom_dt.z;
+    if (pc.col_cfg.y > 0.001) {
+        vec2 cpos = pc.col_cfg.zw * ext;
+        float r_m = pc.col_cfg.y * max(ext.x, ext.y);
+        vec2 d = pos - cpos;
+        float dl = length(d);
+        if (dl < r_m && dl > 1e-5) {
+            vec2 nrm = d / dl;
+            pos = cpos + nrm * r_m;
+            float vn = dot(vel, nrm);
+            if (vn < 0.0) vel -= nrm * vn;
+        }
+    }
+    vec2 cell_sz = ext / vec2(sz);
+    vec2 lo = cell_sz * 1.1;
+    vec2 hi = ext - cell_sz * 1.1;
+    for (int a = 0; a < 2; ++a) {
+        if (pos[a] < lo[a]) { pos[a] = lo[a]; if (vel[a] < 0.0) vel[a] = 0.0; }
+        if (pos[a] > hi[a]) { pos[a] = hi[a]; if (vel[a] > 0.0) vel[a] = 0.0; }
+    }
+    parts.p[idx] = vec4(pos, vel);
+}
+)GLSL";
+
+const char *kFlip2DSplatGLSL = R"GLSL(
+#version 450
+layout(local_size_x=64,local_size_y=1,local_size_z=1) in;
+layout(set=0,binding=0,std430) readonly buffer Particles { vec4 p[]; } parts;
+layout(set=0,binding=1,std430) buffer SurfAccum { int s[]; } surf;
+layout(push_constant,std430) uniform Push {
+    vec4 dom_cnt; // xy=world_wh, z=particle_count
+    ivec4 gsize;
+} pc;
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= uint(pc.dom_cnt.z)) return;
+    vec2 pos = parts.p[idx].xy;
+    vec2 uv = clamp(pos / max(pc.dom_cnt.xy, vec2(1e-4)), vec2(0.0), vec2(0.9999));
+    vec2 gp = uv * vec2(pc.gsize.xy) - 0.5;
+    ivec2 c = ivec2(round(gp));
+    ivec2 sz = pc.gsize.xy;
+    float spd = length(parts.p[idx].zw);
+    for (int dy = -1; dy <= 1; ++dy) {
+        int iy = c.y + dy;
+        if (iy < 0 || iy >= sz.y) continue;
+        for (int dx = -1; dx <= 1; ++dx) {
+            int ix = c.x + dx;
+            if (ix < 0 || ix >= sz.x) continue;
+            float dist = length(vec2(ix, iy) - gp);
+            float w = max(0.0, 1.35 - dist) / 1.35;
+            if (w > 0.0) {
+                int cell = (ix + sz.x * iy) * 2;
+                atomicAdd(surf.s[cell + 0], int(round(w * 256.0)));
+                atomicAdd(surf.s[cell + 1], int(round(w * min(spd, 20.0) * 64.0)));
+            }
+        }
+    }
+}
+)GLSL";
+
+const char *kFlip2DPublishGLSL = R"GLSL(
+#version 450
+layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
+layout(set=0,binding=0,std430) readonly buffer SurfAccum { int s[]; } surf;
+layout(set=0,binding=1,std430) readonly buffer VelNew { vec4 v[]; } vnew;
+layout(set=0,binding=2,rgba16f) uniform writeonly image2D rt_out;
+layout(push_constant,std430) uniform Push { ivec4 gsize; } pc;
+void main() {
+    ivec2 sz = pc.gsize.xy;
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, sz))) return;
+    float wsum = 0.0, spd_sum = 0.0, ksum = 0.0;
+    for (int dy = -2; dy <= 2; ++dy) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            ivec2 q = clamp(p + ivec2(dx, dy), ivec2(0), sz - 1);
+            int c = (q.x + sz.x * q.y) * 2;
+            float k = exp(-0.35 * float(dx * dx + dy * dy));
+            wsum += k * float(surf.s[c + 0]) / 256.0;
+            spd_sum += k * float(surf.s[c + 1]) / 64.0;
+            ksum += k;
+        }
+    }
+    float cov = clamp(wsum / max(ksum * 1.15, 1e-4), 0.0, 1.0);
+    float alpha = cov;
+    vec2 vel = vnew.v[p.x + sz.x * p.y].xy;
+    float foam = wsum > 1e-3 ? clamp((spd_sum / wsum) * 0.28, 0.0, 1.0) : 0.0;
+    imageStore(rt_out, p, vec4(alpha, vel.x, vel.y, foam));
+}
+)GLSL";
+
+} // namespace
+
+String Execution::build_pass(RenderingDevice *rd, Pass &pass, const String &glsl) {
+    Ref<RDShaderSource> src;
+    src.instantiate();
+    src->set_stage_source(RenderingDevice::SHADER_STAGE_COMPUTE, glsl);
+    Ref<RDShaderSPIRV> spirv = rd->shader_compile_spirv_from_source(src);
+    if (spirv.is_null())
+        return "Grid2D compute shader SPIR-V compilation failed.";
+    String err = spirv->get_stage_compile_error(RenderingDevice::SHADER_STAGE_COMPUTE);
+    if (!err.is_empty())
+        return "Grid2D compute compile error: " + err;
+    pass.shader = rd->shader_create_from_spirv(spirv);
+    if (!pass.shader.is_valid())
+        return "Could not create Grid2D shader.";
+    pass.pipeline = rd->compute_pipeline_create(pass.shader);
+    if (!pass.pipeline.is_valid())
+        return "Could not create Grid2D compute pipeline.";
+    return "";
+}
+
+void Execution::free_pass(RenderingDevice *rd, Pass &pass) {
+    for (int i = 0; i < 4; ++i) {
+        if (pass.sets[i].is_valid()) {
+            rd->free_rid(pass.sets[i]);
+            pass.sets[i] = RID();
+        }
+    }
+    if (pass.pipeline.is_valid()) {
+        rd->free_rid(pass.pipeline);
+        pass.pipeline = RID();
+    }
+    if (pass.shader.is_valid()) {
+        rd->free_rid(pass.shader);
+        pass.shader = RID();
+    }
+}
+
+String Execution::initialize(RenderingDevice *rd, const Dictionary &config) {
+    clear(rd);
+    String mode_name = String(config.get("mode", "gas")).to_lower();
+    if (mode_name == "shallow_water" || mode_name == "shallowwater")
+        mode = MODE_SHALLOW_WATER;
+    else if (mode_name == "flip" || mode_name == "flip2d" || mode_name == "flip_2d")
+        mode = MODE_FLIP_2D;
+    else
+        mode = MODE_GAS_2D;
+    size = Vector2i(std::clamp<int>(int(config.get("width", 128)), 4, 4096),
+                    std::clamp<int>(int(config.get("height", 128)), 4, 4096));
+    pressure_iterations = std::clamp<int>(int(config.get("pressure_iterations", 12)), 1, 128);
+    dx = std::max(1e-4f, float(double(config.get("dx", 1.0))));
+    relaxation = std::clamp(float(double(config.get("relaxation", 0.9))), 0.0f, 1.0f);
+    vorticity = float(double(config.get("vorticity", 8.0)));
+    buoyancy_temp = float(double(config.get("buoyancy_temperature", 1.0)));
+    buoyancy_density = float(double(config.get("buoyancy_density", 0.0)));
+    density_dissipation = float(double(config.get("density_dissipation", 1.5)));
+    temperature_dissipation = float(double(config.get("temperature_dissipation", 2.0)));
+    velocity_dissipation = float(double(config.get("velocity_dissipation", 0.1)));
+    sw_gravity = float(double(config.get("gravity", 9.81)));
+    sw_damping = float(double(config.get("damping", 0.15)));
+    sw_rest_height = std::max(0.05f, float(double(config.get("rest_height", 1.0))));
+    sw_foam_decay = float(double(config.get("foam_decay", 0.8)));
+
+    Ref<RDSamplerState> st;
+    st.instantiate();
+    st->set_min_filter(RenderingDevice::SAMPLER_FILTER_LINEAR);
+    st->set_mag_filter(RenderingDevice::SAMPLER_FILTER_LINEAR);
+    st->set_repeat_u(RenderingDevice::SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE);
+    st->set_repeat_v(RenderingDevice::SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE);
+    st->set_max_lod(0.0);
+    sampler = rd->sampler_create(st);
+    if (!sampler.is_valid())
+        return "Could not create Grid2D sampler.";
+
+    Color init_sc = (mode == MODE_SHALLOW_WATER) ? Color(sw_rest_height, 0, 0, 0) : Color(0, 0, 0, 0);
+    for (int i = 0; i < 2; ++i) {
+        scalar_img[i] = create_image_2d(rd, size, RenderingDevice::DATA_FORMAT_R16G16B16A16_SFLOAT, init_sc);
+        if (!scalar_img[i].is_valid())
+            return "Could not allocate Grid2D scalar texture.";
+        if (mode == MODE_GAS_2D) {
+            vel_img[i] = create_image_2d(rd, size, RenderingDevice::DATA_FORMAT_R16G16B16A16_SFLOAT, Color(0, 0, 0, 0));
+            aux_img[i] = create_image_2d(rd, size, RenderingDevice::DATA_FORMAT_R16G16B16A16_SFLOAT, Color(0, 0, 0, 0));
+            if (!vel_img[i].is_valid() || !aux_img[i].is_valid())
+                return "Could not allocate Grid2D gas textures.";
+        }
+    }
+    rt_img = create_image_2d(rd, size, RenderingDevice::DATA_FORMAT_R16G16B16A16_SFLOAT, Color(0, 0, 0, 0));
+    if (!rt_img.is_valid())
+        return "Could not allocate Grid2D render target.";
+    if (rd == RenderingServer::get_singleton()->get_rendering_device()) {
+        texture.instantiate();
+        texture->set_texture_rd_rid(rt_img);
+    }
+
+    if (mode == MODE_SHALLOW_WATER) {
+        String err = build_pass(rd, p_sw_step, kShallowWaterStepGLSL);
+        if (!err.is_empty()) return err;
+        err = build_pass(rd, p_sw_impulse, kSwImpulseGLSL);
+        if (!err.is_empty()) return err;
+        for (int s = 0; s < 2; ++s) {
+            TypedArray<RDUniform> u;
+            u.append(samp_uniform(0, sampler, scalar_img[s]));
+            u.append(img_uniform(1, scalar_img[1 - s]));
+            u.append(img_uniform(2, rt_img));
+            p_sw_step.sets[s] = rd->uniform_set_create(u, p_sw_step.shader, 0);
+
+            TypedArray<RDUniform> ui;
+            ui.append(img_uniform(0, scalar_img[s]));
+            p_sw_impulse.sets[s] = rd->uniform_set_create(ui, p_sw_impulse.shader, 0);
+        }
+        return "";
+    }
+    if (mode == MODE_FLIP_2D) {
+        flip_world_w = std::max(0.1f, float(double(config.get("world_w", 10.24))));
+        flip_world_h = std::max(0.1f, float(double(config.get("world_h", 5.12))));
+        flip_ratio = std::clamp(float(double(config.get("flip_ratio", 0.85))), 0.0f, 1.0f);
+        flip_gravity = float(double(config.get("gravity", 9.81)));
+        flip_max_particles = std::clamp<int>(int(config.get("max_particles", 65536)), 64, 500000);
+        flip_open_faces = int(config.get("open_faces", 0));
+        float water_h_uv = std::clamp(float(double(config.get("water_height_uv", 0.0))), 0.0f, 0.95f);
+
+        PackedFloat32Array pinit;
+        pinit.resize(flip_max_particles * 4);
+        pinit.fill(0.0f);
+        flip_particle_count = 0;
+        if (water_h_uv > 0.005f) {
+            float cell_m_x = flip_world_w / float(size.x);
+            float cell_m_y = flip_world_h / float(size.y);
+            float max_y = water_h_uv * flip_world_h;
+            for (int y = 1; y < size.y - 1 && flip_particle_count < flip_max_particles; ++y) {
+                float yc = (float(y) + 0.5f) * cell_m_y;
+                if (yc > max_y) break;
+                for (int x = 1; x < size.x - 1 && flip_particle_count < flip_max_particles; ++x) {
+                    for (int sy = 0; sy < 2; ++sy) {
+                        for (int sx = 0; sx < 2; ++sx) {
+                            if (flip_particle_count >= flip_max_particles) break;
+                            int o = flip_particle_count * 4;
+                            pinit.set(o + 0, (float(x) + 0.25f + 0.5f * float(sx)) * cell_m_x);
+                            pinit.set(o + 1, (float(y) + 0.25f + 0.5f * float(sy)) * cell_m_y);
+                            pinit.set(o + 2, 0.0f);
+                            pinit.set(o + 3, 0.0f);
+                            ++flip_particle_count;
+                        }
+                    }
+                }
+            }
+        }
+        flip_write_cursor = flip_particle_count % flip_max_particles;
+        auto mk_ssbo = [&](RID buf_src, int64_t sz, const PackedByteArray &init_bytes = PackedByteArray()) {
+            return init_bytes.is_empty() ? rd->storage_buffer_create(sz) : rd->storage_buffer_create(sz, init_bytes);
+        };
+        auto u_ssbo = [](int binding, RID rid) {
+            Ref<RDUniform> u; u.instantiate();
+            u->set_uniform_type(RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER);
+            u->set_binding(binding); u->add_id(rid);
+            return u;
+        };
+        PackedByteArray pb = pinit.to_byte_array();
+        flip_particle_buf = rd->storage_buffer_create(pb.size(), pb);
+        int64_t cells = int64_t(size.x) * size.y;
+        flip_p2g_accum_buf = mk_ssbo(RID(), cells * 16);
+        flip_vel_buf[0] = mk_ssbo(RID(), cells * 16);
+        flip_vel_buf[1] = mk_ssbo(RID(), cells * 16);
+        flip_vel_old_buf = mk_ssbo(RID(), cells * 16);
+        flip_press_buf[0] = mk_ssbo(RID(), cells * 8);
+        flip_press_buf[1] = mk_ssbo(RID(), cells * 8);
+        flip_surf_accum_buf = mk_ssbo(RID(), cells * 8);
+        if (!flip_particle_buf.is_valid() || !flip_p2g_accum_buf.is_valid() ||
+            !flip_vel_buf[0].is_valid() || !flip_vel_buf[1].is_valid() ||
+            !flip_vel_old_buf.is_valid() || !flip_press_buf[0].is_valid() ||
+            !flip_press_buf[1].is_valid() || !flip_surf_accum_buf.is_valid())
+            return "Could not allocate Grid2D FLIP buffers.";
+
+        String err;
+        if (!(err = build_pass(rd, p_flip_p2g, kFlip2DP2GGLSL)).is_empty()) return err;
+        if (!(err = build_pass(rd, p_flip_norm, kFlip2DNormGLSL)).is_empty()) return err;
+        if (!(err = build_pass(rd, p_flip_div, kFlip2DDivGLSL)).is_empty()) return err;
+        if (!(err = build_pass(rd, p_flip_press, kFlip2DPressGLSL)).is_empty()) return err;
+        if (!(err = build_pass(rd, p_flip_proj, kFlip2DProjGLSL)).is_empty()) return err;
+        if (!(err = build_pass(rd, p_flip_g2p, kFlip2DG2PGLSL)).is_empty()) return err;
+        if (!(err = build_pass(rd, p_flip_splat, kFlip2DSplatGLSL)).is_empty()) return err;
+        if (!(err = build_pass(rd, p_flip_publish, kFlip2DPublishGLSL)).is_empty()) return err;
+
+        {
+            TypedArray<RDUniform> u; u.append(u_ssbo(0, flip_particle_buf)); u.append(u_ssbo(1, flip_p2g_accum_buf));
+            p_flip_p2g.sets[0] = rd->uniform_set_create(u, p_flip_p2g.shader, 0);
+        }
+        {
+            TypedArray<RDUniform> u; u.append(u_ssbo(0, flip_p2g_accum_buf)); u.append(u_ssbo(1, flip_vel_buf[0])); u.append(u_ssbo(2, flip_vel_old_buf));
+            p_flip_norm.sets[0] = rd->uniform_set_create(u, p_flip_norm.shader, 0);
+        }
+        {
+            TypedArray<RDUniform> u; u.append(u_ssbo(0, flip_particle_buf)); u.append(u_ssbo(1, flip_surf_accum_buf));
+            p_flip_splat.sets[0] = rd->uniform_set_create(u, p_flip_splat.shader, 0);
+        }
+        for (int v = 0; v < 2; ++v) {
+            TypedArray<RDUniform> ud; ud.append(u_ssbo(0, flip_vel_buf[v])); ud.append(u_ssbo(1, flip_press_buf[0]));
+            p_flip_div.sets[v] = rd->uniform_set_create(ud, p_flip_div.shader, 0);
+
+            TypedArray<RDUniform> ug; ug.append(u_ssbo(0, flip_particle_buf)); ug.append(u_ssbo(1, flip_vel_buf[v])); ug.append(u_ssbo(2, flip_vel_old_buf));
+            p_flip_g2p.sets[v] = rd->uniform_set_create(ug, p_flip_g2p.shader, 0);
+
+            TypedArray<RDUniform> upub; upub.append(u_ssbo(0, flip_surf_accum_buf)); upub.append(u_ssbo(1, flip_vel_buf[v])); upub.append(img_uniform(2, rt_img));
+            p_flip_publish.sets[v] = rd->uniform_set_create(upub, p_flip_publish.shader, 0);
+
+            for (int p = 0; p < 2; ++p) {
+                TypedArray<RDUniform> upr; upr.append(u_ssbo(0, flip_vel_buf[v])); upr.append(u_ssbo(1, flip_press_buf[p])); upr.append(u_ssbo(2, flip_press_buf[1 - p]));
+                p_flip_press.sets[v * 2 + p] = rd->uniform_set_create(upr, p_flip_press.shader, 0);
+
+                TypedArray<RDUniform> upj; upj.append(u_ssbo(0, flip_vel_buf[v])); upj.append(u_ssbo(1, flip_press_buf[p])); upj.append(u_ssbo(2, flip_vel_buf[1 - v]));
+                p_flip_proj.sets[v * 2 + p] = rd->uniform_set_create(upj, p_flip_proj.shader, 0);
+            }
+        }
+        flip_vel_idx = flip_press_idx = 0;
+        if (flip_particle_count > 0) {
+            rd->buffer_clear(flip_surf_accum_buf, 0, cells * 8);
+            rd->buffer_clear(flip_vel_buf[0], 0, cells * 16);
+            int64_t l = rd->compute_list_begin();
+            PackedByteArray spc; spc.resize(32);
+            spc.encode_float(0, flip_world_w); spc.encode_float(4, flip_world_h); spc.encode_float(8, float(flip_particle_count)); spc.encode_float(12, 0.0f);
+            spc.encode_s32(16, size.x); spc.encode_s32(20, size.y); spc.encode_s32(24, 0); spc.encode_s32(28, 0);
+            rd->compute_list_bind_compute_pipeline(l, p_flip_splat.pipeline);
+            rd->compute_list_bind_uniform_set(l, p_flip_splat.sets[0], 0);
+            rd->compute_list_set_push_constant(l, spc, spc.size());
+            rd->compute_list_dispatch(l, (flip_particle_count + 63) / 64, 1, 1);
+            rd->compute_list_add_barrier(l);
+            PackedByteArray ppc; ppc.resize(16);
+            ppc.encode_s32(0, size.x); ppc.encode_s32(4, size.y); ppc.encode_s32(8, 0); ppc.encode_s32(12, 0);
+            rd->compute_list_bind_compute_pipeline(l, p_flip_publish.pipeline);
+            rd->compute_list_bind_uniform_set(l, p_flip_publish.sets[0], 0);
+            rd->compute_list_set_push_constant(l, ppc, ppc.size());
+            rd->compute_list_dispatch(l, (size.x + 7) / 8, (size.y + 7) / 8, 1);
+            rd->compute_list_end();
+        }
+        return "";
+    }
+
+    String err;
+    if (!(err = build_pass(rd, p_inject, kGasInjectGLSL)).is_empty()) return err;
+    if (!(err = build_pass(rd, p_curl_vort, kGasCurlVortGLSL)).is_empty()) return err;
+    if (!(err = build_pass(rd, p_advect_vel, kGasAdvectVelGLSL)).is_empty()) return err;
+    if (!(err = build_pass(rd, p_divergence, kGasDivergenceGLSL)).is_empty()) return err;
+    if (!(err = build_pass(rd, p_pressure, kGasPressureGLSL)).is_empty()) return err;
+    if (!(err = build_pass(rd, p_project, kGasProjectGLSL)).is_empty()) return err;
+    if (!(err = build_pass(rd, p_advect_scalar, kGasAdvectScalarGLSL)).is_empty()) return err;
+
+    for (int v = 0; v < 2; ++v) {
+        for (int s = 0; s < 2; ++s) {
+            TypedArray<RDUniform> u;
+            u.append(img_uniform(0, vel_img[v]));
+            u.append(img_uniform(1, vel_img[1 - v]));
+            u.append(img_uniform(2, scalar_img[s]));
+            u.append(img_uniform(3, scalar_img[1 - s]));
+            p_inject.sets[v * 2 + s] = rd->uniform_set_create(u, p_inject.shader, 0);
+
+            TypedArray<RDUniform> ua;
+            ua.append(samp_uniform(0, sampler, vel_img[v]));
+            ua.append(samp_uniform(1, sampler, scalar_img[s]));
+            ua.append(img_uniform(2, scalar_img[1 - s]));
+            ua.append(img_uniform(3, rt_img));
+            p_advect_scalar.sets[v * 2 + s] = rd->uniform_set_create(ua, p_advect_scalar.shader, 0);
+
+            TypedArray<RDUniform> up;
+            up.append(img_uniform(0, vel_img[v]));
+            up.append(img_uniform(1, aux_img[s]));
+            up.append(img_uniform(2, vel_img[1 - v]));
+            p_project.sets[v * 2 + s] = rd->uniform_set_create(up, p_project.shader, 0);
+        }
+        TypedArray<RDUniform> uc;
+        uc.append(img_uniform(0, vel_img[v]));
+        uc.append(img_uniform(1, vel_img[1 - v]));
+        p_curl_vort.sets[v] = rd->uniform_set_create(uc, p_curl_vort.shader, 0);
+
+        TypedArray<RDUniform> uv;
+        uv.append(samp_uniform(0, sampler, vel_img[v]));
+        uv.append(img_uniform(1, vel_img[1 - v]));
+        p_advect_vel.sets[v] = rd->uniform_set_create(uv, p_advect_vel.shader, 0);
+
+        TypedArray<RDUniform> ud;
+        ud.append(img_uniform(0, vel_img[v]));
+        ud.append(img_uniform(1, aux_img[0]));
+        p_divergence.sets[v] = rd->uniform_set_create(ud, p_divergence.shader, 0);
+
+        TypedArray<RDUniform> upr;
+        upr.append(img_uniform(0, aux_img[v]));
+        upr.append(img_uniform(1, aux_img[1 - v]));
+        p_pressure.sets[v] = rd->uniform_set_create(upr, p_pressure.shader, 0);
+    }
+    return "";
+}
+
+String Execution::step(RenderingDevice *rd, float dt, const Dictionary &impulse, bool local) {
+    if (!rt_img.is_valid() || dt <= 0.0f)
+        return "";
+    int gx = (size.x + 7) / 8;
+    int gy = (size.y + 7) / 8;
+    int64_t list = rd->compute_list_begin();
+
+    if (mode == MODE_SHALLOW_WATER) {
+        if (impulse.has("impulses")) {
+            Array imps = impulse["impulses"];
+            for (int ii = 0; ii < imps.size(); ++ii) {
+                if (imps[ii].get_type() != Variant::DICTIONARY) continue;
+                Dictionary im = imps[ii];
+                Vector2 ip = im.get("position_uv", Vector2(0.5f, 0.5f));
+                float ir = float(double(im.get("radius_uv", 0.05)));
+                float idh = float(double(im.get("height", 0.0)));
+                Vector2 iiv = im.get("velocity", Vector2());
+                PackedFloat32Array ipc; ipc.resize(8);
+                ipc.set(0, ip.x); ipc.set(1, ip.y); ipc.set(2, ir); ipc.set(3, dt);
+                ipc.set(4, idh); ipc.set(5, iiv.x); ipc.set(6, iiv.y); ipc.set(7, 0.0f);
+                PackedByteArray ibytes = ipc.to_byte_array();
+                rd->compute_list_bind_compute_pipeline(list, p_sw_impulse.pipeline);
+                rd->compute_list_bind_uniform_set(list, p_sw_impulse.sets[scalar_idx], 0);
+                rd->compute_list_set_push_constant(list, ibytes, ibytes.size());
+                rd->compute_list_dispatch(list, gx, gy, 1);
+                rd->compute_list_add_barrier(list);
+            }
+        }
+        Vector2 pos = impulse.get("position_uv", Vector2(0.5f, 0.5f));
+        float rad = float(double(impulse.get("radius_uv", 0.08)));
+        float dh = float(double(impulse.get("height", 0.0)));
+        Vector2 iv = impulse.get("velocity", Vector2(0.0f, 0.0f));
+        PackedFloat32Array pc;
+        pc.resize(12);
+        pc.set(0, pos.x); pc.set(1, pos.y); pc.set(2, rad); pc.set(3, dt);
+        pc.set(4, sw_gravity); pc.set(5, dx); pc.set(6, sw_damping); pc.set(7, sw_rest_height);
+        pc.set(8, dh); pc.set(9, iv.x); pc.set(10, iv.y); pc.set(11, sw_foam_decay);
+        PackedByteArray bytes = pc.to_byte_array();
+        rd->compute_list_bind_compute_pipeline(list, p_sw_step.pipeline);
+        rd->compute_list_bind_uniform_set(list, p_sw_step.sets[scalar_idx], 0);
+        rd->compute_list_set_push_constant(list, bytes, bytes.size());
+        rd->compute_list_dispatch(list, gx, gy, 1);
+        rd->compute_list_add_barrier(list);
+        scalar_idx = 1 - scalar_idx;
+        rd->compute_list_end();
+        if (local) {
+            rd->submit();
+            rd->sync();
+        }
+        return "";
+    }
+
+    if (mode == MODE_FLIP_2D) {
+        rd->compute_list_end();
+        int emit_cnt = std::clamp<int>(int(impulse.get("emit_count", 0)), 0, 2048);
+        if (emit_cnt > 0 && flip_particle_buf.is_valid() && flip_max_particles > 0) {
+            Vector2 euv = impulse.get("emit_uv", Vector2(0.15f, 0.65f));
+            float erad = std::max(0.005f, float(double(impulse.get("emit_radius_uv", 0.04))));
+            Vector2 evel = impulse.get("emit_vel", Vector2(4.0f, 0.0f));
+            PackedFloat32Array pnew; pnew.resize(emit_cnt * 4);
+            uint32_t seed = uint32_t(flip_write_cursor * 747796405u + 2891336453u);
+            auto next_u = [&]() {
+                seed = seed * 1664525u + 1013904223u;
+                return float(seed & 0x00ffffffu) / float(0x01000000u);
+            };
+            for (int k = 0; k < emit_cnt; ++k) {
+                float a = next_u() * 6.2831853f;
+                float r = std::sqrt(next_u()) * erad;
+                Vector2 uvp = euv + Vector2(std::cos(a), std::sin(a)) * r;
+                pnew.set(k * 4 + 0, std::clamp(uvp.x, 0.02f, 0.98f) * flip_world_w);
+                pnew.set(k * 4 + 1, std::clamp(uvp.y, 0.02f, 0.98f) * flip_world_h);
+                pnew.set(k * 4 + 2, evel.x + (next_u() - 0.5f) * 0.4f);
+                pnew.set(k * 4 + 3, evel.y + (next_u() - 0.5f) * 0.4f);
+            }
+            PackedByteArray pb = pnew.to_byte_array();
+            int first = std::min(emit_cnt, flip_max_particles - flip_write_cursor);
+            if (first > 0)
+                rd->buffer_update(flip_particle_buf, flip_write_cursor * 16, first * 16, pb.slice(0, first * 16));
+            int second = emit_cnt - first;
+            if (second > 0)
+                rd->buffer_update(flip_particle_buf, 0, second * 16, pb.slice(first * 16, emit_cnt * 16));
+            flip_write_cursor = (flip_write_cursor + emit_cnt) % flip_max_particles;
+            flip_particle_count = std::min(flip_max_particles, flip_particle_count + emit_cnt);
+        }
+        int64_t cells = int64_t(size.x) * size.y;
+        rd->buffer_clear(flip_p2g_accum_buf, 0, cells * 16);
+        rd->buffer_clear(flip_surf_accum_buf, 0, cells * 8);
+        if (flip_particle_count <= 0) {
+            if (local) { rd->submit(); rd->sync(); }
+            return "";
+        }
+        float cell_dx = flip_world_h / float(size.y);
+        int pg = (flip_particle_count + 63) / 64;
+        Vector2 cuv = impulse.get("collider_uv", Vector2(-1.0f, -1.0f));
+        float crad = float(double(impulse.get("collider_radius_uv", 0.0)));
+        int64_t flist = rd->compute_list_begin();
+        // 1. P2G
+        {
+            PackedByteArray pc; pc.resize(32);
+            pc.encode_float(0, flip_world_w); pc.encode_float(4, flip_world_h); pc.encode_float(8, float(flip_particle_count)); pc.encode_float(12, 0.0f);
+            pc.encode_s32(16, size.x); pc.encode_s32(20, size.y); pc.encode_s32(24, 0); pc.encode_s32(28, 0);
+            rd->compute_list_bind_compute_pipeline(flist, p_flip_p2g.pipeline);
+            rd->compute_list_bind_uniform_set(flist, p_flip_p2g.sets[0], 0);
+            rd->compute_list_set_push_constant(flist, pc, pc.size());
+            rd->compute_list_dispatch(flist, pg, 1, 1);
+            rd->compute_list_add_barrier(flist);
+        }
+        // 2. Normalize + Gravity + Boundaries
+        {
+            PackedByteArray pc; pc.resize(48);
+            pc.encode_float(0, -flip_gravity); pc.encode_float(4, dt); pc.encode_float(8, float(flip_open_faces)); pc.encode_float(12, crad);
+            pc.encode_float(16, flip_world_w); pc.encode_float(20, flip_world_h); pc.encode_float(24, cuv.x); pc.encode_float(28, cuv.y);
+            pc.encode_s32(32, size.x); pc.encode_s32(36, size.y); pc.encode_s32(40, 0); pc.encode_s32(44, 0);
+            rd->compute_list_bind_compute_pipeline(flist, p_flip_norm.pipeline);
+            rd->compute_list_bind_uniform_set(flist, p_flip_norm.sets[0], 0);
+            rd->compute_list_set_push_constant(flist, pc, pc.size());
+            rd->compute_list_dispatch(flist, gx, gy, 1);
+            rd->compute_list_add_barrier(flist);
+            flip_vel_idx = 0;
+        }
+        // 3. Divergence
+        {
+            PackedByteArray pc; pc.resize(32);
+            pc.encode_float(0, dt); pc.encode_float(4, cell_dx); pc.encode_float(8, 0.0f); pc.encode_float(12, 0.0f);
+            pc.encode_s32(16, size.x); pc.encode_s32(20, size.y); pc.encode_s32(24, 0); pc.encode_s32(28, 0);
+            rd->compute_list_bind_compute_pipeline(flist, p_flip_div.pipeline);
+            rd->compute_list_bind_uniform_set(flist, p_flip_div.sets[flip_vel_idx], 0);
+            rd->compute_list_set_push_constant(flist, pc, pc.size());
+            rd->compute_list_dispatch(flist, gx, gy, 1);
+            rd->compute_list_add_barrier(flist);
+            flip_press_idx = 0;
+        }
+        // 4. Pressure SOR
+        {
+            PackedByteArray pc; pc.resize(32);
+            pc.encode_float(0, dt); pc.encode_float(4, cell_dx); pc.encode_float(8, relaxation); pc.encode_float(12, 0.0f);
+            pc.encode_s32(16, size.x); pc.encode_s32(20, size.y); pc.encode_s32(24, 0); pc.encode_s32(28, 0);
+            rd->compute_list_bind_compute_pipeline(flist, p_flip_press.pipeline);
+            for (int it = 0; it < pressure_iterations; ++it) {
+                pc.encode_float(12, float(it));
+                rd->compute_list_bind_uniform_set(flist, p_flip_press.sets[flip_vel_idx * 2 + flip_press_idx], 0);
+                rd->compute_list_set_push_constant(flist, pc, pc.size());
+                rd->compute_list_dispatch(flist, gx, gy, 1);
+                rd->compute_list_add_barrier(flist);
+                flip_press_idx = 1 - flip_press_idx;
+            }
+        }
+        // 5. Project
+        {
+            PackedByteArray pc; pc.resize(32);
+            pc.encode_float(0, dt); pc.encode_float(4, cell_dx); pc.encode_float(8, 0.0f); pc.encode_float(12, 0.0f);
+            pc.encode_s32(16, size.x); pc.encode_s32(20, size.y); pc.encode_s32(24, 0); pc.encode_s32(28, 0);
+            rd->compute_list_bind_compute_pipeline(flist, p_flip_proj.pipeline);
+            rd->compute_list_bind_uniform_set(flist, p_flip_proj.sets[flip_vel_idx * 2 + flip_press_idx], 0);
+            rd->compute_list_set_push_constant(flist, pc, pc.size());
+            rd->compute_list_dispatch(flist, gx, gy, 1);
+            rd->compute_list_add_barrier(flist);
+            flip_vel_idx = 1 - flip_vel_idx;
+        }
+        // 6. G2P
+        {
+            PackedByteArray pc; pc.resize(48);
+            pc.encode_float(0, flip_world_w); pc.encode_float(4, flip_world_h); pc.encode_float(8, dt); pc.encode_float(12, float(flip_particle_count));
+            pc.encode_float(16, flip_ratio); pc.encode_float(20, crad); pc.encode_float(24, cuv.x); pc.encode_float(28, cuv.y);
+            pc.encode_s32(32, size.x); pc.encode_s32(36, size.y); pc.encode_s32(40, 0); pc.encode_s32(44, 0);
+            rd->compute_list_bind_compute_pipeline(flist, p_flip_g2p.pipeline);
+            rd->compute_list_bind_uniform_set(flist, p_flip_g2p.sets[flip_vel_idx], 0);
+            rd->compute_list_set_push_constant(flist, pc, pc.size());
+            rd->compute_list_dispatch(flist, pg, 1, 1);
+            rd->compute_list_add_barrier(flist);
+        }
+        // 7. Splat + Publish RT
+        {
+            PackedByteArray pc; pc.resize(32);
+            pc.encode_float(0, flip_world_w); pc.encode_float(4, flip_world_h); pc.encode_float(8, float(flip_particle_count)); pc.encode_float(12, 0.0f);
+            pc.encode_s32(16, size.x); pc.encode_s32(20, size.y); pc.encode_s32(24, 0); pc.encode_s32(28, 0);
+            rd->compute_list_bind_compute_pipeline(flist, p_flip_splat.pipeline);
+            rd->compute_list_bind_uniform_set(flist, p_flip_splat.sets[0], 0);
+            rd->compute_list_set_push_constant(flist, pc, pc.size());
+            rd->compute_list_dispatch(flist, pg, 1, 1);
+            rd->compute_list_add_barrier(flist);
+
+            PackedByteArray ppc; ppc.resize(16);
+            ppc.encode_s32(0, size.x); ppc.encode_s32(4, size.y); ppc.encode_s32(8, 0); ppc.encode_s32(12, 0);
+            rd->compute_list_bind_compute_pipeline(flist, p_flip_publish.pipeline);
+            rd->compute_list_bind_uniform_set(flist, p_flip_publish.sets[flip_vel_idx], 0);
+            rd->compute_list_set_push_constant(flist, ppc, ppc.size());
+            rd->compute_list_dispatch(flist, gx, gy, 1);
+        }
+        rd->compute_list_end();
+        if (local) { rd->submit(); rd->sync(); }
+        return "";
+    }
+
+    // 1. Inject + Buoyancy
+    {
+        Vector2 pos = impulse.get("position_uv", Vector2(0.5f, 0.2f));
+        float rad = float(double(impulse.get("radius_uv", 0.08)));
+        float dens = float(double(impulse.get("density", 0.0)));
+        float temp = float(double(impulse.get("temperature", 0.0)));
+        Vector2 iv = impulse.get("velocity", Vector2(0.0f, 0.0f));
+        PackedFloat32Array pc;
+        pc.resize(12);
+        pc.set(0, pos.x); pc.set(1, pos.y); pc.set(2, rad); pc.set(3, dt);
+        pc.set(4, dens); pc.set(5, temp); pc.set(6, iv.x); pc.set(7, iv.y);
+        pc.set(8, buoyancy_density); pc.set(9, buoyancy_temp); pc.set(10, dx); pc.set(11, vorticity);
+        PackedByteArray bytes = pc.to_byte_array();
+        rd->compute_list_bind_compute_pipeline(list, p_inject.pipeline);
+        rd->compute_list_bind_uniform_set(list, p_inject.sets[vel_idx * 2 + scalar_idx], 0);
+        rd->compute_list_set_push_constant(list, bytes, bytes.size());
+        rd->compute_list_dispatch(list, gx, gy, 1);
+        rd->compute_list_add_barrier(list);
+        vel_idx = 1 - vel_idx;
+        scalar_idx = 1 - scalar_idx;
+    }
+    // 2. Vorticity Confinement
+    if (std::abs(vorticity) > 1e-6f) {
+        PackedFloat32Array pc;
+        pc.resize(4);
+        pc.set(0, dt); pc.set(1, dx); pc.set(2, vorticity); pc.set(3, 0.0f);
+        PackedByteArray bytes = pc.to_byte_array();
+        rd->compute_list_bind_compute_pipeline(list, p_curl_vort.pipeline);
+        rd->compute_list_bind_uniform_set(list, p_curl_vort.sets[vel_idx], 0);
+        rd->compute_list_set_push_constant(list, bytes, bytes.size());
+        rd->compute_list_dispatch(list, gx, gy, 1);
+        rd->compute_list_add_barrier(list);
+        vel_idx = 1 - vel_idx;
+    }
+    // 3. Advect Velocity
+    {
+        PackedFloat32Array pc;
+        pc.resize(4);
+        pc.set(0, dt); pc.set(1, dx); pc.set(2, velocity_dissipation); pc.set(3, 0.0f);
+        PackedByteArray bytes = pc.to_byte_array();
+        rd->compute_list_bind_compute_pipeline(list, p_advect_vel.pipeline);
+        rd->compute_list_bind_uniform_set(list, p_advect_vel.sets[vel_idx], 0);
+        rd->compute_list_set_push_constant(list, bytes, bytes.size());
+        rd->compute_list_dispatch(list, gx, gy, 1);
+        rd->compute_list_add_barrier(list);
+        vel_idx = 1 - vel_idx;
+    }
+    // 4. Divergence
+    {
+        PackedFloat32Array pc;
+        pc.resize(4);
+        pc.set(0, dt); pc.set(1, dx); pc.set(2, 0.0f); pc.set(3, 0.0f);
+        PackedByteArray bytes = pc.to_byte_array();
+        rd->compute_list_bind_compute_pipeline(list, p_divergence.pipeline);
+        rd->compute_list_bind_uniform_set(list, p_divergence.sets[vel_idx], 0);
+        rd->compute_list_set_push_constant(list, bytes, bytes.size());
+        rd->compute_list_dispatch(list, gx, gy, 1);
+        rd->compute_list_add_barrier(list);
+        aux_idx = 0;
+    }
+    // 5. Pressure Solve (Red-Black SOR)
+    {
+        PackedFloat32Array pc;
+        pc.resize(4);
+        pc.set(0, dt); pc.set(1, dx); pc.set(2, relaxation); pc.set(3, 0.0f);
+        rd->compute_list_bind_compute_pipeline(list, p_pressure.pipeline);
+        for (int it = 0; it < pressure_iterations; ++it) {
+            pc.set(3, float(it));
+            PackedByteArray bytes = pc.to_byte_array();
+            rd->compute_list_bind_uniform_set(list, p_pressure.sets[aux_idx], 0);
+            rd->compute_list_set_push_constant(list, bytes, bytes.size());
+            rd->compute_list_dispatch(list, gx, gy, 1);
+            rd->compute_list_add_barrier(list);
+            aux_idx = 1 - aux_idx;
+        }
+    }
+    // 6. Project Pressure
+    {
+        PackedFloat32Array pc;
+        pc.resize(4);
+        pc.set(0, dt); pc.set(1, dx); pc.set(2, 0.0f); pc.set(3, 0.0f);
+        PackedByteArray bytes = pc.to_byte_array();
+        rd->compute_list_bind_compute_pipeline(list, p_project.pipeline);
+        rd->compute_list_bind_uniform_set(list, p_project.sets[vel_idx * 2 + aux_idx], 0);
+        rd->compute_list_set_push_constant(list, bytes, bytes.size());
+        rd->compute_list_dispatch(list, gx, gy, 1);
+        rd->compute_list_add_barrier(list);
+        vel_idx = 1 - vel_idx;
+    }
+    // 7. Advect Scalars + Publish RGBA16F RT
+    {
+        PackedFloat32Array pc;
+        pc.resize(4);
+        pc.set(0, dt); pc.set(1, dx); pc.set(2, density_dissipation); pc.set(3, temperature_dissipation);
+        PackedByteArray bytes = pc.to_byte_array();
+        rd->compute_list_bind_compute_pipeline(list, p_advect_scalar.pipeline);
+        rd->compute_list_bind_uniform_set(list, p_advect_scalar.sets[vel_idx * 2 + scalar_idx], 0);
+        rd->compute_list_set_push_constant(list, bytes, bytes.size());
+        rd->compute_list_dispatch(list, gx, gy, 1);
+        rd->compute_list_add_barrier(list);
+        scalar_idx = 1 - scalar_idx;
+    }
+
+    rd->compute_list_end();
+    if (local) {
+        rd->submit();
+        rd->sync();
+    }
+    return "";
+}
+
+PackedFloat32Array Execution::snapshot(RenderingDevice *rd) const {
+    PackedFloat32Array out;
+    if (!rt_img.is_valid())
+        return out;
+    PackedByteArray raw = rd->texture_get_data(rt_img, 0);
+    // Decode RGBA16F half-floats to float32
+    int count = raw.size() / 2;
+    out.resize(count);
+    const uint16_t *src = reinterpret_cast<const uint16_t *>(raw.ptr());
+    for (int i = 0; i < count; ++i) {
+        uint16_t h = src[i];
+        uint32_t s = uint32_t(h & 0x8000u) << 16;
+        uint32_t e = (h >> 10) & 0x1Fu;
+        uint32_t m = h & 0x03FFu;
+        uint32_t f = 0;
+        if (e == 0) {
+            if (m != 0) {
+                e = 113;
+                while ((m & 0x0400u) == 0) { m <<= 1; --e; }
+                m &= 0x03FFu;
+                f = s | (e << 23) | (m << 13);
+            } else {
+                f = s;
+            }
+        } else if (e == 31) {
+            f = s | 0x7F800000u | (m << 13);
+        } else {
+            f = s | ((e + 112) << 23) | (m << 13);
+        }
+        float val;
+        std::memcpy(&val, &f, 4);
+        out.set(i, val);
+    }
+    return out;
+}
+
+void Execution::clear(RenderingDevice *rd) {
+    if (!rd)
+        return;
+    free_pass(rd, p_inject);
+    free_pass(rd, p_curl_vort);
+    free_pass(rd, p_advect_vel);
+    free_pass(rd, p_divergence);
+    free_pass(rd, p_pressure);
+    free_pass(rd, p_project);
+    free_pass(rd, p_advect_scalar);
+    free_pass(rd, p_publish);
+    free_pass(rd, p_sw_step);
+    free_pass(rd, p_sw_impulse);
+    free_pass(rd, p_sw_publish);
+    for (Pass *p : {&p_flip_p2g, &p_flip_norm, &p_flip_div, &p_flip_press, &p_flip_proj, &p_flip_g2p, &p_flip_splat, &p_flip_publish})
+        free_pass(rd, *p);
+    for (RID *r : {&flip_particle_buf, &flip_p2g_accum_buf, &flip_vel_buf[0], &flip_vel_buf[1], &flip_vel_old_buf, &flip_press_buf[0], &flip_press_buf[1], &flip_surf_accum_buf}) {
+        if (r->is_valid()) { rd->free_rid(*r); *r = RID(); }
+    }
+    flip_particle_count = flip_max_particles = flip_write_cursor = flip_vel_idx = flip_press_idx = 0;
+    if (texture.is_valid())
+        texture->set_texture_rd_rid(RID());
+    if (rt_img.is_valid()) { rd->free_rid(rt_img); rt_img = RID(); }
+    for (int i = 0; i < 2; ++i) {
+        if (vel_img[i].is_valid()) { rd->free_rid(vel_img[i]); vel_img[i] = RID(); }
+        if (scalar_img[i].is_valid()) { rd->free_rid(scalar_img[i]); scalar_img[i] = RID(); }
+        if (aux_img[i].is_valid()) { rd->free_rid(aux_img[i]); aux_img[i] = RID(); }
+    }
+    if (sampler.is_valid()) { rd->free_rid(sampler); sampler = RID(); }
+    vel_idx = scalar_idx = aux_idx = 0;
+}
+
+} // namespace godot::nbgrid2d
+
+namespace godot {
+namespace {
+void render_call_2d(const Callable &call, bool wait) {
+    RenderingServer *rs = RenderingServer::get_singleton();
+    if (rs->is_on_render_thread()) {
+        call.call();
+        return;
+    }
+    rs->call_on_render_thread(call);
+    if (wait)
+        rs->force_sync();
+}
+} // namespace
+
+void NBNativeGrid2D::_bind_methods() {
+    ClassDB::bind_method(D_METHOD("initialize", "config", "local_device"), &NBNativeGrid2D::initialize, DEFVAL(false));
+    ClassDB::bind_method(D_METHOD("step", "dt", "impulse"), &NBNativeGrid2D::step, DEFVAL(Dictionary()));
+    ClassDB::bind_method(D_METHOD("get_texture"), &NBNativeGrid2D::get_texture);
+    ClassDB::bind_method(D_METHOD("snapshot"), &NBNativeGrid2D::snapshot);
+    ClassDB::bind_method(D_METHOD("dispose"), &NBNativeGrid2D::dispose);
+}
+
+NBNativeGrid2D::~NBNativeGrid2D() {
+    dispose();
+}
+
+void NBNativeGrid2D::prepare(Ref<NBNativeGrid2D> job, Dictionary config, Dictionary receipt) {
+    auto *rd = RenderingServer::get_singleton()->get_rendering_device();
+    receipt["error"] = job->execution.initialize(rd, config);
+}
+
+String NBNativeGrid2D::initialize(const Dictionary &config, bool local_device) {
+    dispose();
+    use_render_thread = !local_device;
+    if (local_device) {
+        local_rd = RenderingServer::get_singleton()->create_local_rendering_device();
+        if (!local_rd)
+            return "Could not create local RenderingDevice for Grid2D.";
+        return execution.initialize(local_rd, config);
+    }
+    Dictionary receipt;
+    render_call_2d(callable_mp_static(&NBNativeGrid2D::prepare)
+                       .bind(Ref<NBNativeGrid2D>(this), config, receipt),
+                   true);
+    return receipt.get("error", "Render thread did not initialize Grid2D.");
+}
+
+void NBNativeGrid2D::advance(Ref<NBNativeGrid2D> job, float dt, Dictionary impulse) {
+    String err = job->execution.step(RenderingServer::get_singleton()->get_rendering_device(), dt, impulse, false);
+    ERR_FAIL_COND_MSG(!err.is_empty(), err);
+}
+
+void NBNativeGrid2D::step(float dt, const Dictionary &impulse) {
+    if (!use_render_thread && local_rd) {
+        execution.step(local_rd, dt, impulse, true);
+        return;
+    }
+    render_call_2d(callable_mp_static(&NBNativeGrid2D::advance)
+                       .bind(Ref<NBNativeGrid2D>(this), dt, impulse),
+                   false);
+}
+
+Ref<Texture2DRD> NBNativeGrid2D::get_texture() const {
+    return execution.get_texture();
+}
+
+void NBNativeGrid2D::read(Ref<NBNativeGrid2D> job, Dictionary receipt) {
+    receipt["data"] = job->execution.snapshot(RenderingServer::get_singleton()->get_rendering_device());
+}
+
+PackedFloat32Array NBNativeGrid2D::snapshot() {
+    if (!use_render_thread && local_rd)
+        return execution.snapshot(local_rd);
+    Dictionary receipt;
+    render_call_2d(callable_mp_static(&NBNativeGrid2D::read)
+                       .bind(Ref<NBNativeGrid2D>(this), receipt),
+                   true);
+    return receipt.get("data", PackedFloat32Array());
+}
+
+void NBNativeGrid2D::release_execution(uint64_t address) {
+    auto *state = reinterpret_cast<nbgrid2d::Execution *>(static_cast<uintptr_t>(address));
+    state->clear(RenderingServer::get_singleton()->get_rendering_device());
+}
+
+void NBNativeGrid2D::dispose() {
+    if (!use_render_thread && local_rd) {
+        execution.clear(local_rd);
+        memdelete(local_rd);
+        local_rd = nullptr;
+        return;
+    }
+    if (use_render_thread && RenderingServer::get_singleton()) {
+        use_render_thread = false;
+        render_call_2d(callable_mp_static(&NBNativeGrid2D::release_execution)
+                           .bind(uint64_t(reinterpret_cast<uintptr_t>(&execution))),
+                       true);
+    }
+}
+} // namespace godot

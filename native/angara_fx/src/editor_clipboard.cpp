@@ -29,7 +29,7 @@ String NBNativeEditorOperations::encode(const Ref<Resource> &module, const Strin
                             {"line", input->get("line")},
                             {"provenance", input->get("provenance")}}));
     }
-    return JSON::stringify(dict({{"format", "angara_fx.module/1"},
+    return JSON::stringify(dict({{"format", "niagara_bridge.module/1"},
                                  {"stage", stage},
                                  {"name", module->get("module_name")},
                                  {"alias", module->get("alias_name")},
@@ -47,8 +47,8 @@ Dictionary NBNativeEditorOperations::decode(const String &source, const Ref<Scri
     Variant raw = JSON::parse_string(source);
     Dictionary parsed = raw.get_type() == Variant::DICTIONARY ? Dictionary(raw) : Dictionary();
     if (raw.get_type() != Variant::DICTIONARY ||
-        parsed.get("format", Variant()) != Variant("angara_fx.module/1"))
-        return failure("The clipboard does not contain a Angara FX module.");
+        parsed.get("format", Variant()) != Variant("niagara_bridge.module/1"))
+        return failure("The clipboard does not contain a Niagara Bridge module.");
     Variant inputs = parsed.get("inputs", Array());
     String kind = text(parsed, "kind", "call");
     if (inputs.get_type() != Variant::ARRAY || (kind != "call" && kind != "assignment"))
@@ -194,6 +194,12 @@ void NBNativeEditorOperations::_bind_methods() {
     ClassDB::bind_static_method("NBNativeEditorOperations",
                                 D_METHOD("timeline", "effect", "dependencies", "contracts"),
                                 &NBNativeEditorOperations::timeline);
+    ClassDB::bind_static_method("NBNativeEditorOperations",
+                                D_METHOD("timeline_from_compiled", "effect", "compiled"),
+                                &NBNativeEditorOperations::timeline_from_compiled);
+    ClassDB::bind_static_method("NBNativeEditorOperations",
+                                D_METHOD("timeline_fast", "effect"),
+                                &NBNativeEditorOperations::timeline_fast);
     ClassDB::bind_static_method("NBNativeEditorOperations", D_METHOD("snapshot_bounds", "snapshot"),
                                 &NBNativeEditorOperations::snapshot_bounds);
     ClassDB::bind_static_method("NBNativeEditorOperations",

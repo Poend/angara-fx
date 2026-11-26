@@ -14,6 +14,11 @@ Dictionary materialize_reader(Dictionary value) {
         }
         value.erase("resident_buffer");
     }
+    if(value.has("resident_ids")) {
+        Ref<NBNativeVMIDs> ids=value["resident_ids"];
+        value["ids"]=ids.is_valid() ? ids->snapshot() : Dictionary();
+        value.erase("resident_ids");
+    }
     return value;
 }
 Dictionary materialize_frames(Dictionary frames) {
@@ -63,7 +68,9 @@ void NBNativeVMReaders::publish(const String &name, const Array &particles, cons
 void NBNativeVMReaders::publish_buffer(const String &name,const Ref<NBNativeParticleBuffer> &buffer,
                                        const Ref<NBNativeVMIDs> &ids,int spawned_count) {
     Dictionary value;value["particles"]=Array();value["resident_buffer"]=buffer->duplicate_buffer();
-    value["ids"]=ids.is_valid() ? ids->snapshot() : Dictionary();value["spawned_count"]=spawned_count;
+    if(ids.is_valid()) value["resident_ids"]=ids->duplicate_ids();
+    else value["ids"]=Dictionary();
+    value["spawned_count"]=spawned_count;
     current[name]=value;
 }
 Dictionary NBNativeVMReaders::source(const Dictionary &binding, const String &scope) const {

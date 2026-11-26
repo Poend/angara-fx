@@ -1,6 +1,8 @@
 #include "vm_external.h"
+#include "user_parameters.h"
 #include "vm_scalar.h"
 #include "collision_world.h"
+#include "data_interfaces.h"
 #include <algorithm>
 #include <cmath>
 using namespace godot;
@@ -134,8 +136,31 @@ bool ExternalBinding::bind(const Dictionary &info, const Dictionary &signature, 
         metadata["emitter"] = info["bounds_emitter"];
         return true;
     }
+    if (type == "NiagaraDataInterfaceAudioPlayer") {
+        if (width < 0 || width > 16 || inputs < 0 || inputs > 16)
+            return fail("Unsupported audio data interface signature: " + type + "." + function +
+                        " (inputs=" + String::num_int64(inputs) + ", outputs=" + String::num_int64(width) + ").");
+        kind = AudioNoOp;
+        Array types;
+        for (int n = 0; n < width; ++n) {
+            integer_outputs[n] = true;
+            types.append("int32");
+        }
+        metadata["kind"] = "audio_noop";
+        metadata["function"] = function;
+        metadata["output_types"] = types;
+        return true;
+    }
     if (width < 1 || width > 16 || inputs < 0 || inputs > 16)
-        return fail("Unsupported external output width.");
+        return fail("Unsupported external signature for " + type + "." + function +
+                    " (inputs=" + String::num_int64(inputs) + ", outputs=" + String::num_int64(width) + ").");
+    if (type == "NiagaraDataInterfaceCamera" &&
+        (function == "GetCameraPropertiesCPU/GPU" || function == "GetCameraProperties") &&
+        inputs == 1 && width == 15) {
+        kind = CameraQuery;
+        metadata["kind"] = "camera_properties";
+        return true;
+    }
     if (type == "NiagaraDataInterfaceUObjectPropertyReader") {
         Dictionary reader = info.get("object_reader", Dictionary());
         String key = info.get("resolved_parameter", "");
@@ -391,8 +416,46 @@ bool ExternalBinding::bind(const Dictionary &info, const Dictionary &signature, 
         metadata["output_types"] = types;
         return true;
     }
+    if (type == "NiagaraDataInterfaceSkeletalMesh") {
+        if (function != "GetBoneCount" && function != "GetNumBones" && function != "RandomBone" &&
+                function != "GetSkinnedBoneData" && function != "GetSkinnedBoneDataWS")
+            return fail("Unsupported native SkeletalMesh function: " + function + ". A bone transform cannot implement a surface query.");
+        kind = SkeletalQuery;
+        metadata["skeleton"] = parameters.get("__angara_skeleton_override", Variant());
+        Array types;
+        bool int_out = (function.contains("Count") || function.contains("Index") || function == "RandomBone" || function == "GetFilteredBone");
+        for (int n = 0; n < width; ++n) {
+            integer_outputs[n] = int_out && n == 0;
+            types.append(integer_outputs[n] ? "int32" : "float32");
+        }
+        metadata["output_types"] = types;
+        return true;
+    }
+    if (type == "NiagaraDataInterfaceSpline") {
+        kind = SplineQuery;
+        metadata["spline"] = parameters.get("__angara_spline_override", Variant());
+        Array types;
+        for (int n = 0; n < width; ++n) {
+            integer_outputs[n] = false;
+            types.append("float32");
+        }
+        metadata["output_types"] = types;
+        return true;
+    }
+    if (type == "NiagaraDataInterfaceLandscape") {
+        kind = HeightfieldQuery;
+        metadata["heightfield"] = parameters.get("__angara_heightfield_texture", Variant());
+        Array types;
+        for (int n = 0; n < width; ++n) {
+            integer_outputs[n] = (n == width - 1 && function.contains("Valid"));
+            types.append(integer_outputs[n] ? "int32" : "float32");
+        }
+        metadata["output_types"] = types;
+        return true;
+    }
     if (!bool(info.get("is_curve", false)))
-        return fail("Unsupported native data interface function: " + type + "." + function);
+        return fail("Unsupported native data interface function: " + type + "." + function +
+                    " (inputs=" + String::num_int64(inputs) + ", outputs=" + String::num_int64(width) + ").");
     kind = Curve;
     int expected = function == "SampleCurve"           ? 1
                    : function == "SampleVector2DCurve" ? 2
@@ -421,9 +484,11 @@ bool ExternalBinding::bind(const Dictionary &info, const Dictionary &signature, 
         if (user_names.size() != 1)
             return fail("Ambiguous User curve binding.");
         String parameter = user_names[0];
-        if (parameters.get(parameter, Variant()).get_type() != Variant::DICTIONARY)
+        Variant raw_curve;
+        if (!NBNativeUserParameters::lookup_user_parameter(parameters, parameter, raw_curve) ||
+            raw_curve.get_type() != Variant::DICTIONARY)
             return fail("Native curve requires a typed runtime instance binding: " + parameter);
-        Dictionary value = parameters[parameter];
+        Dictionary value = raw_curve;
         String expected_kind = width == 1   ? "curve_di"
                                : width == 2 ? "vector2_curve_di"
                                : width == 3 ? "vector3_curve_di"
@@ -525,6 +590,45 @@ bool ExternalBinding::collide(const ExternalInputs &inputs, NBNativeCollisionWor
 }
 void ExternalBinding::sample(const ExternalInputs &inputs, const Dictionary &reader_data,
                              ExternalOutputs &outputs) const {
+    if (kind == AudioNoOp) {
+        outputs.fill(0);
+        if (function == "PlayPersistentAudio" && width >= 1) {
+            if (inputs[1] != 0) {
+                int32_t existing = signed_word(inputs[2]);
+                if (existing > 0) {
+                    outputs[0] = uint32_t(existing);
+                } else {
+                    uint32_t allocated = (++next_audio_handle) & 0x7fffffffu;
+                    if (allocated == 0)
+                        allocated = 1;
+                    outputs[0] = allocated;
+                }
+            } else {
+                outputs[0] = 0u;
+            }
+        } else if ((function == "PlayAudioAtLocation" || function == "PlayOneShotAudio") && width >= 1) {
+            outputs[0] = inputs[1] != 0 ? 0xffffffffu : 0u;
+        }
+        return;
+    }
+    if (kind == CameraQuery) {
+        outputs.fill(0);
+        Variant raw = reader_data.get("@nb_camera_properties", Variant());
+        if (raw.get_type() == Variant::PACKED_FLOAT32_ARRAY) {
+            PackedFloat32Array vals = raw;
+            int n = std::min<int>(vals.size(), width);
+            for (int i = 0; i < n; ++i)
+                outputs[i] = bits(vals[i]);
+        } else {
+            outputs[3] = bits(1.f);
+            outputs[8] = bits(1.f);
+            outputs[10] = bits(1.f);
+            outputs[12] = bits(512.f);
+            outputs[13] = bits(512.f);
+            outputs[14] = bits(10.f);
+        }
+        return;
+    }
     if (kind == ObjectReader) {
         outputs.fill(0);
         if (function == "GetColorProperty") outputs[4] = bits(1.f);
@@ -558,6 +662,77 @@ void ExternalBinding::sample(const ExternalInputs &inputs, const Dictionary &rea
     }
     if (kind == Collision)
         return; // Collision needs the attached shared world, never a synthetic sample.
+    if (kind == SkeletalQuery) {
+        Node *skel = Object::cast_to<Node>(metadata.get("skeleton", Variant()));
+        if (!skel)
+            return;
+        int bcount = NBNativeDataInterfaces::get_bone_count(skel);
+        if ((function.contains("Count") || function == "GetNumBones") && width >= 1) {
+            outputs[0] = uint32_t(bcount);
+            return;
+        }
+        int bidx = inputs[1] ? (int(signed_word(inputs[1])) % std::max<int>(bcount, 1)) : 0;
+        if (bidx < 0)
+            bidx = 0;
+        if (function == "RandomBone" && width >= 1) {
+            outputs[0] = uint32_t(bidx);
+            return;
+        }
+        Dictionary res = NBNativeDataInterfaces::sample_skeletal_bone(skel, bidx);
+        if (bool(res.get("valid", false))) {
+            Vector3 pos = res.get("position", Vector3());
+            if (width >= 3) {
+                outputs[0] = bits(float(pos.x));
+                outputs[1] = bits(float(pos.y));
+                outputs[2] = bits(float(pos.z));
+            }
+            if (width >= 7) {
+                Quaternion rot = res.get("rotation", Quaternion());
+                outputs[3] = bits(float(rot.x));
+                outputs[4] = bits(float(rot.y));
+                outputs[5] = bits(float(rot.z));
+                outputs[6] = bits(float(rot.w));
+            }
+        }
+        return;
+    }
+    if (kind == SplineQuery) {
+        Object *spl = Object::cast_to<Object>(metadata.get("spline", Variant()));
+        if (!spl)
+            return;
+        double u = std::clamp(double(number(inputs[1])), 0.0, 1.0);
+        Dictionary res = NBNativeDataInterfaces::sample_spline(spl, u);
+        if (bool(res.get("valid", false)) && width >= 3) {
+            Vector3 vec = function.contains("Tangent") ? Vector3(res.get("tangent", Vector3(1, 0, 0)))
+                        : function.contains("Up")      ? Vector3(res.get("up", Vector3(0, 0, 1)))
+                                                       : Vector3(res.get("position", Vector3()));
+            outputs[0] = bits(float(vec.x));
+            outputs[1] = bits(float(vec.y));
+            outputs[2] = bits(float(vec.z));
+        }
+        return;
+    }
+    if (kind == HeightfieldQuery) {
+        Object *tex = Object::cast_to<Object>(metadata.get("heightfield", Variant()));
+        if (!tex || !tex->has_method("get_image"))
+            return;
+        Ref<Image> img = tex->call("get_image");
+        if (img.is_null())
+            return;
+        Vector3 pos(float(number(inputs[1])), float(number(inputs[2])), float(number(inputs[3])));
+        Dictionary res = NBNativeDataInterfaces::sample_heightfield(img, pos, Vector3(), Vector3(10000.0, 10000.0, 1000.0));
+        if (bool(res.get("valid", false))) {
+            if (function.contains("Normal") && width >= 3) {
+                Vector3 n = res.get("normal", Vector3(0, 0, 1));
+                outputs[0] = bits(float(n.x));
+                outputs[1] = bits(float(n.y));
+                outputs[2] = bits(float(n.z));
+            } else if (width >= 1) {
+                outputs[0] = bits(float(double(res.get("height", 0.0))));
+            }
+        }
+        return;
+    }
     if (kind == SpriteRenderer) {
         std::copy_n(renderer_values.begin(), width, outputs.begin());
         return;
@@ -694,5 +869,154 @@ void ExternalBinding::sample(const ExternalInputs &inputs, const Dictionary &rea
     outputs[0] = UINT32_MAX;
     for (int n = 1; n < width; n++)
         outputs[n] = integer_outputs[n] ? uint32_t(int64_t(values[n - 1])) : bits(f32(values[n - 1]));
+}
+void ExternalBinding::sample_pod(const ExternalInputs &inputs, const float *camera_props,
+                                 int camera_props_len, ExternalOutputs &outputs) const {
+    if (kind == SpriteRenderer) {
+        std::copy_n(renderer_values.begin(), width, outputs.begin());
+        return;
+    }
+    if (kind == Curve) {
+        double time = number(inputs[0]);
+        if (!rich.empty()) {
+            for (int n = 0; n < width; n++)
+                outputs[n] = bits(float(rich[n].sample(time)));
+            return;
+        }
+        int last = int(lut.size()) / width - 1;
+        float normalized = f32(f32(time - minimum) * double(inverse)),
+              position = std::clamp(f32(double(normalized) * last), 0.f, float(last));
+        if (!std::isfinite(position)) {
+            for (int n = 0; n < width; n++)
+                outputs[n] = bits(NAN);
+            return;
+        }
+        int low = int(position), high = std::min(low + 1, last);
+        float alpha = f32(double(position) - low);
+        for (int n = 0; n < width; n++)
+            outputs[n] = bits(lerp32(lut[low * width + n], lut[high * width + n], alpha));
+        return;
+    }
+    if (kind == MatrixQuaternion) {
+        auto m = [&inputs](int row, int column) { return number(inputs[4 * row + column]); };
+        const float trace = m(0, 0) + m(1, 1) + m(2, 2);
+        if (trace > 0.f) {
+            const float inv = 1.f / std::sqrt(trace + 1.f);
+            for (int i = 0; i < 3; ++i) {
+                int j = (i + 1) % 3, k = (i + 2) % 3;
+                outputs[i] = bits((m(j, k) - m(k, j)) * (.5f * inv));
+            }
+            outputs[3] = bits(.5f * (1.f / inv));
+        } else {
+            int i = m(1, 1) > m(0, 0) ? 1 : 0;
+            if (m(2, 2) > m(i, i)) i = 2;
+            const int j = (i + 1) % 3, k = (j + 1) % 3;
+            const float inv = 1.f / std::sqrt(m(i, i) - m(j, j) - m(k, k) + 1.f), s = .5f * inv;
+            outputs[i] = bits(.5f * (1.f / inv));
+            outputs[j] = bits((m(i, j) + m(j, i)) * s);
+            outputs[k] = bits((m(i, k) + m(k, i)) * s);
+            outputs[3] = bits((m(j, k) - m(k, j)) * s);
+        }
+        return;
+    }
+    if (kind == CameraQuery) {
+        outputs.fill(0);
+        if (camera_props && camera_props_len > 0) {
+            int n = std::min<int>(camera_props_len, width);
+            for (int i = 0; i < n; ++i)
+                outputs[i] = bits(camera_props[i]);
+        } else {
+            outputs[3] = bits(1.f);
+            outputs[8] = bits(1.f);
+            outputs[10] = bits(1.f);
+            outputs[12] = bits(512.f);
+            outputs[13] = bits(512.f);
+            outputs[14] = bits(10.f);
+        }
+        return;
+    }
+    if (kind == AudioNoOp) {
+        outputs.fill(0);
+        if (function == "PlayPersistentAudio" && width >= 1) {
+            if (inputs[1] != 0) {
+                int32_t existing = signed_word(inputs[2]);
+                if (existing > 0) {
+                    outputs[0] = uint32_t(existing);
+                } else {
+                    uint32_t allocated = (++next_audio_handle) & 0x7fffffffu;
+                    if (allocated == 0)
+                        allocated = 1;
+                    outputs[0] = allocated;
+                }
+            } else {
+                outputs[0] = 0u;
+            }
+        } else if ((function == "PlayAudioAtLocation" || function == "PlayOneShotAudio") && width >= 1) {
+            outputs[0] = inputs[1] != 0 ? 0xffffffffu : 0u;
+        }
+        return;
+    }
+    if (kind == ObjectReader) {
+        outputs.fill(0);
+        if (function == "GetColorProperty") outputs[4] = bits(1.f);
+        if (function == "GetComponentTransform") {
+            outputs[7] = bits(1.f);
+            outputs[8] = outputs[9] = outputs[10] = bits(1.f);
+        }
+        return;
+    }
+    if (kind == Field) {
+        if (function == "FieldDimensions" || function == "FieldTilingAxes") {
+            for (int n = 0; n < 3; n++)
+                outputs[n] = bits(float(function == "FieldDimensions" ? size[n] : tiling[n]));
+            return;
+        }
+        if (function == "FieldBounds") {
+            for (int n = 0; n < 3; n++) {
+                outputs[n] = bits(float(bounds_min[n]));
+                outputs[n + 3] = bits(float(bounds_max[n]));
+            }
+            return;
+        }
+        if (!cpu_access)
+            return;
+        auto at = [&](int x, int y, int z, int c) {
+            return double(lut[(x + size[0] * (y + size[1] * z)) * 3 + c]);
+        };
+        if (function == "LoadField") {
+            int x = signed_word(inputs[0]), y = signed_word(inputs[1]), z = signed_word(inputs[2]);
+            if (x < 0 || y < 0 || z < 0 || x >= size[0] || y >= size[1] || z >= size[2])
+                return;
+            for (int n = 0; n < 3; n++)
+                outputs[n] = bits(float(at(x, y, z, n)));
+            return;
+        }
+        std::array<int, 3> a{}, b{};
+        std::array<double, 3> weight{};
+        for (int n = 0; n < 3; n++) {
+            double p = number(inputs[n]);
+            if (!std::isfinite(p))
+                return;
+            double cell = ((p - bounds_min[n]) * (1. / (bounds_max[n] - bounds_min[n]))) * size[n] - .5,
+                   base = std::floor(cell);
+            weight[n] = cell - base;
+            auto index = [&](double value) {
+                if (tiling[n])
+                    value -= std::floor(value / size[n]) * size[n];
+                return int(std::clamp(value, 0., double(size[n] - 1)));
+            };
+            a[n] = index(base);
+            b[n] = index(base + 1.);
+        }
+        auto lerp = [](double x, double y, double t) { return x + t * (y - x); };
+        for (int n = 0; n < 3; n++) {
+            double v00 = lerp(at(a[0], a[1], a[2], n), at(b[0], a[1], a[2], n), weight[0]),
+                   v10 = lerp(at(a[0], b[1], a[2], n), at(b[0], b[1], a[2], n), weight[0]),
+                   v01 = lerp(at(a[0], a[1], b[2], n), at(b[0], a[1], b[2], n), weight[0]),
+                   v11 = lerp(at(a[0], b[1], b[2], n), at(b[0], b[1], b[2], n), weight[0]);
+            outputs[n] = bits(float(lerp(lerp(v00, v10, weight[1]), lerp(v01, v11, weight[1]), weight[2])));
+        }
+        return;
+    }
 }
 } // namespace nbvm

@@ -65,7 +65,7 @@ set_target_properties(angara_fx_native PROPERTIES
   OUTPUT_NAME "angara_fx_native")
 
 target_sources(angara_fx_native PRIVATE src/user_parameters.cpp)
-target_sources(angara_fx_native PRIVATE src/grid_stages.cpp)
+target_sources(angara_fx_native PRIVATE src/data_interfaces.cpp src/grid_stages.cpp src/grid_fluids_gas3d.cpp src/grid_gas_colliders.cpp src/grid2d_stages.cpp src/grid_flip.cpp src/grid_flip_surface.cpp src/grid_flip_ext.cpp)
 target_sources(angara_fx_native PRIVATE src/grid_scatter.cpp)
 
 target_sources(angara_fx_native PRIVATE src/document_copy.cpp)
@@ -88,7 +88,7 @@ target_sources(angara_fx_native PRIVATE src/editor_actions.cpp)
 target_sources(angara_fx_native PRIVATE src/document_values.cpp src/workspace_document.cpp src/workspace_session.cpp)
 target_sources(angara_fx_native PRIVATE src/particle_view.cpp)
 target_sources(angara_fx_native PRIVATE src/renderer_rows.cpp)
-target_sources(angara_fx_native PRIVATE src/renderer_multimesh.cpp)
+target_sources(angara_fx_native PRIVATE src/renderer_multimesh.cpp src/gpu_persistent.cpp src/gpu_persistent_ext.cpp src/niagara_subsystems.cpp src/vm_to_gpu.cpp)
 
 get_target_property(godot_arch godot-cpp GODOTCPP_ARCH)
 if(WIN32 AND godot_arch STREQUAL "x86_64" AND GODOTCPP_PRECISION STREQUAL "single" AND GODOTCPP_API_VERSION STREQUAL "4.7")

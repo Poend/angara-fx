@@ -4,11 +4,11 @@
 
 [node name="GraphStage" type="VBoxContainer"]
 layout_mode = 2
-theme_override_constants/separation = 1
+theme_override_constants/separation = 2
 
 [node name="Header" parent="." instance=ExtResource("1")]
 layout_mode = 2
 
 [node name="Modules" type="VBoxContainer" parent="."]
 layout_mode = 2
-theme_override_constants/separation = 1
+theme_override_constants/separation = 2

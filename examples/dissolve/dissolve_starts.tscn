@@ -1,0 +1,45 @@
+[gd_scene format=3]
+
+[ext_resource type="PackedScene" path="res://examples/dissolve/dissolve_gallery.tscn" id="gallery"]
+[ext_resource type="Material" path="res://examples/dissolve/orb.tres" id="orb"]
+
+[sub_resource type="TorusMesh" id="ring"]
+material = ExtResource("orb")
+inner_radius = 0.28
+outer_radius = 0.72
+rings = 84
+ring_segments = 32
+
+[node name="DissolveStarts" instance=ExtResource("gallery")]
+prewarm_particles = false
+
+[node name="Furnace" parent="."]
+motion = 1
+phase = 0.04
+
+[node name="PolarCaps" parent="."]
+start_delay = 0.65
+
+[node name="Amethyst" parent="."]
+start_delay = 1.30
+
+[node name="Subject" parent="Amethyst"]
+rotation_degrees = Vector3(61, 10, -12)
+mesh = SubResource("ring")
+
+[node name="Corona0" parent="Amethyst/Subject"]
+mesh = SubResource("ring")
+
+[node name="Corona1" parent="Amethyst/Subject"]
+mesh = SubResource("ring")
+
+[node name="Sparks" parent="Amethyst"]
+rotation_degrees = Vector3(61, 10, -12)
+
+[node name="Sulfur" parent="."]
+start_delay = 1.95
+
+[node name="Ion" parent="."]
+start_delay = 2.60
+motion_speed = 0.80
+

@@ -1,6 +1,8 @@
 #include "ribbon_geometry.h"
+#include "renderer_filter.h"
 #include <godot_cpp/classes/mesh.hpp>
 #include <godot_cpp/classes/json.hpp>
+#include <godot_cpp/classes/script.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/templates/sort_array.hpp>
 #include <godot_cpp/variant/packed_color_array.hpp>
@@ -11,13 +13,18 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <unordered_map>
 #include <vector>
 
 namespace godot {
 namespace {
 constexpr double PI = 3.14159265358979323846;
 Variant input(const Ref<Resource> &source, const StringName &key, const Variant &fallback) {
-    return source.is_valid() ? source->call("get_input", key, fallback) : fallback;
+    if (source.is_null()) return fallback;
+    Ref<Script> script = source->get_script();
+    if (script.is_valid() && script->get_path() == "res://addons/angara_fx/document/nb_renderer.gd")
+        return NBNativeRendererFilter::input(source, String(key), fallback);
+    return source->call("get_input", key, fallback);
 }
 String enum_name(const Variant &value) {
     if (value.get_type() == Variant::DICTIONARY) {
@@ -245,10 +252,10 @@ Vector3 NBNativeRibbonGeometry::uv_parameters(const Dictionary &uv, const Dictio
         scale = segments / (segments - leading - trailing);
         offset = -leading / segments * scale;
         distribution = 1. / segments;
-    } else if (mode == "TiledOverRibbonLength") {
-        double tile = uv.get("tilingLength", 100.);
+    } else if (mode == "TiledOverRibbonLength" || mode == "TiledFromStartOverRibbonLength") {
+        double tile = std::max(double(uv.get("tilingLength", 100.)), 0.001);
         scale = length / tile;
-        offset = -leading_length / tile;
+        offset = (mode == "TiledFromStartOverRibbonLength") ? 0.0 : (-leading_length / tile);
     } else {
         if (length - leading_length - trailing_length == 0)
             return Vector3(INFINITY, INFINITY, INFINITY);
@@ -259,67 +266,105 @@ Vector3 NBNativeRibbonGeometry::uv_parameters(const Dictionary &uv, const Dictio
             authored_offset = uv_vector(uv.get("offset", Dictionary()), Vector2());
     return Vector3(scale * authored_scale.x, offset * authored_scale.x + authored_offset.x, distribution);
 }
-Dictionary NBNativeRibbonGeometry::build(const Array &particles, const Ref<Resource> &source,
-                                         const Transform3D &space, Camera3D *camera, Dictionary history,
-                                         bool advance_history) {
-    Dictionary data = topology(particles, bool(input(source, "bLinkOrderUseUniqueID", true)),
-                               double(input(source, "CurveTension", 0.)));
-    Array points = data["points"];
+namespace {
+struct RibbonSample {
+    Vector3 position;
+    Vector3 facing;
+    bool has_facing = false;
+    double age = 0, width = 1, twist = 0;
+    Color color;
+    std::array<Color, 4> dynamic;
+};
+Vector3 uv_parameters_from_samples(const Dictionary &uv, const std::vector<RibbonSample> &samples,
+                                   const PackedFloat32Array &distances, double length) {
+    if (samples.size() < 2)
+        return Vector3();
+    double leading = 0, trailing = 0;
+    auto age = [&](size_t n) { return samples[n].age; };
+    if (uv.get("leadingEdgeMode", "Locked") == Variant("SmoothTransition")) {
+        double interval = age(1) - age(0);
+        if (interval > 0)
+            leading = std::max(0., interval - age(0)) / interval;
+    }
+    if (uv.get("trailingEdgeMode", "Locked") == Variant("SmoothTransition")) {
+        double interval = age(samples.size() - 1) - age(samples.size() - 2);
+        if (interval > 0)
+            trailing = std::max(0., interval - (1. - age(samples.size() - 1))) / interval;
+    }
+    String mode = uv.get("distributionMode", "ScaledUsingRibbonSegmentLength");
+    double leading_length = distances[1] * leading;
+    double trailing_length = (distances[distances.size() - 1] - distances[distances.size() - 2]) * trailing;
+    double scale, offset, distribution = 1. / length;
+    if (mode == "ScaledUniformly") {
+        double segments = double(samples.size()) - 1.;
+        if (segments - leading - trailing == 0)
+            return Vector3(INFINITY, INFINITY, INFINITY);
+        scale = segments / (segments - leading - trailing);
+        offset = -leading / segments * scale;
+        distribution = 1. / segments;
+    } else if (mode == "TiledOverRibbonLength" || mode == "TiledFromStartOverRibbonLength") {
+        double tile = std::max(double(uv.get("tilingLength", 100.)), 0.001);
+        scale = length / tile;
+        offset = (mode == "TiledFromStartOverRibbonLength") ? 0.0 : (-leading_length / tile);
+    } else {
+        if (length - leading_length - trailing_length == 0)
+            return Vector3(INFINITY, INFINITY, INFINITY);
+        scale = length / (length - leading_length - trailing_length);
+        offset = -leading_length / length * scale;
+    }
+    Vector2 authored_scale = NBNativeRibbonGeometry::uv_vector(uv.get("scale", Dictionary()), Vector2(1, 1)),
+            authored_offset = NBNativeRibbonGeometry::uv_vector(uv.get("offset", Dictionary()), Vector2());
+    return Vector3(scale * authored_scale.x, offset * authored_scale.x + authored_offset.x, distribution);
+}
+Dictionary build_from_samples(const std::vector<RibbonSample> &samples,
+                              const PackedVector3Array &curve_tangents,
+                              const PackedFloat32Array &distances,
+                              const Dictionary &topo_data,
+                              const Ref<Resource> &source, const Transform3D &space,
+                              Camera3D *camera, Dictionary history, bool advance_history) {
+    const int64_t point_count = int64_t(samples.size());
     Dictionary result;
     result["arrays"] = Array();
-    result["points"] = points.size();
-    result["segments"] = std::max(int(points.size()) - 1, 0);
+    result["points"] = point_count;
+    result["segments"] = std::max(int(point_count) - 1, 0);
     result["subdivisions"] = 1;
-    if (points.size() < 2)
+    if (point_count < 2)
         return result;
-    std::array<Dictionary, 2> uv{settings(source, "UV0Settings"), settings(source, "UV1Settings")};
-    std::array<Vector3, 2> uv_params{uv_parameters(uv[0], data), uv_parameters(uv[1], data)};
+    double total_length = topo_data["length"];
+    std::array<Dictionary, 2> uv{NBNativeRibbonGeometry::settings(source, "UV0Settings"),
+                                 NBNativeRibbonGeometry::settings(source, "UV1Settings")};
+    std::array<Vector3, 2> uv_params{uv_parameters_from_samples(uv[0], samples, distances, total_length),
+                                     uv_parameters_from_samples(uv[1], samples, distances, total_length)};
     std::array<Vector2, 2> uv_scale, uv_offset;
     std::array<bool, 2> uniform_distribution;
     for (int c = 0; c < 2; ++c) {
-        uv_scale[c] = uv_vector(uv[c].get("scale", Dictionary()), Vector2(1, 1));
-        uv_offset[c] = uv_vector(uv[c].get("offset", Dictionary()), Vector2());
+        uv_scale[c] = NBNativeRibbonGeometry::uv_vector(uv[c].get("scale", Dictionary()), Vector2(1, 1));
+        uv_offset[c] = NBNativeRibbonGeometry::uv_vector(uv[c].get("offset", Dictionary()), Vector2());
         uniform_distribution[c] = uv[c].get("distributionMode", "") == Variant("ScaledUniformly");
     }
-    struct Sample {
-        Vector3 position;
-        Vector3 facing;
-        bool has_facing = false;
-        double age = 0, width = 1;
-        Color color;
-        std::array<Color, 4> dynamic;
-    };
-    std::vector<Sample> samples;
-    samples.reserve(points.size());
-    AABB bounds(space.xform(to_godot(Dictionary(points[0])["position"])), Vector3());
-    for (int n = 0; n < points.size(); ++n) {
-        Dictionary point = points[n];
-        Sample s;
-        s.position = point["position"];
-        s.has_facing = point.has("ribbon_facing");
-        if (s.has_facing)
-            s.facing = point["ribbon_facing"];
-        s.age = point["normalized_age"];
-        s.width = point.get("ribbon_width", 1.);
-        s.color = point["color"];
-        s.dynamic[0] = point["dynamic"];
-        for (int c = 1; c < 4; ++c)
-            s.dynamic[c] = point.get(String("dynamic") + String::num_int64(c), Color(0, 0, 0, 0));
-        samples.push_back(s);
-        bounds.expand_to(space.xform(to_godot(s.position)));
-    }
+    AABB bounds(space.xform(to_godot(samples[0].position)), Vector3());
+    for (int64_t n = 1; n < point_count; ++n)
+        bounds.expand_to(space.xform(to_godot(samples[size_t(n)].position)));
     Vector3 camera_position = camera ? camera->get_global_position() : Vector3();
     double distance = 0;
     if (camera) {
         Vector3 closest = camera_position.clamp(bounds.position, bounds.get_end());
         distance = camera_position.distance_to(closest) * 100.;
     }
-    int subdivisions = tessellation(data, source, history, distance, advance_history);
+    int subdivisions = NBNativeRibbonGeometry::tessellation(topo_data, source, history, distance, advance_history);
     result["subdivisions"] = subdivisions;
+    String shape = enum_name(input(source, "Shape", "Plane"));
+    const bool is_tube = shape == "Tube";
+    const bool is_multiplane = shape == "MultiPlane";
     int width_segments = input(source, "WidthSegmentationCount", 1);
     if (width_segments < 1 || width_segments > 16)
         return result;
-    int64_t slices = (points.size() - 1) * subdivisions + 1, vertex_count = slices * (width_segments + 1);
+    int tube_subdivs = std::clamp<int>(int(input(source, "TubeSubdivisions", 6)), 3, 16);
+    int plane_count = is_multiplane ? std::clamp<int>(int(input(source, "MultiPlaneCount", 2)), 2, 8) : 1;
+    int ring_segments = is_tube ? tube_subdivs : width_segments;
+    int verts_per_plane = ring_segments + 1;
+    int verts_per_slice = verts_per_plane * plane_count;
+    int64_t slices = (point_count - 1) * subdivisions + 1, vertex_count = slices * verts_per_slice;
     if (vertex_count > INT32_MAX / 16)
         return result;
     PackedVector3Array vertices, normals;
@@ -347,15 +392,13 @@ Dictionary NBNativeRibbonGeometry::build(const Array &particles, const Ref<Resou
     Color *out_color = colors.ptrw();
     Basis direction_basis(space.basis.get_column(0).normalized(), space.basis.get_column(1).normalized(),
                           space.basis.get_column(2).normalized());
-    PackedVector3Array curve_tangents = data["tangents"];
-    PackedFloat32Array distances = data["distances"];
     bool geometry_normals = input(source, "bUseGeometryNormals", false);
     String facing_mode = enum_name(input(source, "FacingMode", "Screen"));
     for (int slice = 0; slice < slices; ++slice) {
-        int segment = std::min(slice / subdivisions, int(points.size()) - 2);
+        int segment = std::min(slice / subdivisions, int(point_count) - 2);
         double alpha = double(slice - segment * subdivisions) / subdivisions, a2 = alpha * alpha,
                a3 = a2 * alpha;
-        const Sample &left = samples[segment], &right = samples[segment + 1];
+        const RibbonSample &left = samples[segment], &right = samples[segment + 1];
         double length = distances[segment + 1] - distances[segment];
         Vector3 t0 = curve_tangents[segment], t1 = curve_tangents[segment + 1];
         Vector3 center = (2 * a3 - 3 * a2 + 1) * left.position + (a3 - 2 * a2 + alpha) * t0 * length +
@@ -376,33 +419,58 @@ Dictionary NBNativeRibbonGeometry::build(const Array &particles, const Ref<Resou
         Vector3 normal = (geometry_normals ? -direction.cross(side) : facing).normalized();
         if (facing_mode != "Screen" && normal.is_zero_approx())
             normal = Vector3(0, 1, 0); // Source safe-normalization fallback is world +Z.
+        double twist_rad = lerp(left.twist, right.twist, alpha) * (PI / 180.0);
+        if (std::abs(twist_rad) > 1e-6 && !direction.is_zero_approx()) {
+            Basis twist_rot(direction, twist_rad);
+            side = twist_rot.xform(side).normalized();
+            normal = twist_rot.xform(normal).normalized();
+        }
+        Vector3 up = direction.cross(side).normalized();
+        if (up.is_zero_approx())
+            up = normal;
         double width = lerp(left.width, right.width, alpha) * .01;
         Color color = left.color.lerp(right.color, alpha);
         std::array<Color, 4> dynamic;
         for (int c = 0; c < 4; ++c)
             dynamic[c] = left.dynamic[c].lerp(right.dynamic[c], alpha);
         double along = lerp(distances[segment], distances[segment + 1], alpha);
-        for (int across = 0; across <= width_segments; ++across) {
-            double v = double(across) / width_segments;
-            int index = slice * (width_segments + 1) + across;
-            out_vertices[index] = center + side * (v - .5) * width;
-            out_normals[index] = normal;
-            out_tangents[index * 4] = direction.x;
-            out_tangents[index * 4 + 1] = direction.y;
-            out_tangents[index * 4 + 2] = direction.z;
-            out_tangents[index * 4 + 3] = -1.f;
-            out_color[index] = color;
-            out_time[index] = lerp(left.age, right.age, alpha);
-            for (int c = 0; c < 4; ++c) {
-                out_custom[c][index * 4] = dynamic[c].r;
-                out_custom[c][index * 4 + 1] = dynamic[c].g;
-                out_custom[c][index * 4 + 2] = dynamic[c].b;
-                out_custom[c][index * 4 + 3] = dynamic[c].a;
+        for (int plane = 0; plane < plane_count; ++plane) {
+            Vector3 p_side = side, p_normal = normal;
+            if (is_multiplane && plane > 0 && !direction.is_zero_approx()) {
+                double p_angle = (PI * double(plane)) / double(plane_count);
+                Basis prot(direction, p_angle);
+                p_side = prot.xform(side).normalized();
+                p_normal = prot.xform(normal).normalized();
             }
-            for (int c = 0; c < 2; ++c) {
-                double u = uniform_distribution[c] ? segment + alpha : along;
-                out_uv[c][index] = Vector2(u * uv_params[c].z * uv_params[c].x + uv_params[c].y,
-                                           v * uv_scale[c].y + uv_offset[c].y);
+            for (int across = 0; across <= ring_segments; ++across) {
+                double v = double(across) / double(ring_segments);
+                int index = slice * verts_per_slice + plane * verts_per_plane + across;
+                if (is_tube) {
+                    double theta = v * (2.0 * PI);
+                    Vector3 radial = (side * std::cos(theta) + up * std::sin(theta)).normalized();
+                    out_vertices[index] = center + radial * (0.5 * width);
+                    out_normals[index] = radial;
+                } else {
+                    out_vertices[index] = center + p_side * (v - .5) * width;
+                    out_normals[index] = p_normal;
+                }
+                out_tangents[index * 4] = direction.x;
+                out_tangents[index * 4 + 1] = direction.y;
+                out_tangents[index * 4 + 2] = direction.z;
+                out_tangents[index * 4 + 3] = -1.f;
+                out_color[index] = color;
+                out_time[index] = lerp(left.age, right.age, alpha);
+                for (int c = 0; c < 4; ++c) {
+                    out_custom[c][index * 4] = dynamic[c].r;
+                    out_custom[c][index * 4 + 1] = dynamic[c].g;
+                    out_custom[c][index * 4 + 2] = dynamic[c].b;
+                    out_custom[c][index * 4 + 3] = dynamic[c].a;
+                }
+                for (int c = 0; c < 2; ++c) {
+                    double u = uniform_distribution[c] ? segment + alpha : along;
+                    out_uv[c][index] = Vector2(u * uv_params[c].z * uv_params[c].x + uv_params[c].y,
+                                               v * uv_scale[c].y + uv_offset[c].y);
+                }
             }
         }
     }
@@ -415,17 +483,20 @@ Dictionary NBNativeRibbonGeometry::build(const Array &particles, const Ref<Resou
         reverse = (start >= end && back_to_front) || (start < end && !back_to_front);
     }
     PackedInt32Array indices;
-    indices.resize((points.size() - 1) * subdivisions * width_segments * 6);
+    indices.resize((point_count - 1) * subdivisions * plane_count * ring_segments * 6);
     int32_t *out_indices = indices.ptrw();
     int at = 0;
-    for (int order = 0; order < points.size() - 1; ++order) {
-        int segment = reverse ? int(points.size()) - 2 - order : order;
+    for (int order = 0; order < point_count - 1; ++order) {
+        int segment = reverse ? int(point_count) - 2 - order : order;
         for (int sub = 0; sub < subdivisions; ++sub) {
-            int base = (segment * subdivisions + sub) * (width_segments + 1);
-            for (int across = 0; across < width_segments; ++across) {
-                int a = base + across, b = a + 1, c = a + width_segments + 1, d = c + 1;
-                for (int index : {a, c, b, b, c, d})
-                    out_indices[at++] = index;
+            int slice_base = (segment * subdivisions + sub) * verts_per_slice;
+            for (int plane = 0; plane < plane_count; ++plane) {
+                int base = slice_base + plane * verts_per_plane;
+                for (int across = 0; across < ring_segments; ++across) {
+                    int a = base + across, b = a + 1, c = a + verts_per_slice, d = c + 1;
+                    for (int index : {a, c, b, b, c, d})
+                        out_indices[at++] = index;
+                }
             }
         }
     }
@@ -443,5 +514,363 @@ Dictionary NBNativeRibbonGeometry::build(const Array &particles, const Ref<Resou
     result["arrays"] = arrays;
     result["relative_times"] = relative_times;
     return result;
+}
+} // namespace
+namespace {
+Dictionary merge_ribbon_mesh_results(const std::vector<Dictionary> &parts) {
+    Dictionary out;
+    out["arrays"] = Array();
+    out["points"] = int64_t(0);
+    out["segments"] = int64_t(0);
+    out["subdivisions"] = int64_t(1);
+    if (parts.empty())
+        return out;
+    if (parts.size() == 1)
+        return parts[0];
+    PackedVector3Array verts, norms;
+    PackedFloat32Array tangs, c0, c1, c2, c3;
+    PackedVector2Array uv0, uv1;
+    PackedColorArray cols;
+    PackedInt32Array indices;
+    int64_t total_points = 0, total_segments = 0, max_sub = 1;
+    bool has_uv1 = false, has_c0 = false, has_c1 = false, has_c2 = false, has_c3 = false;
+    for (const Dictionary &part : parts) {
+        Array arr = part.get("arrays", Array());
+        if (arr.size() < Mesh::ARRAY_MAX)
+            continue;
+        PackedVector3Array pv = arr[Mesh::ARRAY_VERTEX];
+        if (pv.is_empty())
+            continue;
+        const int32_t vbase = int32_t(verts.size());
+        verts.append_array(pv);
+        PackedVector3Array pn = arr[Mesh::ARRAY_NORMAL];
+        if (!pn.is_empty()) norms.append_array(pn);
+        PackedFloat32Array pt = arr[Mesh::ARRAY_TANGENT];
+        if (!pt.is_empty()) tangs.append_array(pt);
+        PackedVector2Array pu0 = arr[Mesh::ARRAY_TEX_UV];
+        if (!pu0.is_empty()) uv0.append_array(pu0);
+        if (arr[Mesh::ARRAY_TEX_UV2].get_type() == Variant::PACKED_VECTOR2_ARRAY) {
+            PackedVector2Array pu1 = arr[Mesh::ARRAY_TEX_UV2];
+            if (!pu1.is_empty()) { has_uv1 = true; uv1.append_array(pu1); }
+        }
+        PackedColorArray pc = arr[Mesh::ARRAY_COLOR];
+        if (!pc.is_empty()) cols.append_array(pc);
+        if (arr[Mesh::ARRAY_CUSTOM0].get_type() == Variant::PACKED_FLOAT32_ARRAY) {
+            PackedFloat32Array p = arr[Mesh::ARRAY_CUSTOM0];
+            if (!p.is_empty()) { has_c0 = true; c0.append_array(p); }
+        }
+        if (arr[Mesh::ARRAY_CUSTOM1].get_type() == Variant::PACKED_FLOAT32_ARRAY) {
+            PackedFloat32Array p = arr[Mesh::ARRAY_CUSTOM1];
+            if (!p.is_empty()) { has_c1 = true; c1.append_array(p); }
+        }
+        if (arr[Mesh::ARRAY_CUSTOM2].get_type() == Variant::PACKED_FLOAT32_ARRAY) {
+            PackedFloat32Array p = arr[Mesh::ARRAY_CUSTOM2];
+            if (!p.is_empty()) { has_c2 = true; c2.append_array(p); }
+        }
+        if (arr[Mesh::ARRAY_CUSTOM3].get_type() == Variant::PACKED_FLOAT32_ARRAY) {
+            PackedFloat32Array p = arr[Mesh::ARRAY_CUSTOM3];
+            if (!p.is_empty()) { has_c3 = true; c3.append_array(p); }
+        }
+        PackedInt32Array pi = arr[Mesh::ARRAY_INDEX];
+        const int64_t idx_start = indices.size();
+        indices.resize(idx_start + pi.size());
+        int32_t *dst = indices.ptrw();
+        const int32_t *src = pi.ptr();
+        for (int64_t k = 0; k < pi.size(); ++k)
+            dst[idx_start + k] = src[k] + vbase;
+        total_points += int64_t(part.get("points", 0));
+        total_segments += int64_t(part.get("segments", 0));
+        max_sub = std::max(max_sub, int64_t(part.get("subdivisions", 1)));
+    }
+    if (verts.is_empty())
+        return out;
+    Array merged;
+    merged.resize(Mesh::ARRAY_MAX);
+    merged[Mesh::ARRAY_VERTEX] = verts;
+    if (!norms.is_empty()) merged[Mesh::ARRAY_NORMAL] = norms;
+    if (!tangs.is_empty()) merged[Mesh::ARRAY_TANGENT] = tangs;
+    if (!uv0.is_empty()) merged[Mesh::ARRAY_TEX_UV] = uv0;
+    if (has_uv1) merged[Mesh::ARRAY_TEX_UV2] = uv1;
+    if (!cols.is_empty()) merged[Mesh::ARRAY_COLOR] = cols;
+    if (has_c0) merged[Mesh::ARRAY_CUSTOM0] = c0;
+    if (has_c1) merged[Mesh::ARRAY_CUSTOM1] = c1;
+    if (has_c2) merged[Mesh::ARRAY_CUSTOM2] = c2;
+    if (has_c3) merged[Mesh::ARRAY_CUSTOM3] = c3;
+    merged[Mesh::ARRAY_INDEX] = indices;
+    out["arrays"] = merged;
+    out["points"] = total_points;
+    out["segments"] = total_segments;
+    out["subdivisions"] = max_sub;
+    out["ribbon_count"] = int64_t(parts.size());
+    return out;
+}
+int64_t extract_ribbon_id_dict(const Dictionary &pt) {
+    if (pt.has("ribbon_id"))
+        return int64_t(pt["ribbon_id"]);
+    Variant attrs_v = pt.get("attributes", Variant());
+    if (attrs_v.get_type() == Variant::DICTIONARY) {
+        Dictionary attrs = attrs_v;
+        if (attrs.has("Particles.RibbonID"))
+            return int64_t(attrs["Particles.RibbonID"]);
+    }
+    return 0;
+}
+} // namespace
+
+Dictionary NBNativeRibbonGeometry::build(const Array &particles, const Ref<Resource> &source,
+                                         const Transform3D &space, Camera3D *camera, Dictionary history,
+                                         bool advance_history) {
+    // Check if particles belong to multiple RibbonIDs (Multi-Ribbon)
+    if (particles.size() >= 2) {
+        bool multi = false;
+        int64_t first_rid = extract_ribbon_id_dict(particles[0]);
+        for (int i = 1; i < particles.size(); ++i) {
+            if (extract_ribbon_id_dict(particles[i]) != first_rid) {
+                multi = true;
+                break;
+            }
+        }
+        if (multi) {
+            std::vector<int64_t> order;
+            std::unordered_map<int64_t, Array> buckets;
+            for (int i = 0; i < particles.size(); ++i) {
+                int64_t rid = extract_ribbon_id_dict(particles[i]);
+                auto it = buckets.find(rid);
+                if (it == buckets.end()) {
+                    order.push_back(rid);
+                    Array a;
+                    a.append(particles[i]);
+                    buckets.emplace(rid, a);
+                } else {
+                    it->second.append(particles[i]);
+                }
+            }
+            std::vector<Dictionary> parts;
+            parts.reserve(order.size());
+            for (int64_t rid : order) {
+                const Array &grp = buckets[rid];
+                if (grp.size() < 2)
+                    continue;
+                Dictionary data = topology(grp, bool(input(source, "bLinkOrderUseUniqueID", true)),
+                                           double(input(source, "CurveTension", 0.)));
+                Array points = data["points"];
+                std::vector<RibbonSample> samples;
+                samples.reserve(points.size());
+                for (int n = 0; n < points.size(); ++n) {
+                    Dictionary point = points[n];
+                    RibbonSample s;
+                    s.position = point["position"];
+                    s.has_facing = point.has("ribbon_facing");
+                    if (s.has_facing)
+                        s.facing = point["ribbon_facing"];
+                    s.age = point["normalized_age"];
+                    s.width = point.get("ribbon_width", 1.);
+                    Dictionary attrs = point.get("attributes", Dictionary());
+                    s.twist = double(point.get("ribbon_twist", attrs.get("Particles.RibbonTwist", 0.)));
+                    s.color = point["color"];
+                    s.dynamic[0] = point["dynamic"];
+                    for (int c = 1; c < 4; ++c)
+                        s.dynamic[c] = point.get(String("dynamic") + String::num_int64(c), Color(0, 0, 0, 0));
+                    samples.push_back(s);
+                }
+                Dictionary part = build_from_samples(samples, data["tangents"], data["distances"], data, source, space,
+                                                     camera, history, advance_history);
+                if (!Array(part.get("arrays", Array())).is_empty())
+                    parts.push_back(part);
+            }
+            return merge_ribbon_mesh_results(parts);
+        }
+    }
+    Dictionary data = topology(particles, bool(input(source, "bLinkOrderUseUniqueID", true)),
+                               double(input(source, "CurveTension", 0.)));
+    Array points = data["points"];
+    std::vector<RibbonSample> samples;
+    samples.reserve(points.size());
+    for (int n = 0; n < points.size(); ++n) {
+        Dictionary point = points[n];
+        RibbonSample s;
+        s.position = point["position"];
+        s.has_facing = point.has("ribbon_facing");
+        if (s.has_facing)
+            s.facing = point["ribbon_facing"];
+        s.age = point["normalized_age"];
+        s.width = point.get("ribbon_width", 1.);
+        Dictionary attrs = point.get("attributes", Dictionary());
+        s.twist = double(point.get("ribbon_twist", attrs.get("Particles.RibbonTwist", 0.)));
+        s.color = point["color"];
+        s.dynamic[0] = point["dynamic"];
+        for (int c = 1; c < 4; ++c)
+            s.dynamic[c] = point.get(String("dynamic") + String::num_int64(c), Color(0, 0, 0, 0));
+        samples.push_back(s);
+    }
+    return build_from_samples(samples, data["tangents"], data["distances"], data, source, space, camera, history,
+                              advance_history);
+}
+Dictionary NBNativeRibbonGeometry::build_resident(const NBRendererRows &rows, const Ref<Resource> &source,
+                                                  const Transform3D &space, Camera3D *camera, Dictionary history,
+                                                  bool advance_history) {
+    const bool unique_id_order = bool(input(source, "bLinkOrderUseUniqueID", true));
+    double tension = std::min(double(input(source, "CurveTension", 0.)), .99);
+    const int64_t pos_h = rows.source->field_handle("position"),
+                  id_h = rows.source->field_handle("id"),
+                  age_h = rows.source->field_handle("normalized_age"),
+                  width_h = rows.source->field_handle("ribbon_width"),
+                  twist_h = rows.source->attribute_handle("Particles.RibbonTwist"),
+                  rid_attr_h = rows.source->attribute_handle("Particles.RibbonID"),
+                  rid_field_h = rows.source->field_handle("ribbon_id"),
+                  facing_h = rows.source->field_handle("ribbon_facing"),
+                  color_h = rows.source->field_handle("color"),
+                  dyn0_h = rows.source->field_handle("dynamic"),
+                  dyn1_h = rows.source->field_handle("dynamic1"),
+                  dyn2_h = rows.source->field_handle("dynamic2"),
+                  dyn3_h = rows.source->field_handle("dynamic3");
+    auto read_rid = [&](const auto &row) -> int64_t {
+        if (rid_field_h >= 0) {
+            Variant v = rows.field(row, rid_field_h, Variant());
+            if (v.get_type() != Variant::NIL)
+                return int64_t(v);
+        }
+        if (rid_attr_h >= 0) {
+            Variant v = rows.attribute(row, rid_attr_h, Variant());
+            if (v.get_type() != Variant::NIL)
+                return int64_t(v);
+        }
+        return 0;
+    };
+    struct ResidentPoint { size_t row_idx; Vector3 position; int64_t id = 0; double age = 0.; int64_t rid = 0; };
+    struct ResidentOrder {
+        bool unique = true;
+        bool operator()(const ResidentPoint &a, const ResidentPoint &b) const {
+            return unique ? a.id > b.id : a.age < b.age;
+        }
+    };
+    std::vector<ResidentPoint> all_points;
+    all_points.reserve(rows.rows.size());
+    bool multi_ribbon = false;
+    int64_t first_rid = 0;
+    for (size_t i = 0; i < rows.rows.size(); ++i) {
+        const auto &row = rows.rows[i];
+        int64_t rid = read_rid(row);
+        if (i == 0)
+            first_rid = rid;
+        else if (rid != first_rid)
+            multi_ribbon = true;
+        all_points.push_back({i, rows.field_native<Vector3>(row, pos_h),
+                              int64_t(rows.field(row, id_h, 0)),
+                              rows.field_native<double>(row, age_h), rid});
+    }
+    auto build_one_group = [&](std::vector<ResidentPoint> sorted) -> Dictionary {
+        SortArray<ResidentPoint, ResidentOrder> sorter;
+        sorter.compare.unique = unique_id_order;
+        if (!sorted.empty())
+            sorter.sort(sorted.data(), sorted.size());
+        std::vector<size_t> kept;
+        PackedVector3Array tangents;
+        PackedFloat32Array distances;
+        double total = 0, weighted_length = 0, weighted_angle = 0, stat_length = 0;
+        if (sorted.size() >= 2) {
+            Vector3 first = sorted[0].position, previous_vector;
+            double previous_length = 0;
+            int current = 1;
+            while (current < int(sorted.size())) {
+                previous_vector = sorted[current].position - first;
+                previous_length = previous_vector.length();
+                if (previous_length > 1.)
+                    break;
+                previous_length = 0.;
+                ++current;
+            }
+            if (previous_length > 0.) {
+                previous_vector /= previous_length;
+                kept.push_back(sorted[0].row_idx);
+                tangents.append(previous_vector);
+                distances.append(0);
+                for (int next = current + 1; next < int(sorted.size()); ++next) {
+                    Vector3 next_vector = sorted[next].position - sorted[current].position;
+                    double next_length = next_vector.length();
+                    if (next_length <= 1. && next != int(sorted.size()) - 1)
+                        continue;
+                    next_vector /= std::max(1., next_length);
+                    total += previous_length;
+                    kept.push_back(sorted[current].row_idx);
+                    tangents.append((previous_vector + next_vector).normalized() * (1. - tension));
+                    distances.append(total);
+                    stat_length += next_length;
+                    weighted_length += next_length * next_length;
+                    weighted_angle += next_length * acos_fast(previous_vector.dot(next_vector));
+                    current = next;
+                    previous_vector = next_vector;
+                    previous_length = next_length;
+                }
+                if (previous_length > 0.) {
+                    total += previous_length;
+                    kept.push_back(sorted[current].row_idx);
+                    tangents.append(previous_vector);
+                    distances.append(total);
+                }
+                if (kept.size() > 2) {
+                    Vector3 first_tangent = tangents[0], second = tangents[1];
+                    tangents.set(0, 2. * first_tangent.dot(second) * first_tangent - second);
+                    Vector3 last = tangents[tangents.size() - 1], penultimate = tangents[tangents.size() - 2];
+                    tangents.set(tangents.size() - 1, 2. * last.dot(penultimate) * last - penultimate);
+                }
+            }
+        }
+        Dictionary topo_data;
+        topo_data["length"] = total;
+        topo_data["weighted_length"] = weighted_length;
+        topo_data["weighted_angle"] = weighted_angle;
+        topo_data["stat_length"] = stat_length;
+        std::vector<RibbonSample> samples;
+        samples.reserve(kept.size());
+        for (size_t row_idx : kept) {
+            const auto &row = rows.rows[row_idx];
+            RibbonSample s;
+            s.position = rows.field_native<Vector3>(row, pos_h);
+            Variant facing_v = facing_h >= 0 ? rows.field(row, facing_h, Variant()) : Variant();
+            s.has_facing = facing_v.get_type() != Variant::NIL;
+            if (s.has_facing)
+                s.facing = facing_v;
+            s.age = rows.field_native<double>(row, age_h);
+            Variant width_v = width_h >= 0 ? rows.field(row, width_h, Variant()) : Variant();
+            s.width = width_v.get_type() != Variant::NIL ? double(width_v) : 1.;
+            Variant twist_v = twist_h >= 0 ? rows.attribute(row, twist_h, Variant()) : Variant();
+            s.twist = twist_v.get_type() != Variant::NIL ? double(twist_v) : 0.;
+            s.color = rows.field_native<Color>(row, color_h);
+            s.dynamic[0] = rows.field_native<Color>(row, dyn0_h);
+            Variant d1 = dyn1_h >= 0 ? rows.field(row, dyn1_h, Variant()) : Variant();
+            Variant d2 = dyn2_h >= 0 ? rows.field(row, dyn2_h, Variant()) : Variant();
+            Variant d3 = dyn3_h >= 0 ? rows.field(row, dyn3_h, Variant()) : Variant();
+            s.dynamic[1] = d1.get_type() != Variant::NIL ? Color(d1) : Color(0, 0, 0, 0);
+            s.dynamic[2] = d2.get_type() != Variant::NIL ? Color(d2) : Color(0, 0, 0, 0);
+            s.dynamic[3] = d3.get_type() != Variant::NIL ? Color(d3) : Color(0, 0, 0, 0);
+            samples.push_back(s);
+        }
+        return build_from_samples(samples, tangents, distances, topo_data, source, space, camera, history, advance_history);
+    };
+    if (!multi_ribbon)
+        return build_one_group(std::move(all_points));
+    std::vector<int64_t> order;
+    std::unordered_map<int64_t, std::vector<ResidentPoint>> buckets;
+    for (const auto &pt : all_points) {
+        auto it = buckets.find(pt.rid);
+        if (it == buckets.end()) {
+            order.push_back(pt.rid);
+            buckets[pt.rid].push_back(pt);
+        } else {
+            it->second.push_back(pt);
+        }
+    }
+    std::vector<Dictionary> parts;
+    parts.reserve(order.size());
+    for (int64_t rid : order) {
+        auto &vec = buckets[rid];
+        if (vec.size() < 2)
+            continue;
+        Dictionary part = build_one_group(std::move(vec));
+        if (!Array(part.get("arrays", Array())).is_empty())
+            parts.push_back(part);
+    }
+    return merge_ribbon_mesh_results(parts);
 }
 } // namespace godot

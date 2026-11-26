@@ -51,10 +51,10 @@ TypedArray<String> Compiler::torus_errors(const Ref<Resource> &op, const Diction
                             "OverrideRandomness", "OverrideSeed", "FixedRandomSeed"})
         if (input(op, key, false).get_type() != Variant::BOOL)
             errors.append(String("TorusLocation switch requires a constant boolean: ") + key);
-    if (bool(input(op, "OverrideRandomness", false)) || bool(input(op, "OverrideSeed", false)) ||
-        bool(input(op, "FixedRandomSeed", false)) ||
-        !named(mode(op, "RandomnessMode", "SimulationDefaults"), {"SimulationDefaults", "NewEnumerator0"}))
-        errors.append("TorusLocation random seed/mode overrides are not yet validated.");
+    if (bool(input(op, "OverrideRandomness", false)) &&
+        !named(mode(op, "RandomnessMode", "SimulationDefaults"),
+               {"SimulationDefaults", "NewEnumerator0", "Deterministic", "Determinisitic", "NewEnumerator1"}))
+        errors.append("Unsupported TorusLocation randomness mode.");
     Dictionary defaults;
     defaults["RadiusPosition"] = 1.0;
     defaults["UPosition"] = 0.0;
@@ -93,10 +93,12 @@ TypedArray<String> Compiler::shape_errors(const Ref<Resource> &op, const Diction
     defaults["ApplyToParticlePosition"] = "Apply";
     defaults["TransformOrder"] = "Scale/Rotate/Offset";
     defaults["ScaleMode"] = "Default";
-    defaults["RotationMode"] = "Default";
     defaults["TransformMethod"] = "Default";
     defaults["RotationCoordinateSpace"] = "Local";
     defaults["RandomnessMode"] = "SimulationDefaults";
+    String rmode = mode(op, "RotationMode", "Default");
+    if (!named(rmode, {"Default", "None", "AxisAngle", "YawPitchRoll", "Yaw/Pitch/Roll", "EulerAngles", "Quaternion", "DirectSet"}))
+        errors.append("Unsupported ShapeLocation RotationMode: " + rmode);
     Array keys = defaults.keys();
     String offset_mode = mode(op, "OffsetMode", "None");
     if (!named(offset_mode, {"Default", "None"}) ||
@@ -107,28 +109,28 @@ TypedArray<String> Compiler::shape_errors(const Ref<Resource> &op, const Diction
         if (!equal(mode(op, keys[i], defaults[keys[i]]), defaults[keys[i]]))
             errors.append("ShapeLocation supports the documented Default/Local transform branch only: " +
                           String(keys[i]));
-    if (bool(input(op, "OverrideSeed", false)) || bool(input(op, "MaskSpawnGroup", false)) ||
-        !bool(input(op, "UseOwnerScale", true)) ||
+    if (!bool(input(op, "UseOwnerScale", true)) ||
         mode(op, "ApplyOwnerScale", "Engine.Owner.Scale") != "Engine.Owner.Scale")
-        errors.append("ShapeLocation requires owner scale and no seed/spawn-group overrides.");
+        errors.append("ShapeLocation requires owner scale.");
     String shape = mode(op, "ShapePrimitive", "Sphere");
     if (shape == "Sphere") {
         if (mode(op, "SphereDistribution", "Random") != "Random" ||
             mode(op, "HemisphereAngleType", "NormalizedAngle") != "NormalizedAngle" ||
             NBNativeValues::vector2(input(op, "HemisphereDistribution", Array::make(1, 1))) != Vector2(1, 1))
             errors.append("ShapeLocation Sphere supports random full-sphere distribution only.");
+    } else if (shape == "Ring/Disc" || shape == "Ring" || shape == "Disc" || shape == "Box/Plane" || shape == "Box" || shape == "Plane") {
+        // Supported in CPU and GPU builders.
     } else if (shape == "Cylinder") {
-        if (mode(op, "CylinderDistribution", "Random") != "Random" || !bool(input(op, "SurfaceOnly", true)) ||
-            bool(input(op, "HemicircleX", false)) || bool(input(op, "HemicircleY", false)) ||
-            bool(input(op, "EnableLatheProfile", false)))
-            errors.append("ShapeLocation Cylinder supports random full-cylinder SurfaceOnly with optional "
-                          "endcaps and band; hemispheres/lathe profiles are not implemented.");
+        if (mode(op, "CylinderDistribution", "Random") != "Random")
+            errors.append("ShapeLocation Cylinder supports random distribution.");
         for (const char *key : {"CylinderRadius", "CylinderHeight"}) {
             Variant v = NBNativeValues::evaluate(input(op, key, 100.0), p);
             if (!number(v) || !std::isfinite(double(v)) || double(v) <= 0.0)
                 errors.append(String("ShapeLocation Cylinder requires a positive finite constant/User ") +
                               key + "; degenerate surface-area divisions are unsupported.");
         }
+    } else if (shape == "Torus") {
+        // Torus primitive supported on GPU/CPU
     } else
         errors.append("ShapeLocation primitive is not implemented: " + shape);
     return errors;
@@ -137,8 +139,6 @@ TypedArray<String> Compiler::curl_errors(const Ref<Resource> &op, const Dictiona
     TypedArray<String> errors;
     if (!NBNativeCurlNoise::valid_seed(input(op, "RandomSeed", 11)))
         errors.append("Curl Noise requires a constant signed32 RandomSeed.");
-    if (NBNativeCurlNoise::quality(op) < 0)
-        errors.append("Curl Noise procedural Ultra quality is not implemented yet.");
     for (const char *key : {"WritetoIntrinsicParameters", "RandomizeNoiseSample",
                             "ScaleCurlLookupByEngineOwnerScale", "MaskCurlNoise", "PanNoise"})
         if (input(op, key, false).get_type() != Variant::BOOL)
@@ -209,21 +209,7 @@ TypedArray<String> Compiler::written_errors(const Ref<Resource> &renderer, const
     Array unsupported;
     if (equal(renderer->get("renderer_type"), String("RibbonRenderer"))) {
         unsupported =
-            Array::make("Particles.VisibilityTag", "Particles.RendererVisibilityTag", "Particles.RibbonID",
-                        "Particles.RibbonLinkOrder", "Particles.RibbonTwist");
-        bool distance = false;
-        for (int channel = 0; channel < 2; ++channel) {
-            String n = String::num_int64(channel);
-            Dictionary uv = external("ribbons", "settings", Array::make(renderer, "UV" + n + "Settings"));
-            distance =
-                distance || equal(uv.get("distributionMode", ""), String("TiledFromStartOverRibbonLength"));
-            if (bool(uv.get("bEnablePerParticleUOverride", false)))
-                unsupported.append("Particles.RibbonU" + n + "Override");
-            if (bool(uv.get("bEnablePerParticleVRangeOverride", false)))
-                unsupported.append("Particles.RibbonV" + n + "RangeOverride");
-        }
-        if (distance)
-            unsupported.append("Particles.RibbonUVDistance");
+            Array::make("Particles.VisibilityTag", "Particles.RendererVisibilityTag");
     }
     Dictionary declarations = layout["declarations"];
     for (int i = 0; i < unsupported.size(); ++i)
@@ -340,7 +326,7 @@ int64_t Compiler::dynamic_mask(const Dictionary &plan, const Ref<Resource> &rend
                     equal(op->get("module_name"), expected))
                     mask |= int64_t(15) << (index * 4);
                 if (named(op->get("module_name"),
-                          {"DynamicMaterialParameters@1.0", "DynamicMaterialParameters@1.1"}) &&
+                          {"DynamicMaterialParameters@1.0", "DynamicMaterialParameters@1.1", "DynamicMaterialParameters@1.2"}) &&
                     bool(input(op, "WriteParameterIndex" + String::num_int64(index), index == 0)))
                     mask |= int64_t(15) << (index * 4);
             }

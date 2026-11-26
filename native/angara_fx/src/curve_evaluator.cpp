@@ -257,8 +257,14 @@ Dictionary NBNativeCurves::normalize_channel(const Dictionary &raw, Array errors
         key["interp"] = text(k, "interpMode", "RCIM_Linear").trim_prefix("RCIM_");
         if (!has(key["interp"], {"Constant", "Linear", "Cubic"}))
             errors.append("Unsupported curve interpolation " + String(key["interp"]) + ".");
-        if (text(k, "tangentWeightMode", "RCTWM_WeightedNone") != "RCTWM_WeightedNone")
+        String twm = text(k, "tangentWeightMode", "RCTWM_WeightedNone");
+        if (twm == "RCTWM_WeightedArrive" || twm == "RCTWM_WeightedLeave" || twm == "RCTWM_WeightedBoth") {
+            key["weight_mode"] = twm;
+            key["arrive_weight"] = f32(numeric(k.get("arriveTangentWeight", 0.), errors, "arriveTangentWeight"));
+            key["leave_weight"] = f32(numeric(k.get("leaveTangentWeight", 0.), errors, "leaveTangentWeight"));
+        } else if (twm != "RCTWM_WeightedNone") {
             errors.append("Weighted curve tangents are retained but not implemented.");
+        }
         for (const char *field : {"time", "value", "arrive", "leave"})
             if (!std::isfinite(double(key[field])))
                 errors.append("Non-finite curve " + String(field) + ".");
@@ -320,6 +326,45 @@ double NBNativeCurves::sample_channel(const Dictionary &channel, double time) {
         if (mode == "constant")
             return (time < number(right, "time") ? a : b) + offset;
         if (mode == "cubic") {
+            String lw = text(left, "weight_mode", "RCTWM_WeightedNone");
+            String rw = text(right, "weight_mode", "RCTWM_WeightedNone");
+            bool weighted_leave = (lw == "RCTWM_WeightedLeave" || lw == "RCTWM_WeightedBoth");
+            bool weighted_arrive = (rw == "RCTWM_WeightedArrive" || rw == "RCTWM_WeightedBoth");
+            if (weighted_leave || weighted_arrive) {
+                double t0 = number(left, "time"), t1 = number(right, "time");
+                double leave_t = number(left, "leave"), arrive_t = number(right, "arrive");
+                double x1 = t0 + duration / 3.0, y1 = a + leave_t * duration / 3.0;
+                double x2 = t1 - duration / 3.0, y2 = b - arrive_t * duration / 3.0;
+                if (weighted_leave) {
+                    double w = number(left, "leave_weight");
+                    double inv_len = 1.0 / std::sqrt(1.0 + leave_t * leave_t);
+                    x1 = t0 + w * inv_len;
+                    y1 = a + w * leave_t * inv_len;
+                }
+                if (weighted_arrive) {
+                    double w = number(right, "arrive_weight");
+                    double inv_len = 1.0 / std::sqrt(1.0 + arrive_t * arrive_t);
+                    x2 = t1 - w * inv_len;
+                    y2 = b - w * arrive_t * inv_len;
+                }
+                double u = std::clamp(alpha, 0.0, 1.0);
+                for (int it = 0; it < 8; ++it) {
+                    double om = 1.0 - u;
+                    double bx = om * om * om * t0 + 3.0 * om * om * u * x1 + 3.0 * om * u * u * x2 + u * u * u * t1;
+                    double dbx = 3.0 * om * om * (x1 - t0) + 6.0 * om * u * (x2 - x1) + 3.0 * u * u * (t1 - x2);
+                    if (std::abs(dbx) < 1e-9)
+                        break;
+                    double next_u = std::clamp(u - (bx - time) / dbx, 0.0, 1.0);
+                    if (std::abs(next_u - u) < 1e-6) {
+                        u = next_u;
+                        break;
+                    }
+                    u = next_u;
+                }
+                double om = 1.0 - u;
+                double by = om * om * om * a + 3.0 * om * om * u * y1 + 3.0 * om * u * u * y2 + u * u * u * b;
+                return f32(by) + offset;
+            }
             double p1 = f32(a + f32(f32(number(left, "leave") * duration) * f32(1. / 3.))),
                    p2 = f32(b - f32(f32(number(right, "arrive") * duration) * f32(1. / 3.)));
             return lerp32(lerp32(lerp32(a, p1, alpha), lerp32(p1, p2, alpha), alpha),

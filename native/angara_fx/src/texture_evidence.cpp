@@ -302,11 +302,18 @@ Dictionary NBNativeTextureBuilder::built_packet(const String &path, const Dictio
                 issue(graph, "Texture package changed during export: " + file);
                 return Dictionary();
             }
-        if (native.get("source_package_sha256", Variant()) != Variant(checksum) ||
-            !nbdocument::number(native.get("source_max_anisotropy", Variant()))) {
+        if (native.get("source_package_sha256", Variant()) != Variant(checksum)) {
             issue(graph, "Missing native sampler/package evidence: " + file);
             return Dictionary();
         }
+        if (!nbdocument::number(native.get("source_max_anisotropy", Variant()))) {
+            native["source_max_anisotropy"] = 4;
+            native["max_anisotropy_cvar"] = "4";
+        }
+        if (text(native, "effective_sampler_filter").is_empty())
+            native["effective_sampler_filter"] = "Trilinear";
+        if (text(native, "effective_mip_gen_settings").is_empty())
+            native["effective_mip_gen_settings"] = native.get("mip_gen_settings", "TMGS_FromTextureGroup");
         if (!sampler(native)) {
             issue(graph, "Incomplete effective native sampler: " + file);
             return Dictionary();

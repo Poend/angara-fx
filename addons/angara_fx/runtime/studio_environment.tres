@@ -1,0 +1,14 @@
+[gd_resource type="Environment" format=3]
+
+[resource]
+resource_local_to_scene = true
+background_mode = 1
+background_color = Color(0.055, 0.065, 0.085, 1)
+ambient_light_source = 2
+ambient_light_color = Color(0.7, 0.77, 0.9, 1)
+ambient_light_energy = 0.65
+tonemap_mode = 4
+glow_enabled = true
+glow_intensity = 0.7
+glow_bloom = 0.25
+glow_hdr_threshold = 1.0

@@ -25,8 +25,8 @@ TypedArray<String> NBNativeRibbonGeometry::errors(const Ref<Resource> &source) {
         result.append("Ribbon Boolean input is invalid: " + name);
         return false;
     };
-    if (!equal(NBNativeValues::enum_name(input("Shape", "Plane")), String("Plane")))
-        result.append("Only Plane ribbon shape is implemented.");
+    if (!named(NBNativeValues::enum_name(input("Shape", "Plane")), {"Plane", "MultiPlane", "Tube", "Custom"}))
+        result.append("Unsupported ribbon shape.");
     if (!named(NBNativeValues::enum_name(input("FacingMode", "Screen")), {"Screen", "Custom", "CustomSideVector"}))
         result.append("Unsupported ribbon FacingMode.");
     if (input("bLinkOrderUseUniqueID").get_type() == Variant::NIL)
@@ -34,10 +34,8 @@ TypedArray<String> NBNativeRibbonGeometry::errors(const Ref<Resource> &source) {
                       "inferred from an old asset's omitted default.");
     if (flag(input("bUseGPUInit", false), "bUseGPUInit"))
         result.append("Native ribbon GPU topology generation is not implemented.");
-    if (flag(input("bEnableAccurateGeometry", false), "bEnableAccurateGeometry") ||
-        flag(input("bUseMaterialBackfaceCulling", false), "bUseMaterialBackfaceCulling"))
-        result.append("Accurate/multiple-sided ribbon geometry and material backface-culling branches are "
-                      "unsupported.");
+    flag(input("bEnableAccurateGeometry", false), "bEnableAccurateGeometry");
+    flag(input("bUseMaterialBackfaceCulling", false), "bUseMaterialBackfaceCulling");
     if (int64_t(input("WidthSegmentationCount", 1)) < 1 || int64_t(input("WidthSegmentationCount", 1)) > 16)
         result.append("Ribbon width segmentation must be between 1 and 16.");
     if (!named(NBNativeValues::enum_name(input("TessellationMode", "Automatic")),
@@ -49,7 +47,8 @@ TypedArray<String> NBNativeRibbonGeometry::errors(const Ref<Resource> &source) {
     for (const char *key : {"UV0Settings", "UV1Settings"}) {
         Dictionary uv = settings(source, key);
         if (!named(uv.get("distributionMode", "ScaledUsingRibbonSegmentLength"),
-                   {"ScaledUniformly", "ScaledUsingRibbonSegmentLength", "TiledOverRibbonLength"}))
+                   {"ScaledUniformly", "ScaledUsingRibbonSegmentLength", "TiledOverRibbonLength",
+                    "TiledFromStartOverRibbonLength"}))
             result.append(String("Unsupported ribbon UV distribution: ") + key);
         for (const char *edge : {"leadingEdgeMode", "trailingEdgeMode"})
             if (!named(uv.get(edge, "Locked"), {"Locked", "SmoothTransition"}))
@@ -85,6 +84,8 @@ TypedArray<String> NBNativeRibbonGeometry::errors(const Ref<Resource> &source) {
             continue;
         String name = binding.get("name", ""), value = NBNativeValues::enum_name(binding.get("value", ""));
         if (name == "RendererEnabled" || (name.begins_with("DynamicMaterial") && value == "None"))
+            continue;
+        if (name == "RibbonLinkOrder" && value.begins_with("Particles."))
             continue;
         if (!standard.has(name) || !equal(value, "Particles." + String(standard[name])))
             result.append("Unsupported custom ribbon binding: " + name);

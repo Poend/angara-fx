@@ -1,9 +1,28 @@
-[gd_scene format=3]
+[gd_scene load_steps=2 format=3]
+
+[sub_resource type="StyleBoxFlat" id="PreviewBox"]
+bg_color = Color(0.11, 0.14, 0.19, 0.95)
+border_width_left = 3
+border_width_top = 1
+border_width_right = 1
+border_width_bottom = 1
+border_color = Color(0.22, 0.59, 1.0, 1)
+corner_radius_top_left = 3
+corner_radius_top_right = 3
+corner_radius_bottom_left = 3
+corner_radius_bottom_right = 3
+content_margin_left = 8.0
+content_margin_top = 4.0
+content_margin_right = 8.0
+content_margin_bottom = 4.0
 
 [node name="DragPreview" type="PanelContainer"]
 mouse_filter = 2
+theme_override_styles/panel = SubResource("PreviewBox")
 
 [node name="Label" type="Label" parent="."]
 layout_mode = 2
 text = "Module"
 mouse_filter = 2
+theme_override_colors/font_color = Color(0.92, 0.94, 0.97, 1)
+theme_override_font_sizes/font_size = 12

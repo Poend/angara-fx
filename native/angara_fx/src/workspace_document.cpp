@@ -11,7 +11,7 @@ namespace godot {
 using nbdocument::dict;
 namespace {
 void assign_save_ids(const Ref<Resource> &resource, String identity,
-                                              const String &output) {
+                     const String &output) {
     TypedArray<Dictionary> properties = resource->get_property_list();
     for (int64_t i = 0; i < properties.size(); ++i) {
         Dictionary p = properties[i];
@@ -100,11 +100,72 @@ Ref<Resource> NBNativeWorkspaceDocument::new_renderer(const String &type, const 
     if (type == "MeshRenderer") {
         Array entries = renderer->get("mesh_entries");
         entries.append(make(schemas, "mesh_entry"));
+    } else if (type == "DecalRenderer") {
+        Array props = renderer->get("properties");
+        auto add_prop = [&](const String &name, const Variant &val) {
+            Ref<Resource> inp = make(schemas, "input");
+            inp->set("input_name", name);
+            inp->set("value", val);
+            inp->set("provenance", "authored");
+            props.append(inp);
+        };
+        add_prop("ProjectionDepth", 100.0);
+        add_prop("MaxDecals", 64);
+    } else if (type == "ComponentRenderer") {
+        Array props = renderer->get("properties");
+        auto add_prop = [&](const String &name, const Variant &val) {
+            Ref<Resource> inp = make(schemas, "input");
+            inp->set("input_name", name);
+            inp->set("value", val);
+            inp->set("provenance", "authored");
+            props.append(inp);
+        };
+        add_prop("MaxComponents", 32);
+        add_prop("TemplateScene", String(""));
+        add_prop("ScaleMultiplier", 1.0);
+    } else if (type == "LightRenderer") {
+        Array props = renderer->get("properties");
+        auto add_prop = [&](const String &name, const Variant &val) {
+            Ref<Resource> inp = make(schemas, "input");
+            inp->set("input_name", name);
+            inp->set("value", val);
+            inp->set("provenance", "authored");
+            props.append(inp);
+        };
+        add_prop("RadiusScale", 1.0);
+        add_prop("ColorAdd", Array::make(0.0, 0.0, 0.0));
+        add_prop("DefaultExponent", 1.0);
+        add_prop("bUseInverseSquaredFalloff", true);
+        add_prop("bAffectsTranslucency", true);
+    } else if (type == "ComponentRenderer") {
+        Array props = renderer->get("properties");
+        auto add_prop = [&](const String &name, const Variant &val) {
+            Ref<Resource> inp = make(schemas, "input");
+            inp->set("input_name", name);
+            inp->set("value", val);
+            inp->set("provenance", "authored");
+            props.append(inp);
+        };
+        add_prop("ComponentCountLimit", 15);
+        add_prop("ScenePath", String(""));
     } else {
         Ref<StandardMaterial3D> material;
         material.instantiate();
         material->set_shading_mode(BaseMaterial3D::SHADING_MODE_UNSHADED);
         material->set_flag(BaseMaterial3D::FLAG_ALBEDO_FROM_VERTEX_COLOR, true);
+        if (type == "RibbonRenderer") {
+            material->set_cull_mode(BaseMaterial3D::CULL_DISABLED);
+            Array props = renderer->get("properties");
+            auto add_prop = [&](const String &name, const Variant &val) {
+                Ref<Resource> inp = make(schemas, "input");
+                inp->set("input_name", name);
+                inp->set("value", val);
+                inp->set("provenance", "authored");
+                props.append(inp);
+            };
+            add_prop("bLinkOrderUseUniqueID", true);
+            add_prop("CurveTension", 0.0);
+        }
         renderer->set("material", material);
     }
     return renderer;

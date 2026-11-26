@@ -1,0 +1,8 @@
+[gd_resource type="ShaderMaterial" format=3]
+
+[ext_resource type="Shader" path="res://addons/angara_fx/materials/grid3d_density.gdshader" id="1"]
+
+[resource]
+shader = ExtResource("1")
+shader_parameter/box_size = Vector3(1, 1, 1)
+metadata/angara_fx_material_program = {"bindings": [{"kind": "volume_texture", "parameter": "SimRT", "uniform": "sim_rt"}, {"kind": "volume_texture", "parameter": "density_occupancy", "uniform": "density_occupancy"}, {"kind": "volume_texture", "parameter": "inscattering_rt", "uniform": "inscattering_rt"}, {"kind": "volume_texture", "parameter": "color_rt", "uniform": "color_rt"}]}

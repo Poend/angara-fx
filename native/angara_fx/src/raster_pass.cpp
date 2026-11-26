@@ -177,6 +177,7 @@ void NBNativeRasterPass::dispose() {
         disposed = true;
         players.clear();
         submissions.clear();
+        program_layouts.clear();
         light_submissions.clear();
     }
     RenderingServer::get_singleton()->call_on_render_thread(

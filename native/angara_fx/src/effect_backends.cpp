@@ -1,15 +1,24 @@
 #include <godot_cpp/classes/script.hpp>
 #include <godot_cpp/classes/camera3d.hpp>
+#include <godot_cpp/classes/texture2d.hpp>
 #include <godot_cpp/classes/viewport.hpp>
+#include <godot_cpp/classes/world3d.hpp>
+#include <godot_cpp/classes/engine.hpp>
 #include <chrono>
 #include "effect_controller.h"
+#include "effect_revision.h"
+#include "player_runtime_state.h"
+#include "particle_context.h"
+#include "runtime_control.h"
 #include "system_debug_boxes.h"
 #include "gpu_backend.h"
 #include "gpu_particle_reader.h"
 #include "gpu_buffers.h"
+#include "module_execution.h"
 #include "world_clock.h"
 #include "value_evaluator.h"
 #include "vm_datasets.h"
+#include "renderer_geometry.h"
 #include "particle_step.h"
 #include "collision_world.h"
 #include <godot_cpp/classes/random_number_generator.hpp>
@@ -17,11 +26,188 @@
 #include <vector>
 namespace godot {
 namespace {
+Dictionary collect_fluid_scene_lights(Node3D *player, const Dictionary &plan) {
+    Dictionary out;
+    if (!player || !player->is_inside_tree())
+        return out;
+    Viewport *vp = player->get_viewport();
+    if (!vp)
+        return out;
+    Ref<World3D> world = player->get_world_3d();
+    Viewport *scan_root = vp;
+    while (scan_root->get_parent()) {
+        Viewport *pv = scan_root->get_parent()->get_viewport();
+        if (!pv || pv->get_world_3d() != world)
+            break;
+        scan_root = pv;
+    }
+
+    AABB domain_box;
+    Ref<Resource> src_res = plan.get("source", Ref<Resource>());
+    if (src_res.is_valid() && src_res->has_meta("gas_domain"))
+        domain_box = src_res->get_meta("gas_domain");
+    Transform3D box_world = player->get_global_transform() * Transform3D(Basis(), domain_box.get_center());
+    Transform3D world_to_box = box_world.affine_inverse();
+    Vector3 box_center_world = box_world.origin;
+
+    Vector3 ambient_rgb;
+    Ref<Resource> env;
+    if (Camera3D *cam = vp->get_camera_3d())
+        env = cam->get("environment");
+    if (env.is_null() && world.is_valid())
+        env = world->get("environment");
+    if (env.is_valid()) {
+        int asrc = int(env->get("ambient_light_source"));
+        float ae = float(double(env->get("ambient_light_energy")));
+        if (asrc == 2) { // AMBIENT_SOURCE_COLOR
+            Color c = Color(env->get("ambient_light_color")).srgb_to_linear();
+            ambient_rgb = Vector3(c.r, c.g, c.b) * (ae * 0.28f);
+        } else if (asrc == 0 && int(env->get("background_mode")) == 1) { // BG + BG_COLOR
+            Color c = Color(env->get("background_color")).srgb_to_linear();
+            ambient_rgb = Vector3(c.r, c.g, c.b) * (ae * 0.28f);
+        }
+    }
+    out["ambient"] = ambient_rgb;
+
+    struct CandLight {
+        int priority;
+        float dist2;
+        Dictionary data;
+    };
+    std::vector<CandLight> cands;
+    std::vector<Node *> stack;
+    stack.push_back(scan_root);
+    while (!stack.empty()) {
+        Node *cur = stack.back();
+        stack.pop_back();
+        const bool is_dir = cur->is_class("DirectionalLight3D");
+        const bool is_spot = !is_dir && cur->is_class("SpotLight3D");
+        const bool is_omni = !is_dir && !is_spot && cur->is_class("OmniLight3D");
+        if (is_dir || is_spot || is_omni) {
+            auto *l3 = Object::cast_to<Node3D>(cur);
+            float energy = l3 ? float(double(l3->get("light_energy"))) : 0.0f;
+            if (l3 && l3->is_visible_in_tree() && l3->get_world_3d() == world && energy > 0.0f) {
+                Color col = Color(l3->get("light_color")).srgb_to_linear();
+                if (l3->has_meta("intensity_multiplier"))
+                    energy *= float(double(l3->get_meta("intensity_multiplier")));
+                Vector3 lcol = Vector3(col.r, col.g, col.b) * (energy * 0.25f);
+                Transform3D lg = l3->get_global_transform();
+                Vector3 fwd_local = world_to_box.basis.xform(-lg.basis.get_column(2)).normalized();
+                Dictionary ld;
+                ld["col"] = lcol;
+                ld["dir"] = fwd_local;
+                if (is_dir) {
+                    ld["type"] = 0;
+                    ld["pos"] = Vector3();
+                    ld["range"] = 0.0;
+                    ld["vol_shadow"] = !l3->has_meta("volumetric_shadow") || bool(l3->get_meta("volumetric_shadow"));
+                    cands.push_back({0, 0.0f, ld});
+                } else if (is_spot) {
+                    float range_m = float(double(l3->get("spot_range")));
+                    float half_ang = Math::deg_to_rad(float(double(l3->get("spot_angle"))));
+                    ld["type"] = 1;
+                    ld["pos"] = world_to_box.xform(lg.origin);
+                    ld["range"] = range_m;
+                    ld["cos_outer"] = Math::cos(half_ang);
+                    ld["decay"] = float(double(l3->get("spot_attenuation")));
+                    ld["angle_atten"] = float(double(l3->get("spot_angle_attenuation")));
+                    ld["vol_shadow"] = bool(l3->get_meta("volumetric_shadow", false));
+                    Ref<Texture2D> proj = l3->get("light_projector");
+                    if (proj.is_valid()) {
+                        ld["half_tan"] = Math::tan(half_ang);
+                        ld["projector"] = proj;
+                        ld["proj_right"] = world_to_box.basis.xform(lg.basis.get_column(0)).normalized();
+                        ld["proj_up"] = world_to_box.basis.xform(lg.basis.get_column(1)).normalized();
+                    } else {
+                        ld["half_tan"] = -1.0;
+                    }
+                    cands.push_back({1, lg.origin.distance_squared_to(box_center_world), ld});
+                } else {
+                    ld["type"] = 2;
+                    ld["pos"] = world_to_box.xform(lg.origin);
+                    ld["range"] = float(double(l3->get("omni_range")));
+                    ld["decay"] = float(double(l3->get("omni_attenuation")));
+                    ld["vol_shadow"] = bool(l3->get_meta("volumetric_shadow", false));
+                    ld["half_tan"] = -1.0;
+                    cands.push_back({2, lg.origin.distance_squared_to(box_center_world), ld});
+                }
+            }
+        }
+        int cc = cur->get_child_count();
+        for (int i = 0; i < cc; ++i)
+            stack.push_back(cur->get_child(i));
+    }
+    std::stable_sort(cands.begin(), cands.end(), [](const CandLight &a, const CandLight &b) {
+        if (a.priority != b.priority) return a.priority < b.priority;
+        return a.dist2 < b.dist2;
+    });
+    Array larr;
+    int keep = std::min<int>(cands.size(), 4);
+    for (int i = 0; i < keep; ++i)
+        larr.append(cands[i].data);
+    out["lights"] = larr;
+    return out;
+}
+
 double lod_distance_cm(Node *player) {
+    if (player && bool(player->get("_shared_master_role")))
+        return 0.;
     auto *owner = Object::cast_to<Node3D>(player);
-    auto *viewport = owner && owner->is_inside_tree() ? owner->get_viewport() : nullptr;
-    auto *camera = viewport ? viewport->get_camera_3d() : nullptr;
+    auto *camera = NBNativeRendererGeometry::render_camera(owner);
     return camera ? owner->get_global_position().distance_to(camera->get_global_position()) * 100. : 0.;
+}
+PackedFloat32Array camera_properties_packed(Node *player) {
+    auto *owner = Object::cast_to<Node3D>(player);
+    auto *camera = NBNativeRendererGeometry::render_camera(owner);
+    auto *viewport = camera ? camera->get_viewport() : nullptr;
+    Engine *eng = Engine::get_singleton();
+    const uint64_t cur_frame = eng ? eng->get_process_frames() : 0;
+    const uint64_t vp_id = viewport ? viewport->get_instance_id() : 0;
+    const uint64_t cam_id = camera ? camera->get_instance_id() : 0;
+    static thread_local uint64_t s_cam_frame = UINT64_MAX;
+    static thread_local uint64_t s_cam_vp = 0;
+    static thread_local uint64_t s_cam_id = 0;
+    static thread_local Transform3D s_cam_xf;
+    static thread_local PackedFloat32Array s_cam_out;
+    Transform3D ct = camera ? camera->get_global_transform() : Transform3D();
+    if (cur_frame != 0 && cur_frame == s_cam_frame && vp_id == s_cam_vp && cam_id == s_cam_id &&
+        ct == s_cam_xf && s_cam_out.size() == 15) {
+        return s_cam_out;
+    }
+    PackedFloat32Array out;
+    out.resize(15);
+    float *p = out.ptrw();
+    std::fill_n(p, 15, 0.0f);
+    // Default UE camera: at origin facing +X, up +Z, right +Y, 512x512, near 10cm
+    p[3] = 1.0f;
+    p[8] = 1.0f;
+    p[10] = 1.0f;
+    p[12] = 512.0f;
+    p[13] = 512.0f;
+    p[14] = 10.0f;
+    if (camera) {
+        Vector3 pos = NBNativeValues::godot_to_unreal(ct.origin);
+        Vector3 fwd_g = (-ct.basis.get_column(2)).normalized();
+        Vector3 up_g = ct.basis.get_column(1).normalized();
+        Vector3 right_g = ct.basis.get_column(0).normalized();
+        Vector3 fwd(-fwd_g.z, fwd_g.x, fwd_g.y);
+        Vector3 up(-up_g.z, up_g.x, up_g.y);
+        Vector3 right(-right_g.z, right_g.x, right_g.y);
+        p[0] = float(pos.x); p[1] = float(pos.y); p[2] = float(pos.z);
+        p[3] = float(fwd.x); p[4] = float(fwd.y); p[5] = float(fwd.z);
+        p[6] = float(up.x); p[7] = float(up.y); p[8] = float(up.z);
+        p[9] = float(right.x); p[10] = float(right.y); p[11] = float(right.z);
+        Rect2 rect = viewport->get_visible_rect();
+        p[12] = float(rect.size.x > 0 ? rect.size.x : 512.0f);
+        p[13] = float(rect.size.y > 0 ? rect.size.y : 512.0f);
+        p[14] = float(camera->get_near() * 100.0);
+    }
+    s_cam_frame = cur_frame;
+    s_cam_vp = vp_id;
+    s_cam_id = cam_id;
+    s_cam_xf = ct;
+    s_cam_out = out;
+    return out;
 }
 String emitter_name(const Dictionary &emitter) {
     Dictionary plan = emitter["plan"];
@@ -40,22 +226,345 @@ const char *LIFECYCLE_FIELDS[] = {"Age",
                                   "CurrentLoopDuration",
                                   "ExecutionState",
                                   "ExecutionStateSource"};
+struct StepCache {
+    Node *player = nullptr;
+    double delta = 0.;
+    bool has_owner = false;
+    NBNativeVMParameters::OwnerValues owner_values;
+    bool has_clock = false;
+    Dictionary world_clock;
+    bool has_lod = false;
+    double lod_cm = 0.;
+    bool has_ctx_frame = false;
+    Dictionary ctx_frame;
+    bool has_system_packed = false;
+    Dictionary system_packed;
+    Array system_floats, system_ints;
+    std::shared_ptr<NBRawPodColumns> system_raw, prev_system_raw;
+    Ref<NBNativeVMDataset> system_layout;
+    Ref<NBNativeVMSystem> system_ref;
+    bool has_shared_base = false;
+    double shared_base_time = 0.;
+    double shared_base_delta = 0.;
+    Dictionary shared_base;
+    Dictionary cur_user_lower;
+    Dictionary prev_shared_base;
+    Dictionary prev_user_lower;
+    Dictionary prev_sys_packed;
+    Array prev_sys_floats, prev_sys_ints;
+    Ref<NBNativeVMDataset> prev_sys_layout;
+    NBPlayerFastFrame player_fast_frame;
+    NBPlayerFastWords cur_pw;
+    Dictionary cached_inst_params;
+    bool has_player_fast_frame = false;
+    Transform3D cached_source_end;
+    Transform3D cached_source_start;
+    bool has_cached_sources = false;
+    Ref<NBNativeVMReaders> cached_readers;
+    bool has_cached_readers = false;
+    int64_t cached_tick = -1;
+    double cached_fast_time = -1.0;
+    double cached_fast_delta = -1.0;
+    std::vector<String> shared_base_emitter_keys;
+    bool stock_checked = false;
+    bool stock_host = false;
+    bool stock_vm_frame = false;
+    bool stock_emitter_ctx = false;
+    bool stock_ctx_frame = false;
+    bool stock_view = false;
+    bool stock_run_vm = false;
+};
+thread_local StepCache *active_step_cache = nullptr;
+void ensure_stock_flags(StepCache &c, Node *player) {
+    if (c.stock_checked)
+        return;
+    c.stock_checked = true;
+    Ref<Script> script = player->get_script();
+    c.stock_host = script.is_valid() && script->get_path() == "res://addons/angara_fx/runtime/effect_player.gd";
+    if (c.stock_host) {
+        c.stock_vm_frame = true;
+        c.stock_emitter_ctx = true;
+        c.stock_ctx_frame = true;
+        c.stock_view = true;
+        c.stock_run_vm = true;
+    } else {
+        c.stock_vm_frame = NBNativeParticleView::stock_player_method(player, "_native_vm_frame");
+        c.stock_emitter_ctx = NBNativeParticleView::stock_player_method(player, "_emitter_context");
+        c.stock_ctx_frame = NBNativeParticleView::stock_player_method(player, "_context_frame");
+        c.stock_view = NBNativeParticleView::stock_player_method(player, "_renderer_particle_view");
+        c.stock_run_vm = NBNativeParticleView::stock_player_method(player, "_run_native_vm");
+    }
+}
+Dictionary get_world_clock(Node *player) {
+    if (active_step_cache && active_step_cache->player == player) {
+        if (!active_step_cache->has_clock) {
+            active_step_cache->world_clock = NBNativeWorldClock::values(player);
+            active_step_cache->has_clock = true;
+        }
+        return active_step_cache->world_clock;
+    }
+    return NBNativeWorldClock::values(player);
+}
+double get_lod_distance_cm(Node *player) {
+    if (active_step_cache && active_step_cache->player == player) {
+        if (!active_step_cache->has_lod) {
+            active_step_cache->lod_cm = lod_distance_cm(player);
+            active_step_cache->has_lod = true;
+        }
+        return active_step_cache->lod_cm;
+    }
+    return lod_distance_cm(player);
+}
+const NBNativeVMParameters::OwnerValues *get_owner_values(Node *player, const Transform3D &owner,
+                                                          const Transform3D &previous_owner, double delta,
+                                                          NBNativeVMParameters::OwnerValues &scratch) {
+    if (active_step_cache && active_step_cache->player == player) {
+        if (active_step_cache->has_owner && active_step_cache->owner_values.delta == delta &&
+            active_step_cache->owner_values.owner == owner &&
+            active_step_cache->owner_values.previous_owner == previous_owner)
+            return &active_step_cache->owner_values;
+        active_step_cache->owner_values = NBNativeVMParameters::owner_frame(owner, previous_owner, delta);
+        active_step_cache->has_owner = true;
+        return &active_step_cache->owner_values;
+    }
+    scratch = NBNativeVMParameters::owner_frame(owner, previous_owner, delta);
+    return &scratch;
+}
+Dictionary get_context_frame_dict(Node *player) {
+    if (active_step_cache && active_step_cache->player == player) {
+        if (!active_step_cache->has_ctx_frame) {
+            Dictionary f;
+            f["system"] = player->get("_system_state");
+            f["parameters"] = player->get("_instance_parameters");
+            f["tick"] = player->get("_tick");
+            f["batch"] = player->get("_context_batch_active");
+            f["epoch"] = player->get("_context_epoch");
+            f["simulation_time"] = player->get("simulation_time");
+            f["source_transform"] = player->get("_step_source_end");
+            f["spawning"] = false;
+            f["spawn_execution"] = false;
+            active_step_cache->ctx_frame = f;
+            active_step_cache->has_ctx_frame = true;
+        }
+        return active_step_cache->ctx_frame;
+    }
+    Dictionary f;
+    f["system"] = player->get("_system_state");
+    f["parameters"] = player->get("_instance_parameters");
+    f["tick"] = player->get("_tick");
+    f["batch"] = player->get("_context_batch_active");
+    f["epoch"] = player->get("_context_epoch");
+    f["simulation_time"] = player->get("simulation_time");
+    f["source_transform"] = player->get("_step_source_end");
+    f["spawning"] = false;
+    f["spawn_execution"] = false;
+    return f;
+}
 } // namespace
+NBNativeEffectController::StepCacheScope::StepCacheScope(Node *player, double delta) : previous(active_step_cache) {
+    auto *cache = new StepCache();
+    cache->player = player;
+    cache->delta = delta;
+    active_step_cache = cache;
+}
+NBNativeEffectController::StepCacheScope::~StepCacheScope() {
+    auto *cache = active_step_cache;
+    if (cache && cache->player) {
+        if (cache->has_shared_base)
+            NBPlayerStateStore::get(cache->player).prev_shared_base = cache->shared_base;
+        if (cache->cur_pw.valid) {
+            if (auto *rev = NBNativeEffectRevision::current_revision) {
+                rev->prev_player_pw = cache->cur_pw;
+                rev->has_prev_player_pw = true;
+            }
+        }
+    }
+    active_step_cache = static_cast<StepCache *>(previous);
+    delete cache;
+}
 Dictionary NBNativeEffectController::frame(Node *player, Dictionary emitter, double delta, double time) {
-    Dictionary values = player->call("_emitter_context", emitter, delta, time), plan = emitter["plan"];
-    values.merge(NBNativeWorldClock::values(player), false);
+    bool use_direct_ctx = false;
+    if (active_step_cache && active_step_cache->player == player) {
+        ensure_stock_flags(*active_step_cache, player);
+        use_direct_ctx = active_step_cache->stock_emitter_ctx && active_step_cache->stock_ctx_frame;
+    } else {
+        use_direct_ctx = NBNativeParticleView::stock_player_method(player, "_emitter_context") &&
+                         NBNativeParticleView::stock_player_method(player, "_context_frame");
+    }
+    Dictionary plan = emitter["plan"];
+    Ref<Resource> source = plan["source"];
+    auto get_random_seed = [&]() -> Variant {
+        Dictionary rng = plan.get("source_rng", Dictionary());
+        if (rng.get("seed_mode", "") == Variant("transient_deterministic") && rng.has("seed"))
+            return rng["seed"];
+        if (auto *revision = NBNativeEffectRevision::current_revision) {
+            uint64_t sid = source->get_instance_id();
+            auto found = revision->saved_random_seeds.find(sid);
+            if (found != revision->saved_random_seeds.end())
+                return found->second;
+            int64_t seed = int64_t(NBNativeValues::input_value(source->get("settings"), "RandomSeed", 0));
+            revision->saved_random_seeds[sid] = seed;
+            return seed;
+        }
+        return int64_t(NBNativeValues::input_value(source->get("settings"), "RandomSeed", 0));
+    };
+    if (use_direct_ctx && active_step_cache && active_step_cache->player == player &&
+        active_step_cache->has_system_packed && active_step_cache->system_layout.is_valid() && plan.has("lifecycle") &&
+        bool(emitter.get("_vars_from_system_only", false))) {
+        NBNativeVMParameters::OwnerValues scratch;
+        const Transform3D source_end = player->get("_step_source_end");
+        const auto *owner_vals = get_owner_values(player, source_end,
+                                                  player->get("_step_source_start"), delta, scratch);
+        if (!active_step_cache->has_shared_base || active_step_cache->shared_base_time != time ||
+            active_step_cache->shared_base_delta != delta) {
+            Dictionary ctx_frame = get_context_frame_dict(player);
+            Dictionary base;
+            base["source_transform"] = source_end;
+            base["Engine.DeltaTime"] = delta;
+            base["System.Age"] = time;
+            base["Engine.System.TickCount"] = ctx_frame.get("tick", 0);
+            base.merge(NBNativeLifecycle::context(ctx_frame.get("system", Dictionary()), "System"), true);
+            Dictionary inst_params = ctx_frame.get("parameters", Dictionary());
+            base.merge(inst_params, false);
+            {
+                Dictionary user_lower;
+                Array pkeys = inst_params.keys();
+                for (int i = 0; i < pkeys.size(); ++i) {
+                    String pk = pkeys[i];
+                    if (pk.begins_with("User."))
+                        user_lower[pk.to_lower()] = inst_params[pk];
+                }
+                base["_nb_user_lower"] = user_lower;
+            }
+            if (active_step_cache->system_raw != nullptr && active_step_cache->system_packed.is_empty() &&
+                active_step_cache->system_ref.is_valid()) {
+                active_step_cache->system_packed = active_step_cache->system_ref->get_packed_state();
+                active_step_cache->system_floats = active_step_cache->system_packed.get("float32", Array());
+                active_step_cache->system_ints = active_step_cache->system_packed.get("int32", Array());
+            }
+            base["_nb_system_packed"] = active_step_cache->system_packed;
+            base["_nb_system_layout"] = active_step_cache->system_layout;
+            base.merge(get_world_clock(player), false);
+            base["Engine.QualityLevel"] = player->get("source_quality_level");
+            base["Engine.WorldDeltaTime"] = delta;
+            base["Engine.Owner.ExecutionState"] = player->get("_owner_execution_state");
+            base["Engine.Owner.LODDistance"] = get_lod_distance_cm(player);
+            base["@nb_camera_properties"] = camera_properties_packed(player);
+            NBNativeVMParameters::apply_owner_frame(base, *owner_vals, 0);
+            active_step_cache->shared_base_emitter_keys.clear();
+            Array base_keys = base.keys();
+            for (int i = 0; i < base_keys.size(); ++i) {
+                String k = base_keys[i];
+                if (k.begins_with("Emitter."))
+                    active_step_cache->shared_base_emitter_keys.push_back(k);
+            }
+            active_step_cache->shared_base = base;
+            active_step_cache->shared_base_time = time;
+            active_step_cache->shared_base_delta = delta;
+            active_step_cache->has_shared_base = true;
+        }
+        Dictionary values;
+        values["_nb_shared_base"] = active_step_cache->shared_base;
+        double duration = plan["duration"];
+        bool local_space = plan["local_space"];
+        values["rng"] = emitter["rng"];
+        values["cache"] = emitter.get("variable_cache", Dictionary());
+        values["local_space"] = local_space;
+        if (emitter.has("source_instance_seed"))
+            values["Engine.Emitter.InstanceSeed"] = emitter["source_instance_seed"];
+        values["Engine.Emitter.SimulationPosition"] =
+            local_space ? Vector3() : NBNativeValues::godot_to_unreal(source_end.origin);
+        values["Engine.Emitter.TotalSpawnedParticles"] = int64_t(emitter["emitted"]);
+        values["Emitter.LoopedAge"] = double(emitter.get("source_looped_age", std::fmod(time, duration)));
+        values["Emitter.NormalizedLoopAge"] = double(values["Emitter.LoopedAge"]) / duration;
+        Dictionary lifecycle = emitter["lifecycle"];
+        if (!emitter.has("_frame_lc_triples")) {
+            String prefix = String(source->get("display_name")) + ".";
+            Array lc_triples;
+            for (const char *lf : LIFECYCLE_FIELDS) {
+                lc_triples.append(String(lf));
+                lc_triples.append(String("Emitter.") + lf);
+                lc_triples.append(prefix + lf);
+            }
+            emitter["_frame_lc_triples"] = lc_triples;
+            emitter["_frame_seed_key"] = prefix + "RandomSeed";
+            Array aliases = emitter.get("system_variable_aliases", Array());
+            Array alias_pairs;
+            for (int i = 0; i < aliases.size(); i += 2) {
+                String ek = aliases[i + 1];
+                if (ek.begins_with("Emitter.")) {
+                    alias_pairs.append(ek);
+                    alias_pairs.append(prefix + ek.trim_prefix("Emitter."));
+                }
+            }
+            emitter["_frame_alias_pairs"] = alias_pairs;
+            emitter["_frame_prefix"] = prefix;
+        }
+        Array lc_triples = emitter["_frame_lc_triples"];
+        for (int i = 0; i < lc_triples.size(); i += 3) {
+            const Variant &fk = lc_triples[i];
+            if (lifecycle.has(fk)) {
+                const Variant v = lifecycle[fk];
+                values[lc_triples[i + 1]] = v;
+                values[lc_triples[i + 2]] = v;
+            }
+        }
+        Array aliases = emitter.get("system_variable_aliases", Array());
+        if (!aliases.is_empty()) {
+            PackedInt32Array alias_slots;
+            if (emitter.has("_sys_alias_slots")) {
+                alias_slots = emitter["_sys_alias_slots"];
+            }
+            if (alias_slots.size() != aliases.size() / 2) {
+                alias_slots.resize(aliases.size() / 2);
+                int32_t *sp = alias_slots.ptrw();
+                for (int i = 0; i < aliases.size(); i += 2)
+                    sp[i / 2] = active_step_cache->system_layout->find_slot(String(aliases[i]));
+                emitter["_sys_alias_slots"] = alias_slots;
+            }
+            const int32_t *sp = alias_slots.ptr();
+            for (int i = 0; i < aliases.size(); i += 2) {
+                const Variant &em_key = aliases[i + 1];
+                if (!values.has(em_key)) {
+                    Variant sv;
+                    bool ok = active_step_cache->system_raw
+                                  ? active_step_cache->system_layout->read_flat_by_slot_raw(
+                                        *active_step_cache->system_raw, sp[i / 2], sv)
+                                  : active_step_cache->system_layout->read_flat_by_slot(
+                                        active_step_cache->system_floats, active_step_cache->system_ints, sp[i / 2], sv);
+                    if (ok)
+                        values[em_key] = sv;
+                }
+            }
+        }
+        const double age_val = double(emitter.get("source_particle_age", 0.));
+        values["Emitter.Age"] = age_val;
+        values[lc_triples[2]] = age_val; // <prefix>Age
+        const Variant seed_val = get_random_seed();
+        values["Emitter.RandomSeed"] = seed_val;
+        values[emitter["_frame_seed_key"]] = seed_val;
+        Array alias_pairs = emitter["_frame_alias_pairs"];
+        for (int i = 0; i < alias_pairs.size(); i += 2)
+            values[alias_pairs[i + 1]] = values[alias_pairs[i]];
+        if (!active_step_cache->shared_base_emitter_keys.empty()) {
+            String prefix = emitter["_frame_prefix"];
+            for (const String &ek : active_step_cache->shared_base_emitter_keys)
+                values[prefix + ek.trim_prefix("Emitter.")] =
+                    values.has(ek) ? values[ek] : active_step_cache->shared_base[ek];
+        }
+        return values;
+    }
+    Dictionary values = use_direct_ctx
+                            ? NBNativeParticleContext::for_emitter(emitter, delta, time, get_context_frame_dict(player))
+                            : Dictionary(player->call("_emitter_context", emitter, delta, time));
+    values.merge(get_world_clock(player), false);
     values["Engine.QualityLevel"] = player->get("source_quality_level");
     values["Engine.WorldDeltaTime"] = delta;
+    values["Engine.Owner.ExecutionState"] = player->get("_owner_execution_state");
     values["Emitter.Age"] = double(emitter.get("source_particle_age", 0.));
-    values["Engine.Owner.LODDistance"] = lod_distance_cm(player);
-    Ref<Resource> source = plan["source"];
-    values["Emitter.RandomSeed"] =
-        int64_t(NBNativeValues::input_value(source->get("settings"), "RandomSeed", 0));
-    // A paired transient capture can use a different seed from the saved emitter.
-    // VectorVM reads this parameter directly; GPU kernels use the same verified seed.
-    Dictionary rng = plan.get("source_rng", Dictionary());
-    if (rng.get("seed_mode", "") == Variant("transient_deterministic") && rng.has("seed"))
-        values["Emitter.RandomSeed"] = rng["seed"];
+    values["Engine.Owner.LODDistance"] = get_lod_distance_cm(player);
+    values["@nb_camera_properties"] = camera_properties_packed(player);
+    values["Emitter.RandomSeed"] = get_random_seed();
     Array keys = values.keys();
     String prefix = String(source->get("display_name")) + ".";
     for (int n = 0; n < keys.size(); ++n) {
@@ -63,9 +572,490 @@ Dictionary NBNativeEffectController::frame(Node *player, Dictionary emitter, dou
         if (key.begins_with("Emitter."))
             values[prefix + key.trim_prefix("Emitter.")] = values[key];
     }
-    return NBNativeVMParameters::frame(values, player->get("_step_source_end"),
-                                       player->get("_step_source_start"), delta, emitter["emitted"]);
+    NBNativeVMParameters::OwnerValues scratch;
+    const auto *owner_vals = get_owner_values(player, player->get("_step_source_end"),
+                                              player->get("_step_source_start"), delta, scratch);
+    NBNativeVMParameters::apply_owner_frame(values, *owner_vals, emitter["emitted"]);
+    return values;
 }
+namespace {
+Dictionary build_system_values(Node *player, const Ref<Resource> &effect, const String &stage, double delta,
+                               const Array &emitters) {
+    auto *rev = NBNativeEffectRevision::current_revision;
+    const bool is_update = (stage == "SystemUpdate");
+    const Transform3D step_end = player->get("_step_source_end");
+    const Transform3D step_start = player->get("_step_source_start");
+    auto &pstate = NBPlayerStateStore::get(player);
+    Array &cached_src_keys = pstate.sys_src_keys;
+    PackedInt32Array &cached_src_map = pstate.sys_src_map;
+    if (is_update && rev && !cached_src_map.is_empty() && cached_src_keys.size() == cached_src_map.size() * 3) {
+        const int64_t up_hash = rev->has_inst_params_clean ? rev->inst_params_clean_hash
+                                                           : Dictionary(player->get("user_parameters")).hash();
+        const uint8_t slot = rev->sys_values_ping_pong & 1u;
+        rev->sys_values_ping_pong = uint8_t(slot ^ 1u);
+        if (rev->cached_sys_values_ready[slot] && rev->cached_sys_values_user_hash[slot] == up_hash) {
+            Dictionary &values = rev->cached_sys_values[slot];
+            float eng_t = 0.f, real_t = 0.f;
+            NBNativeWorldClock::read_times(player, eng_t, real_t);
+            static const String k_eng_time("Engine.Time"), k_real_time("Engine.RealTime"),
+                k_wdt("Engine.WorldDeltaTime"), k_tick("Engine.System.TickCount"),
+                k_lod("Engine.Owner.LODDistance"), k_cam("@nb_camera_properties"),
+                k_dt("Engine.DeltaTime"), k_owner_exec("Engine.Owner.ExecutionState");
+            values[k_eng_time] = double(eng_t);
+            values[k_real_time] = double(real_t);
+            values[k_wdt] = delta;
+            values[k_tick] = player->get("_tick");
+            values[k_owner_exec] = player->get("_owner_execution_state");
+            values[k_lod] = get_lod_distance_cm(player);
+            values[k_cam] = camera_properties_packed(player);
+            values[k_dt] = player->get("_lifecycle_delta");
+            const int32_t *mp = cached_src_map.ptr();
+            const int64_t n_src = cached_src_map.size();
+            const int64_t em_size = emitters.size();
+            for (int64_t n = 0; n < n_src; ++n) {
+                int64_t count = 0;
+                const int32_t eidx = mp[n];
+                if (eidx >= 0 && eidx < em_size) {
+                    if (size_t(eidx) < rev->cached_emitter_lc_words.size() &&
+                        rev->cached_emitter_lc_words[size_t(eidx)].hot_particle_count_valid) {
+                        count = rev->cached_emitter_lc_words[size_t(eidx)].hot_particle_count;
+                    } else {
+                        count = NBNativeParticleView::particle_count(emitters[eidx]);
+                    }
+                }
+                values[cached_src_keys[n * 3 + 1]] = count;
+            }
+            if (!(rev->cached_sys_values_owner_cur[slot] == step_end &&
+                  rev->cached_sys_values_owner_prev[slot] == step_start &&
+                  rev->cached_sys_values_owner_delta[slot] == delta)) {
+                NBNativeVMParameters::OwnerValues scratch;
+                const auto *owner_vals = get_owner_values(player, step_end, step_start, delta, scratch);
+                NBNativeVMParameters::apply_owner_frame(values, *owner_vals, 0);
+                rev->cached_sys_values_owner_cur[slot] = step_end;
+                rev->cached_sys_values_owner_prev[slot] = step_start;
+                rev->cached_sys_values_owner_delta[slot] = delta;
+            }
+            return values;
+        }
+        // Build fresh into slot for subsequent frames.
+        Dictionary inst = player->get("_instance_parameters");
+        Dictionary values = inst.is_empty() ? Dictionary() : inst.duplicate();
+        values.merge(get_world_clock(player), false);
+        values["Engine.QualityLevel"] = player->get("source_quality_level");
+        values["Engine.WorldDeltaTime"] = delta;
+        values["Engine.System.TickCount"] = player->get("_tick");
+        values["Engine.Owner.ExecutionState"] = player->get("_owner_execution_state");
+        values["Engine.Owner.LODDistance"] = get_lod_distance_cm(player);
+        values["@nb_camera_properties"] = camera_properties_packed(player);
+        values["Engine.Owner.LODDistanceFraction"] = player->get("source_lod_distance_fraction");
+        values["Engine.System.RandomSeed"] = player->get("_native_system_seed");
+        const Variant spawn_count_scale = player->get("source_spawn_count_scale");
+        const int32_t *mp = cached_src_map.ptr();
+        const int64_t n_src = cached_src_map.size();
+        const int64_t em_size = emitters.size();
+        for (int64_t n = 0; n < n_src; ++n) {
+            int64_t count = 0;
+            const int32_t eidx = mp[n];
+            if (eidx >= 0 && eidx < em_size) {
+                Dictionary emitter = emitters[eidx];
+                count = NBNativeParticleView::particle_count(emitter);
+                if (emitter.has("source_instance_seed"))
+                    values[cached_src_keys[n * 3 + 0]] = emitter["source_instance_seed"];
+            }
+            values[cached_src_keys[n * 3 + 1]] = count;
+            values[cached_src_keys[n * 3 + 2]] = spawn_count_scale;
+        }
+        NBNativeVMParameters::OwnerValues scratch;
+        const auto *owner_vals = get_owner_values(player, step_end, step_start, delta, scratch);
+        NBNativeVMParameters::apply_owner_frame(values, *owner_vals, 0);
+        values["Engine.DeltaTime"] = player->get("_lifecycle_delta");
+        rev->cached_sys_values[slot] = values;
+        rev->cached_sys_values_ready[slot] = true;
+        rev->cached_sys_values_user_hash[slot] = up_hash;
+        rev->cached_sys_values_owner_cur[slot] = step_end;
+        rev->cached_sys_values_owner_prev[slot] = step_start;
+        rev->cached_sys_values_owner_delta[slot] = delta;
+        return values;
+    }
+    Dictionary inst = player->get("_instance_parameters");
+    Dictionary values = inst.is_empty() ? Dictionary() : inst.duplicate();
+    values.merge(get_world_clock(player), false);
+    values["Engine.QualityLevel"] = player->get("source_quality_level");
+    values["Engine.WorldDeltaTime"] = delta;
+    values["Engine.System.TickCount"] = player->get("_tick");
+    values["Engine.Owner.ExecutionState"] = player->get("_owner_execution_state");
+    values["Engine.Owner.LODDistance"] = get_lod_distance_cm(player);
+    values["@nb_camera_properties"] = camera_properties_packed(player);
+    values["Engine.Owner.LODDistanceFraction"] = player->get("source_lod_distance_fraction");
+    values["Engine.System.RandomSeed"] = player->get("_native_system_seed");
+    Array sources = effect->get("emitters");
+    const Variant spawn_count_scale = player->get("source_spawn_count_scale");
+    if (cached_src_keys.size() != sources.size() * 3 || cached_src_map.size() != sources.size()) {
+        cached_src_keys.clear();
+        cached_src_keys.resize(sources.size() * 3);
+        cached_src_map.resize(sources.size());
+        int32_t *mp = cached_src_map.ptrw();
+        Dictionary active_idx;
+        for (int i = 0; i < emitters.size(); ++i) {
+            Dictionary em = emitters[i], plan = em["plan"];
+            Variant src = plan["source"];
+            if (active_idx.has(src))
+                active_idx[src] = -1;
+            else
+                active_idx[src] = i;
+        }
+        for (int n = 0; n < sources.size(); ++n) {
+            Ref<Resource> source = sources[n];
+            String prefix = "Engine." + native_name(source) + ".";
+            cached_src_keys[n * 3 + 0] = prefix + "InstanceSeed";
+            cached_src_keys[n * 3 + 1] = prefix + "NumParticles";
+            cached_src_keys[n * 3 + 2] = prefix + "SpawnCountScale";
+            mp[n] = int32_t(int64_t(active_idx.get(source, -1)));
+        }
+    }
+    const int32_t *mp = cached_src_map.ptr();
+    const int64_t em_size = emitters.size();
+    for (int n = 0; n < sources.size(); ++n) {
+        int64_t count = 0;
+        const int32_t eidx = mp[n];
+        if (eidx >= 0 && eidx < em_size) {
+            Dictionary emitter = emitters[eidx];
+            count = NBNativeParticleView::particle_count(emitter);
+            if (emitter.has("source_instance_seed"))
+                values[cached_src_keys[n * 3 + 0]] = emitter["source_instance_seed"];
+        }
+        values[cached_src_keys[n * 3 + 1]] = count;
+        values[cached_src_keys[n * 3 + 2]] = spawn_count_scale;
+    }
+    NBNativeVMParameters::OwnerValues scratch;
+    const auto *owner_vals = get_owner_values(player, player->get("_step_source_end"),
+                                              player->get("_step_source_start"), delta, scratch);
+    NBNativeVMParameters::apply_owner_frame(values, *owner_vals, 0);
+    values["Engine.DeltaTime"] = stage == "SystemSpawn" ? Variant(0.) : player->get("_lifecycle_delta");
+    return values;
+}
+
+void finish_system_state(Node *player, const Ref<NBNativeVMSystem> &system, const String &stage,
+                         const Array &emitters) {
+    if (stage == "SystemUpdate")
+        draw_system_boxes(player, system->interface_value("@debug_boxes"));
+    Ref<NBNativeVMDataset> sys_layout = system->get_update_layout();
+    const std::shared_ptr<NBRawPodColumns> sys_raw = system->get_raw_state();
+    const bool direct_raw = sys_raw != nullptr && sys_layout.is_valid();
+    Dictionary packed_sys = direct_raw ? Dictionary() : system->get_packed_state();
+    const bool direct_packed = !direct_raw && !packed_sys.is_empty() && sys_layout.is_valid();
+    const Array sys_floats = direct_packed ? Array(packed_sys.get("float32", Array())) : Array();
+    const Array sys_ints = direct_packed ? Array(packed_sys.get("int32", Array())) : Array();
+    Dictionary state = player->get("_system_state");
+    if (active_step_cache && active_step_cache->player == player) {
+        active_step_cache->system_packed = packed_sys;
+        active_step_cache->system_floats = sys_floats;
+        active_step_cache->system_ints = sys_ints;
+        active_step_cache->system_raw = sys_raw;
+        active_step_cache->prev_system_raw = system->get_prev_raw_state();
+        active_step_cache->system_layout = sys_layout;
+        active_step_cache->system_ref = system;
+        active_step_cache->has_system_packed = (direct_raw || direct_packed);
+        active_step_cache->has_shared_base = false;
+    }
+    static const String SYS_LC_KEYS[8] = {
+        "System.Age", "System.LoopedAge", "System.NormalizedLoopAge", "System.LoopCount",
+        "System.CurrentLoopDelay", "System.CurrentLoopDuration", "System.ExecutionState",
+        "System.ExecutionStateSource"
+    };
+    static const String LC_FIELD_STRS[8] = {
+        "Age", "LoopedAge", "NormalizedLoopAge", "LoopCount",
+        "CurrentLoopDelay", "CurrentLoopDuration", "ExecutionState",
+        "ExecutionStateSource"
+    };
+    Dictionary lazy_flat;
+    auto get_flat = [&]() -> const Dictionary & {
+        if (lazy_flat.is_empty())
+            lazy_flat = system->flat_values_cached();
+        return lazy_flat;
+    };
+    auto read_sys_slot = [&](int32_t slot, Variant &out) -> bool {
+        if (slot < 0)
+            return false;
+        if (direct_raw)
+            return sys_layout->read_flat_by_slot_raw(*sys_raw, slot, out);
+        return sys_layout->read_flat_by_slot(sys_floats, sys_ints, slot, out);
+    };
+    auto *rev_lc = NBNativeEffectRevision::current_revision;
+    if (direct_raw || direct_packed) {
+        PackedInt32Array &sys_slots = NBPlayerStateStore::get(player).sys_lc_slots;
+        if (sys_slots.size() != 8) {
+            sys_slots.resize(8);
+            int32_t *sp = sys_slots.ptrw();
+            for (int i = 0; i < 8; ++i)
+                sp[i] = sys_layout->find_slot(SYS_LC_KEYS[i]);
+        }
+        const int32_t *sp = sys_slots.ptr();
+        if (rev_lc && direct_raw) {
+            const bool first_sys = !rev_lc->cached_sys_lc_valid;
+            for (int i = 0; i < 8; ++i) {
+                if (sp[i] < 0)
+                    continue;
+                uint32_t raw_w = 0;
+                const bool is_int_lc = (i == 3 || i == 6 || i == 7);
+                if (sys_layout->read_flat_word_raw(*sys_raw, sp[i], 0, is_int_lc, raw_w)) {
+                    const bool changed = first_sys || !rev_lc->cached_sys_lc_has[i] || rev_lc->cached_sys_lc_words[i] != raw_w;
+                    rev_lc->cached_sys_lc_words[i] = raw_w;
+                    rev_lc->cached_sys_lc_has[i] = true;
+                    if (first_sys || (i == 6 && changed)) {
+                        if (is_int_lc) {
+                            state[LC_FIELD_STRS[i]] = int64_t(int32_t(raw_w));
+                        } else {
+                            float f = 0.0f;
+                            std::memcpy(&f, &raw_w, sizeof(float));
+                            state[LC_FIELD_STRS[i]] = double(f);
+                        }
+                    }
+                } else {
+                    Variant sv;
+                    if (read_sys_slot(sp[i], sv))
+                        state[LC_FIELD_STRS[i]] = sv;
+                }
+            }
+            rev_lc->cached_sys_lc_valid = true;
+        } else {
+            for (int i = 0; i < 8; ++i) {
+                Variant sv;
+                if (read_sys_slot(sp[i], sv))
+                    state[LC_FIELD_STRS[i]] = sv;
+            }
+        }
+    } else {
+        const Dictionary &flat = get_flat();
+        for (int i = 0; i < 8; ++i) {
+            if (flat.has(SYS_LC_KEYS[i]))
+                state[LC_FIELD_STRS[i]] = flat[SYS_LC_KEYS[i]];
+        }
+    }
+    Array cached_var_names;
+    if (rev_lc && direct_raw && int(rev_lc->cached_emitter_lc_words.size()) != emitters.size())
+        rev_lc->cached_emitter_lc_words.assign(size_t(emitters.size()), {});
+    for (int n = 0; n < emitters.size(); ++n) {
+        if (rev_lc && direct_raw) {
+            auto &prev_lc = rev_lc->cached_emitter_lc_words[size_t(n)];
+            if (prev_lc.slots_ready && prev_lc.vars_sys_only_latched) {
+                const bool skip_age_dict_writes = prev_lc.pod_meta_ready && prev_lc.has_native_vm && prev_lc.valid;
+                Dictionary emitter;
+                Dictionary lifecycle;
+                auto ensure_lc_dict = [&]() {
+                    if (emitter.is_empty()) {
+                        emitter = emitters[n];
+                        lifecycle = emitter["lifecycle"];
+                    }
+                };
+                for (int i = 0; i < 8; ++i) {
+                    const int32_t s = prev_lc.slots[i];
+                    if (s < 0)
+                        continue;
+                    uint32_t raw_w = 0;
+                    const bool is_int_lc = (i == 3 || i == 6 || i == 7);
+                    if (sys_layout->read_flat_word_raw(*sys_raw, s, 0, is_int_lc, raw_w)) {
+                        const bool changed = !prev_lc.valid || !prev_lc.has_word[i] || prev_lc.words[i] != raw_w;
+                        prev_lc.words[i] = raw_w;
+                        prev_lc.has_word[i] = true;
+                        if (changed && (!skip_age_dict_writes || i == 6)) {
+                            ensure_lc_dict();
+                            if (is_int_lc) {
+                                lifecycle[LC_FIELD_STRS[i]] = int64_t(int32_t(raw_w));
+                            } else {
+                                float f = 0.0f;
+                                std::memcpy(&f, &raw_w, sizeof(float));
+                                const double dv = double(f);
+                                lifecycle[LC_FIELD_STRS[i]] = dv;
+                                if (i == 0)
+                                    emitter["source_emitter_age"] = dv;
+                                else if (i == 1)
+                                    emitter["source_looped_age"] = dv;
+                            }
+                        }
+                    } else {
+                        Variant sv;
+                        if (read_sys_slot(s, sv)) {
+                            ensure_lc_dict();
+                            lifecycle[LC_FIELD_STRS[i]] = sv;
+                            if (i == 0)
+                                emitter["source_emitter_age"] = sv;
+                            else if (i == 1)
+                                emitter["source_looped_age"] = sv;
+                        }
+                    }
+                }
+                prev_lc.valid = true;
+                continue;
+            }
+        }
+        Dictionary emitter = emitters[n];
+        Dictionary plan = emitter["plan"], lifecycle = emitter["lifecycle"], variables = emitter["variables"];
+        const bool was_empty = variables.is_empty();
+        if (!emitter.has("_sys_lc_pairs")) {
+            Ref<Resource> source = plan["source"];
+            String prefix = native_name(source) + ".";
+            Array pairs;
+            for (int i = 0; i < 8; ++i) {
+                pairs.append(prefix + LC_FIELD_STRS[i]);
+                pairs.append(LC_FIELD_STRS[i]);
+            }
+            emitter["_sys_lc_pairs"] = pairs;
+            emitter["_sys_prefix"] = prefix;
+        }
+        Array sys_lc = emitter["_sys_lc_pairs"];
+        if (direct_raw || direct_packed) {
+            PackedInt32Array em_slots;
+            if (emitter.has("_sys_lc_slots"))
+                em_slots = emitter["_sys_lc_slots"];
+            if (em_slots.size() != 8) {
+                em_slots.resize(8);
+                int32_t *sp = em_slots.ptrw();
+                for (int i = 0; i < 8; ++i)
+                    sp[i] = sys_layout->find_slot(String(sys_lc[i * 2]));
+                emitter["_sys_lc_slots"] = em_slots;
+            }
+            const int32_t *sp = em_slots.ptr();
+            if (rev_lc && direct_raw) {
+                auto &prev_lc = rev_lc->cached_emitter_lc_words[size_t(n)];
+                for (int i = 0; i < 8; ++i)
+                    prev_lc.slots[i] = sp[i];
+                prev_lc.slots_ready = true;
+                for (int i = 0; i < 8; ++i) {
+                    if (sp[i] < 0)
+                        continue;
+                    uint32_t raw_w = 0;
+                    const bool is_int_lc = (i == 3 || i == 6 || i == 7);
+                    if (sys_layout->read_flat_word_raw(*sys_raw, sp[i], 0, is_int_lc, raw_w)) {
+                        const bool changed = !prev_lc.valid || !prev_lc.has_word[i] || prev_lc.words[i] != raw_w;
+                        prev_lc.words[i] = raw_w;
+                        prev_lc.has_word[i] = true;
+                        if (!changed)
+                            continue;
+                        if (is_int_lc) {
+                            lifecycle[LC_FIELD_STRS[i]] = int64_t(int32_t(raw_w));
+                        } else {
+                            float f = 0.0f;
+                            std::memcpy(&f, &raw_w, sizeof(float));
+                            lifecycle[LC_FIELD_STRS[i]] = double(f);
+                        }
+                    } else {
+                        Variant sv;
+                        if (read_sys_slot(sp[i], sv))
+                            lifecycle[LC_FIELD_STRS[i]] = sv;
+                    }
+                }
+                prev_lc.valid = true;
+            } else {
+                for (int i = 0; i < 8; ++i) {
+                    Variant sv;
+                    if (read_sys_slot(sp[i], sv))
+                        lifecycle[LC_FIELD_STRS[i]] = sv;
+                }
+            }
+        } else {
+            const Dictionary &flat = get_flat();
+            for (int i = 0; i < sys_lc.size(); i += 2) {
+                if (flat.has(sys_lc[i]))
+                    lifecycle[sys_lc[i + 1]] = flat[sys_lc[i]];
+            }
+        }
+        emitter["source_emitter_age"] = lifecycle["Age"];
+        emitter["source_looped_age"] = lifecycle["LoopedAge"];
+        if (!emitter.has("system_variable_aliases")) {
+            String prefix = emitter["_sys_prefix"];
+            if (cached_var_names.is_empty())
+                cached_var_names = system->variable_names();
+            Array aliases;
+            for (int i = 0; i < cached_var_names.size(); ++i) {
+                String key = cached_var_names[i];
+                if (key.begins_with(prefix)) {
+                    aliases.append(key);
+                    aliases.append("Emitter." + key.trim_prefix(prefix));
+                }
+            }
+            emitter["system_variable_aliases"] = aliases;
+        }
+        if (was_empty || bool(emitter.get("_vars_from_system_only", false))) {
+            emitter["_system_ref"] = system;
+            if (emitter.has("_system_flat"))
+                emitter.erase("_system_flat");
+            emitter["_vars_from_system_only"] = true;
+            if (rev_lc && direct_raw)
+                rev_lc->cached_emitter_lc_words[size_t(n)].vars_sys_only_latched = true;
+        } else {
+            const Dictionary &flat = get_flat();
+            variables.merge(flat, true);
+            Array aliases = emitter["system_variable_aliases"];
+            for (int i = 0; i < aliases.size(); i += 2)
+                variables[aliases[i + 1]] = flat[aliases[i]];
+            if (was_empty)
+                emitter["_vars_from_system_only"] = true;
+        }
+    }
+}
+} // namespace
+
+void NBNativeEffectController::seed_step_cache_system(Node *player) {
+    if (!active_step_cache || active_step_cache->player != player)
+        return;
+    Ref<NBNativeVMSystem> system = player->get("_native_system");
+    if (system.is_null())
+        return;
+    Ref<NBNativeVMDataset> sys_layout = system->get_update_layout();
+    const std::shared_ptr<NBRawPodColumns> sys_raw = system->get_raw_state();
+    const bool direct_raw = sys_raw != nullptr && sys_layout.is_valid();
+    Dictionary packed_sys = direct_raw ? Dictionary() : system->get_packed_state();
+    const bool direct_packed = !direct_raw && !packed_sys.is_empty() && sys_layout.is_valid();
+    active_step_cache->system_packed = packed_sys;
+    active_step_cache->system_floats = direct_packed ? Array(packed_sys.get("float32", Array())) : Array();
+    active_step_cache->system_ints = direct_packed ? Array(packed_sys.get("int32", Array())) : Array();
+    active_step_cache->system_raw = sys_raw;
+    active_step_cache->prev_system_raw = system->get_prev_raw_state();
+    active_step_cache->system_layout = sys_layout;
+    active_step_cache->system_ref = system;
+    active_step_cache->has_system_packed = (direct_raw || direct_packed);
+    active_step_cache->has_shared_base = false;
+}
+
+bool NBNativeEffectController::prepare_system_update_pod(Node *player, double delta, NBSystemPodStep &out_step) {
+    out_step.active = false;
+    Ref<NBNativeVMSystem> system = player->get("_native_system");
+    Ref<Resource> effect = player->get("effect");
+    if (system.is_null() || effect.is_null() || !system->is_update_pod_safe() || bool(player->get("_uses_collision")))
+        return false;
+    Array emitters = player->get("_emitters");
+    Dictionary values = build_system_values(player, effect, "SystemUpdate", delta, emitters);
+    String err;
+    if (!system->prepare_update_pod(out_step.job, values, err))
+        return false;
+    out_step.player = player;
+    out_step.system = system;
+    out_step.parameters = std::move(values);
+    out_step.emitters = std::move(emitters);
+    out_step.active = true;
+    return true;
+}
+
+bool NBNativeEffectController::commit_system_update_pod(NBSystemPodStep &step) {
+    if (!step.active || !step.player || step.system.is_null())
+        return false;
+    TypedArray<String> errors;
+    if (!step.system->commit_update_pod(step.job, step.parameters, errors)) {
+        step.player->set("_lifecycle_failed", true);
+        Array diagnostics = step.player->get("diagnostics");
+        for (int n = 0; n < errors.size(); ++n) {
+            Dictionary d;
+            d["severity"] = "error";
+            d["message"] = "Native system playback: " + String(errors[n]);
+            diagnostics.append(d);
+        }
+        return false;
+    }
+    finish_system_state(step.player, step.system, "SystemUpdate", step.emitters);
+    return true;
+}
+
 bool NBNativeEffectController::run_system(Node *player, const String &stage, double delta) {
     Ref<NBNativeVMSystem> system = player->get("_native_system");
     Ref<Resource> effect = player->get("effect");
@@ -89,44 +1079,15 @@ bool NBNativeEffectController::run_system(Node *player, const String &stage, dou
             }
         }
     }
-    Dictionary values = Dictionary(player->get("_instance_parameters")).duplicate();
-    values.merge(NBNativeWorldClock::values(player), false);
-    values["Engine.QualityLevel"] = player->get("source_quality_level");
-    values["Engine.WorldDeltaTime"] = delta;
-    values["Engine.System.TickCount"] = player->get("_tick");
-    values["Engine.Owner.ExecutionState"] = player->get("_owner_execution_state");
-    values["Engine.Owner.LODDistance"] = lod_distance_cm(player);
-    values["Engine.Owner.LODDistanceFraction"] = player->get("source_lod_distance_fraction");
-    values["Engine.System.RandomSeed"] = player->get("_native_system_seed");
-    Array sources = effect->get("emitters"), emitters = player->get("_emitters");
-    Dictionary active;
-    for (int i = 0; i < emitters.size(); ++i) {
-        Dictionary emitter = emitters[i], plan = emitter["plan"];
-        Variant source = plan["source"];
-        if (active.has(source))
-            active[source] = Variant();
-        else
-            active[source] = emitter;
+    Array emitters = player->get("_emitters");
+    Dictionary values = build_system_values(player, effect, stage, delta, emitters);
+    Dictionary execution;
+    if (system->get_capture_execution()) {
+        Dictionary parameters = NBNativeVMParticles::parameter_values(values);
+        execution = system->run_for_step(stage, parameters, parameters, true);
+    } else {
+        execution = system->run_for_step(stage, values, values, false);
     }
-    for (int n = 0; n < sources.size(); ++n) {
-        Ref<Resource> source = sources[n];
-        String prefix = "Engine." + native_name(source) + ".";
-        int64_t count = 0;
-        Variant instance = active.get(source, Variant());
-        if (instance.get_type() == Variant::DICTIONARY) {
-            Dictionary emitter = instance;
-            count = NBNativeParticleView::particle_count(emitter);
-            if (emitter.has("source_instance_seed"))
-                values[prefix + "InstanceSeed"] = emitter["source_instance_seed"];
-        }
-        values[prefix + "NumParticles"] = count;
-        values[prefix + "SpawnCountScale"] = player->get("source_spawn_count_scale");
-    }
-    values = NBNativeVMParameters::frame(values, player->get("_step_source_end"),
-                                         player->get("_step_source_start"), delta, 0);
-    values["Engine.DeltaTime"] = stage == "SystemSpawn" ? Variant(0.) : player->get("_lifecycle_delta");
-    Dictionary parameters = NBNativeVMParticles::parameter_values(values);
-    Dictionary execution = system->run_for_step(stage, parameters, parameters);
     Array errors = execution["errors"];
     if (!errors.is_empty()) {
         player->set("_lifecycle_failed", true);
@@ -139,38 +1100,7 @@ bool NBNativeEffectController::run_system(Node *player, const String &stage, dou
         }
         return false;
     }
-    if (stage == "SystemUpdate") draw_system_boxes(player,system->interface_value("@debug_boxes"));
-    Dictionary flat = system->flat_values(), state = player->get("_system_state");
-    for (const char *field : LIFECYCLE_FIELDS)
-        if (flat.has(String("System.") + field))
-            state[field] = flat[String("System.") + field];
-    for (int n = 0; n < emitters.size(); ++n) {
-        Dictionary emitter = emitters[n], plan = emitter["plan"], lifecycle = emitter["lifecycle"],
-                   variables = emitter["variables"];
-        Ref<Resource> source = plan["source"];
-        String prefix = native_name(source) + ".";
-        for (const char *field : LIFECYCLE_FIELDS)
-            if (flat.has(prefix + field))
-                lifecycle[field] = flat[prefix + field];
-        emitter["source_emitter_age"] = lifecycle["Age"];
-        emitter["source_looped_age"] = lifecycle["LoopedAge"];
-        variables.merge(flat, true);
-        // SystemSpawn and SystemUpdate are validated against the same dataset layout.
-        if (!emitter.has("system_variable_aliases")) {
-            Array aliases, names = flat.keys();
-            for (int i = 0; i < names.size(); ++i) {
-                String key = names[i];
-                if (key.begins_with(prefix)) {
-                    aliases.append(key);
-                    aliases.append("Emitter." + key.trim_prefix(prefix));
-                }
-            }
-            emitter["system_variable_aliases"] = aliases;
-        }
-        Array aliases = emitter["system_variable_aliases"];
-        for (int i = 0; i < aliases.size(); i += 2)
-            variables[aliases[i + 1]] = flat[aliases[i]];
-    }
+    finish_system_state(player, system, stage, emitters);
     return true;
 }
 void NBNativeEffectController::vm_failure(Node *player, Dictionary emitter, const Array &errors) {
@@ -227,7 +1157,44 @@ Array NBNativeEffectController::handlers(const Dictionary &plan) {
     return result;
 }
 void NBNativeEffectController::run_vm(Node *player, Dictionary emitter, double delta, double time) {
-    Array event_handlers = handlers(emitter["plan"]);
+    bool stock_host = false, stock_vm_frame = false, stock_view = false, stock_run_vm = false;
+    if (active_step_cache && active_step_cache->player == player) {
+        ensure_stock_flags(*active_step_cache, player);
+        stock_host = active_step_cache->stock_host;
+        stock_vm_frame = active_step_cache->stock_vm_frame;
+        stock_view = active_step_cache->stock_view;
+        stock_run_vm = active_step_cache->stock_run_vm;
+    } else {
+        Ref<Script> host_script = player->get_script();
+        stock_host = host_script.is_valid() && host_script->get_path() == "res://addons/angara_fx/runtime/effect_player.gd";
+        stock_vm_frame = stock_host || NBNativeParticleView::stock_player_method(player, "_native_vm_frame");
+        stock_view = stock_host || NBNativeParticleView::stock_player_method(player, "_renderer_particle_view");
+        stock_run_vm = stock_host || NBNativeParticleView::stock_player_method(player, "_run_native_vm");
+    }
+    if (bool(emitter.get("vm_births_only", false)) && !stock_host) {
+        auto mat_errors = NBNativeParticleView::materialize(emitter);
+        if (!mat_errors.is_empty()) {
+            player->call("_native_vm_failure", emitter, mat_errors);
+            return;
+        }
+    }
+    Dictionary plan = emitter["plan"];
+    Array event_handlers;
+    auto *revision = NBNativeEffectRevision::current_revision;
+    if (revision) {
+        Ref<Resource> source = plan.get("source", Variant());
+        uint64_t sid = source.is_valid() ? source->get_instance_id() : 0;
+        auto found = revision->saved_vm_handlers.find(sid);
+        if (found != revision->saved_vm_handlers.end())
+            event_handlers = found->second;
+        else {
+            event_handlers = handlers(plan);
+            if (sid != 0)
+                revision->saved_vm_handlers.emplace(sid, event_handlers);
+        }
+    } else {
+        event_handlers = handlers(plan);
+    }
     Ref<NBNativeVMEvents> events = player->get("_native_events");
     for (int n = 0; n < event_handlers.size(); ++n) {
         Dictionary handler = event_handlers[n], settings = handler["settings"];
@@ -254,13 +1221,46 @@ void NBNativeEffectController::run_vm(Node *player, Dictionary emitter, double d
             player->call("_spawn_events", emitter, Array::make(event), delta);
         }
     }
-    Dictionary current = player->call("_native_vm_frame", emitter, delta, time),
-               previous = emitter["vm_previous_parameters"];
+    // Fast path: skip duplicating full system context when an empty VM emitter has 0 particles & 0 births
+    // and is either Inactive/Complete or stationary with previous parameters already recorded.
+    if (stock_host && stock_vm_frame && event_handlers.is_empty() &&
+        Array(emitter.get("vm_spawn_batches", Array())).is_empty()) {
+        const int64_t lc_state = int64_t(Dictionary(emitter["lifecycle"]).get("ExecutionState", 0));
+        const bool stationary_ready = emitter.has("vm_previous_parameters") &&
+                                      player->get("_step_source_end") == player->get("_step_source_start");
+        if (lc_state >= 1 || stationary_ready) {
+            Ref<NBNativeParticleBuffer> vbuf = emitter.get("vm_buffer", Variant());
+            int64_t existing_n = vbuf.is_valid() ? vbuf->get_count() : Array(emitter["particles"]).size();
+            if (existing_n == 0 && Array(emitter["particles"]).is_empty()) {
+                Ref<NBNativeVMReaders> readers = player->get("_particle_readers");
+                if (readers.is_valid() && vbuf.is_valid()) {
+                    Ref<NBNativeVMIDs> ids = emitter.get("vm_ids", Variant());
+                    if (ids.is_valid()) {
+                        ids->allocate(0, int(int64_t(player->get("_tick")) + 1));
+                        readers->publish_buffer(emitter_name(emitter), vbuf, ids, 0);
+                    }
+                }
+                return;
+            }
+        }
+    }
+    Dictionary current = stock_vm_frame ? frame(player, emitter, delta, time)
+                                        : Dictionary(player->call("_native_vm_frame", emitter, delta, time));
+    Dictionary previous = emitter["vm_previous_parameters"];
+    if (previous.is_empty())
+        previous = current;
     Ref<NBNativeVMReaders> readers = player->get("_particle_readers");
-    emitter["defer_particle_projection"]=NBNativeParticleView::stock_player_method(player,"_renderer_particle_view") &&
-                                          NBNativeParticleView::stock_player_method(player,"_run_native_vm");
+    emitter["defer_particle_projection"] = stock_view && stock_run_vm;
+    if (stock_host)
+        emitter["allow_vm_births_only"] = true;
+    if (stock_vm_frame)
+        emitter["frame_owned"] = true;
     Dictionary executed = NBNativeVMParticleStep::run(emitter, current, previous, event_handlers, readers,
                                                       events, player->get("_tick"));
+    if (stock_host)
+        emitter.erase("allow_vm_births_only");
+    if (stock_vm_frame)
+        emitter.erase("frame_owned");
     Array errors = executed["errors"];
     if (!errors.is_empty()) {
         player->call("_native_vm_failure", emitter, errors);
@@ -268,14 +1268,384 @@ void NBNativeEffectController::run_vm(Node *player, Dictionary emitter, double d
     }
     emitter["particles"] = executed["particles"];
     emitter["vm_buffer"] = executed["buffer"];
-    emitter["particle_projection_pending"]=executed.get("particle_projection_pending",false);
+    emitter["particle_projection_pending"] = executed.get("particle_projection_pending", false);
+    if (bool(executed.get("vm_births_only", false)))
+        emitter["vm_births_only"] = true;
+    else
+        emitter.erase("vm_births_only");
     emitter["native_step_timings_usec"] = executed["timings_usec"];
     Array batches = emitter["vm_spawn_batches"];
     batches.clear();
     emitter["vm_previous_parameters"] = executed["previous_parameters"];
 }
+bool NBNativeEffectController::try_prepare_vm_pod(Node *player, Dictionary emitter, double delta, double time,
+                                                  NBEmitterPodStep &out_step, int emitter_index) {
+    bool stock_host = false, stock_vm_frame = false, stock_view = false, stock_run_vm = false;
+    if (active_step_cache && active_step_cache->player == player) {
+        ensure_stock_flags(*active_step_cache, player);
+        stock_host = active_step_cache->stock_host;
+        stock_vm_frame = active_step_cache->stock_vm_frame;
+        stock_view = active_step_cache->stock_view;
+        stock_run_vm = active_step_cache->stock_run_vm;
+    } else {
+        Ref<Script> host_script = player->get_script();
+        stock_host = host_script.is_valid() && host_script->get_path() == "res://addons/angara_fx/runtime/effect_player.gd";
+        stock_vm_frame = stock_host || NBNativeParticleView::stock_player_method(player, "_native_vm_frame");
+        stock_view = stock_host || NBNativeParticleView::stock_player_method(player, "_renderer_particle_view");
+        stock_run_vm = stock_host || NBNativeParticleView::stock_player_method(player, "_run_native_vm");
+    }
+    if (!stock_host || !stock_vm_frame || !stock_view || !stock_run_vm)
+        return false;
+    auto *revision = NBNativeEffectRevision::current_revision;
+    NBNativeEffectRevision::CachedLCWords *lc_fast =
+        (revision && emitter_index >= 0 && size_t(emitter_index) < revision->cached_emitter_lc_words.size())
+            ? &revision->cached_emitter_lc_words[size_t(emitter_index)]
+            : nullptr;
+    if (lc_fast && lc_fast->hot_ready) {
+        if (lc_fast->hot_profile_vm_step)
+            return false;
+    } else if (bool(emitter.get("_profile_vm_step", false))) {
+        return false;
+    }
+    bool has_lifecycle = false;
+    Dictionary plan;
+    if (lc_fast && lc_fast->pod_meta_ready) {
+        if (!lc_fast->event_handlers_empty)
+            return false;
+        has_lifecycle = lc_fast->has_lifecycle;
+    } else {
+        plan = emitter["plan"];
+        has_lifecycle = plan.has("lifecycle");
+        Array event_handlers;
+        if (revision) {
+            Ref<Resource> source = plan.get("source", Variant());
+            uint64_t sid = source.is_valid() ? source->get_instance_id() : 0;
+            auto found = revision->saved_vm_handlers.find(sid);
+            if (found != revision->saved_vm_handlers.end())
+                event_handlers = found->second;
+            else {
+                event_handlers = handlers(plan);
+                if (sid != 0)
+                    revision->saved_vm_handlers.emplace(sid, event_handlers);
+            }
+        } else {
+            event_handlers = handlers(plan);
+        }
+        if (lc_fast) {
+            lc_fast->has_lifecycle = has_lifecycle;
+            lc_fast->event_handlers_empty = event_handlers.is_empty();
+        }
+        if (!event_handlers.is_empty())
+            return false;
+    }
+    Ref<NBNativeVMReaders> readers;
+    if (active_step_cache && active_step_cache->player == player) {
+        if (!active_step_cache->has_cached_readers) {
+            active_step_cache->cached_readers = player->get("_particle_readers");
+            active_step_cache->has_cached_readers = true;
+        }
+        readers = active_step_cache->cached_readers;
+    } else {
+        readers = player->get("_particle_readers");
+    }
+    if (readers.is_null() || readers->needs_raw_fields())
+        return false;
+    // Ultra-fast early exit: 0 existing particles and 0 spawn batches -> nothing for POD to run!
+    Ref<NBNativeParticleBuffer> vbuf =
+        (lc_fast && lc_fast->hot_ready) ? Ref<NBNativeParticleBuffer>(lc_fast->hot_vm_buffer)
+                                        : Ref<NBNativeParticleBuffer>(emitter.get("vm_buffer", Variant()));
+    const int existing_n = vbuf.is_valid() ? int(vbuf->get_count()) : 0;
+    const bool has_hot_spawns = (lc_fast && !lc_fast->hot_pod_spawns.empty());
+    Array batches = (lc_fast && lc_fast->hot_ready) ? lc_fast->hot_spawn_batches
+                                                    : Array(emitter.get("vm_spawn_batches", Array()));
+    if (existing_n == 0 && !has_hot_spawns && batches.is_empty())
+        return false;
+
+    // Zero-Dictionary fast POD path when StepCache has packed/raw system state & stock emitter.
+    if (active_step_cache && active_step_cache->player == player && active_step_cache->has_system_packed &&
+        active_step_cache->system_layout.is_valid() && has_lifecycle &&
+        ((lc_fast && lc_fast->vars_sys_only_latched) || bool(emitter.get("_vars_from_system_only", false)))) {
+        const int64_t tick = active_step_cache->cached_tick >= 0 ? active_step_cache->cached_tick
+                                                                 : int64_t(player->get("_tick"));
+        active_step_cache->cached_tick = tick;
+        if (!active_step_cache->has_player_fast_frame || active_step_cache->cached_fast_time != time ||
+            active_step_cache->cached_fast_delta != delta) {
+            const Transform3D source_end =
+                active_step_cache->has_cached_sources ? active_step_cache->cached_source_end : Transform3D(player->get("_step_source_end"));
+            const Transform3D source_start =
+                active_step_cache->has_cached_sources ? active_step_cache->cached_source_start : Transform3D(player->get("_step_source_start"));
+            active_step_cache->cached_source_end = source_end;
+            active_step_cache->cached_source_start = source_start;
+            active_step_cache->has_cached_sources = true;
+
+            NBPlayerFastWords &pw = active_step_cache->cur_pw;
+            if (revision && revision->has_cached_owner_pw && revision->cached_owner_cur == source_end &&
+                revision->cached_owner_prev == source_start && revision->cached_owner_delta == delta) {
+                pw = revision->cached_owner_pw;
+            } else {
+                pw = NBPlayerFastWords();
+                Basis conversion(Vector3(0, 0, -1), Vector3(1, 0, 0), Vector3(0, 1, 0));
+                auto to_unreal = [](const Vector3 &p) { return Vector3(-p.z, p.x, p.y) * 100.f; };
+                Transform3D xform(conversion.inverse() * source_end.basis * conversion, to_unreal(source_end.origin));
+                Transform3D unscaled(conversion.inverse() * Basis(source_end.basis.get_rotation_quaternion()) * conversion,
+                                     xform.origin);
+                Vector3 scale = source_end.basis.get_scale();
+                pw.delta = float(delta);
+                pw.inv_delta = delta > 0 ? float(1. / float(delta)) : 0.f;
+                pw.world_delta = float(delta);
+                pw.owner_pos = xform.origin;
+                pw.owner_vel = delta > 0 ? to_unreal(source_end.origin - source_start.origin) / float(delta) : Vector3();
+                pw.owner_rot = unscaled.basis.get_rotation_quaternion();
+                pw.owner_scale = Vector3(scale.z, scale.x, scale.y);
+                pw.owner_x = unscaled.basis.get_column(0);
+                pw.owner_y = unscaled.basis.get_column(1);
+                pw.owner_z = unscaled.basis.get_column(2);
+                auto pack_mat = [](const Transform3D &v, std::array<float, 16> &m) {
+                    Vector3 x = v.basis.get_column(0), y = v.basis.get_column(1), z = v.basis.get_column(2);
+                    m = {float(x.x), float(x.y), float(x.z), 0.f,
+                         float(y.x), float(y.y), float(y.z), 0.f,
+                         float(z.x), float(z.y), float(z.z), 0.f,
+                         float(v.origin.x), float(v.origin.y), float(v.origin.z), 1.f};
+                };
+                pack_mat(xform, pw.l2w);
+                pack_mat(xform.affine_inverse(), pw.w2l);
+                pack_mat(unscaled, pw.l2w_ns);
+                pack_mat(unscaled.affine_inverse(), pw.w2l_ns);
+                pw.valid = true;
+                if (revision) {
+                    revision->cached_owner_pw = pw;
+                    revision->cached_owner_cur = source_end;
+                    revision->cached_owner_prev = source_start;
+                    revision->cached_owner_delta = delta;
+                    revision->has_cached_owner_pw = true;
+                }
+            }
+            NBNativeWorldClock::read_times(player, pw.engine_time, pw.real_time);
+            pw.quality = int32_t(int64_t(player->get("source_quality_level")));
+            pw.tick = int32_t(tick);
+            pw.owner_exec = int32_t(int64_t(player->get("_owner_execution_state")));
+            pw.lod_dist = float(get_lod_distance_cm(player));
+            if (revision && revision->cached_sys_lc_valid) {
+                auto sf_word = [](uint32_t w) -> float {
+                    float f = 0.0f;
+                    std::memcpy(&f, &w, sizeof(float));
+                    return f;
+                };
+                pw.sys_age = revision->cached_sys_lc_has[0] ? sf_word(revision->cached_sys_lc_words[0]) : float(time);
+                pw.has_sys_looped = revision->cached_sys_lc_has[1];
+                if (pw.has_sys_looped) pw.sys_looped_age = sf_word(revision->cached_sys_lc_words[1]);
+                pw.has_sys_norm = revision->cached_sys_lc_has[2];
+                if (pw.has_sys_norm) pw.sys_norm_loop_age = sf_word(revision->cached_sys_lc_words[2]);
+                pw.has_sys_loop_count = revision->cached_sys_lc_has[3];
+                if (pw.has_sys_loop_count) pw.sys_loop_count = int32_t(revision->cached_sys_lc_words[3]);
+                pw.has_sys_delay = revision->cached_sys_lc_has[4];
+                if (pw.has_sys_delay) pw.sys_delay = sf_word(revision->cached_sys_lc_words[4]);
+                pw.has_sys_duration = revision->cached_sys_lc_has[5];
+                if (pw.has_sys_duration) pw.sys_duration = sf_word(revision->cached_sys_lc_words[5]);
+                pw.has_sys_exec = revision->cached_sys_lc_has[6];
+                if (pw.has_sys_exec) pw.sys_exec = int32_t(revision->cached_sys_lc_words[6]);
+                pw.has_sys_exec_src = revision->cached_sys_lc_has[7];
+                if (pw.has_sys_exec_src) pw.sys_exec_src = int32_t(revision->cached_sys_lc_words[7]);
+            } else {
+                Dictionary sys_st = player->get("_system_state");
+                static const String k_age("Age"), k_la("LoopedAge"), k_nla("NormalizedLoopAge"),
+                    k_lc("LoopCount"), k_cld("CurrentLoopDelay"), k_cd("CurrentLoopDuration"),
+                    k_es("ExecutionState"), k_ess("ExecutionStateSource");
+                pw.sys_age = sys_st.has(k_age) ? float(double(sys_st[k_age])) : float(time);
+                pw.has_sys_looped = sys_st.has(k_la);
+                if (pw.has_sys_looped) pw.sys_looped_age = float(double(sys_st[k_la]));
+                pw.has_sys_norm = sys_st.has(k_nla);
+                if (pw.has_sys_norm) pw.sys_norm_loop_age = float(double(sys_st[k_nla]));
+                pw.has_sys_loop_count = sys_st.has(k_lc);
+                if (pw.has_sys_loop_count) pw.sys_loop_count = int32_t(int64_t(sys_st[k_lc]));
+                pw.has_sys_delay = sys_st.has(k_cld);
+                if (pw.has_sys_delay) pw.sys_delay = float(double(sys_st[k_cld]));
+                pw.has_sys_duration = sys_st.has(k_cd);
+                if (pw.has_sys_duration) pw.sys_duration = float(double(sys_st[k_cd]));
+                pw.has_sys_exec = sys_st.has(k_es);
+                if (pw.has_sys_exec) pw.sys_exec = int32_t(int64_t(sys_st[k_es]));
+                pw.has_sys_exec_src = sys_st.has(k_ess);
+                if (pw.has_sys_exec_src) pw.sys_exec_src = int32_t(int64_t(sys_st[k_ess]));
+            }
+            pw.valid = true;
+
+            active_step_cache->cached_inst_params = player->get("_instance_parameters");
+            int64_t up_hash = 0;
+            if (!active_step_cache->cached_inst_params.is_empty()) {
+                up_hash = Dictionary(player->get("user_parameters")).hash() ^
+                          (int64_t(active_step_cache->cached_inst_params.size()) << 32);
+                if (revision && revision->has_cached_user_lower && revision->cached_user_lower_hash == up_hash) {
+                    active_step_cache->cur_user_lower = revision->cached_user_lower;
+                } else {
+                    Dictionary user_lower;
+                    Array pkeys = active_step_cache->cached_inst_params.keys();
+                    for (int i = 0; i < pkeys.size(); ++i) {
+                        String pk = pkeys[i];
+                        if (pk.begins_with("User."))
+                            user_lower[pk.to_lower()] = active_step_cache->cached_inst_params[pk];
+                    }
+                    active_step_cache->cur_user_lower = user_lower;
+                    if (revision) {
+                        revision->cached_user_lower = user_lower;
+                        revision->cached_user_lower_hash = up_hash;
+                        revision->has_cached_user_lower = true;
+                    }
+                }
+            } else {
+                active_step_cache->cur_user_lower = Dictionary();
+            }
+
+            NBPlayerFastFrame &pf = active_step_cache->player_fast_frame;
+            pf.shared_base = nullptr;
+            pf.prev_shared_base = nullptr;
+            pf.inst_params = active_step_cache->cached_inst_params.is_empty() ? nullptr : &active_step_cache->cached_inst_params;
+            pf.cur_user_lower = active_step_cache->cur_user_lower.is_empty() ? nullptr : &active_step_cache->cur_user_lower;
+            pf.prev_user_lower = nullptr;
+            pf.cur_pw = &active_step_cache->cur_pw;
+            pf.prev_pw = (tick > 0 && revision && revision->has_prev_player_pw) ? &revision->prev_player_pw : nullptr;
+            pf.cur_sys_layout = active_step_cache->system_layout.ptr();
+            pf.cur_sys_floats = &active_step_cache->system_floats;
+            pf.cur_sys_ints = &active_step_cache->system_ints;
+            pf.cur_sys_raw = active_step_cache->system_raw.get();
+            pf.cur_sys_layout_id = active_step_cache->system_layout->get_instance_id();
+            pf.prev_sys_layout = nullptr;
+            pf.prev_sys_floats = nullptr;
+            pf.prev_sys_ints = nullptr;
+            pf.prev_sys_raw = active_step_cache->prev_system_raw.get();
+            pf.prev_sys_layout_id = 0;
+            pf.user_params_hash = up_hash;
+            PackedFloat32Array cam_p = camera_properties_packed(player);
+            pf.has_camera_props = (cam_p.size() >= 15);
+            if (pf.has_camera_props) {
+                const float *cp = cam_p.ptr();
+                for (int i = 0; i < 15; ++i)
+                    pf.camera_props[i] = cp[i];
+            }
+            auto snap = std::make_shared<NBPlayerFastSnapshot>();
+            snap->cur_pw = active_step_cache->cur_pw;
+            if (pf.prev_pw)
+                snap->prev_pw = *pf.prev_pw;
+            snap->cur_sys_layout_keep = active_step_cache->system_layout;
+            snap->cur_sys_layout = active_step_cache->system_layout.ptr();
+            snap->cur_sys_raw = active_step_cache->system_raw;
+            snap->prev_sys_raw = active_step_cache->prev_system_raw;
+            snap->has_camera_props = pf.has_camera_props;
+            snap->camera_props = pf.camera_props;
+            pf.snapshot = std::move(snap);
+            active_step_cache->cached_fast_time = time;
+            active_step_cache->cached_fast_delta = delta;
+            active_step_cache->has_player_fast_frame = true;
+        }
+        if (active_step_cache->has_player_fast_frame) {
+            NBNativeEffectRevision::CachedLCWords *lc_cache =
+                (revision && emitter_index >= 0 && size_t(emitter_index) < revision->cached_emitter_lc_words.size())
+                    ? &revision->cached_emitter_lc_words[size_t(emitter_index)]
+                    : nullptr;
+            String eprefix;
+            double duration = 1.0;
+            bool local_space = false;
+            int64_t rseed = 0;
+            if (lc_cache && lc_cache->meta_ready) {
+                eprefix = lc_cache->frame_prefix;
+                duration = lc_cache->duration;
+                local_space = lc_cache->local_space;
+                rseed = lc_cache->random_seed;
+            } else {
+                Ref<Resource> source = plan["source"];
+                if (emitter.has("_frame_prefix")) {
+                    eprefix = emitter["_frame_prefix"];
+                } else {
+                    eprefix = String(source->get("display_name")) + ".";
+                    emitter["_frame_prefix"] = eprefix;
+                }
+                duration = double(plan["duration"]);
+                local_space = bool(plan["local_space"]);
+                if (emitter.has("_cached_random_seed")) {
+                    rseed = int64_t(emitter["_cached_random_seed"]);
+                } else {
+                    Dictionary rng = plan.get("source_rng", Dictionary());
+                    if (rng.get("seed_mode", "") == Variant("transient_deterministic") && rng.has("seed"))
+                        rseed = int64_t(rng["seed"]);
+                    else if (revision) {
+                        uint64_t sid = source->get_instance_id();
+                        auto found = revision->saved_random_seeds.find(sid);
+                        if (found != revision->saved_random_seeds.end())
+                            rseed = found->second;
+                        else {
+                            rseed = int64_t(NBNativeValues::input_value(source->get("settings"), "RandomSeed", 0));
+                            revision->saved_random_seeds[sid] = rseed;
+                        }
+                    } else {
+                        rseed = int64_t(NBNativeValues::input_value(source->get("settings"), "RandomSeed", 0));
+                    }
+                    emitter["_cached_random_seed"] = rseed;
+                }
+                if (lc_cache) {
+                    lc_cache->frame_prefix = eprefix;
+                    lc_cache->duration = duration;
+                    lc_cache->local_space = local_space;
+                    lc_cache->random_seed = rseed;
+                    lc_cache->meta_ready = true;
+                }
+            }
+            NBEmitterFastFrame ef;
+            ef.valid = true;
+            ef.sim_pos = local_space ? Vector3() : NBNativeValues::godot_to_unreal(active_step_cache->cached_source_end.origin);
+            ef.total_spawned =
+                (lc_cache && lc_cache->hot_emitted_valid) ? lc_cache->hot_emitted : int64_t(emitter["emitted"]);
+            if (lc_cache && lc_cache->hot_ready) {
+                ef.has_instance_seed = lc_cache->hot_has_instance_seed;
+                ef.instance_seed = lc_cache->hot_instance_seed;
+                ef.age = lc_cache->hot_source_particle_age;
+            } else {
+                ef.has_instance_seed = emitter.has("source_instance_seed");
+                if (ef.has_instance_seed)
+                    ef.instance_seed = int64_t(emitter["source_instance_seed"]);
+                ef.age = double(emitter.get("source_particle_age", 0.));
+            }
+            ef.random_seed = rseed;
+            if (lc_cache && lc_cache->valid && lc_cache->has_word[1] && lc_cache->has_word[2] &&
+                lc_cache->has_word[3] && lc_cache->has_word[4] && lc_cache->has_word[5] &&
+                lc_cache->has_word[6] && lc_cache->has_word[7]) {
+                auto f_word = [](uint32_t w) -> double {
+                    float f = 0.0f;
+                    std::memcpy(&f, &w, sizeof(float));
+                    return double(f);
+                };
+                ef.looped_age = f_word(lc_cache->words[1]);
+                ef.norm_loop_age = f_word(lc_cache->words[2]);
+                ef.lc_loop_count = int32_t(lc_cache->words[3]);
+                ef.lc_delay = f_word(lc_cache->words[4]);
+                ef.lc_duration = f_word(lc_cache->words[5]);
+                ef.lc_exec_state = int32_t(lc_cache->words[6]);
+                ef.lc_exec_source = int32_t(lc_cache->words[7]);
+            } else {
+                ef.looped_age = double(emitter.get("source_looped_age", std::fmod(time, duration)));
+                ef.norm_loop_age = ef.looped_age / duration;
+                Dictionary lc = emitter["lifecycle"];
+                if (lc.has("LoopedAge")) ef.looped_age = double(lc["LoopedAge"]);
+                if (lc.has("NormalizedLoopAge")) ef.norm_loop_age = double(lc["NormalizedLoopAge"]);
+                ef.lc_loop_count = int32_t(int64_t(lc.get("LoopCount", 0)));
+                ef.lc_delay = double(lc.get("CurrentLoopDelay", 0.));
+                ef.lc_duration = double(lc.get("CurrentLoopDuration", duration));
+                ef.lc_exec_state = int32_t(int64_t(lc.get("ExecutionState", 0)));
+                ef.lc_exec_source = int32_t(int64_t(lc.get("ExecutionStateSource", 0)));
+            }
+            if (NBNativeVMParticleStep::prepare_pod_step_fast(
+                    player, emitter, active_step_cache->player_fast_frame, ef, eprefix, readers, tick, out_step, lc_cache))
+                return true;
+        }
+    }
+
+    Dictionary current = frame(player, emitter, delta, time);
+    Dictionary previous = emitter["vm_previous_parameters"];
+    if (previous.is_empty())
+        previous = current;
+    return NBNativeVMParticleStep::prepare_pod_step(player, emitter, current, previous, readers,
+                                                    int64_t(player->get("_tick")), out_step);
+}
 void NBNativeEffectController::run_gpu(Node *player, Dictionary emitter, double delta, double time) {
-    const bool profile=bool(player->get_meta("angara_fx_profile_renderer",false));
+    const bool profile=bool(player->get_meta("niagara_bridge_profile_renderer",false));
     Dictionary phases;
     auto phase_start=profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
     auto mark=[&](const char *name) {
@@ -298,7 +1668,10 @@ void NBNativeEffectController::run_gpu(Node *player, Dictionary emitter, double 
             NBNativeParticleView::clear_particles(emitter);return;
         }
     }
-    Dictionary parameters = player->call("_emitter_context", emitter, delta, time), plan = emitter["plan"];
+    Dictionary plan = emitter["plan"];
+    Dictionary parameters = stock_host
+                                ? NBNativeParticleContext::for_emitter(emitter, delta, time, get_context_frame_dict(player))
+                                : Dictionary(player->call("_emitter_context", emitter, delta, time));
     if (plan.has("lifecycle")) {
         parameters["Emitter.Age"] = double(emitter.get("source_particle_age", 0.));
         parameters["_NB.PreviousEmitterAge"] = double(emitter.get("source_previous_particle_age", 0.));
@@ -309,57 +1682,202 @@ void NBNativeEffectController::run_gpu(Node *player, Dictionary emitter, double 
     bool resident_only=native && NBNativeParticleView::stock_player_method(player,"_renderer_particle_view") &&
                                   NBNativeParticleView::stock_player_method(player,"_run_gpu");
     mark("context_and_guards");
-    if (native) {
+    if (native && bool(emitter.get("host_volume_carrier", false))) {
+        Dictionary frame = player->call("_context_frame");
+        Dictionary schema = player->call("_particle_schema");
+        NBNativeParticleModules::update(emitter, delta, time, frame, schema);
+        succeeded = true;
+    } else if (native) {
         Array input = emitter["particles"];
         Ref<NBNativeGPUParticleBuffer> buffer = emitter.get("gpu_buffer", Variant());
         TypedArray<String> errors;
         bool births_only=bool(emitter.get("gpu_births_only",false));
-        if(births_only && (buffer.is_null() || !buffer->matches_layout(native->get_program()))) {
-            errors=NBNativeParticleView::materialize(emitter);
-            input=emitter["particles"];births_only=false;
-        }
-        if(errors.is_empty() && (buffer.is_null() || !buffer->matches_layout(native->get_program()) || (!births_only && buffer->get_count() > input.size()))) {
-            buffer.instantiate();
-            errors = buffer->import_particles(native->get_program(), input);
-        } else if(errors.is_empty()) {
-            // Existing numerical state stays in ABI words. Only births are
-            // packed; CPU metadata/index/count preparation keeps its old order.
-            buffer->prepare_tick_metadata();
-            if(births_only) {
-                if(!input.is_empty()) errors=buffer->append_particles(input);
-            } else if (input.size() > buffer->get_count())
-                errors = buffer->append_particles(input.slice(buffer->get_count()));
-        }
-        mark("buffer_preparation");
-        if (errors.is_empty() && !native->get_particle_reader_columns().is_empty() && buffer->get_count() > 0) {
-            PackedByteArray packet;
-            String error = nbreader::pack(native->get_particle_reader_columns(),player->get("_emitters"),packet);
-            if (!error.is_empty()) errors.append(error);
-            else parameters["_NB.ReaderColumns"] = packet;
-        }
-        if (errors.is_empty()) {
-            succeeded = native->run_buffer(buffer, delta, time, plan["duration"], plan["local_space"],
-                                            player->get("_step_source_end"), parameters, resident_only);
-            mark("backend_run");
-            // Stock retained rendering needs the compact numerical buffer only.
-            // Custom/public projection keeps its original pre-compaction order.
-            if (succeeded && !resident_only) {
-                errors = buffer->project_into(input);
-                if (errors.is_empty())
-                    errors = buffer->commit_output(buffer->get_bytes(), true);
-                succeeded = errors.is_empty();
+        bool renderless_gas3d_source = false;
+        if (Array(emitter.get("renderers", Array())).is_empty() && !plan.has("grid_stages")) {
+            String self_name = emitter_name(emitter);
+            Array all_em = player->get("_emitters");
+            bool feeds_gas3d = false;
+            bool read_elsewhere = false;
+            for (int ei = 0; ei < all_em.size(); ++ei) {
+                Dictionary other = all_em[ei];
+                Dictionary oplan = other.get("plan", Dictionary());
+                Dictionary gprog = oplan.get("grid_stages", Dictionary());
+                if (bool(gprog.get("gas3d", false)) && String(gprog.get("reader_emitter", "")) == self_name) {
+                    feeds_gas3d = true;
+                } else if (Object *ogpu = other.get("gpu", nullptr)) {
+                    if (auto *onative = Object::cast_to<NBNativeGPUBackend>(ogpu)) {
+                        Array rcols = onative->get_particle_reader_columns();
+                        for (int rc = 0; rc < rcols.size(); ++rc) {
+                            if (String(Dictionary(rcols[rc]).get("emitter", "")) == self_name)
+                                read_elsewhere = true;
+                        }
+                    }
+                }
             }
+            renderless_gas3d_source = feeds_gas3d && !read_elsewhere;
         }
-        mark("custom_projection");
-        if (!errors.is_empty())
-            native->set_error_message(errors[0]);
-        if (succeeded) {
-            emitter["gpu_buffer"] = buffer;
-            if(resident_only) {
-                if(stock_host) {
-                    emitter["particles"]=Array();emitter["gpu_births_only"]=true;
-                } else emitter["particles"]=buffer->metadata_rows();
-                emitter["particle_projection_pending"]=true;
+        const bool standalone_gpu_sprite =
+            !renderless_gas3d_source && !bool(emitter.get("gpu_persistent_eligible", false)) &&
+            NBNativeRendererGeometry::is_standalone_gpu_sprite_eligible(player, emitter);
+        const bool want_persistent = resident_only && stock_host && player->is_inside_tree() &&
+                                     (bool(emitter.get("gpu_persistent_eligible", false)) || renderless_gas3d_source || standalone_gpu_sprite) &&
+                                     !plan.has("grid_stages") &&
+                                     native->get_particle_reader_columns().is_empty() &&
+                                     native->ensure_persistent();
+        if (want_persistent) {
+            if (births_only && (buffer.is_null() || !buffer->matches_layout(native->get_program()))) {
+                errors = NBNativeParticleView::materialize(emitter);
+                input = emitter["particles"];
+                births_only = false;
+            }
+            if (errors.is_empty()) {
+                Array births;
+                if (buffer.is_null() || !buffer->matches_layout(native->get_program())) {
+                    buffer.instantiate();
+                    if (!buffer->init_empty_layout(native->get_program())) {
+                        errors.append("Invalid persistent GPU particle layout.");
+                    } else {
+                        native->seed_persistent(PackedByteArray(), 0);
+                        births = input;
+                    }
+                } else if (!native->has_persistent_active()) {
+                    // Seed GPU from existing CPU buffer state if any, then append new births.
+                    if (births_only) {
+                        int64_t existing_n = buffer->get_count();
+                        if (existing_n > 0) {
+                            Dictionary snap = buffer->snapshot();
+                            buffer->record_persistent_births(snap.get("particles", Array()));
+                            native->seed_persistent(buffer->dispatch_bytes(), existing_n);
+                        } else {
+                            native->seed_persistent(PackedByteArray(), 0);
+                        }
+                        births = input;
+                    } else if (buffer->get_count() > input.size()) {
+                        buffer->init_empty_layout(native->get_program());
+                        native->seed_persistent(PackedByteArray(), 0);
+                        births = input;
+                    } else {
+                        int64_t existing_n = buffer->get_count();
+                        if (existing_n > 0) {
+                            Dictionary snap = buffer->snapshot();
+                            buffer->record_persistent_births(snap.get("particles", Array()));
+                            native->seed_persistent(buffer->dispatch_bytes(), existing_n);
+                        } else {
+                            native->seed_persistent(PackedByteArray(), 0);
+                        }
+                        if (input.size() > existing_n)
+                            births = input.slice(existing_n);
+                    }
+                } else {
+                    // GPU already holds live compacted survivors from previous persistent tick.
+                    if (births_only) {
+                        births = input;
+                    } else if (buffer->is_persistent_synced_at(native->get_instance_id(),
+                                                               native->get_persistent_generation()) &&
+                               input.size() >= buffer->get_count()) {
+                        if (input.size() > buffer->get_count())
+                            births = input.slice(buffer->get_count());
+                    } else {
+                        buffer->init_empty_layout(native->get_program());
+                        native->seed_persistent(PackedByteArray(), 0);
+                        births = input;
+                    }
+                }
+                if (errors.is_empty()) {
+                    PackedByteArray birth_bytes;
+                    if (!births.is_empty()) {
+                        birth_bytes = NBNativeGPUBuffers::pack(births, native->get_program());
+                        if (birth_bytes.size() != births.size() * buffer->get_stride_bytes())
+                            errors.append("Invalid persistent GPU birth packet.");
+                        else
+                            buffer->record_persistent_births(births);
+                    }
+                    mark("buffer_preparation");
+                    if (errors.is_empty()) {
+                        if (births.is_empty() && native->get_persistent_alive_count() == 0 &&
+                            native->get_persistent_generation() == 0) {
+                            succeeded = true;
+                        } else {
+                            succeeded = native->step_persistent(birth_bytes, births.size(), delta, time,
+                                                                plan["duration"], plan["local_space"],
+                                                                player->get("_step_source_end"), parameters);
+                            if (succeeded)
+                                buffer->mark_persistent_ahead(native->get_instance_id(),
+                                                              native->get_persistent_generation());
+                        }
+                        mark("backend_run");
+                    }
+                }
+            }
+            mark("custom_projection");
+            if (!errors.is_empty())
+                native->set_error_message(errors[0]);
+            if (succeeded) {
+                emitter["gpu_buffer"] = buffer;
+                emitter["particles"] = Array();
+                emitter["gpu_births_only"] = true;
+                emitter["particle_projection_pending"] = true;
+            }
+        } else {
+            if(births_only && (buffer.is_null() || !buffer->matches_layout(native->get_program()))) {
+                errors=NBNativeParticleView::materialize(emitter);
+                input=emitter["particles"];births_only=false;
+            }
+            if(errors.is_empty() && (buffer.is_null() || !buffer->matches_layout(native->get_program()) || (!births_only && buffer->get_count() > input.size()))) {
+                buffer.instantiate();
+                errors = buffer->import_particles(native->get_program(), input);
+            } else if(errors.is_empty()) {
+                // Existing numerical state stays in ABI words. Only births are
+                // packed; CPU metadata/index/count preparation keeps its old order.
+                buffer->prepare_tick_metadata();
+                if(births_only) {
+                    if(!input.is_empty()) errors=buffer->append_particles(input);
+                } else if (input.size() > buffer->get_count())
+                    errors = buffer->append_particles(input.slice(buffer->get_count()));
+            }
+            mark("buffer_preparation");
+            if (errors.is_empty() && !native->get_particle_reader_columns().is_empty() && buffer->get_count() > 0) {
+                PackedByteArray packet;
+                String error = nbreader::pack(native->get_particle_reader_columns(),player->get("_emitters"),packet);
+                if (!error.is_empty()) errors.append(error);
+                else parameters["_NB.ReaderColumns"] = packet;
+            }
+            if (errors.is_empty()) {
+                const bool static_gas3d_carrier =
+                    resident_only && plan.has("grid_stages") &&
+                    bool(Dictionary(plan["grid_stages"]).get("gas3d", false)) &&
+                    Array(Dictionary(plan.get("stages", Dictionary())).get("ParticleUpdate", Array())).is_empty() &&
+                    buffer.is_valid() && buffer->get_count() > 0 && bool(emitter.get("_gas3d_carrier_seeded", false)) &&
+                    (births_only ? input.is_empty() : input.size() == buffer->get_count());
+                if (static_gas3d_carrier) {
+                    succeeded = true;
+                } else {
+                    succeeded = native->run_buffer(buffer, delta, time, plan["duration"], plan["local_space"],
+                                                   player->get("_step_source_end"), parameters, resident_only);
+                    if (succeeded)
+                        emitter["_gas3d_carrier_seeded"] = true;
+                }
+                mark("backend_run");
+                // Stock retained rendering needs the compact numerical buffer only.
+                // Custom/public projection keeps its original pre-compaction order.
+                if (succeeded && !resident_only) {
+                    errors = buffer->project_into(input);
+                    if (errors.is_empty())
+                        errors = buffer->commit_output(buffer->get_bytes(), true);
+                    succeeded = errors.is_empty();
+                }
+            }
+            mark("custom_projection");
+            if (!errors.is_empty())
+                native->set_error_message(errors[0]);
+            if (succeeded) {
+                emitter["gpu_buffer"] = buffer;
+                if(resident_only) {
+                    if(stock_host) {
+                        emitter["particles"]=Array();emitter["gpu_births_only"]=true;
+                    } else emitter["particles"]=buffer->metadata_rows();
+                    emitter["particle_projection_pending"]=true;
+                }
             }
         }
     } else {
@@ -371,8 +1889,61 @@ void NBNativeEffectController::run_gpu(Node *player, Dictionary emitter, double 
         else gpu->set("error_message",errors[0]);
     }
     mark("metadata_publication");
-    if (succeeded && native && delta > 0. && plan.has("grid_stages"))
-        succeeded = native->step_grids(parameters,player->get("_emitters"));
+    if (succeeded && native && delta > 0. && plan.has("grid_stages")) {
+        Dictionary volume_state;
+        Array shapes = emitter.get("scene_collider_rows",Array());
+        Ref<NBNativeVMSystem> sys = player->get("_native_system");
+        if (sys.is_valid())
+            volume_state = sys->get_interface_state();
+        Dictionary gprog = plan.get("grid_stages", Dictionary());
+        if (bool(gprog.get("gas3d", false)) &&
+            (bool(gprog.get("density_only", false)) || bool(gprog.get("has_volume_carrier", false)))) {
+            Node3D *p3 = Object::cast_to<Node3D>(player);
+            parameters["_NB.FluidSceneLights"] = collect_fluid_scene_lights(p3, plan);
+            if (p3 && float(double(parameters.get("Emitter.MovingGridWorldSpace", 0.0))) > 0.5f) {
+                Vector3 gpos_m = p3->get_global_position();
+                Vector3 gpos_ue(-gpos_m.z * 100.0f, gpos_m.x * 100.0f, gpos_m.y * 100.0f);
+                Variant base_v = parameters.get("Emitter.BaseWorldToLocal3", parameters.get("Emitter.WorldToLocal3", Variant()));
+                Vector4 bw(0, 0, 0, 1);
+                if (base_v.get_type() == Variant::ARRAY) {
+                    Array ba = base_v;
+                    if (ba.size() >= 3) bw = Vector4(float(double(ba[0])), float(double(ba[1])), float(double(ba[2])), 1.0f);
+                } else if (base_v.get_type() == Variant::VECTOR4) {
+                    bw = base_v;
+                }
+                Array cur_w;
+                cur_w.append(bw.x - gpos_ue.x);
+                cur_w.append(bw.y - gpos_ue.y);
+                cur_w.append(bw.z - gpos_ue.z);
+                cur_w.append(1.0);
+                parameters["Emitter.WorldToLocal3"] = cur_w;
+            }
+        }
+        succeeded = native->step_grids(parameters, player->get("_emitters"), volume_state, shapes);
+        if (succeeded && emitter.has("source_grid_dispatch_counts")) {
+            const Vector2i counts = emitter["source_grid_dispatch_counts"];
+            const bool reset = !emitter.has("source_grid_initialized");
+            emitter["source_grid_initialized"] = true;
+            emitter["pending_grid_dispatches"] = reset ? counts.x : counts.y;
+        }
+        if (succeeded) {
+            bool rebind_vol = native->consume_volumes_dirty();
+            Dictionary vols = rebind_vol ? native->get_volume_textures() : Dictionary();
+            Dictionary mat_params = parameters;
+            Dictionary grid_prog = plan.get("grid_stages", Dictionary());
+            Dictionary curves = grid_prog.get("render_curves", Dictionary());
+            if (!curves.is_empty()) {
+                mat_params = parameters.duplicate();
+                mat_params.merge(curves, true);
+            }
+            Array renderers = emitter.get("renderers", Array());
+            for (int r = 0; r < renderers.size(); ++r) {
+                if (rebind_vol && !vols.is_empty())
+                    NBNativeRendererGeometry::bind_renderer_volumes(renderers[r], vols);
+                NBNativeRendererGeometry::bind_renderer_material_parameters(renderers[r], mat_params);
+            }
+        }
+    }
     if(profile) emitter["gpu_controller_timings_usec"]=phases;
     if (!succeeded) {
         Array diagnostics = player->get("diagnostics");

@@ -1,5 +1,6 @@
 #include "effect_controller.h"
 #include "effect_revision.h"
+#include "player_runtime_state.h"
 #include "runtime_control.h"
 #include "gpu_backend.h"
 #include "renderer_geometry.h"
@@ -11,9 +12,19 @@
 #include <godot_cpp/classes/random_number_generator.hpp>
 #include <godot_cpp/core/object.hpp>
 #include <algorithm>
+#include <cstdlib>
+#include <mutex>
+#include <unordered_map>
 
 namespace godot {
 namespace {
+struct CachedCompiledPlan {
+    uint64_t effect_id = 0;
+    String effect_path;
+    Dictionary plan;
+};
+std::mutex compiled_plan_mutex;
+std::unordered_map<uint64_t, CachedCompiledPlan> compiled_plan_cache;
 Dictionary system_instance_seed_inputs(const Dictionary &stages) {
     Dictionary inputs;
     for (const char *name : {"SystemSpawn", "SystemUpdate"}) {
@@ -39,20 +50,30 @@ TypedArray<String> bind_grid_volumes(const Array &emitters, const Dictionary &pa
             continue;
         Dictionary volumes = gpu->get_volume_textures();
         Array keys = volumes.keys();
+        Dictionary emitter_targets;
         for (int j = 0; j < keys.size(); ++j) {
             String key = keys[j];
-            if (!key.begins_with("User."))
-                continue;
-            Variant object = parameters.get(key, Variant());
-            if (object.get_type() == Variant::NIL ||
-                (object.get_type() == Variant::STRING &&
-                 (String(object).is_empty() || String(object) == "None")))
-                continue;
-            if (targets.has(key)) {
-                errors.append("Multiple Grid3D fields publish to " + key);
-                targets[key] = Variant();
-            } else
-                targets[key] = volumes[key];
+            if (key.begins_with("User.")) {
+                Variant object = parameters.get(key, Variant());
+                if (object.get_type() == Variant::NIL ||
+                    (object.get_type() == Variant::STRING &&
+                     (String(object).is_empty() || String(object) == "None")))
+                    continue;
+                if (targets.has(key)) {
+                    errors.append("Multiple Grid3D fields publish to " + key);
+                    targets[key] = Variant();
+                } else
+                    targets[key] = volumes[key];
+            } else {
+                emitter_targets[key] = volumes[key];
+            }
+        }
+        if (!emitter_targets.is_empty()) {
+            Array renderers = state["renderers"];
+            for (int r = 0; r < renderers.size(); ++r) {
+                Dictionary renderer = renderers[r];
+                NBNativeRendererGeometry::bind_renderer_volumes(renderer, emitter_targets);
+            }
         }
     }
     if (targets.is_empty())
@@ -84,10 +105,20 @@ void NBNativeEffectController::release(Node *player) {
     player->call("_dispose_composite");
     Array emitters = player->get("_emitters");
     for (int n = 0; n < emitters.size(); ++n) {
-        Ref<RefCounted> gpu = Dictionary(emitters[n]).get("gpu", Variant());
+        Dictionary em_dict = emitters[n];
+        Array renderers = em_dict.get("renderers", Array());
+        for (int r = 0; r < renderers.size(); ++r) {
+            Dictionary r_dict = renderers[r];
+            Ref<RefCounted> sq = r_dict.get("_standalone_gpu_quad", Variant());
+            if (sq.is_valid())
+                sq->call("dispose");
+            r_dict.erase("_standalone_gpu_quad");
+        }
+        Ref<RefCounted> gpu = em_dict.get("gpu", Variant());
         if (gpu.is_valid())
             gpu->call("dispose");
     }
+    NBPlayerStateStore::erase(player);
 }
 TypedArray<String> NBNativeEffectController::bind_world(Node3D *player,
                                                         const Ref<NBNativeVMExecutor> &executor,
@@ -144,10 +175,17 @@ void NBNativeEffectController::ribbon_history(Dictionary emitter) {
         }
     }
 }
+void NBNativeEffectController::clear_cache() {
+    std::lock_guard<std::mutex> guard(compiled_plan_mutex);
+    compiled_plan_cache.clear();
+    NBPlayerStateStore::clear();
+}
 void NBNativeEffectController::restart(Node3D *player, const Ref<Script> &compiler,
                                        const Ref<Script> &lifecycle_module, const Dictionary &prepared) {
     if (!player || compiler.is_null() || lifecycle_module.is_null())
         return;
+    Ref<NBNativeEffectRevision> revision = player->get("_saved_revision");
+    NBNativeEffectRevision::RevisionScope revision_scope(revision.ptr());
     player->call("_release_particle_lights");
     player->set("_native_system", Variant());
     player->set("_collision_world", Variant());
@@ -169,6 +207,7 @@ void NBNativeEffectController::restart(Node3D *player, const Ref<Script> &compil
     }
     player->set("_refraction_pass", Variant());
     player->call("_dispose_composite");
+    NBPlayerStateStore::erase(player);
     player->set("_scoped_signature", 0);
     player->set("_scoped_status", Dictionary());
     player->set("_native_bounds", Variant());
@@ -207,12 +246,43 @@ void NBNativeEffectController::restart(Node3D *player, const Ref<Script> &compil
     Dictionary parameters = NBNativeEffectRevision::parameters(player, compiler);
     player->set("_instance_parameters", parameters);
     Dictionary options;
-    options["allow_gpu_cpu_fallback"] = player->get("allow_gpu_cpu_fallback");
-    options["enabled_emitters_only"] = player->get("_saved_revision").get_validated_object() != nullptr;
-    options["use_compiled_source_rng"] = player->get("use_compiled_source_rng");
+    const bool opt_fallback = bool(player->get("allow_gpu_cpu_fallback"));
+    const bool opt_saved = revision.is_valid();
+    const bool opt_rng = bool(player->get("use_compiled_source_rng"));
+    const bool opt_prefer_gpu = bool(player->get("prefer_gpu_simulation"));
+    options["allow_gpu_cpu_fallback"] = opt_fallback;
+    options["enabled_emitters_only"] = opt_saved;
+    options["use_compiled_source_rng"] = opt_rng;
+    options["prefer_gpu_simulation"] = opt_prefer_gpu;
+    Dictionary user_params = player->get("user_parameters");
     Dictionary compiled = prepared;
-    if (compiled.is_empty())
-        compiled = compiler->call("compile_effect", effect, player->get("user_parameters"), options);
+    if (compiled.is_empty()) {
+        const bool cacheable =
+            opt_saved && effect.is_valid() && user_params.is_empty() &&
+            compiler->get_path() == "res://addons/angara_fx/compiler/effect_compiler.gd";
+        uint64_t cache_key = 0;
+        if (cacheable) {
+            cache_key = (uint64_t(effect->get_instance_id()) << 3) | (opt_prefer_gpu ? 4ULL : 0ULL) |
+                        (opt_fallback ? 2ULL : 0ULL) | (opt_rng ? 1ULL : 0ULL);
+            std::lock_guard<std::mutex> guard(compiled_plan_mutex);
+            auto found = compiled_plan_cache.find(cache_key);
+            if (found != compiled_plan_cache.end() &&
+                found->second.effect_id == uint64_t(effect->get_instance_id()) &&
+                found->second.effect_path == effect->get_path()) {
+                compiled = found->second.plan;
+            }
+        }
+        if (compiled.is_empty()) {
+            compiled = compiler->call("compile_effect", effect, user_params, options);
+            if (cacheable && Array(compiled.get("emitters", Array())).size() > 0) {
+                std::lock_guard<std::mutex> guard(compiled_plan_mutex);
+                if (compiled_plan_cache.size() >= 64)
+                    compiled_plan_cache.clear();
+                compiled_plan_cache[cache_key] = {uint64_t(effect->get_instance_id()), effect->get_path(),
+                                                  compiled};
+            }
+        }
+    }
     player->set("_event_execution_order", compiled.get("event_execution_order", Array()));
     player->set("_system_state", NBNativeLifecycle::initial());
     player->set("_system_updated", false);
@@ -225,7 +295,11 @@ void NBNativeEffectController::restart(Node3D *player, const Ref<Script> &compil
         if (limit > 0) {
             Ref<RandomNumberGenerator> entropy;
             entropy.instantiate();
-            entropy->randomize();
+            const char *fixed_env = std::getenv("NB_DETERMINISTIC_TEST_SEED");
+            if (fixed_env && fixed_env[0] != '\0' && fixed_env[0] != '0')
+                entropy->set_seed(1337);
+            else
+                entropy->randomize();
             system_seed = entropy->randi_range(0, limit);
         }
     }
@@ -264,8 +338,12 @@ void NBNativeEffectController::restart(Node3D *player, const Ref<Script> &compil
     int64_t emitter_index = 0;
     Dictionary seed_inputs = system_instance_seed_inputs(native_system);
     Array plans = compiled["emitters"];
+    // A preview represents a fresh scene. Its emitters share one dispatch sequence per replay.
+    std::shared_ptr<std::atomic<uint32_t>> preview_dispatch_counter;
+    if (bool(player->get("_authoring_preview")))
+        preview_dispatch_counter = std::make_shared<std::atomic<uint32_t>>(0);
     for (int n = 0; n < plans.size(); ++n) {
-        Dictionary plan = plans[n];
+        Dictionary plan = Dictionary(plans[n]).duplicate(false);
         if (!bool(plan["runnable"]))
             continue;
         Ref<Resource> source = plan["source"];
@@ -274,6 +352,21 @@ void NBNativeEffectController::restart(Node3D *player, const Ref<Script> &compil
         rng->set_seed(int64_t(player->get("seed")) + String(source->get("stable_id")).hash());
         Dictionary state;
         state["plan"] = plan;
+        // A volume may have a single CPU-authored proxy mesh. Keep its gas grid on the main GPU.
+        // A newly added particle update or different spawn graph restores the normal GPU path.
+        if (source->has_meta("host_volume_carrier") && bool(source->get_meta("host_volume_carrier")) &&
+            bool(Dictionary(plan.get("grid_stages", Dictionary())).get("gas3d", false))) {
+            Dictionary stages = plan["stages"];
+            Array spawn = stages.get("ParticleSpawn", Array());
+            if (spawn.size() == 1 && Array(stages.get("ParticleUpdate", Array())).is_empty()) {
+                Ref<Resource> init = spawn[0];
+                if (init.is_valid() && String(init->get("module_name")) == "V2/InitializeParticle") {
+                    state["host_volume_carrier"] = true;
+                    if (source->has_meta("niagara_grid_dispatch_counts"))
+                        state["source_grid_dispatch_counts"] = source->get_meta("niagara_grid_dispatch_counts");
+                }
+            }
+        }
         state["particles"] = Array();
         state["rng"] = rng;
         state["emitted"] = 0;
@@ -297,7 +390,11 @@ void NBNativeEffectController::restart(Node3D *player, const Ref<Script> &compil
             }
             Ref<RandomNumberGenerator> instance_rng;
             instance_rng.instantiate();
-            instance_rng->randomize();
+            const char *fixed_env = std::getenv("NB_DETERMINISTIC_TEST_SEED");
+            if (fixed_env && fixed_env[0] != '\0' && fixed_env[0] != '0')
+                instance_rng->set_seed(7331 + n);
+            else
+                instance_rng->randomize();
             state["source_instance_seed"] = instance_rng->randi_range(0, limit);
         }
         if (plan.has("source_rng"))
@@ -340,11 +437,49 @@ void NBNativeEffectController::restart(Node3D *player, const Ref<Script> &compil
         if (String(plan["backend"]) == "gpu_compute") {
             Ref<NBNativeGPUBackend> gpu;
             gpu.instantiate();
-            if (!gpu->initialize(plan["gpu_program"])) {
+            gpu->set_preview_dispatch_counter(preview_dispatch_counter);
+            Dictionary program = plan["gpu_program"];
+            Ref<Resource> library;
+            if (effect->has_meta("vulkan_compute_library")) library = effect->get_meta("vulkan_compute_library");
+            if (library.is_valid()) {
+                program = program.duplicate(false);
+                program["effect_library"] = library->get_meta("spirv", Dictionary());
+            }
+            if (!gpu->configure(program, true)) {
                 diagnostic(gpu->get_error_message(), source);
                 continue;
             }
             state["gpu"] = gpu;
+        }
+        // Enable Godot Jolt collision world automatically when a curated Collision module is present
+        {
+            Dictionary stages = plan.get("stages", Dictionary());
+            Array update_ops = stages.get("ParticleUpdate", Array());
+            bool has_curated_collision = false;
+            for (int u = 0; u < update_ops.size(); ++u) {
+                Ref<Resource> op = update_ops[u];
+                if (op.is_valid() && bool(op->get("enabled")) && String(op->get("module_name")) == "Collision") {
+                    has_curated_collision = true;
+                    break;
+                }
+            }
+            if (has_curated_collision) {
+                if (state.has("gpu")) {
+                    Ref<NBNativeGPUBackend> gpu_ref = state["gpu"];
+                    if (gpu_ref.is_valid())
+                        gpu_ref->set_depth_collision(true, 0.5f, 0.2f, 0.25f);
+                }
+                Ref<NBNativeCollisionWorld> world = player->get("_collision_world");
+                if (world.is_null()) {
+                    world.instantiate();
+                    player->set("_collision_world", world);
+                    TypedArray<String> cerrs = world->configure(player->get_world_3d(), player->get("collision_settings"));
+                    Array init_errs = player->get("_collision_initialization_errors");
+                    init_errs.assign(cerrs);
+                }
+                player->set("_uses_collision", true);
+                state["collision_world"] = world;
+            }
         }
         Array sources = plan["renderers"];
         for (int slot = 0; slot < sources.size(); ++slot) {
@@ -372,6 +507,11 @@ void NBNativeEffectController::restart(Node3D *player, const Ref<Script> &compil
         }
         ++emitter_index;
     }
+    // The batch executor can also distribute one saved CPU system's emitter VM work.
+    bool all_native_vm = revision.is_valid() && !emitters.is_empty();
+    for (int index = 0; all_native_vm && index < emitters.size(); ++index)
+        all_native_vm = Dictionary(emitters[index]).has("native_vm");
+    NBPlayerStateStore::get(player).single_vm_batch_eligible = all_native_vm;
     TypedArray<String> volume_errors = bind_grid_volumes(emitters, parameters);
     for (int i = 0; i < volume_errors.size(); ++i) diagnostic(volume_errors[i]);
     player->set("_simulation_started", !fixed_source);

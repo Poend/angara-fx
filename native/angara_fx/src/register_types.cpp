@@ -31,6 +31,7 @@
 #include "particle_context.h"
 #include "gpu_buffers.h"
 #include "gpu_backend.h"
+#include "gpu_persistent.h"
 #include "attribute_values.h"
 #include "user_parameters.h"
 #include "runtime_operation.h"
@@ -38,6 +39,7 @@
 #include "module_math.h"
 #include "material_exposure.h"
 #include "module_execution.h"
+#include "data_interfaces.h"
 #include "particle_forces.h"
 #include "mesh_orientation.h"
 #include "torus_geometry.h"
@@ -53,9 +55,13 @@
 #include "effect_compiler.h"
 #include "source_program.h"
 #include "gpu_program.h"
+#include "vm_to_gpu.h"
 #include "source_reader.h"
 #include "rng_contract.h"
 #include "document_copy.h"
+#include "grid2d_stages.h"
+#include "grid_flip.h"
+#include "niagara_subsystems.h"
 #include <godot_cpp/godot.hpp>
 #include <godot_cpp/core/class_db.hpp>
 
@@ -63,8 +69,13 @@ using namespace godot;
 static void initialize_native_bridge(ModuleInitializationLevel level) {
     if (level != MODULE_INITIALIZATION_LEVEL_SCENE) return;
     GDREGISTER_CLASS(NBNativeParticleEffect);
+    GDREGISTER_CLASS(NBNativeDataInterfaces);
     GDREGISTER_CLASS(NBNativeRasterPass);
     GDREGISTER_CLASS(NBNativeLightingVolume);
+    GDREGISTER_CLASS(NBNativeGrid2D);
+    GDREGISTER_CLASS(NBNativeFLIPFluid);
+    GDREGISTER_CLASS(NBNativeVolumeSequence);
+    GDREGISTER_CLASS(NBNativeSimCache);
     GDREGISTER_CLASS(NBNativeGeometryCache);
     GDREGISTER_CLASS(NBNativeRenderPolicy);
     GDREGISTER_CLASS(NBNativeCompilerAttributes);
@@ -72,6 +83,7 @@ static void initialize_native_bridge(ModuleInitializationLevel level) {
     GDREGISTER_CLASS(NBNativeEffectCompiler);
     GDREGISTER_CLASS(NBNativeSourceProgram);
     GDREGISTER_CLASS(NBNativeGPUProgram);
+    GDREGISTER_CLASS(NBNativeVMToGPU);
     GDREGISTER_CLASS(NBNativeSourceReader);
     GDREGISTER_CLASS(NBNativeExecutionSource);
     GDREGISTER_CLASS(NBNativeLegacyRNGShape);
@@ -120,6 +132,7 @@ static void initialize_native_bridge(ModuleInitializationLevel level) {
     GDREGISTER_CLASS(NBNativeGPUBuffers);
     GDREGISTER_CLASS(NBNativeVectorFieldGPU);
     GDREGISTER_CLASS(NBNativeGPUBackend);
+    GDREGISTER_CLASS(NBNativeGPUPersistent);
     GDREGISTER_INTERNAL_CLASS(NBNativeGridVolumes);
     GDREGISTER_CLASS(NBNativeParticleView);
     GDREGISTER_CLASS(NBNativeGPUParticleBuffer);
@@ -149,12 +162,30 @@ static void initialize_native_bridge(ModuleInitializationLevel level) {
     GDREGISTER_CLASS(NBNativeEffectRevision);
     GDREGISTER_CLASS(NBNativeRasterBuffers);
 }
+namespace godot {
+void clear_composite_material_cache();
+void clear_gpu_backend_spirv_cache();
+void clear_gpu_persistent_spirv_cache();
+namespace nbgrid {
+void clear_gas3d_spirv_cache();
+}
+} // namespace godot
+
 static void uninitialize_native_bridge(ModuleInitializationLevel level) {
     if (level == MODULE_INITIALIZATION_LEVEL_SCENE) {
+        godot::clear_composite_material_cache();
+        godot::clear_gpu_backend_spirv_cache();
+        godot::clear_gpu_persistent_spirv_cache();
+        godot::nbgrid::clear_gas3d_spirv_cache();
         NBNativeGeometryCache::shutdown();
+        NBNativeDataInterfaces::clear_cache();
         NBNativeMaterialPrograms::clear_cache();
+        NBNativeMaterialComposer::clear_cache();
+        NBNativeVMExecutor::clear_cache();
+        NBNativeEffectController::clear_cache();
         NBNativeCurlNoise::clear_cache();
         NBNativeCurves::clear_cache();
+        NBNativeMaterialGraphLoader::clear_caches();
     }
 }
 

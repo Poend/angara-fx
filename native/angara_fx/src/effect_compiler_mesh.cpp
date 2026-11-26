@@ -176,7 +176,8 @@ Dictionary Compiler::mesh_renderer(const Ref<Resource> &renderer, const Dictiona
         String name = attribute.get("name", "");
         if (!bool(attribute.get("enabled", true)) || name == "CustomSorting")
             continue;
-        if (named(name, {"CameraOffset", "RendererEnabled", "RendererVisibilityTag"}) ||
+        if (named(name, {"CameraOffset", "RendererEnabled", "RendererVisibilityTag", "PrevPosition",
+                         "PrevScale", "PrevMeshOrientation", "PrevCameraOffset", "PrevVelocity"}) ||
             shared_fields.has(name))
             continue;
         if (named(name, {"DynamicMaterial", "DynamicMaterial1", "DynamicMaterial2", "DynamicMaterial3"}) &&

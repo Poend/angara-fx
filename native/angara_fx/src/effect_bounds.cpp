@@ -1,6 +1,9 @@
 #include "effect_controller.h"
+#include "effect_revision.h"
 #include "component_bounds.h"
+#include "renderer_geometry.h"
 #include "vm_datasets.h"
+#include <godot_cpp/classes/shader_material.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
 namespace godot {
 namespace {
@@ -68,23 +71,31 @@ void NBNativeEffectController::prepare_bounds(Node3D *player) {
     }
     Dictionary scoped = order.duplicate(true);
     Array running, emitters = player->get("_emitters");
+    Dictionary domains;
     for (int n = 0; n < emitters.size(); ++n) {
         Ref<Resource> source = Dictionary(Dictionary(emitters[n])["plan"])["source"];
         running.append(source->get("stable_id"));
+        if (source->has_meta("programmable_bounds_cm"))
+            domains[source->get("stable_id")] = source->get_meta("programmable_bounds_cm");
     }
     Array bindings = scoped["emitter_bindings"],
           policy_emitters = Dictionary(scoped["bounds_policy"])["emitters"];
     for (int n = 0; n < bindings.size(); ++n) {
         Dictionary binding = bindings[n];
-        if (running.has(binding["emitter_stable_id"]))
+        Variant stable = binding["emitter_stable_id"];
+        if (running.has(stable) && !domains.has(stable))
             continue;
         String guid = UtilityFunctions::str(binding["emitter_handle_guid"]).replace("-", "").to_upper();
         for (int slot = 0; slot < policy_emitters.size(); ++slot) {
             Dictionary item = policy_emitters[slot];
             if (UtilityFunctions::str(item["emitter_handle_guid"]).replace("-", "").to_upper() == guid &&
                 bool(item["enabled"])) {
-                omitted.append(item["emitter_name"]);
-                item["enabled"] = false;
+                if (domains.has(stable))
+                    item["programmable_bounds_local"] = domains[stable];
+                else {
+                    omitted.append(item["emitter_name"]);
+                    item["enabled"] = false;
+                }
             }
         }
     }
@@ -121,15 +132,21 @@ void NBNativeEffectController::advance_bounds(Node *player, double delta) {
         if (bounds.get_type() == Variant::DICTIONARY) native->set_runtime_fixed_bounds(bounds);
     }
     Array emitters = player->get("_emitters");
-    Dictionary collected = native.is_valid() && native->get_script().get_validated_object() == nullptr
-                              ? native->collect_for_step(emitters)
-                              : NBNativeComponentBounds::collect_snapshots(emitters);
-    Dictionary result = helper->call("step", collected["snapshots"], player->get("_step_source_end"), delta,
-                                     collected["any_post_tick"], collected["any_post_tick"]);
+    Dictionary result;
+    if (native.is_valid() && native->get_script().get_validated_object() == nullptr) {
+        result = native->step_from_emitters(emitters, player->get("_step_source_end"), delta);
+    } else {
+        Dictionary collected = NBNativeComponentBounds::collect_snapshots(emitters);
+        result = helper->call("step", collected["snapshots"], player->get("_step_source_end"), delta,
+                              collected["any_post_tick"], collected["any_post_tick"]);
+    }
     player->set("_native_bounds_result", result);
     if (!bool(result.get("verified", false)))
         player->set("_native_bounds", Variant());
-    player->call("_mark_partial_bounds");
+    if (NBNativeParticleView::stock_player_method(player, "_mark_partial_bounds"))
+        mark_partial_bounds(player);
+    else
+        player->call("_mark_partial_bounds");
 }
 void NBNativeEffectController::mark_partial_bounds(Node *player) {
     Array omitted = player->get("_native_bounds_omitted");
@@ -144,7 +161,61 @@ void NBNativeEffectController::mark_partial_bounds(Node *player) {
         "Bounds use only executable emitters; blocked simulations may change native component bounds.");
 }
 void NBNativeEffectController::sync_primitive_bounds(Node *player) {
+    auto *rev = NBNativeEffectRevision::current_revision;
+    if (rev && rev->primitive_bounds_needed == 0)
+        return;
     Array emitters = player->get("_emitters");
+    const bool stock_pb = NBNativeParticleView::stock_player_method(player, "_sync_renderer_primitive_bounds");
+    if (stock_pb) {
+        if (rev && rev->primitive_bounds_needed < 0) {
+            bool any_needed = false;
+            auto check_mats = [&](const Array &mats) {
+                for (int m = 0; m < mats.size(); ++m) {
+                    Ref<ShaderMaterial> mat = mats[m];
+                    if (mat.is_valid() &&
+                        (mat->get_shader_parameter("nb_mesh_bounds_min").get_type() != Variant::NIL ||
+                         mat->get_shader_parameter("nb_object_world_center").get_type() != Variant::NIL)) {
+                        any_needed = true;
+                        return;
+                    }
+                }
+            };
+            for (int n = 0; n < emitters.size() && !any_needed; ++n) {
+                Array renderers = Dictionary(emitters[n])["renderers"];
+                for (int slot = 0; slot < renderers.size() && !any_needed; ++slot)
+                    check_mats(Dictionary(renderers[slot])["materials"]);
+            }
+            if (!any_needed) {
+                Ref<RefCounted> composite = player->get("_composite");
+                if (composite.is_valid())
+                    check_mats(Dictionary(composite->get("bounds_context"))["materials"]);
+            }
+            rev->primitive_bounds_needed = any_needed ? 1 : 0;
+            if (!any_needed)
+                return;
+        }
+        Dictionary bounds_result = player->get("_native_bounds_result");
+        Array diagnostics;
+        bool diag_loaded = false;
+        auto push_diags = [&](const TypedArray<Dictionary> &errs) {
+            if (errs.is_empty())
+                return;
+            if (!diag_loaded) {
+                diagnostics = player->get("diagnostics");
+                diag_loaded = true;
+            }
+            diagnostics.append_array(errs);
+        };
+        for (int n = 0; n < emitters.size(); ++n) {
+            Array renderers = Dictionary(emitters[n])["renderers"];
+            for (int slot = 0; slot < renderers.size(); ++slot)
+                push_diags(NBNativeRendererGeometry::primitive_bounds(renderers[slot], bounds_result));
+        }
+        Ref<RefCounted> composite = player->get("_composite");
+        if (composite.is_valid())
+            push_diags(NBNativeRendererGeometry::primitive_bounds(composite->get("bounds_context"), bounds_result));
+        return;
+    }
     for (int n = 0; n < emitters.size(); ++n) {
         Array renderers = Dictionary(emitters[n])["renderers"];
         for (int slot = 0; slot < renderers.size(); ++slot)

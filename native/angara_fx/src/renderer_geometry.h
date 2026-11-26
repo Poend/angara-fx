@@ -1,6 +1,10 @@
 #pragma once
 #include "geometry_packet.h"
+#include "composite_renderer.h"
+#include "renderer_rows.h"
 #include "particle_view.h"
+#include "effect_revision.h"
+#include <optional>
 #include <godot_cpp/classes/ref_counted.hpp>
 #include <godot_cpp/classes/resource.hpp>
 #include <godot_cpp/classes/material.hpp>
@@ -8,6 +12,7 @@
 #include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/classes/node3d.hpp>
 #include <godot_cpp/classes/array_mesh.hpp>
+#include <godot_cpp/classes/multi_mesh.hpp>
 #include <godot_cpp/classes/image_texture.hpp>
 #include <godot_cpp/classes/script.hpp>
 namespace godot {
@@ -50,6 +55,99 @@ struct NBSpriteColumns {
     int64_t custom_facing, custom_alignment, custom_velocity;
 };
 struct NBMeshRow { Vector3 position,velocity,scale; Quaternion orientation; };
+struct NBCompositeInput {
+    Dictionary state;
+    Array particles;
+    String offset_name;
+    bool visible = false;
+    bool resident_rows = false;
+};
+struct NBMeshFacingPod {
+    uint8_t mode = 0; // 0=Default, 1=Velocity, 2=CameraPosition, 3=CameraPlane
+    bool locked = false;
+    Vector3 axis = Vector3(0, 0, 1);
+    uint8_t space = 0; // 0=Simulation, 1=World, 2=Local
+};
+struct NBMeshEntryPod {
+    Transform3D local_transform;
+    Vector3 pivot_offset;
+    uint8_t pivot_space = 0; // 0=Mesh, 1=Local, 2=Simulation, 3=World
+    Quaternion rotation;
+    NBMeshFacingPod facing;
+    int64_t source_index = 0;
+};
+struct NBCompositeContextPod {
+    NBRendererRows rows;
+    int64_t trivial_lane_count = 0;
+    int64_t kind = 1; // 1=Sprite, 3=Mesh
+    int64_t context_slot = 0;
+    bool visible = true;
+    bool local = false;
+    Transform3D space;
+    AABB mesh_aabb;
+    uint8_t sort_mode = 0;
+    uint8_t sort_custom_field = 0;
+    int64_t sort_pos_h = -1, sort_id_h = -1, sort_custom_h = -1;
+    bool fixed_offset = true;
+    double shared_offset = 0.0;
+    int64_t offset_h = -1;
+    int64_t color_h = -1, subimage_h = -1, random_h = -1, age_h = -1;
+    int64_t dyn_h[4] = {-1, -1, -1, -1};
+    // Sprite fields:
+    NBSpriteFrame sprite_frame;
+    NBSpriteColumns sprite_cols;
+    NBCoverageFrame coverage_frame;
+    // Mesh fields:
+    int64_t mesh_index_h = -1, pos_h = -1, vel_h = -1, scale_h = -1, orient_h = -1;
+    NBMeshEntryPod mesh_entry;
+    NBShapePointers mesh_shape;
+};
+struct NBPlayerCompositeJob {
+    Node3D *host = nullptr;
+    Ref<NBNativeEffectRevision> revision;
+    Ref<NBNativeCompositeRenderer> native_composite;
+    Transform3D owner;
+    bool has_camera = false;
+    Transform3D cam_xform;
+    Vector3 cam_pos, cam_fwd;
+    uint64_t cam_id = 0, comp_id = 0;
+    int64_t early_tick = 0;
+    double early_sim_time = 0.0, early_mat_time = 0.0;
+    int64_t early_input_rev = 0;
+    uint64_t early_emitter_data_hash = 0;
+    int64_t early_params_hash = 0;
+    bool visible_in_tree = true;
+    bool bounds_verified = false;
+    Variant bounds_override;
+    uint64_t refractive_slot_mask = 0;
+    NBShapePointers quad_shape;
+    std::vector<NBCompositeContextPod> contexts;
+    struct NBIndivMeshPodJob {
+        size_t cache_idx = 0;
+        Ref<NBNativeParticleView> rview;
+        int64_t rcount = 0;
+        NBMeshEntryPod mesh_entry;
+        bool local = false;
+        AABB mesh_aabb;
+        uint8_t sort_mode = 0, sort_custom_field = 0;
+        bool fixed_offset = true;
+        double shared_off = 0.0;
+        int64_t offset_h = -1;
+        bool colors = false, custom = false;
+        int64_t stride = 12;
+        bool pack_attrs = false;
+        int64_t out_count = 0;
+        AABB out_bounds;
+        std::vector<float> out_instances;
+        std::vector<float> out_attr_floats;
+        bool ran_on_worker = false;
+    };
+    std::vector<NBIndivMeshPodJob> indiv_mesh_jobs;
+    // Worker-thread pure C++ outputs:
+    NBCompositePodUpload upload;
+    std::optional<AABB> computed_bounds;
+    bool already_handled = false;
+};
 class NBNativeSpriteFacing : public RefCounted {
     GDCLASS(NBNativeSpriteFacing, RefCounted)
   protected:
@@ -76,7 +174,18 @@ class NBNativeRendererGeometry : public RefCounted {
     static Ref<ImageTexture> vertex_colors(const Ref<ImageTexture> &texture, const PackedColorArray &colors);
     static void synchronize_ribbon(Node3D *host, Dictionary emitter, Dictionary renderer,
                                    const Array &particles, Camera3D *camera, const Transform3D &space);
+    static void synchronize_ribbon_resident(Node3D *host, Dictionary emitter, Dictionary renderer,
+                                            const NBRendererRows &rows, Camera3D *camera,
+                                            const Transform3D &space);
     static void synchronize_player(Node3D *host, const Ref<Script> &compiler,const Dictionary &builtins=Dictionary());
+    static bool prepare_player_composite_pod(Node3D *host, Camera3D *camera, const Ref<Script> &compiler,
+                                             const Dictionary &builtins, NBPlayerCompositeJob &out_job);
+    static void run_player_composite_pod(NBPlayerCompositeJob &job);
+    static void commit_player_composite_pod(NBPlayerCompositeJob &job, Camera3D *camera,
+                                            const Ref<Script> &compiler, const Dictionary &builtins);
+    static bool is_aabb_in_camera_frustum(Camera3D *camera, const AABB &aabb);
+    static bool is_player_in_frustum(Node3D *host, Camera3D *camera, double margin = 4.0);
+    static bool is_standalone_gpu_sprite_eligible(Node *host, const Dictionary &emitter);
     static void dispose_composite(Node *host);
     static int64_t composite_signature(Node3D *host, const Ref<Script> &exposure);
     static Ref<Material> composite_ribbon_material(Node *host, const Ref<Resource> &source);
@@ -93,12 +202,15 @@ class NBNativeRendererGeometry : public RefCounted {
     static void synchronize_refraction(Node *host, Camera3D *camera, const Ref<Script> &pass_type);
     static Dictionary mesh_resource_parameters(Node *host, const Ref<Resource> &source);
     static void bind_renderer_volumes(Dictionary renderer, const Dictionary &targets);
+    static void bind_renderer_material_parameters(Dictionary renderer, const Dictionary &values);
     static Ref<Material> volume_material(const Ref<Material> &source, const Dictionary &bindings, bool copy);
     static void refresh_mesh_resources(Node *host, const Ref<Script> &compiler);
     static void refresh_dynamic_masks(Node *host);
     static Dictionary renderer_view(Node3D *host, Dictionary emitter, const Ref<Resource> &source, const Dictionary &builtins);
     static void renderer_view_errors(Node3D *host, Dictionary emitter, const Ref<Resource> &source, const Array &errors);
     static void refresh_coverage(Node *host, const Ref<Script> &policy);
+    static Camera3D *render_camera(Node3D *host);
+    static Ref<Resource> scene_compositor(Camera3D *camera);
     static bool validate_temporal(Node3D *host);
     static Ref<Material> diagnostic_material();
     static void synchronize(Dictionary renderer, Dictionary emitter, const Array &particles, Camera3D *camera,
@@ -112,10 +224,15 @@ class NBNativeRendererGeometry : public RefCounted {
                                         const Dictionary &frame, const Dictionary &builtins, int64_t tick);
     static NBGeometryPacket composite_packet(const Array &states, Camera3D *camera, const Transform3D &owner,
                                               const Dictionary &frame, const Dictionary &builtins, int64_t tick);
+    static NBGeometryPacket composite_packet_native(const std::vector<NBCompositeInput> &inputs, Node3D *host,
+                                                     const Dictionary &parameters, Camera3D *camera,
+                                                     const Transform3D &owner, const Dictionary &frame,
+                                                     const Dictionary &builtins, int64_t tick);
     static Array packet_records(const std::vector<NBGeometryRecord> &records);
     static Dictionary coverage(const Dictionary &config, const Vector2 &size_cm, const Vector3 &position,
                                Camera3D *camera);
     static NBCoverageFrame prepare_coverage(const Dictionary &config, Camera3D *camera);
+    static double coverage_raster_width(Viewport *viewport);
     static NBCoverageSample coverage_prepared(const NBCoverageFrame &frame, const Vector2 &size_cm,
                                               const Vector3 &position);
     static NBCoverageSample coverage_sample(const Dictionary &config, const Vector2 &size_cm,
@@ -143,6 +260,9 @@ class NBNativeRendererGeometry : public RefCounted {
                                       const Dictionary &facing);
     static Transform3D mesh_transform_row(const Ref<Resource> &entry,const NBMeshRow &particle,bool local,
                                            const Transform3D &owner,Camera3D *camera,double offset,const Dictionary &facing);
+    static Transform3D mesh_transform_pod(const NBMeshEntryPod &entry, const NBMeshRow &particle, bool local,
+                                          const Transform3D &owner, bool has_camera, const Transform3D &cam_xform,
+                                          double offset);
     static bool mesh_selected(const Dictionary &renderer, const Dictionary &particle);
     static Array sorted_particles(const Array &particles, const Ref<Resource> &renderer, Camera3D *camera,
                                   const Transform3D &space);
@@ -150,5 +270,10 @@ class NBNativeRendererGeometry : public RefCounted {
                                  const Color &attributes);
     static double camera_offset(const String &name, Dictionary particle, Dictionary emitter,
                                 const Dictionary &frame, const Dictionary &builtins);
+    static bool pack_shared_transforms(const Ref<MultiMesh> &dst, const Array &transforms);
+    static int64_t pack_shared_multimesh(const Ref<MultiMesh> &dst, const Ref<MultiMesh> &src, const Array &transforms);
+    static Ref<Image> pack_shared_attributes(const Ref<ImageTexture> &dst_tex, const Ref<Image> &dst_img,
+                                             const Ref<Image> &src_img, int64_t vcount, int64_t follower_count,
+                                             int64_t stride);
 };
 } // namespace godot

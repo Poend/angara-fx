@@ -1,3 +1,4 @@
+#include "authored_operation.h"
 #include "compiler_frontend.h"
 #include "fluid_source_attributes.h"
 #include "grid_stages.h"
@@ -58,14 +59,18 @@ String NBNativeCompilerAttributes::value_type(const Variant &v, const Dictionary
         if (equal(d.get("kind", Variant()), String("call")) && specs.has(name)) return Dictionary(specs[name])["type"];
         if (equal(d.get("kind", Variant()), String("reference"))) {
             if (builtins.has(name)) return Array(builtins[name])[0];
+            if (name == "Engine.Owner.SystemXAxis" || name == "Engine.Owner.SystemYAxis" || name == "Engine.Owner.SystemZAxis" || name == "Particles.CylinderLocation.CylinderNormal") return "vec3";
+            if (name == "Engine.Owner.Rotation") return "quat";
+            if (name == "Particles.SampleTexture.SampledColor") return "color";
             return known.get(name, "");
         }
         if (!equal(d.get("kind", Variant()), String("call"))) return "";
-        if (named(name, {"RandomRangeFloat", "FloatFromCurve", "ReturnNormalizedExecIndex", "Add_Float", "Multiply_Float", "MakeFloatFromVector2d"})) return "float";
+        if (named(name, {"RandomRangeFloat", "FloatFromCurve", "ReturnNormalizedExecIndex", "Add_Float", "Multiply_Float", "Multiply_FloatByInt", "Divide_Float", "DistanceBetweenPositions", "MakeFloatFromVector2d", "MakeFloatFromVector", "Round_Float", "ClampFloat", "MakeCustomFloatFromBool"})) return "float";
         if (name == "RandomRangeInt") return "int";
-        if (name == "ColorFromCurve") return "color";
+        if (named(name, {"ColorFromCurve", "LerpLinearColors", "HueShiftLinearColor", "HueShiftLinearColor@1.0", "SelectLinearColorFromArray"})) return "color";
         if (named(name, {"Vector2DFromCurve", "Vector2DFromFloat", "MakeVector2D"})) return "vec2";
         if (name == "AddVectorToPosition") return "position";
+        if (named(name, {"RandomRangeVector2D", "MakeVector2D"})) return "vec2";
         if (named(name, {"RandomRangeVector", "VectorFromCurve", "VectorFromFloat", "MakeVector", "MakeVectorFromLinearColorRGB", "Multiply_Vector", "Multiply_VectorByFloat", "Add_Vector", "TransformVector"})) return "vec3";
         return "";
     }
@@ -123,6 +128,15 @@ Dictionary NBNativeCompilerAttributes::build(const Ref<Resource> &emitter, bool 
         for (int o = 0; o < ops.size(); ++o) {
             Ref<Resource> op = ops[o];
             if (!bool(op->get("enabled"))) continue;
+            if (particle_stage(stage_name) && String(op->get("module_name")) == "SampleTexture" &&
+                    !declarations.has(nbauthored::sampled_color)) {
+                Dictionary row;
+                row["name"] = String(nbauthored::sampled_color);
+                row["type"] = "color";
+                row["slot"] = particles.size();
+                particles.append(row);
+                declarations[nbauthored::sampled_color] = "color";
+            }
             if (particle_stage(stage_name) && String(op->get("module_name")) == nbfluid::source_module) {
                 for (const auto &field : nbfluid::source_fields) {
                     if (declarations.has(field.name)) {
@@ -141,7 +155,9 @@ Dictionary NBNativeCompilerAttributes::build(const Ref<Resource> &emitter, bool 
             }
             if (String(op->get("operation_kind")) != "assignment") continue;
             String name = op->get("module_name"), target = op->get("target_type");
-            if (stage_name == "EmitterSpawn" && (nbgrid::declaration(op) || nbgrid::reader_declaration(op))) continue;
+            if (stage_name == "EmitterSpawn" &&
+                (nbgrid::declaration(op) || nbgrid::rt_declaration(op) || nbgrid::reader_declaration(op) ||
+                 target == "DI<Grid2DCollection>" || target == "DI<RenderTarget2D>" || target == "DI<AudioPlayer>")) continue;
             String type = NBNativeAttributeValues::type_name(target);
             if (type.is_empty()) { issue(layout, op, "Unsupported SetVariables type: " + target); continue; }
             bool particle = name.begins_with("Particles.");
@@ -180,7 +196,8 @@ Dictionary NBNativeCompilerAttributes::build(const Ref<Resource> &emitter, bool 
             Ref<Resource> op = ops[o];
             if (!bool(op->get("enabled"))) continue;
             String kind = op->get("operation_kind"), name = op->get("module_name");
-            if (stage_name == "EmitterUpdate" && kind == "assignment" && saw_spawn)
+            if (name == "SampleTexture") available[nbauthored::sampled_color] = true;
+            if (stage_name == "EmitterUpdate" && kind == "assignment" && saw_spawn && !native)
                 issue(layout, op, "Emitter assignments after spawning require per-spawn parameter snapshots that are not implemented.");
             if (stage_name == "EmitterUpdate" && named(name, {"SpawnRate", "SpawnBurst_Instantaneous", "SpawnBurst_Instantaneous@1.0"})) {
                 if (!saw_spawn) { at_spawn = available.duplicate(); saw_spawn = true; }

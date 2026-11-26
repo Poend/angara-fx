@@ -78,96 +78,134 @@ Variant NBNativeEffectCompiler::invoke(const String &method, const Array &a, con
 
 namespace godot::nbcompiler {
 Dictionary Compiler::compile(const Ref<Resource> &effect, Dictionary p, Dictionary options) const {
+    options = options.duplicate();
+    const int64_t inc_start = int64_t(options.get("incremental_start", 0));
+    const int64_t inc_count = int64_t(options.get("incremental_count", -1));
+    const bool is_incremental = inc_count > 0;
+    const bool resuming = is_incremental && inc_start > 0 && options.has("incremental_state");
+
     Dictionary result;
     Array emitters, diagnostics, unresolved;
-    result["emitters"] = emitters;
-    result["diagnostics"] = diagnostics;
-    result["fully_supported"] = true;
-    result["unresolved_gpu_emitters"] = unresolved;
-    if (effect.is_null())
-        return result;
-    options = options.duplicate();
-    Dictionary execution = effect->get("source_execution");
-    if (!execution.is_empty())
-        options["use_compiled_source_rng"] = true;
-    bool source_rng = bool(options.get("use_compiled_source_rng", false));
-    Dictionary clock = NBNativeSourceClock::configuration(effect, source_rng);
-    result["source_clock"] = clock;
-    Array clock_errors = clock["errors"];
-    for (int i = 0; i < clock_errors.size(); ++i)
-        issue(result, Ref<Resource>(), Ref<Resource>(), "error", clock_errors[i]);
-    p = parameters(effect, p);
-    Array original_diagnostics = effect->get("diagnostics");
-    for (int i = 0; i < original_diagnostics.size(); ++i) {
-        Dictionary d = original_diagnostics[i];
-        diagnostics.append(d.duplicate(true));
-        if (named(d.get("severity", ""), {"error", "warning"}))
-            result["fully_supported"] = false;
-    }
     Dictionary system_lifecycle, native_system;
-    result["system_lifecycle"] = system_lifecycle;
-    result["native_system"] = native_system;
+    Array clock_errors;
+    Array original_diagnostics;
     bool system_errors = false;
-    if (execution.has("system_programs")) {
-        Ref<NBNativeVMSystem> native;
-        native.instantiate();
-        TypedArray<String> errors = native->configure(execution["system_programs"], p);
-        for (int i = 0; i < errors.size(); ++i)
-            issue(result, Ref<Resource>(), Ref<Resource>(), "error", errors[i]);
-        system_errors = !errors.is_empty();
-        if (!system_errors) {
-            native_system = execution["system_programs"];
-            result["native_system"] = native_system;
+    bool explicit_strict_rng = false;
+    bool source_rng = false;
+
+    if (resuming) {
+        result = options["incremental_state"];
+        emitters = result["emitters"];
+        diagnostics = result["diagnostics"];
+        unresolved = result["unresolved_gpu_emitters"];
+        system_lifecycle = result["system_lifecycle"];
+        native_system = result["native_system"];
+        clock_errors = Dictionary(result.get("source_clock", Dictionary())).get("errors", Array());
+        if (effect.is_valid())
+            original_diagnostics = effect->get("diagnostics");
+        system_errors = bool(result.get("_inc_system_errors", false));
+        p = result.get("_inc_parameters", Dictionary());
+        source_rng = bool(result.get("_inc_source_rng", false));
+        explicit_strict_rng = bool(result.get("_inc_explicit_strict_rng", false));
+        if (effect.is_null())
+            return result;
+    } else {
+        result["emitters"] = emitters;
+        result["diagnostics"] = diagnostics;
+        result["fully_supported"] = true;
+        result["unresolved_gpu_emitters"] = unresolved;
+        if (effect.is_null())
+            return result;
+        explicit_strict_rng = bool(options.get("use_compiled_source_rng", false));
+        Dictionary execution = effect->get("source_execution");
+        if (!execution.is_empty())
+            options["use_compiled_source_rng"] = true;
+        source_rng = bool(options.get("use_compiled_source_rng", false));
+        Dictionary clock = NBNativeSourceClock::configuration(effect, explicit_strict_rng);
+        result["source_clock"] = clock;
+        clock_errors = clock["errors"];
+        for (int i = 0; i < clock_errors.size(); ++i)
+            issue(result, Ref<Resource>(), Ref<Resource>(), "error", clock_errors[i]);
+        p = parameters(effect, p);
+        original_diagnostics = effect->get("diagnostics");
+        for (int i = 0; i < original_diagnostics.size(); ++i) {
+            Dictionary d = original_diagnostics[i];
+            diagnostics.append(d.duplicate(true));
+            if (named(d.get("severity", ""), {"error", "warning"}))
+                result["fully_supported"] = false;
         }
-        if (!bool(execution.get("source_system_deterministic", false)) &&
-            int64_t(execution.get("source_platform_rand_max", 0)) < 1) {
-            issue(result, Ref<Resource>(), Ref<Resource>(), "error",
-                  "Native nondeterministic system requires its exported platform RAND_MAX.");
-            system_errors = true;
-        }
-        if (!native_system.is_empty())
-            issue(result, Ref<Resource>(), Ref<Resource>(), "warning",
-                  "Native System/Emitter programs use explicit player LOD distance and spawn-count scale "
-                  "inputs; automatic scene scalability policy remains unimplemented.");
-    }
-    Array system_stages = effect->get("stages");
-    for (int s = 0; s < system_stages.size(); ++s) {
-        if (!native_system.is_empty())
-            continue;
-        Ref<Resource> stage = system_stages[s];
-        Array ops = stage->get("operations");
-        for (int o = 0; o < ops.size(); ++o) {
-            Ref<Resource> op = ops[o];
-            if (!bool(op->get("enabled")))
-                continue;
-            if (!equal(op->get("module_name"), String("SystemState")) ||
-                !equal(stage->get("stage_name"), String("SystemUpdate"))) {
-                issue(result, Ref<Resource>(), op, "error",
-                      "System operation is preserved but not implemented.");
+        result["system_lifecycle"] = system_lifecycle;
+        result["native_system"] = native_system;
+        if (execution.has("system_programs")) {
+            Ref<NBNativeVMSystem> native;
+            native.instantiate();
+            TypedArray<String> errors = native->configure(execution["system_programs"], p);
+            for (int i = 0; i < errors.size(); ++i)
+                issue(result, Ref<Resource>(), Ref<Resource>(), "error", errors[i]);
+            system_errors = !errors.is_empty();
+            if (!system_errors) {
+                native_system = execution["system_programs"];
+                result["native_system"] = native_system;
+            }
+            if (!bool(execution.get("source_system_deterministic", false)) &&
+                int64_t(execution.get("source_platform_rand_max", 0)) < 1) {
+                issue(result, Ref<Resource>(), Ref<Resource>(), "error",
+                      "Native nondeterministic system requires its exported platform RAND_MAX.");
                 system_errors = true;
-            } else {
-                if (!system_lifecycle.is_empty()) {
+            }
+            if (!native_system.is_empty())
+                issue(result, Ref<Resource>(), Ref<Resource>(), "warning",
+                      "Native System/Emitter programs use explicit player LOD distance and spawn-count scale "
+                      "inputs; automatic scene scalability policy remains unimplemented.");
+        }
+        Array system_stages = effect->get("stages");
+        for (int s = 0; s < system_stages.size(); ++s) {
+            if (!native_system.is_empty())
+                continue;
+            Ref<Resource> stage = system_stages[s];
+            Array ops = stage->get("operations");
+            for (int o = 0; o < ops.size(); ++o) {
+                Ref<Resource> op = ops[o];
+                if (!bool(op->get("enabled")))
+                    continue;
+                if (!equal(op->get("module_name"), String("SystemState")) ||
+                    !equal(stage->get("stage_name"), String("SystemUpdate"))) {
                     issue(result, Ref<Resource>(), op, "error",
-                          "Multiple SystemState modules are not implemented.");
+                          "System operation is preserved but not implemented.");
                     system_errors = true;
-                }
-                system_lifecycle = NBNativeLifecycle::configuration(op, true);
-                result["system_lifecycle"] = system_lifecycle;
-                Dictionary empty_layout;
-                empty_layout["declarations"] = Dictionary();
-                empty_layout["particle"] = Array();
-                TypedArray<String> errors =
-                    lifecycle_errors(op, p, attribute_types(effect, empty_layout), true);
-                for (int i = 0; i < errors.size(); ++i) {
-                    issue(result, Ref<Resource>(), op, "error", errors[i]);
-                    system_errors = true;
+                } else {
+                    if (!system_lifecycle.is_empty()) {
+                        issue(result, Ref<Resource>(), op, "error",
+                              "Multiple SystemState modules are not implemented.");
+                        system_errors = true;
+                    }
+                    system_lifecycle = NBNativeLifecycle::configuration(op, true);
+                    result["system_lifecycle"] = system_lifecycle;
+                    Dictionary empty_layout;
+                    empty_layout["declarations"] = Dictionary();
+                    empty_layout["particle"] = Array();
+                    TypedArray<String> errors =
+                        lifecycle_errors(op, p, attribute_types(effect, empty_layout), true);
+                    for (int i = 0; i < errors.size(); ++i) {
+                        issue(result, Ref<Resource>(), op, "error", errors[i]);
+                        system_errors = true;
+                    }
                 }
             }
+        }
+        if (is_incremental) {
+            result["_inc_system_errors"] = system_errors;
+            result["_inc_parameters"] = p;
+            result["_inc_source_rng"] = source_rng;
+            result["_inc_explicit_strict_rng"] = explicit_strict_rng;
         }
     }
     Array sources = effect->get("emitters");
     const bool enabled_only = options.get("enabled_emitters_only", false);
-    for (int e = 0; e < sources.size(); ++e) {
+    const int64_t total_sources = sources.size();
+    const int64_t e_begin = is_incremental ? std::max<int64_t>(0, std::min<int64_t>(inc_start, total_sources)) : 0;
+    const int64_t e_end = is_incremental ? std::min<int64_t>(e_begin + inc_count, total_sources) : total_sources;
+    for (int64_t e = e_begin; e < e_end; ++e) {
         Ref<Resource> emitter = sources[e];
         if (enabled_only && !bool(emitter->get("enabled")))
             continue;
@@ -221,6 +259,7 @@ Dictionary Compiler::compile(const Ref<Resource> &effect, Dictionary p, Dictiona
                   "Unknown interpolated spawn mode: " + spawn_mode);
             plan["runnable"] = false;
         }
+        const bool emitter_source_rng = source_rng || emitter->has_meta("niagara_particle_source_document");
         Dictionary scoped = p.duplicate(), source_contracts = emitter->get("source_rng_contracts"),
                    source_spawn = source_contracts.get("ParticleSpawn", Dictionary());
         if (source_contracts.has("max_instance_count"))
@@ -384,7 +423,10 @@ Dictionary Compiler::compile(const Ref<Resource> &effect, Dictionary p, Dictiona
                 String name = op->get("module_name");
                 if (!bool(op->get("enabled")))
                     continue;
-                if (stage_name == "EmitterSpawn" && (nbgrid::declaration(op) || nbgrid::reader_declaration(op))) continue;
+                if (stage_name == "EmitterSpawn" &&
+                    (nbgrid::declaration(op) || nbgrid::rt_declaration(op) || nbgrid::reader_declaration(op) ||
+                     String(op->get("target_type")) == "DI<Grid2DCollection>" ||
+                     String(op->get("target_type")) == "DI<RenderTarget2D>")) continue;
                 if (!native_system.is_empty() && named(stage_name, {"EmitterSpawn", "EmitterUpdate"}))
                     continue;
                 if (native_vm &&
@@ -432,7 +474,13 @@ Dictionary Compiler::compile(const Ref<Resource> &effect, Dictionary p, Dictiona
                     continue;
                 }
                 const bool reader_module = gpu_readers.has(op->get("stable_id"));
-                if ((!reader_module && (!module_stages.has(name) || !Array(module_stages[name]).has(stage_name))) ||
+                const bool custom_gpu_module =
+                    (stage_name == "ParticleSpawn" || stage_name == "ParticleUpdate") &&
+                    (name.ends_with("ColorScale") || name.ends_with("VortexVelocity") ||
+                     name.contains("GetOwnerSpeed") || name.begins_with("/Game/") || name.contains("ScratchPad") || name == "CustomHLSL");
+                String check_stage = stage_name.begins_with("SimulationStage") ? String("ParticleUpdate") : stage_name;
+                if ((!reader_module && !custom_gpu_module &&
+                     (!module_stages.has(name) || !Array(module_stages[name]).has(check_stage))) ||
                     (name == nbfluid::source_module && !named(backend, {"GPU", "GPUComputeSim"}))) {
                     issue(result, emitter, op, "error",
                           "Module/version or stage is not implemented by the shared runtime.");
@@ -445,7 +493,7 @@ Dictionary Compiler::compile(const Ref<Resource> &effect, Dictionary p, Dictiona
                     Ref<Resource> item = inputs[i];
                     String key = item->get("input_name");
                     bool dynamic =
-                        named(name, {"DynamicMaterialParameters@1.0", "DynamicMaterialParameters@1.1"}) &&
+                        named(name, {"DynamicMaterialParameters@1.0", "DynamicMaterialParameters@1.1", "DynamicMaterialParameters@1.2"}) &&
                         named(key.trim_suffix("1").trim_suffix("2").trim_suffix("3"),
                               {"Param0WriteEnabled", "Param1WriteEnabled", "Param2WriteEnabled",
                                "Param3WriteEnabled"});
@@ -509,7 +557,7 @@ Dictionary Compiler::compile(const Ref<Resource> &effect, Dictionary p, Dictiona
                         }
                     }
                 }
-                validate_operation(emitter, op, plan, result, p, stage_values, options);
+                validate_operation(emitter, op, plan, result, p, stage_values, options, stage_name);
             }
         }
         Array renderer_sources = emitter->get("renderers");
@@ -550,7 +598,7 @@ Dictionary Compiler::compile(const Ref<Resource> &effect, Dictionary p, Dictiona
                 }
                 if (!bool(plan["runnable"]))
                     unresolved.append(emitter->get("stable_id"));
-                else if (!source_rng)
+                else if (!emitter_source_rng)
                     issue(result, emitter, Ref<Resource>(), "warning",
                           "Native GPU modules use an independent deterministic RNG and synchronous snapshot "
                           "readback. Niagara RNG/order and interpolated GPU first-frame behavior remain "
@@ -569,16 +617,63 @@ Dictionary Compiler::compile(const Ref<Resource> &effect, Dictionary p, Dictiona
                               "timing remains unverified.");
                 }
             }
+        } else if (bool(options.get("prefer_gpu_simulation", false)) &&
+                   bool(plan["runnable"]) && !bool(options.get("allow_gpu_cpu_fallback", false))) {
+            const bool gpu_avail = bool(options.get(
+                "native_gpu_available", RenderingServer::get_singleton()->get_rendering_device() != nullptr));
+            if (gpu_avail && Array(plan.get("event_handlers", Array())).is_empty()) {
+                bool compatible_renderers = true;
+                Array rlist = plan.get("renderers", Array());
+                for (int ri = 0; ri < rlist.size(); ++ri) {
+                    Ref<Resource> rr = rlist[ri];
+                    if (rr.is_null())
+                        continue;
+                    String rt = rr->get("renderer_type");
+                    if (rt != "SpriteRenderer" && rt != "MeshRenderer") {
+                        compatible_renderers = false;
+                        break;
+                    }
+                }
+                if (compatible_renderers) {
+                    Dictionary gpu;
+                    bool promoted_from_vm = false;
+                    if (!bool(plan.get("native_vm_requested", false))) {
+                        gpu = external("gpu", "build", Array::make(plan, scoped));
+                    } else {
+                        Dictionary source_update = source_contracts.get("ParticleUpdate", Dictionary());
+                        Dictionary spawn_vm = source_spawn.get("vm_program", Dictionary());
+                        Dictionary update_vm = source_update.get("vm_program", Dictionary());
+                        Dictionary ds_layout = spawn_vm.get("particle_dataset", Dictionary());
+                        if (!spawn_vm.is_empty() && !update_vm.is_empty() && !ds_layout.is_empty()) {
+                            gpu = external("gpu", "translate_vm", Array::make(spawn_vm, update_vm, ds_layout, scoped));
+                            promoted_from_vm = true;
+                        }
+                    }
+                    if (bool(gpu.get("supported", false)) && Array(gpu.get("errors", Array())).is_empty()) {
+                        plan["gpu_program"] = gpu;
+                        plan["gpu_device_available"] = true;
+                        plan["backend"] = "gpu_compute";
+                        plan["native_backend_supported"] = true;
+                        plan["gpu_promoted"] = true;
+                        if (promoted_from_vm) {
+                            plan["gpu_promoted_from_vm"] = true;
+                            plan["native_vm_requested"] = false;
+                            native_vm = false;
+                        }
+                    }
+                }
+            }
         }
         plan["rng_backend"] = "godot_independent";
-        if (source_rng) {
-            plan["rng_backend"] = "ue_compiled_unsupported";
+        if (emitter_source_rng) {
+            plan["rng_backend"] = explicit_strict_rng ? "ue_compiled_unsupported" : "godot_independent";
             Dictionary rng = external("source_rng", "build", Array::make(effect, plan, p));
             plan["source_rng"] = rng;
             errors = rng["errors"];
             for (int i = 0; i < errors.size(); ++i) {
-                issue(result, emitter, Ref<Resource>(), "error", errors[i]);
-                plan["runnable"] = false;
+                issue(result, emitter, Ref<Resource>(), explicit_strict_rng ? "error" : "warning", errors[i]);
+                if (explicit_strict_rng)
+                    plan["runnable"] = false;
             }
             if (bool(rng["supported"])) {
                 plan["rng_backend"] = "ue_compiled_deterministic";
@@ -587,7 +682,7 @@ Dictionary Compiler::compile(const Ref<Resource> &effect, Dictionary p, Dictiona
                 if (!native_vm &&
                     (bool(rng.get("uses_unseeded_gpu", false)) || bool(rng.get("uses_instance_seed", false))))
                     plan["rng_backend"] = "ue_compiled_source_random";
-                if (equal(plan["backend"], String("gpu_compute"))) {
+                if (equal(plan["backend"], String("gpu_compute")) && !bool(plan.get("gpu_promoted_from_vm", false))) {
                     Dictionary gpu = external("gpu", "build", Array::make(plan, scoped));
                     if (!grid_program.is_empty()) gpu["grid_stages"] = grid_program;
                     plan["gpu_program"] = gpu;
@@ -604,6 +699,17 @@ Dictionary Compiler::compile(const Ref<Resource> &effect, Dictionary p, Dictiona
             }
         }
         emitters.append(plan);
+    }
+    if (is_incremental) {
+        result["_inc_next"] = e_end;
+        result["_inc_total"] = total_sources;
+        result["_inc_done"] = (e_end >= total_sources);
+        if (e_end < total_sources)
+            return result;
+        result.erase("_inc_system_errors");
+        result.erase("_inc_parameters");
+        result.erase("_inc_source_rng");
+        result.erase("_inc_explicit_strict_rng");
     }
     Dictionary graph = external("events", "graph", Array::make(emitters));
     result["event_execution_order"] = graph["order"];

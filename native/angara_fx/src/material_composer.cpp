@@ -3,9 +3,18 @@
 #include <godot_cpp/classes/rendering_server.hpp>
 #include <godot_cpp/classes/shader.hpp>
 #include <godot_cpp/core/class_db.hpp>
+#include <mutex>
+#include <unordered_map>
 namespace godot {
 namespace {
 using namespace nbmaterial;
+struct ComposedShaderEntry {
+    String code;
+    Ref<Shader> shader;
+    bool interface_ok = false;
+};
+std::mutex composed_shader_mutex;
+std::unordered_map<int64_t, ComposedShaderEntry> composed_shader_cache;
 Array filter(const Array &modes, const String &prefix, bool include) {
     Array result;
     for (int64_t i = 0; i < modes.size(); ++i) {
@@ -126,9 +135,9 @@ Dictionary NBNativeMaterialComposer::build(const TypedArray<Dictionary> &context
             errors.append(context_label(index) + "invalid material parameter validity mask.");
             continue;
         }
-        Dictionary program = material->get_meta("angara_fx_material_program"),
+        Dictionary program = material->get_meta("niagara_bridge_material_program"),
                    values = NBNativeMaterialPrograms::current_values(material);
-        Ref<Resource> source = program["graph"], graph = source->duplicate(true);
+        Ref<Resource> graph = program["graph"];
         String prefix = "nb_m" + String::num_int64(index) + "_";
         Dictionary roots = graph->get("outputs");
         bool has_refraction = roots.has("Refraction") && !text(roots["Refraction"], "source").is_empty();
@@ -288,8 +297,65 @@ Dictionary NBNativeMaterialComposer::build(const TypedArray<Dictionary> &context
     Dictionary support = NBNativeMaterialCompiler::support_for_features(features, true);
     uniforms.merge(support["uniforms"], true);
     uniforms.merge(global_values, true);
+    bool gpu_quad_mode = false;
+    if (render_pass == "surface") {
+        for (int64_t index = 0; index < contexts.size(); ++index) {
+            if (bool(Dictionary(contexts[index]).get("gpu_quad_mode", false))) {
+                gpu_quad_mode = true;
+                break;
+            }
+        }
+    }
     TypedArray<String> vertex, fragment, light;
-    vertex.append("nb_context_slot = int(CUSTOM1.x);");
+    if (gpu_quad_mode) {
+        declarations.append("uniform bool nb_gpu_quad_active = false;\nuniform int nb_gpu_quad_stride = 11;");
+        uniforms["nb_gpu_quad_active"] = false;
+        uniforms["nb_gpu_quad_stride"] = 11;
+        vertex.append(
+            "int nb_attr_idx = int(CUSTOM1.y);\n"
+            "int nb_ctx_slot = int(CUSTOM1.x);\n"
+            "vec4 nb_gpu_dyn0 = CUSTOM0;\n"
+            "if (nb_gpu_quad_active) {\n"
+            "  int nb_w = max(textureSize(nb_particle_attributes, 0).x, 1);\n"
+            "  int nb_total = int(texelFetch(nb_particle_attributes, ivec2(0, 0), 0).x + 0.5);\n"
+            "  if (nb_attr_idx >= nb_total) {\n"
+            "    VERTEX = vec3(0.0);\n"
+            "    NORMAL = vec3(0.0, 0.0, 1.0);\n"
+            "    TANGENT = vec3(1.0, 0.0, 0.0);\n"
+            "    BINORMAL = vec3(0.0, 1.0, 0.0);\n"
+            "    nb_ctx_slot = -1;\n"
+            "    nb_attr_idx = -1;\n"
+            "  } else {\n"
+            "    nb_attr_idx = nb_attr_idx + 1;\n"
+            "    int nb_base = nb_attr_idx * max(nb_gpu_quad_stride, 1);\n"
+            "    COLOR = texelFetch(nb_particle_attributes, ivec2((nb_base + 4) % nb_w, (nb_base + 4) / nb_w), 0);\n"
+            "    vec4 nb_c0 = texelFetch(nb_particle_attributes, ivec2((nb_base + 5) % nb_w, (nb_base + 5) / nb_w), 0);\n"
+            "    vec4 nb_c1 = texelFetch(nb_particle_attributes, ivec2((nb_base + 6) % nb_w, (nb_base + 6) / nb_w), 0);\n"
+            "    vec4 nb_c2 = texelFetch(nb_particle_attributes, ivec2((nb_base + 7) % nb_w, (nb_base + 7) / nb_w), 0);\n"
+            "    vec4 nb_or = texelFetch(nb_particle_attributes, ivec2((nb_base + 8) % nb_w, (nb_base + 8) / nb_w), 0);\n"
+            "    vec4 nb_rt = texelFetch(nb_particle_attributes, ivec2((nb_base + 9) % nb_w, (nb_base + 9) / nb_w), 0);\n"
+            "    nb_gpu_dyn0 = texelFetch(nb_particle_attributes, ivec2((nb_base + 10) % nb_w, (nb_base + 10) / nb_w), 0);\n"
+            "    nb_ctx_slot = int(nb_rt.y + 0.5);\n"
+            "    float nb_src_tsign = dot(cross(NORMAL, TANGENT), BINORMAL) < 0.0 ? -1.0 : 1.0;\n"
+            "    VERTEX = nb_c0.xyz * VERTEX.x + nb_c1.xyz * VERTEX.y + nb_c2.xyz * VERTEX.z + nb_or.xyz;\n"
+            "    mat3 nb_b = mat3(nb_c0.xyz, nb_c1.xyz, nb_c2.xyz);\n"
+            "    float nb_det = determinant(nb_b);\n"
+            "    mat3 nb_nb = abs(nb_det) > 1e-20 ? transpose(inverse(nb_b)) : mat3(1.0);\n"
+            "    vec3 nb_n_out = nb_nb * NORMAL;\n"
+            "    float nb_n_len = length(nb_n_out);\n"
+            "    NORMAL = nb_n_len > 0.0 ? nb_n_out / nb_n_len : vec3(0.0, 0.0, 1.0);\n"
+            "    vec3 nb_t_out = nb_b * TANGENT;\n"
+            "    float nb_t_len = length(nb_t_out);\n"
+            "    TANGENT = nb_t_len > 0.0 ? nb_t_out / nb_t_len : vec3(1.0, 0.0, 0.0);\n"
+            "    vec3 nb_bn_out = cross(NORMAL, TANGENT) * (nb_src_tsign * nb_rt.z);\n"
+            "    float nb_bn_len = length(nb_bn_out);\n"
+            "    BINORMAL = nb_bn_len > 0.0 ? nb_bn_out / nb_bn_len : vec3(0.0, 1.0, 0.0);\n"
+            "  }\n"
+            "}");
+        vertex.append("nb_context_slot = nb_ctx_slot;");
+    } else {
+        vertex.append("nb_context_slot = int(CUSTOM1.x);");
+    }
     vertex.append("nb_subimage_size = vec2(1.0); nb_dynamic_parameter_valid_mask = 0; nb_subimage_blend_flag "
                   "= 0; nb_renderer_kind = -1;");
     for (int64_t index = 0; index < contexts.size(); ++index) {
@@ -299,7 +365,16 @@ Dictionary NBNativeMaterialComposer::build(const TypedArray<Dictionary> &context
                       "_mask; nb_subimage_blend_flag = " + c + "_blend; nb_renderer_kind = " + c +
                       "_kind; }");
     }
-    vertex.append_array(support["vertex"]);
+    if (gpu_quad_mode) {
+        Array sv = support["vertex"];
+        for (int64_t i = 0; i < sv.size(); ++i) {
+            String line = sv[i];
+            line = line.replace("int(CUSTOM1.y)", "nb_attr_idx").replace("CUSTOM0", "nb_gpu_dyn0");
+            vertex.append(line);
+        }
+    } else {
+        vertex.append_array(support["vertex"]);
+    }
     for (int64_t index = 0; index < compiled.size(); ++index) {
         Dictionary component = compiled[index], parts = component["parts"];
         Array lines = parts["vertex"];
@@ -354,15 +429,34 @@ Dictionary NBNativeMaterialComposer::build(const TypedArray<Dictionary> &context
         return result;
     }
     Ref<Shader> shader;
-    shader.instantiate();
-    shader->set_code(shader_code);
-    Dictionary declared;
-    TypedArray<Dictionary> shader_uniforms = shader->get_shader_uniform_list();
-    for (int64_t i = 0; i < shader_uniforms.size(); ++i) {
-        Dictionary uniform = shader_uniforms[i];
-        declared[Variant(uniform["name"]).stringify()] = true;
+    bool interface_ok = false;
+    const int64_t code_hash = shader_code.hash();
+    {
+        std::lock_guard<std::mutex> guard(composed_shader_mutex);
+        auto found = composed_shader_cache.find(code_hash);
+        if (found != composed_shader_cache.end() && found->second.code == shader_code &&
+            found->second.shader.is_valid()) {
+            shader = found->second.shader;
+            interface_ok = found->second.interface_ok;
+        }
     }
-    if (!declared.has("nb_particle_attributes") || !declared.has("nb_particle_attribute_stride")) {
+    if (shader.is_null()) {
+        shader.instantiate();
+        shader->set_code(shader_code);
+        Dictionary declared;
+        TypedArray<Dictionary> shader_uniforms = shader->get_shader_uniform_list();
+        for (int64_t i = 0; i < shader_uniforms.size(); ++i) {
+            Dictionary uniform = shader_uniforms[i];
+            declared[Variant(uniform["name"]).stringify()] = true;
+        }
+        interface_ok =
+            declared.has("nb_particle_attributes") && declared.has("nb_particle_attribute_stride");
+        std::lock_guard<std::mutex> guard(composed_shader_mutex);
+        if (composed_shader_cache.size() >= 128)
+            composed_shader_cache.clear();
+        composed_shader_cache[code_hash] = {shader_code, shader, interface_ok};
+    }
+    if (!interface_ok) {
         errors.append("Generated system shader did not pass the shader-language interface check.");
         return result;
     }
@@ -372,19 +466,25 @@ Dictionary NBNativeMaterialComposer::build(const TypedArray<Dictionary> &context
     Array keys = uniforms.keys();
     for (int64_t i = 0; i < keys.size(); ++i)
         material->set_shader_parameter(keys[i], uniforms[keys[i]]);
-    material->set_meta("angara_fx_system_material", dict({{"schema_version", 1},
+    material->set_meta("niagara_bridge_system_material", dict({{"schema_version", 1},
                                                                {"protocol_version", 1},
                                                                {"contexts", contexts.size()},
                                                                {"requirements", requirements},
                                                                {"mixed_lighting", mixed_lighting},
                                                                {"visual_parity", "unverified"}}));
-    material->set_meta("angara_fx_system_program",
+    material->set_meta("niagara_bridge_system_program",
                        NBNativeMaterialPrograms::seal_system(shader_code, contexts, aliases, uniforms));
+    if (gpu_quad_mode)
+        material->set_meta("niagara_bridge_gpu_quad_mode", true);
     result["material"] = material;
     result["supported"] = true;
     result["requirements"] = requirements;
     result["texture_uniform_count"] = texture_count;
     return result;
+}
+void NBNativeMaterialComposer::clear_cache() {
+    std::lock_guard<std::mutex> guard(composed_shader_mutex);
+    composed_shader_cache.clear();
 }
 void NBNativeMaterialComposer::_bind_methods() {
     ClassDB::bind_static_method("NBNativeMaterialComposer",

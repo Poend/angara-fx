@@ -6,8 +6,11 @@
 #include <godot_cpp/classes/mesh_instance3d.hpp>
 #include <godot_cpp/classes/rd_uniform.hpp>
 #include <godot_cpp/classes/script.hpp>
+#include <godot_cpp/templates/hash_map.hpp>
 #include <mutex>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 namespace godot {
 // Authored resources stay in Godot text files; all device state is transient.
 class NBNativeRasterPass : public CompositorEffect {
@@ -35,6 +38,12 @@ class NBNativeRasterPass : public CompositorEffect {
     uint64_t draw_generation = 0;
     std::unordered_map<const uint8_t *, GeometryBuffer> geometries;
     std::unordered_map<const int32_t *, IndexBuffer> index_buffers;
+    struct CachedProgramLayout {
+        std::vector<StringName> extra_fields;
+        std::vector<std::pair<StringName, bool>> samplers;
+    };
+    HashMap<String, CachedProgramLayout> program_layouts;
+    const CachedProgramLayout &cached_program_layout(const String &key, const Dictionary &program);
     Dictionary draw_samplers;
     int64_t sampler_level = -1;
     void retire_geometry(Array &resources, bool all);
@@ -67,6 +76,14 @@ class NBNativeRasterPass : public CompositorEffect {
     void set_option(const String &key, const Variant &value);
     Variant get_option(const String &key) const;
     Dictionary statistics();
+    bool has_report_errors() const {
+        std::lock_guard<std::mutex> guard(lock);
+        return !Array(report.get("errors", Array())).is_empty();
+    }
+    Array report_errors() const {
+        std::lock_guard<std::mutex> guard(lock);
+        return Array(report.get("errors", Array())).duplicate();
+    }
     Dictionary get_players() const;
     Array get_retired() const;
     String get_lighting_key() const;

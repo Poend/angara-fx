@@ -40,10 +40,20 @@ const SpriteFacing = preload("sprite_facing.gd")
 const ParticleLights = preload("particle_lights.gd")
 const NativeParameters = preload("native_vm_parameters.gd")
 const SavedEffects = preload("saved_effects.gd")
+const SharedEffectBank = preload("shared_effect_bank.gd")
+const Scalability = preload("scalability.gd")
+const Grid2D = preload("grid2d_simulation.gd")
+const Flip3D = preload("flip3d_runtime.gd")
+const Grid2DFluid = preload("grid2d_fluid_runtime.gd")
+
+## Emitted each tick when an emitter runs an ExportParticleData module.
+signal particle_data_exported(emitter_name: String, records: Array[Dictionary])
 
 var _saved_path := ""
 var _applying_save := false
 var _authoring_preview := false
+var _scene_refraction_binding: Node
+var _scene_refraction_effect: Resource
 var _saved_revision: NBNativeEffectRevision
 
 @export var effect: Resource:
@@ -60,11 +70,24 @@ var _saved_revision: NBNativeEffectRevision
 ## Player budget, also bounded by the Niagara emitter's exported maximum. Buffers grow on demand.
 @export_range(0, 100000, 1, "or_greater") var max_particles_per_emitter: int = 100000
 @export var playing: bool = true
+@export_group("Data Interfaces & Fluids")
+@export var skeleton_override: Skeleton3D
+@export var spline_override: Path3D
+@export var heightfield_texture: Texture2D
+@export var fluid_collider_nodes: Array[Node3D] = []
+var _fluid_domain := preload("fluid_collision_domain.gd").new()
+var _fluid_frame_colliders: Array = []
+var _fluid_needs_scene_step: bool:
+	get: return not fluid_collider_nodes.is_empty() or not _fluid_domain.overlaps.is_empty() or not _fluid_frame_colliders.is_empty()
+@export_group("")
+var _attached_volume_sequences: Array[Dictionary] = []
 ## Instance-only parameter values, keyed by their full Niagara name (User.Name).
 @export var user_parameters: Dictionary = {}:
 	set(values):
 		# Exported scenes and game code may supply the same Dictionary to several players.
 		user_parameters = values.duplicate(true)
+		if _shared_follower_active and is_inside_tree():
+			_resync_shared_registration()
 ## Scene scalability inputs for original System/Emitter programs.
 @export var source_lod_distance_fraction: float = 0.0
 @export var source_spawn_count_scale: float = 1.0
@@ -80,7 +103,112 @@ var _saved_revision: NBNativeEffectRevision
 ## channels; niagara_trace_channels metadata preserves imported response masks.
 @export var collision_settings: Dictionary = {}
 ## A verified native order and compatible sealed material programs are required.
-@export var use_scoped_sprite_rendering: bool = true
+@export var use_scoped_sprite_rendering: bool = true:
+	set(value):
+		use_scoped_sprite_rendering = value
+		NBNativeEffectController.set_scoped_sig_locked(self, false)
+@export_group("Scalability & Culling")
+## Optional distance culling in meters (0.0 disables culling, preserving default behavior).
+@export_range(0.0, 10000.0, 0.5, "or_greater") var max_simulation_distance: float = 0.0
+## Optional near-LOD throttling distance in meters: steps every 2nd frame (~30 Hz) beyond this distance
+## while preserving exact accumulated simulation time (0.0 disables throttling).
+@export_range(0.0, 10000.0, 0.5, "or_greater") var lod_throttle_distance: float = 0.0
+## Optional far-LOD throttling distance in meters: steps every 4th frame (~15 Hz) beyond this distance
+## while preserving exact accumulated simulation time (0.0 disables far throttling).
+@export_range(0.0, 10000.0, 0.5, "or_greater") var lod_far_throttle_distance: float = 0.0
+## When true and max_simulation_distance > 0, automatically updates source_lod_distance_fraction (0..1)
+## from the active camera distance for Niagara LOD curves and spawn-rate scaling.
+@export var auto_update_lod_distance_fraction: bool = false
+## When true and max_simulation_distance > 0, hides the effect while beyond max_simulation_distance.
+@export var cull_visibility_beyond_distance: bool = true
+## Camera frustum culling policy when the effect's world bounds are outside the active Camera3D frustum.
+@export_enum("Disabled", "Skip Render Offscreen", "Pause Offscreen", "Throttle Offscreen (15 Hz)") var frustum_cull_mode: int = 1
+## World-space margin in meters added around the effect bounds before frustum culling triggers.
+@export_range(0.0, 50.0, 0.5, "or_greater") var frustum_cull_margin: float = 4.0
+## When true, promotes compatible CPU emitters (without CPU VM/events/ribbons) to persistent GPU compute automatically.
+@export var prefer_gpu_simulation: bool = false
+## Controls whether simulation continues advancing age while hidden in the scene tree (renderer sync is always skipped while hidden).
+@export_enum("Simulate When Hidden", "Pause When Hidden") var hidden_simulation_mode: int = 0
+## Distance in meters where spawn-rate LOD scaling begins (0.0 disables spawn-rate LOD).
+@export_range(0.0, 10000.0, 0.5, "or_greater") var lod_spawn_scale_start_distance: float = 0.0
+## Distance in meters where spawn-rate reaches lod_min_spawn_scale.
+@export_range(0.0, 10000.0, 0.5, "or_greater") var lod_spawn_scale_end_distance: float = 0.0
+## Minimum spawn count multiplier applied at and beyond lod_spawn_scale_end_distance.
+@export_range(0.0, 1.0, 0.05) var lod_min_spawn_scale: float = 0.25
+## Maximum camera distance in meters for deferred refraction pass (0.0 disables distance culling of refraction).
+@export_range(0.0, 10000.0, 0.5, "or_greater") var refraction_max_distance: float = 0.0
+## Automatically apply project-wide NiagaraScalability quality tier overrides (spawn scale, distance culling, LOD bias, refraction).
+@export var follow_project_scalability: bool = true
+@export_group("Data Interfaces & Collections")
+## Shared NiagaraParameterCollection resources whose parameters sync live into this effect.
+@export var parameter_collections: Array[Resource] = []:
+	set(value):
+		_disconnect_parameter_collections()
+		parameter_collections = value
+		_connect_parameter_collections()
+## AudioServer bus name to sample for AudioSpectrum modules (requires AudioEffectSpectrumAnalyzer on that bus).
+@export var audio_spectrum_bus: String = "Master"
+@export_group("Rendering & Layers")
+## 3D render layers bitmask applied to all particle meshes, sprites, ribbons, decals and lights.
+@export_flags_3d_render var render_layers: int = 1:
+	set(value):
+		render_layers = value
+		if is_inside_tree():
+			_apply_render_settings()
+## Shadow casting mode applied to all particle GeometryInstance3D renderers.
+@export var cast_shadow: GeometryInstance3D.ShadowCastingSetting = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF:
+	set(value):
+		cast_shadow = value
+		if is_inside_tree():
+			_apply_render_settings()
+## Offset added to the render_priority of all particle materials in this player.
+@export_range(-128, 127, 1) var render_priority_offset: int = 0:
+	set(value):
+		render_priority_offset = clampi(value, -128, 127)
+		if is_inside_tree():
+			_apply_render_settings()
+## LOD bias multiplier applied to auto-LOD mesh renderers (<1.0 prefers lower-poly LODs earlier for higher FPS).
+@export_range(0.05, 4.0, 0.05) var mesh_lod_bias: float = 1.0:
+	set(value):
+		mesh_lod_bias = clampf(value, 0.05, 4.0)
+		if is_inside_tree():
+			_apply_render_settings()
+@export_group("Simulation Instancing")
+## Shares particle simulation across repeated copies via K phase-offset masters and batched MultiMesh rendering.
+@export var shared_simulation_enabled: bool = false:
+	set(value):
+		if shared_simulation_enabled == value:
+			return
+		shared_simulation_enabled = value
+		if is_inside_tree() and not _shared_master_role:
+			restart()
+## Number of independent phase-offset master simulations shared across instanced copies (1..8).
+@export_range(1, 8, 1) var shared_simulation_variants: int = 3
+## When true with shared_simulation_enabled, keeps the shared master group warm even if all instances despawn.
+@export var prewarm_on_ready: bool = false
+@export_group("Collisions")
+## Enables GPU Scene Depth-Buffer collision on GPU-simulated emitters (requires Forward+/Mobile + NBNativeRasterPass).
+@export var gpu_depth_collision_enabled: bool = false:
+	set(value):
+		gpu_depth_collision_enabled = value
+		if is_inside_tree() and not _shared_follower_active:
+			set_gpu_depth_collision(gpu_depth_collision_enabled, gpu_depth_collision_restitution, gpu_depth_collision_friction, gpu_depth_collision_thickness)
+@export_range(0.0, 1.0, 0.05) var gpu_depth_collision_restitution: float = 0.5:
+	set(value):
+		gpu_depth_collision_restitution = clampf(value, 0.0, 1.0)
+		if is_inside_tree() and gpu_depth_collision_enabled and not _shared_follower_active:
+			set_gpu_depth_collision(true, gpu_depth_collision_restitution, gpu_depth_collision_friction, gpu_depth_collision_thickness)
+@export_range(0.0, 1.0, 0.05) var gpu_depth_collision_friction: float = 0.2:
+	set(value):
+		gpu_depth_collision_friction = clampf(value, 0.0, 1.0)
+		if is_inside_tree() and gpu_depth_collision_enabled and not _shared_follower_active:
+			set_gpu_depth_collision(true, gpu_depth_collision_restitution, gpu_depth_collision_friction, gpu_depth_collision_thickness)
+@export_range(0.02, 2.0, 0.02) var gpu_depth_collision_thickness: float = 0.25:
+	set(value):
+		gpu_depth_collision_thickness = maxf(value, 0.01)
+		if is_inside_tree() and gpu_depth_collision_enabled and not _shared_follower_active:
+			set_gpu_depth_collision(true, gpu_depth_collision_restitution, gpu_depth_collision_friction, gpu_depth_collision_thickness)
+@export_group("")
 
 var simulation_time: float = 0.0
 var diagnostics: Array[Dictionary] = []
@@ -92,6 +220,8 @@ var _native_debug_boxes: MeshInstance3D
 var _collision_world: RefCounted
 var _collision_initialization_errors: Array[String]=[]
 var _uses_collision: bool = false
+var _last_physics_render_frame: int = -1
+var _physics_pending_delta: float = 0.0
 var _native_system_seed: int=0
 var _capacity_reported: bool = false
 var _source_transform: Transform3D = Transform3D.IDENTITY
@@ -131,6 +261,26 @@ var _particle_light_status: Dictionary={"active":false,"records":0}
 var _particle_light_error_key: int=0
 var _context_batch_active: bool=false
 var _context_epoch: int=0
+var _lod_culled: bool = false
+var _lod_skip_toggle: bool = false
+var _lod_frame_counter: int = 0
+var _lod_accum_delta: float = 0.0
+var _frustum_culled: bool = false
+var _skip_render_sync: bool = false
+var _refraction_distance_culled: bool = false
+var _base_spawn_count_scale: float = -1.0
+var _pool_reparenting: bool = false
+var _dropped_realtime_seconds: float = 0.0
+var _missing_camera_reported: bool = false
+var _hidden_effect_reported: bool = false
+var _shared_master_role: bool = false
+var _shared_follower_active: bool = false
+var _last_scalability_rev: int = -1
+var _grid2d_map: Dictionary = {}
+var _flip3d_solvers: Array = []
+var _grid2d_fluid_solvers: Array = []
+var _connected_collections: Array[Resource] = []
+var _audio_bands_cache: PackedFloat32Array = PackedFloat32Array()
 
 # Only established intrinsic writes are specialized. Unknown/new modules retain
 # the complete context refresh, including arbitrary typed attributes.
@@ -138,12 +288,27 @@ const OPERATION_WRITES={
 	"ParticleState@1.0":["Particles.Age","Particles.NormalizedAge","Particles.Alive","Particles.Lifetime"],
 	"ParticleState@1.1":["Particles.Age","Particles.NormalizedAge","Particles.Alive","Particles.Lifetime"],
 	"Color":["Particles.Color"],"ScaleColor@1.0":["Particles.Color"],
-	"GravityForce":["Transient.PhysicsForce"],"VortexForce":["Transient.PhysicsForce"],"VortexForce@1.1":["Transient.PhysicsForce"],
+	"GravityForce":["Transient.PhysicsForce"],"NeighborGrid3D":["Transient.PhysicsForce"],"AudioSpectrum":["Transient.PhysicsForce","Particles.SpriteSize","Particles.Color"],"CameraQuery":["Particles.Alive","Particles.Color"],"SampleTexture2D":["Particles.Color","Particles.Position","Particles.Alive"],"SetRibbonID":[],"ExportParticleData":[],"Grid2DWrite":[],"VortexForce":["Transient.PhysicsForce"],"VortexForce@1.1":["Transient.PhysicsForce"],
 	"WindForce@1.0":["Transient.PhysicsForce"],"KillParticlesInVolume":["Particles.Alive"],
 	"BoxLocation":["Particles.Position","StackContext.Position"],
+	"CylinderLocation":["Particles.Position","StackContext.Position"],
+	"GridLocation":["Particles.Position","StackContext.Position"],
+	"StaticMeshLocation":["Particles.Position","StackContext.Position","Particles.Velocity"],
+	"SplineLocation":["Particles.Position","StackContext.Position","Particles.Velocity"],
+	"SkeletalMeshLocation":["Particles.Position","StackContext.Position","Particles.Velocity"],
+	"BeamSetup":["Particles.Position","StackContext.Position"],
 	"V2/CurlNoiseForce@1.0":["Transient.PhysicsForce"],"V2/CurlNoiseForce@1.1":["Transient.PhysicsForce"],"V2/CurlNoiseForce@1.2":["Transient.PhysicsForce"],
 	"LineAttractionForce":["Transient.PhysicsForce"],"LineAttractionForce@1.0":["Transient.PhysicsForce"],
-	"AddVelocity":["Particles.Velocity"],"AddVelocity@1.0":["Particles.Velocity"],"AddVelocityFromPoint":["Particles.Velocity"],
+	"PointAttractionForce":["Transient.PhysicsForce","Particles.Alive"],
+	"AddVelocity":["Particles.Velocity"],"AddVelocity@1.0":["Particles.Velocity"],"AddVelocityFromPoint":["Particles.Velocity"],"AddVelocityInCone":["Particles.Velocity"],
+	"ScaleVelocity":["Particles.Velocity"],
+	"RotateAroundPoint":["Particles.Position","StackContext.Position"],
+	"ScaleRibbonWidth":["Particles.RibbonWidth"],
+	"ScaleMeshSizeBySpeed":["Particles.Scale","Transient.MeshScaleFactor"],
+	"Collision":["Particles.Position","StackContext.Position","Particles.Velocity","Particles.Alive"],
+	"GenerateLocationEvent":[],
+	"GenerateDeathEvent":[],
+	"GenerateCollisionEvent":[],
 	"Drag":["Transient.PhysicsDrag","Transient.PhysicsRotationalDrag","Transient.DragIgnoreMass"],
 	"Drag@1.0":["Transient.PhysicsDrag","Transient.PhysicsRotationalDrag","Transient.DragIgnoreMass"],
 	"Drag@1.1":["Transient.PhysicsDrag","Transient.PhysicsRotationalDrag","Transient.DragIgnoreMass"],
@@ -151,44 +316,472 @@ const OPERATION_WRITES={
 	"ScaleSpriteSizeBySpeed":["Particles.SpriteSize","Transient.SpriteSizeScaleFactor"],"ScaleMeshSize":["Particles.Scale","Transient.MeshScaleFactor"],
 	"CameraOffset":["Particles.CameraOffset"],"KillParticles":["Particles.Alive"],"SpriteRotationRate":["Particles.SpriteRotation"],
 	"V2/SubUVAnimation@1.0":["Particles.SubImageIndex"],
+	"V2/SubUVAnimation@1.1":["Particles.SubImageIndex"],
+	"V2/SubUVAnimation":["Particles.SubImageIndex"],
 	"DynamicMaterialParameters@1.0":["Particles.DynamicMaterialParameter","Particles.DynamicMaterialParameter1","Particles.DynamicMaterialParameter2","Particles.DynamicMaterialParameter3"],
 	"DynamicMaterialParameters@1.1":["Particles.DynamicMaterialParameter","Particles.DynamicMaterialParameter1","Particles.DynamicMaterialParameter2","Particles.DynamicMaterialParameter3"],
+	"DynamicMaterialParameters@1.2":["Particles.DynamicMaterialParameter","Particles.DynamicMaterialParameter1","Particles.DynamicMaterialParameter2","Particles.DynamicMaterialParameter3"],
 	"SolveForcesAndVelocity":["Particles.Position","StackContext.Position","Particles.Velocity","Particles.Previous.Velocity","Particles.Presolve.Position","Particles.Presolve.Velocity","Particles.Presolve.PhysicsForce","Transient.PhysicsForce","Transient.PhysicsDrag","Transient.AdvectionVelocity"]}
 const EXTRA_CONTEXT_FIELDS={"StackContext.Position":"position","Particles.Previous.Velocity":"previous_velocity","Transient.PhysicsForce":"force","Transient.PhysicsDrag":"drag","Transient.PhysicsRotationalDrag":"rotational_drag","Transient.DragIgnoreMass":"drag_ignore_mass","Transient.AdvectionVelocity":"advection_velocity","Transient.SpriteSizeScaleFactor":"size_scale_factor","Transient.MeshScaleFactor":"mesh_scale_factor","Particles.Presolve.Position":"presolve_position","Particles.Presolve.Velocity":"presolve_velocity","Particles.Presolve.PhysicsForce":"presolve_force","Particles.Initial.Color":"initial_color","Particles.Initial.SpriteSize":"initial_size","Particles.Initial.Scale":"initial_mesh_scale","Particles.Initial.MeshOrientation":"initial_mesh_orientation","Particles.InitialRotation":"initial_rotation","Particles.Initial.Position":"initial_position","Transient.FirstFrame":"first_frame"}
+
+func _enter_tree() -> void:
+	if not _shared_follower_active:
+		NBNativeEffectController.register_player(self)
+
+func _wants_shared_simulation() -> bool:
+	if _shared_master_role or _authoring_preview or (Engine.is_editor_hint() and not shared_simulation_enabled):
+		return false
+	if effect == null:
+		return false
+	if not _flip3d_solvers.is_empty() or not _grid2d_fluid_solvers.is_empty():
+		return false
+	for em: Resource in effect.get("emitters") if effect.get("emitters") is Array else []:
+		if em == null:
+			continue
+		if em.has_meta("flip3d_config") or em.has_meta("grid2d_fluid_config"):
+			return false
+		for st: Resource in em.get("stages") if em.get("stages") is Array else []:
+			for op: Resource in st.get("operations") if st.get("operations") is Array else []:
+				var mn := str(op.get("module_name"))
+				if mn.contains("Grid3D_FLIP_") or mn.contains("Grid2D_"):
+					return false
+	if not shared_simulation_enabled and not SharedEffectBank.is_auto_instancing_enabled():
+		return false
+	if not fluid_collider_nodes.is_empty() or not _attached_volume_sequences.is_empty():
+		return false
+	if skeleton_override != null or spline_override != null or heightfield_texture != null:
+		return false
+	return true
+
+func _update_scene_refraction() -> void:
+	if not is_inside_tree() or _authoring_preview or effect == _scene_refraction_effect:
+		return
+	if _scene_refraction_binding:
+		_scene_refraction_binding.release()
+	_scene_refraction_effect = effect
+	_scene_refraction_binding = preload("scene_refraction_binding.gd").acquire(self, effect)
 
 func _ready() -> void:
 	restart()
 
+func _set_skip_render_sync(skip: bool) -> void:
+	if _skip_render_sync != skip:
+		_skip_render_sync = skip
+		NBNativeEffectController.set_skip_render_sync(self, skip)
+
+func _evaluate_scalability(delta: float) -> float:
+	var g_spawn_scale := 1.0
+	var g_dist_scale := 1.0
+	var g_refr_allowed := true
+	if follow_project_scalability:
+		g_spawn_scale = Scalability.get_spawn_rate_scale()
+		g_dist_scale = Scalability.get_distance_scale()
+		g_refr_allowed = Scalability.is_refraction_enabled()
+		var cur_rev := Scalability.get_revision()
+		if _last_scalability_rev != cur_rev:
+			_last_scalability_rev = cur_rev
+			if _base_spawn_count_scale < 0.0:
+				_base_spawn_count_scale = source_spawn_count_scale
+			source_spawn_count_scale = _base_spawn_count_scale * g_spawn_scale
+			if not _emitters.is_empty():
+				_apply_render_settings()
+	var use_frustum := frustum_cull_mode > 0 and not _authoring_preview
+	var use_spawn_lod := lod_spawn_scale_start_distance > 0.0 and lod_spawn_scale_end_distance > lod_spawn_scale_start_distance
+	var use_refr_dist := refraction_max_distance > 0.0 and not _authoring_preview
+	var use_dist := max_simulation_distance > 0.0 or lod_throttle_distance > 0.0 or lod_far_throttle_distance > 0.0 or use_spawn_lod or use_refr_dist
+	if not use_frustum and not use_dist:
+		_set_skip_render_sync(false)
+		_frustum_culled = false
+		_refraction_distance_culled = not g_refr_allowed
+		if _lod_accum_delta > 0.0:
+			delta += _lod_accum_delta
+			_lod_accum_delta = 0.0
+		_lod_frame_counter = 0
+		return delta
+	var cam := NBNativeRendererGeometry.render_camera(self)
+	if cam == null:
+		_set_skip_render_sync(false)
+		_frustum_culled = false
+		_refraction_distance_culled = not g_refr_allowed
+		return delta
+	var dist_sq := 0.0
+	if use_dist:
+		dist_sq = global_position.distance_squared_to(cam.global_position)
+		if not g_refr_allowed:
+			_refraction_distance_culled = true
+		elif use_refr_dist:
+			var eff_refr_dist := refraction_max_distance * g_dist_scale
+			_refraction_distance_culled = dist_sq > (eff_refr_dist * eff_refr_dist)
+		else:
+			_refraction_distance_culled = false
+		if use_spawn_lod:
+			if _base_spawn_count_scale < 0.0:
+				_base_spawn_count_scale = source_spawn_count_scale
+			var dist_m := sqrt(dist_sq)
+			var eff_start := lod_spawn_scale_start_distance * g_dist_scale
+			var eff_end := lod_spawn_scale_end_distance * g_dist_scale
+			var t := clampf((dist_m - eff_start) / maxf(eff_end - eff_start, 0.001), 0.0, 1.0)
+			source_spawn_count_scale = lerpf(_base_spawn_count_scale, _base_spawn_count_scale * lod_min_spawn_scale, t) * g_spawn_scale
+		if max_simulation_distance > 0.0:
+			var eff_max_dist := max_simulation_distance * g_dist_scale
+			if dist_sq > eff_max_dist * eff_max_dist:
+				if not _lod_culled:
+					_lod_culled = true
+					if cull_visibility_beyond_distance:
+						visible = false
+				_set_skip_render_sync(true)
+				return -1.0
+			if _lod_culled:
+				_lod_culled = false
+				if cull_visibility_beyond_distance:
+					visible = true
+			if auto_update_lod_distance_fraction:
+				source_lod_distance_fraction = clampf(sqrt(dist_sq) / maxf(eff_max_dist, 0.001), 0.0, 1.0)
+	var was_frustum_culled := _frustum_culled
+	if use_frustum:
+		var in_frustum := NBNativeRendererGeometry.is_player_in_frustum(self, cam, frustum_cull_margin)
+		_frustum_culled = not in_frustum
+		if not in_frustum:
+			_set_skip_render_sync(true)
+			if frustum_cull_mode == 2:
+				return -1.0
+			if frustum_cull_mode == 3:
+				_lod_accum_delta += delta
+				_lod_frame_counter = (_lod_frame_counter + 1) & 3
+				if _lod_frame_counter != 0:
+					return -1.0
+				var off_step := _lod_accum_delta
+				_lod_accum_delta = 0.0
+				return off_step
+		else:
+			_set_skip_render_sync(false)
+	else:
+		_frustum_culled = false
+		_set_skip_render_sync(false)
+	var throttle_stride := 1
+	if use_dist:
+		if lod_far_throttle_distance > 0.0 and dist_sq > lod_far_throttle_distance * lod_far_throttle_distance:
+			throttle_stride = 4
+		elif lod_throttle_distance > 0.0 and dist_sq > lod_throttle_distance * lod_throttle_distance:
+			throttle_stride = 2
+	if throttle_stride > 1:
+		if was_frustum_culled and not _frustum_culled:
+			_lod_frame_counter = throttle_stride - 1
+		_lod_accum_delta += delta
+		_lod_frame_counter = (_lod_frame_counter + 1) % throttle_stride
+		if _lod_frame_counter != 0:
+			return -1.0
+		var stepped := _lod_accum_delta
+		_lod_accum_delta = 0.0
+		return stepped
+	if _lod_accum_delta > 0.0:
+		delta += _lod_accum_delta
+		_lod_accum_delta = 0.0
+	_lod_frame_counter = 0
+	return delta
+
+func _evaluate_distance_lod(delta: float) -> float:
+	return _evaluate_scalability(delta)
+
+func _prepare_batch_step(delta: float) -> float:
+	_update_scene_visibility_diagnostics()
+	var vis := _is_effectively_visible_on_screen()
+	if Engine.is_editor_hint() and not _authoring_preview:
+		if not vis:
+			return -1.0
+		var ed_win := get_window()
+		if ed_win != null and not ed_win.has_focus():
+			return -1.0
+	if not vis and hidden_simulation_mode == 1:
+		_sync_renderers()
+		return -1.0
+	var clamped := minf(delta, 0.25)
+	if delta > clamped:
+		_dropped_realtime_seconds += delta - clamped
+	return _evaluate_scalability(clamped)
+
+func _update_scene_visibility_diagnostics() -> void:
+	if Engine.is_editor_hint() or _authoring_preview or not is_inside_tree():
+		return
+	var vp := get_viewport()
+	var missing_cam := vp == null or vp.get_camera_3d() == null
+	if missing_cam != _missing_camera_reported:
+		_missing_camera_reported = missing_cam
+		diagnostics = diagnostics.filter(func(d: Dictionary) -> bool: return str(d.get("code", "")) != "missing_camera")
+		if missing_cam:
+			diagnostics.append({"severity": "warning", "code": "missing_camera", "message": "Active Viewport has no Camera3D; 3D Niagara effects cannot be rendered on screen."})
+	var hidden_node := (not is_visible_in_tree()) and (not _lod_culled)
+	if hidden_node != _hidden_effect_reported:
+		_hidden_effect_reported = hidden_node
+		diagnostics = diagnostics.filter(func(d: Dictionary) -> bool: return str(d.get("code", "")) != "hidden_effect")
+		if hidden_node:
+			diagnostics.append({"severity": "warning", "code": "hidden_effect", "message": "AngaraEffect3D is hidden in the scene tree (visible=false); renderer geometry updates are skipped."})
+
+func _is_effectively_visible_on_screen() -> bool:
+	if not is_visible_in_tree():
+		return false
+	var vp := get_viewport()
+	while vp != null:
+		if vp is SubViewport:
+			if vp.render_target_update_mode == SubViewport.UPDATE_DISABLED:
+				return false
+			var parent := vp.get_parent()
+			if parent is CanvasItem and not (parent as CanvasItem).is_visible_in_tree():
+				return false
+			vp = parent.get_viewport() if parent != null else null
+		else:
+			break
+	return true
+
 func _process(delta: float) -> void:
 	if _uses_collision and autoplay and playing: return
+	if autoplay and playing and not _authoring_preview and not _fluid_needs_scene_step and _attached_volume_sequences.is_empty():
+		_sync_audio_spectrum_if_needed()
+		if NBNativeEffectController.process_frame_batch(self, delta, Compiler):
+			_flush_post_step_interfaces(delta)
+			return
+	_update_scene_visibility_diagnostics()
+	var vis := _is_effectively_visible_on_screen()
+	if Engine.is_editor_hint() and not _authoring_preview:
+		if not vis:
+			return
+		var ed_win := get_window()
+		if ed_win != null and not ed_win.has_focus():
+			return
 	if autoplay and playing:
-		advance(delta)
-	else:
+		if not vis and hidden_simulation_mode == 1:
+			_sync_renderers()
+			return
+		var clamped := minf(delta, 0.25)
+		if delta > clamped:
+			_dropped_realtime_seconds += delta - clamped
+		var eff_delta := _evaluate_scalability(clamped)
+		if eff_delta >= 0.0:
+			advance(eff_delta)
+	elif vis and not _shared_master_role:
 		_sync_renderers()
 
 func _physics_process(delta: float) -> void:
-	if _uses_collision and autoplay and playing: advance(delta)
+	if _uses_collision and autoplay and playing:
+		_physics_pending_delta = minf(_physics_pending_delta + delta, 0.1)
+		var cur_frame := Engine.get_process_frames()
+		if cur_frame == _last_physics_render_frame:
+			return
+		_last_physics_render_frame = cur_frame
+		var step_delta := _physics_pending_delta
+		_physics_pending_delta = 0.0
+		_update_scene_visibility_diagnostics()
+		var vis := _is_effectively_visible_on_screen()
+		if Engine.is_editor_hint() and not _authoring_preview:
+			if not vis:
+				return
+			var ed_win := get_window()
+			if ed_win != null and not ed_win.has_focus():
+				return
+		if not vis and hidden_simulation_mode == 1:
+			_sync_renderers()
+			return
+		var clamped := minf(step_delta, 0.25)
+		if step_delta > clamped:
+			_dropped_realtime_seconds += step_delta - clamped
+		var eff_delta := _evaluate_scalability(clamped)
+		if eff_delta >= 0.0:
+			advance(eff_delta)
+
+## Fast in-place simulation reset for object pooling (NBEffectPool).
+## Reuses compiled VM executors, GPU persistent pipelines/buffers, and composite shaders
+## instead of recompiling or reallocating RenderingDevice resources.
+func fast_reset_for_pool() -> bool:
+	if effect == null or _emitters.is_empty() or not is_inside_tree():
+		restart()
+		return false
+	simulation_time = 0.0
+	_accumulator = 0.0
+	_tick = 0
+	_capacity_reported = false
+	_lod_culled = false
+	_lod_skip_toggle = false
+	_lod_frame_counter = 0
+	_lod_accum_delta = 0.0
+	_frustum_culled = false
+	_set_skip_render_sync(false)
+	_dropped_realtime_seconds = 0.0
+	_missing_camera_reported = false
+	_hidden_effect_reported = false
+	var xform := global_transform
+	_source_transform = xform
+	_step_source_start = xform
+	_step_source_end = xform
+	_system_state = NBNativeLifecycle.initial()
+	_system_updated = false
+	_owner_execution_state = Lifecycle.ACTIVE
+	_lifecycle_failed = false
+	if _native_events != null:
+		_native_events.begin_frame()
+	if _particle_readers != null:
+		_particle_readers.begin_frame()
+	if _source_clock != null:
+		_source_clock.engine_age = 0.0
+		_source_clock.simulation_age = 0.0
+		_source_clock.dropped_substeps = 0
+	for emitter: Dictionary in _emitters:
+		emitter["particles"].clear()
+		emitter.erase("particle_view")
+		emitter.erase("particle_projection_pending")
+		emitter.erase("vm_buffer")
+		emitter.erase("vm_births_only")
+		emitter.erase("gpu_births_only")
+		emitter.erase("vm_previous_parameters")
+		emitter["emitted"] = 0
+		emitter["rate_carry"] = {}
+		emitter["lifecycle"] = NBNativeLifecycle.initial()
+		emitter["variables"] = {}
+		emitter["variable_cache"] = {}
+		emitter["light_records"] = []
+		emitter.erase("source_particle_age")
+		emitter.erase("source_previous_particle_age")
+		emitter.erase("source_particle_delta")
+		emitter.erase("gpu_failed")
+		emitter.erase("vm_failed")
+		emitter.erase("curve_parameters_invalid")
+		if emitter.has("rng"):
+			emitter["rng"].seed = seed + hash(str(emitter.plan.source.stable_id))
+		if emitter.has("vm_spawn_batches"):
+			emitter["vm_spawn_batches"].clear()
+		if emitter.has("vm_ids"):
+			emitter["vm_ids"] = NBNativeVMIDs.new()
+		if emitter.has("gpu") and emitter["gpu"] != null:
+			emitter["gpu"].reset_persistent()
+			emitter.erase("gpu_buffer")
+			emitter.erase("_gas3d_carrier_seeded")
+		for renderer: Dictionary in emitter.get("renderers", []):
+			if renderer.has("history"):
+				renderer["history"] = {}
+		if not bool(emitter.plan.get("native_system", false)):
+			for assignment in emitter.plan.get("emitter_assignments", []):
+				_execute_emitter_assignment(assignment, emitter, 0.0, 0.0, "EmitterSpawn")
+		emitter["curve_parameters"] = _curve_parameter_values(emitter.plan)
+		if emitter.has("native_vm"):
+			emitter["vm_previous_parameters"] = _native_vm_frame(emitter, 0.0, 0.0)
+		if _source_clock == null:
+			_schedule_spawn(emitter, 0.0, true)
+			if emitter.has("gpu"):
+				_run_gpu(emitter, 0.0, 0.0)
+	_simulation_started = (_source_clock == null)
+	if _native_system != null:
+		if _native_system.has_method("reset_state"):
+			_native_system.reset_state()
+		_run_native_system("SystemSpawn", 0.0)
+	if _saved_revision != null:
+		_reset_saved_revision()
+	_prepare_native_bounds()
+	_flip3d_solvers = Flip3D.setup(_emitters, _flip3d_solvers)
+	_grid2d_fluid_solvers = Grid2DFluid.setup(_emitters, _grid2d_fluid_solvers)
+	_sync_renderers()
+	return true
+
+func invalidate_authoring_caches() -> void:
+	_reset_saved_revision()
+	NBNativeEffectController.invalidate_authoring_caches(self)
+
+func restart_with_compiled_plan(target_effect: Resource, prepared_plan: Dictionary) -> void:
+	_fluid_domain.clear()
+	_fluid_frame_colliders.clear()
+	if _shared_follower_active:
+		var old_bank := SharedEffectBank.for_player(self)
+		if old_bank != null:
+			old_bank.unregister_follower(self)
+		_shared_follower_active = false
+	_applying_save = true
+	effect = target_effect
+	_applying_save = false
+	_update_scene_refraction()
+	_saved_revision = null
+	_lod_culled = false
+	_lod_frame_counter = 0
+	_lod_accum_delta = 0.0
+	_frustum_culled = false
+	_set_skip_render_sync(false)
+	_dropped_realtime_seconds = 0.0
+	_missing_camera_reported = false
+	_hidden_effect_reported = false
+	NBNativeEffectController.invalidate_authoring_caches(self)
+	_reset_saved_revision()
+	if not _authoring_preview:
+		set_process(true)
+		set_physics_process(true)
+	if is_inside_tree():
+		NBNativeEffectController.register_player(self)
+	NBNativeEffectController.restart(self, Compiler, LifecycleModule, prepared_plan)
+	if is_inside_tree() and not _shared_master_role: _fluid_domain.monitor(self,_emitters)
+	_flip3d_solvers = Flip3D.setup(_emitters, _flip3d_solvers)
+	_grid2d_fluid_solvers = Grid2DFluid.setup(_emitters, _grid2d_fluid_solvers)
+	if gpu_depth_collision_enabled:
+		set_gpu_depth_collision(true, gpu_depth_collision_restitution, gpu_depth_collision_friction, gpu_depth_collision_thickness)
+	if render_layers != 1 or cast_shadow != GeometryInstance3D.SHADOW_CASTING_SETTING_OFF or render_priority_offset != 0 or not is_equal_approx(mesh_lod_bias, 1.0):
+		_apply_render_settings()
 
 func restart() -> void:
+	_fluid_domain.clear()
+	_fluid_frame_colliders.clear()
+	_update_scene_refraction()
+	if _shared_follower_active:
+		var old_bank := SharedEffectBank.for_player(self)
+		if old_bank != null:
+			old_bank.unregister_follower(self)
+		_shared_follower_active = false
 	_saved_revision = null
-	if not _authoring_preview and not Engine.is_editor_hint() and not _saved_path.is_empty():
-		_reset_saved_revision()
-		if is_inside_tree():
+	_lod_culled = false
+	_lod_frame_counter = 0
+	_lod_accum_delta = 0.0
+	_frustum_culled = false
+	_set_skip_render_sync(false)
+	_dropped_realtime_seconds = 0.0
+	_missing_camera_reported = false
+	_hidden_effect_reported = false
+	NBNativeEffectController.invalidate_authoring_caches(self)
+	if is_inside_tree() and _wants_shared_simulation():
+		NBNativeEffectController.unregister_player(self)
+		NBNativeEffectController.release(self)
+		var bank := SharedEffectBank.for_player(self, true)
+		if bank != null:
+			if prewarm_on_ready and effect != null:
+				bank._prewarm_group(effect, clampi(shared_simulation_variants, 1, 8), user_parameters, render_layers, cast_shadow, render_priority_offset, mesh_lod_bias, prefer_gpu_simulation)
+			bank.register_follower(self)
+			_shared_follower_active = true
+			set_process(false)
+			set_physics_process(false)
+			return
+	_reset_saved_revision()
+	set_process(true)
+	set_physics_process(true)
+	if is_inside_tree():
+		NBNativeEffectController.register_player(self)
+	if not _authoring_preview and not _saved_path.is_empty():
+		if not Engine.is_editor_hint() and is_inside_tree():
 			var latest := SavedEffects.watch(self, _saved_path)
 			if latest != null and latest != effect and _apply_saved_effect(latest, _saved_path):
 				return
 	NBNativeEffectController.restart(self,Compiler,LifecycleModule)
+	if is_inside_tree() and not _shared_master_role: _fluid_domain.monitor(self,_emitters)
+	_flip3d_solvers = Flip3D.setup(_emitters, _flip3d_solvers)
+	_grid2d_fluid_solvers = Grid2DFluid.setup(_emitters, _grid2d_fluid_solvers)
+	_connect_parameter_collections()
+	if gpu_depth_collision_enabled:
+		set_gpu_depth_collision(true, gpu_depth_collision_restitution, gpu_depth_collision_friction, gpu_depth_collision_thickness)
+	if render_layers != 1 or cast_shadow != GeometryInstance3D.SHADOW_CASTING_SETTING_OFF or render_priority_offset != 0 or not is_equal_approx(mesh_lod_bias, 1.0):
+		_apply_render_settings()
 
 func _reset_saved_revision() -> void:
 	var stock_player: bool = get_script().resource_path == "res://addons/angara_fx/runtime/effect_player.gd"
-	_saved_revision = NBNativeEffectRevision.new() if stock_player and SavedEffects.has_static_renderer_layout(effect) else null
+	_saved_revision = NBNativeEffectRevision.new() if effect != null and stock_player and SavedEffects.has_static_renderer_layout(effect) else null
 
 func _apply_saved_effect(candidate: Resource, path: String) -> bool:
 	if path != _saved_path:
 		return false
 	var plan := Compiler.compile_effect(candidate, user_parameters, {
 		"allow_gpu_cpu_fallback": allow_gpu_cpu_fallback, "use_compiled_source_rng": use_compiled_source_rng,
-		"enabled_emitters_only": true})
+		"enabled_emitters_only": true, "prefer_gpu_simulation": prefer_gpu_simulation})
 	var problem := SavedEffects.first_error(plan)
 	if not problem.is_empty():
 		push_warning("Angara FX kept the running effect for %s: %s" % [path, problem])
@@ -196,15 +789,89 @@ func _apply_saved_effect(candidate: Resource, path: String) -> bool:
 	_applying_save = true
 	effect = candidate
 	_applying_save = false
+	_update_scene_refraction()
 	_reset_saved_revision()
+	_fluid_domain.clear()
+	_fluid_frame_colliders.clear()
 	NBNativeEffectController.restart(self, Compiler, LifecycleModule, plan)
+	if is_inside_tree() and not _shared_master_role: _fluid_domain.monitor(self,_emitters)
+	_flip3d_solvers = Flip3D.setup(_emitters, _flip3d_solvers)
+	_grid2d_fluid_solvers = Grid2DFluid.setup(_emitters, _grid2d_fluid_solvers)
 	return true
 
 func _exit_tree() -> void:
+	_fluid_domain.clear(false)
+	_fluid_frame_colliders.clear()
+	if _scene_refraction_binding:
+		_scene_refraction_binding.release()
+	_scene_refraction_binding = null
+	_scene_refraction_effect = null
+	_disconnect_parameter_collections()
+	if _shared_follower_active:
+		var bank := SharedEffectBank.for_player(self)
+		if bank != null:
+			bank.unregister_follower(self)
+		_shared_follower_active = false
+	NBNativeEffectController.unregister_player(self)
+	if _pool_reparenting:
+		return
 	SavedEffects.unwatch(self, _saved_path)
+	Flip3D.dispose(_flip3d_solvers)
+	Grid2DFluid.dispose(_grid2d_fluid_solvers)
 	NBNativeEffectController.release(self)
-	if not _saved_path.is_empty() and not _authoring_preview and not Engine.is_editor_hint():
+	if not _authoring_preview and (not _saved_path.is_empty() or shared_simulation_enabled):
 		request_ready()
+
+func get_preview_profiler_stats() -> Dictionary:
+	var draw_calls := 0
+	var gpu_emitters := 0
+	var cpu_emitters := 0
+	var total_particles := 0
+	var translucent_renderers := 0
+	var has_refraction := false
+	for emitter: Dictionary in _emitters:
+		var plan: Dictionary = emitter.get("plan", {})
+		var bk := str(plan.get("backend", "cpu"))
+		if bk == "gpu_compute":
+			gpu_emitters += 1
+		else:
+			cpu_emitters += 1
+		var pc := int(NBNativeParticleView.particle_count(emitter))
+		total_particles += pc
+		var renderers: Array = emitter.get("renderers", [])
+		for r in renderers:
+			if r is Dictionary:
+				var inst = r.get("instance")
+				if is_instance_valid(inst) and inst is Node3D and inst.visible:
+					draw_calls += 1
+				var src: Resource = r.get("source")
+				if src != null:
+					var rt := str(src.get("renderer_type"))
+					if rt in ["SpriteRenderer", "RibbonRenderer"]:
+						translucent_renderers += 1
+	if _composite != null:
+		var comp_mi = _composite.get("instance")
+		if is_instance_valid(comp_mi) and comp_mi is MeshInstance3D and comp_mi.visible and comp_mi.mesh != null:
+			draw_calls += maxi(1, comp_mi.mesh.get_surface_count())
+	if _refraction_pass != null and _refraction_pass.get_ref() != null:
+		has_refraction = true
+	var warnings: PackedStringArray = []
+	if has_refraction and not _refraction_distance_culled:
+		warnings.append("Refraction pass active (set refraction_max_distance for far LOD)")
+	if total_particles > 2000 and translucent_renderers >= 4:
+		warnings.append("High translucent overdraw risk (%d particles across %d renderers)" % [total_particles, translucent_renderers])
+	if draw_calls >= 12:
+		warnings.append("High draw call count (%d) — consider shared_simulation_enabled" % draw_calls)
+	return {
+		"draw_calls": draw_calls,
+		"particles": total_particles,
+		"emitters": _emitters.size(),
+		"gpu_emitters": gpu_emitters,
+		"cpu_emitters": cpu_emitters,
+		"has_refraction": has_refraction,
+		"warnings": warnings,
+		"scalability_tier": Scalability.get_tier_name(),
+	}
 
 func get_backend_statistics() -> Array[Dictionary]:
 	var statistics: Array[Dictionary] = []
@@ -224,11 +891,19 @@ func get_backend_statistics() -> Array[Dictionary]:
 		statistics.append(entry)
 	return statistics
 
+## Invalidate renderer sync cache (e.g. after external particle snapshot injection,
+## material swap, or manual time override on a frozen tick).
+func invalidate_render_cache() -> void:
+	NBNativeEffectController.invalidate_render_cache(self)
+
 ## Render-only filtering never changes simulation or source cached rank.
 ## An enabled empty list hides every emitter, including a composite system.
 func set_render_emitter_filter(names: PackedStringArray, enabled: bool = true) -> void:
 	_render_emitter_filter = names.duplicate()
 	_render_filter_enabled = enabled
+	if _saved_revision != null:
+		_reset_saved_revision()
+	invalidate_render_cache()
 	if is_inside_tree(): _sync_renderers()
 
 func get_render_statistics() -> Dictionary:
@@ -263,11 +938,18 @@ func get_lifecycle_snapshot() -> Dictionary:
 	return {"system": _system_state.duplicate(true), "emitters": emitters, "failed": _lifecycle_failed}
 
 func get_clock_statistics() -> Dictionary:
-	return {"source_fixed_tick": _source_clock != null, "source_variable_tick":_source_variable_tick, "simulation_step": _run_step, "simulation_age": simulation_time, "simulation_ticks": _tick, "engine_age": _source_clock.engine_age if _source_clock != null else simulation_time + _accumulator, "max_substeps": _source_clock.max_substeps if _source_clock != null else (1 if _source_variable_tick else 3600), "dropped_substeps": _source_clock.dropped_substeps if _source_clock != null else 0}
+	return {"source_fixed_tick": _source_clock != null, "source_variable_tick":_source_variable_tick, "simulation_step": _run_step, "simulation_age": simulation_time, "simulation_ticks": _tick, "engine_age": _source_clock.engine_age if _source_clock != null else simulation_time + _accumulator, "max_substeps": _source_clock.max_substeps if _source_clock != null else (1 if _source_variable_tick else 3600), "dropped_substeps": _source_clock.dropped_substeps if _source_clock != null else 0, "dropped_realtime_seconds": _dropped_realtime_seconds}
+
+func _resync_shared_registration() -> void:
+	if _shared_follower_active and is_inside_tree():
+		SharedEffectBank.resync_follower(self)
 
 func set_user_parameter(parameter_name: String, value: Variant, restart_simulation: bool = true) -> void:
 	var qualified_name: String = parameter_name if parameter_name.begins_with("User.") else "User." + parameter_name
 	user_parameters[qualified_name] = value
+	if _shared_follower_active and is_inside_tree():
+		_resync_shared_registration()
+		return
 	if restart_simulation and is_inside_tree():
 		restart()
 
@@ -282,12 +964,28 @@ func set_user_parameter_live(parameter_name: String, value: Variant) -> Error:
 		return ERR_INVALID_PARAMETER
 	var key := parameter_name if parameter_name.begins_with("User.") else "User." + parameter_name
 	user_parameters[key] = typed
+	if _shared_follower_active and is_inside_tree():
+		_resync_shared_registration()
 	return OK
 
 ## Remove this instance's override so subsequent steps use the saved default.
 func reset_user_parameter(parameter_name: String) -> bool:
 	var key := parameter_name if parameter_name.begins_with("User.") else "User." + parameter_name
-	return user_parameters.erase(key)
+	var erased := user_parameters.erase(key)
+	if erased and _shared_follower_active and is_inside_tree():
+		_resync_shared_registration()
+	return erased
+
+## Returns collision events emitted during the most recent simulation tick.
+func get_last_collision_events() -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	for emitter: Dictionary in _emitters:
+		var evs: Variant = emitter.get("collision_events")
+		if evs is Array:
+			for ev: Variant in (evs as Array):
+				if ev is Dictionary:
+					out.append(ev as Dictionary)
+	return out
 
 func get_user_parameter(parameter_name: String) -> Variant:
 	var key := parameter_name if parameter_name.begins_with("User.") else "User." + parameter_name
@@ -303,10 +1001,132 @@ func get_user_parameter(parameter_name: String) -> Variant:
 
 ## Explicit advancement is allowed while paused (timeline single-step).
 func advance(seconds: float) -> void:
+	if _fluid_needs_scene_step:
+		_fluid_frame_colliders = _fluid_domain.collect(self,fluid_collider_nodes,seconds)
+	_sync_audio_spectrum_if_needed()
+	for emitter: Dictionary in _emitters:
+		if emitter.has("_exported_data"):
+			emitter["_exported_data"].clear()
+		if emitter.has("_grid2d_splats"):
+			emitter["_grid2d_splats"].clear()
 	NBNativeEffectController.advance(self,seconds,Compiler)
+	_flush_post_step_interfaces(seconds)
+	if not _attached_volume_sequences.is_empty():
+		for entry: Dictionary in _attached_volume_sequences:
+			var seq: NBNativeVolumeSequence = entry.get("sequence")
+			var mat: ShaderMaterial = entry.get("material")
+			if seq != null and seq.set_time(simulation_time) and mat != null:
+				mat.set_shader_parameter("volume_texture", seq.get_texture())
+
+func set_fluid_colliders(colliders: Array) -> void:
+	user_parameters["Emitter.SceneColliders"] = colliders
+
+## Enables or configures GPU Scene Depth-Buffer collision on all GPU-simulated emitters.
+func set_gpu_depth_collision(enabled: bool, restitution: float = 0.5, friction: float = 0.2, thickness_m: float = 0.25) -> void:
+	for emitter: Dictionary in _emitters:
+		var gpu: Variant = emitter.get("gpu")
+		if gpu != null and gpu.has_method("set_depth_collision"):
+			gpu.set_depth_collision(enabled, restitution, friction, thickness_m)
+
+func sync_scene_fluid_colliders() -> void:
+	_fluid_frame_colliders = _fluid_domain.collect(self,fluid_collider_nodes,0.0)
+	set_fluid_colliders(_fluid_frame_colliders)
+
+func attach_volume_sequence(seq: NBNativeVolumeSequence, target_size: Vector3 = Vector3(4.0, 4.0, 4.0)) -> MeshInstance3D:
+	var mi := MeshInstance3D.new()
+	mi.name = "NBVolumeSequence_%d" % _attached_volume_sequences.size()
+	var box := BoxMesh.new()
+	box.size = target_size
+	mi.mesh = box
+	var sh := Shader.new()
+	sh.code = NBNativeVolumeSequence.get_default_raymarch_shader_code()
+	var mat := ShaderMaterial.new()
+	mat.shader = sh
+	if seq != null and seq.get_frame_count() > 0:
+		seq.set_time(simulation_time)
+		mat.set_shader_parameter("volume_texture", seq.get_texture())
+	mi.material_override = mat
+	add_child(mi)
+	_attached_volume_sequences.append({"sequence": seq, "mesh": mi, "material": mat})
+	return mi
+
+func get_grid3d_volume_textures() -> Dictionary:
+	var out := {}
+	for emitter: Dictionary in _emitters:
+		var gpu = emitter.get("gpu")
+		if gpu != null and gpu.has_method("get_volume_textures"):
+			var vols: Dictionary = gpu.get_volume_textures()
+			for k in vols:
+				out[k] = vols[k]
+	return out
 
 func seek(time: float) -> void:
 	NBNativeEffectController.seek(self,time)
+
+## Applies render_layers, cast_shadow and render_priority_offset to all active renderers.
+func _apply_render_settings() -> void:
+	if _shared_follower_active and is_inside_tree():
+		var bank := SharedEffectBank.for_player(self, true)
+		if bank != null:
+			bank.register_follower(self)
+		return
+	var eff_lod_bias := clampf(mesh_lod_bias + (Scalability.get_mesh_lod_bias_offset() if follow_project_scalability else 0.0), 0.05, 4.0)
+	var apply_node := func(node: Variant) -> void:
+		if not is_instance_valid(node):
+			return
+		if node is VisualInstance3D:
+			(node as VisualInstance3D).layers = render_layers
+		if node is GeometryInstance3D:
+			(node as GeometryInstance3D).cast_shadow = cast_shadow
+			(node as GeometryInstance3D).lod_bias = eff_lod_bias
+	var apply_mat := func(mat: Variant) -> void:
+		if mat is Material:
+			var m := mat as Material
+			var base_p: int = int(m.get_meta("_nb_base_render_priority", m.render_priority))
+			if not m.has_meta("_nb_base_render_priority"):
+				m.set_meta("_nb_base_render_priority", base_p)
+			m.render_priority = clampi(base_p + render_priority_offset, -128, 127)
+	if _composite != null:
+		apply_node.call(_composite.get("instance"))
+		apply_mat.call(_composite.get("material"))
+	for emitter: Dictionary in _emitters:
+		for renderer: Dictionary in emitter.get("renderers", []):
+			apply_node.call(renderer.get("instance"))
+			for m in renderer.get("materials", []):
+				apply_mat.call(m)
+	for entry: Dictionary in _attached_volume_sequences:
+		apply_node.call(entry.get("mesh"))
+		apply_mat.call(entry.get("material"))
+
+## AnimationPlayer-friendly triggers and typed live User.* parameter setters.
+func trigger_restart() -> void:
+	playing = true
+	restart()
+
+func play_effect() -> void:
+	playing = true
+
+func pause_effect() -> void:
+	playing = false
+
+func stop_and_clear() -> void:
+	playing = false
+	fast_reset_for_pool()
+
+func set_user_float(param_name: String, value: float) -> void:
+	set_user_parameter_live(param_name, value)
+
+func set_user_int(param_name: String, value: int) -> void:
+	set_user_parameter_live(param_name, value)
+
+func set_user_bool(param_name: String, value: bool) -> void:
+	set_user_parameter_live(param_name, value)
+
+func set_user_vec3(param_name: String, value: Vector3) -> void:
+	set_user_parameter_live(param_name, value)
+
+func set_user_color(param_name: String, value: Color) -> void:
+	set_user_parameter_live(param_name, value)
 
 func get_particle_count() -> int:
 	var total: int = 0
@@ -323,7 +1143,7 @@ func get_emitter_particle_counts() -> Dictionary:
 ## Read-only numeric snapshot for the editor and comparison tools.
 func get_particle_snapshot() -> Array[Dictionary]:
 	var snapshot: Array[Dictionary] = []
-	var camera: Camera3D=get_viewport().get_camera_3d() if is_inside_tree() else null
+	var camera := NBNativeRendererGeometry.render_camera(self)
 	var stock: bool = get_script().resource_path == "res://addons/angara_fx/runtime/effect_player.gd"
 	for state: Dictionary in _emitters:
 		# Project a numerical buffer for this reader without changing how the
@@ -427,11 +1247,192 @@ func _particle_schema() -> Dictionary:
 func _spawn_particle(emitter: Dictionary, birth_time: float, birth_transform: Transform3D, execution_index: int=0, execution_count: int=1) -> void:
 	NBNativeParticleModules.spawn(emitter,birth_time,birth_transform,execution_index,execution_count,_context_frame(),_particle_schema())
 
+func _disconnect_parameter_collections() -> void:
+	for col in _connected_collections:
+		if is_instance_valid(col) and col.has_signal("parameter_changed") and col.is_connected("parameter_changed", _on_collection_param_changed):
+			col.disconnect("parameter_changed", _on_collection_param_changed)
+	_connected_collections.clear()
+
+func _connect_parameter_collections() -> void:
+	_disconnect_parameter_collections()
+	for col in parameter_collections:
+		if col == null or not col.has_signal("parameter_changed"):
+			continue
+		if not col.is_connected("parameter_changed", _on_collection_param_changed):
+			col.connect("parameter_changed", _on_collection_param_changed)
+		_connected_collections.append(col)
+		if col.has_method("apply_to_player"):
+			col.apply_to_player(self)
+
+func _on_collection_param_changed(param_name: String, value: Variant) -> void:
+	if value == null:
+		reset_user_parameter(param_name)
+	else:
+		set_user_parameter_live(param_name, value)
+
+func attach_grid2d(grid_name: String = "default", resolution: Vector2i = Vector2i(64, 64), world_size: Vector2 = Vector2(4.0, 4.0), sim_mode: int = 0) -> Grid2D:
+	var g := Grid2D.new(resolution, world_size, sim_mode)
+	_grid2d_map[grid_name] = g
+	return g
+
+func get_grid2d(grid_name: String = "default") -> Grid2D:
+	return _grid2d_map.get(grid_name, null)
+
+func get_grid2d_textures() -> Dictionary:
+	var out := {}
+	for k in _grid2d_map:
+		var g: Grid2D = _grid2d_map[k]
+		if g != null:
+			out[k] = g.get_texture()
+	return out
+
+func get_fluid_telemetry() -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	for emitter: Dictionary in _emitters:
+		var src: Resource = emitter.get("plan", {}).get("source")
+		if src == null or not src.has_meta("gas_domain") or src.has_meta("flip3d_config"):
+			continue
+		var aabb: AABB = src.get_meta("gas_domain")
+		var res := Vector3i.ZERO
+		var vol_count := 0
+		var gpu: Variant = emitter.get("gpu")
+		if gpu != null and gpu.has_method("get_volume_textures"):
+			var vols: Dictionary = gpu.get_volume_textures()
+			vol_count = vols.size()
+			var sim_rt: Variant = vols.get("Emitter.SimRT")
+			if sim_rt is Texture3D:
+				res = Vector3i((sim_rt as Texture3D).get_width(), (sim_rt as Texture3D).get_height(), (sim_rt as Texture3D).get_depth())
+		var kind := "3D Gas"
+		if src.has_meta("gas_has_color"):
+			kind = "3D Gas (Color)"
+		elif src.has_meta("gas_has_temperature"):
+			kind = "3D Gas (Fire/Temp)"
+		var cell_cm := (aabb.size.z * 100.0) / maxf(1.0, float(maxi(1, res.x)))
+		out.append({
+			"type": kind,
+			"resolution": "%dx%dx%d" % [res.x, res.y, res.z],
+			"domain_m": "%.2fx%.2fx%.2fm" % [aabb.size.x, aabb.size.y, aabb.size.z],
+			"cell_cm": "%.2f cm" % cell_cm,
+			"particles": "%d volumes" % vol_count,
+			"summary": "%dx%dx%d %s" % [res.x, res.y, res.z, kind],
+		})
+	for entry: Dictionary in _flip3d_solvers:
+		var flip: NBNativeFLIPFluid = entry.get("flip")
+		if flip == null:
+			continue
+		var cfg: Dictionary = entry.get("cfg", {})
+		var gs: Vector3i = flip.get_grid_size()
+		var pc: int = flip.get_particle_count()
+		var bmin: Vector3 = cfg.get("bounds_min", Vector3.ZERO)
+		var bmax: Vector3 = cfg.get("bounds_max", Vector3.ONE)
+		var sz := bmax - bmin
+		var cell_cm := (sz.x * 100.0) / maxf(1.0, float(maxi(1, gs.x)))
+		out.append({
+			"type": "3D FLIP Liquid",
+			"resolution": "%dx%dx%d" % [gs.x, gs.y, gs.z],
+			"domain_m": "%.2fx%.2fx%.2fm" % [sz.x, sz.y, sz.z],
+			"cell_cm": "%.2f cm" % cell_cm,
+			"particles": "%d particles" % pc,
+			"summary": "%dx%dx%d FLIP (%dk)" % [gs.x, gs.y, gs.z, pc / 1000],
+		})
+	for entry: Dictionary in _grid2d_fluid_solvers:
+		var cfg: Dictionary = entry.get("cfg", {})
+		var w := int(cfg.get("width", 256))
+		var h := int(cfg.get("height", 256))
+		var m := str(cfg.get("mode", "gas"))
+		var cell_cm := float(cfg.get("dx", 0.025)) * 100.0
+		out.append({
+			"type": "2D Fluid (%s)" % m,
+			"resolution": "%dx%d" % [w, h],
+			"domain_m": "2D Grid",
+			"cell_cm": "%.2f cm" % cell_cm,
+			"particles": "GPU 2D Compute",
+			"summary": "%dx%d 2D (%s)" % [w, h, m],
+		})
+	return out
+
+func _sync_audio_spectrum_if_needed() -> void:
+	var bus_idx := AudioServer.get_bus_index(audio_spectrum_bus)
+	if bus_idx < 0:
+		return
+	var fx_cnt := AudioServer.get_bus_effect_count(bus_idx)
+	var analyzer: AudioEffectSpectrumAnalyzerInstance = null
+	for i in range(fx_cnt):
+		var inst := AudioServer.get_bus_effect_instance(bus_idx, i)
+		if inst is AudioEffectSpectrumAnalyzerInstance:
+			analyzer = inst as AudioEffectSpectrumAnalyzerInstance
+			break
+	if analyzer == null:
+		return
+	if _audio_bands_cache.size() != 16:
+		_audio_bands_cache.resize(16)
+	var peak := 0.0
+	for b in range(16):
+		var f0 := 40.0 * pow(2.0, float(b) * 0.5)
+		var f1 := 40.0 * pow(2.0, float(b + 1) * 0.5)
+		var mag := analyzer.get_magnitude_for_frequency_range(f0, f1).length()
+		_audio_bands_cache[b] = mag
+		if mag > peak:
+			peak = mag
+	_instance_parameters["User.AudioSpectrum"] = _audio_bands_cache
+	_instance_parameters["User.AudioAmplitude"] = peak
+
+func _flush_post_step_interfaces(delta: float) -> void:
+	for emitter: Dictionary in _emitters:
+		var exp: Array = emitter.get("_exported_data", [])
+		if not exp.is_empty():
+			var typed: Array[Dictionary] = []
+			for rec in exp:
+				if rec is Dictionary:
+					typed.append(rec)
+			var src: Resource = emitter.get("plan", {}).get("source")
+			var em_name := str(src.get("display_name")) if src != null else ""
+			if not typed.is_empty():
+				particle_data_exported.emit(em_name, typed)
+			exp.clear()
+		var splats: Array = emitter.get("_grid2d_splats", [])
+		if not splats.is_empty():
+			for sp in splats:
+				if sp is Dictionary:
+					var gname := str(sp.get("grid_name", "default"))
+					var g: Grid2D = _grid2d_map.get(gname)
+					if g == null:
+						g = attach_grid2d(gname)
+					g.splat_world(sp.get("position", Vector3.ZERO), global_position, float(sp.get("radius", 0.15)), float(sp.get("strength", 0.5)))
+			splats.clear()
+	if not _grid2d_map.is_empty():
+		for k in _grid2d_map:
+			var g: Grid2D = _grid2d_map[k]
+			if g != null:
+				g.step(delta)
+	if not _flip3d_solvers.is_empty():
+		Flip3D.step_all(_flip3d_solvers, delta, _fluid_frame_colliders, user_parameters.get("Emitter.SceneColliders", []))
+	if not _grid2d_fluid_solvers.is_empty():
+		Grid2DFluid.step_all(_grid2d_fluid_solvers, delta, _fluid_frame_colliders)
+
 func _update_curated(emitter: Dictionary, delta: float) -> void:
-	NBNativeParticleModules.update(emitter,delta,simulation_time+delta,_context_frame(),_particle_schema())
+	var frame := _context_frame()
+	var schema := _particle_schema()
+	NBNativeParticleModules.update(emitter, delta, simulation_time + delta, frame, schema)
+	var src: Resource = emitter.get("plan", {}).get("source")
+	if src != null:
+		for st in src.stages:
+			if st != null and str(st.stage_name).begins_with("SimulationStage") and not st.operations.is_empty():
+				var iters := clampi(int(st.get_meta("num_iterations", 1)), 1, 16)
+				var saved_ops: Array = emitter.plan.stages.get("ParticleUpdate", [])
+				emitter.plan.stages["ParticleUpdate"] = st.operations
+				for _it in range(iters):
+					NBNativeParticleModules.update(emitter, delta / float(iters), simulation_time + delta, frame, schema)
+				emitter.plan.stages["ParticleUpdate"] = saved_ops
 
 func _context_frame(spawning: bool=false, spawn_execution: bool=false) -> Dictionary:
-	return {"system":_system_state,"parameters":_instance_parameters,"tick":_tick,"batch":_context_batch_active,"epoch":_context_epoch,"simulation_time":simulation_time,"source_transform":_step_source_end,"spawning":spawning,"spawn_execution":spawn_execution}
+	var f := {"system":_system_state,"parameters":_instance_parameters,"tick":_tick,"batch":_context_batch_active,"epoch":_context_epoch,"simulation_time":simulation_time,"source_transform":_step_source_end,"spawning":spawning,"spawn_execution":spawn_execution}
+	var cam := NBNativeRendererGeometry.render_camera(self)
+	if cam != null:
+		f["camera_position"] = cam.global_position
+		f["camera_forward"] = -cam.global_transform.basis.z
+		f["camera_fov"] = cam.fov
+	return f
 
 func _context(particle: Dictionary, emitter: Dictionary, delta: float, time: float, source_transform: Transform3D, spawning: bool=false, spawn_execution: bool=false) -> Dictionary:
 	return NBNativeParticleContext.for_particle(particle,emitter,delta,time,source_transform,_context_frame(spawning,spawn_execution),Attributes.BUILTINS,EXTRA_CONTEXT_FIELDS)

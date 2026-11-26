@@ -1,4 +1,5 @@
 #include "effect_compiler.h"
+#include "user_parameters.h"
 #include "compiler_frontend.h"
 #include "attribute_values.h"
 #include "curve_evaluator.h"
@@ -91,7 +92,7 @@ Dictionary Compiler::parameters(const Ref<Resource> &effect, const Dictionary &o
             }
         }
     }
-    p.merge(overrides, true);
+    NBNativeUserParameters::merge_user_parameters(p, overrides);
     if (effect.is_valid()) {
         Array declarations = effect->get("user_parameters");
         for (int i = 0; i < declarations.size(); ++i) {
@@ -196,8 +197,18 @@ bool Compiler::check_value(const Variant &v, const Dictionary &p) const {
             return true;
         if (builtins.has(name) || name == "Emitter.NormalizedLoopAge")
             return true;
-        if (name.begins_with("User."))
-            return p.has(name) && p[name].get_type() != Variant::NIL && check_value(p[name], Dictionary());
+        if (name.begins_with("User.")) {
+            if (p.has(name))
+                return p[name].get_type() == Variant::NIL || check_value(p[name], Dictionary());
+            // UE5 FName is case-insensitive
+            String lower = name.to_lower();
+            Array pkeys = p.keys();
+            for (int i = 0; i < pkeys.size(); ++i) {
+                if (String(pkeys[i]).to_lower() == lower)
+                    return p[pkeys[i]].get_type() == Variant::NIL || check_value(p[pkeys[i]], Dictionary());
+            }
+            return false;
+        }
         Array references = contracts["references"];
         if (name.contains(".") && !references.has(name))
             return named(name,
@@ -324,7 +335,10 @@ TypedArray<String> Compiler::missing_parameters(const Variant &v, const Dictiona
     Dictionary d = v;
     String name = d.get("name", "");
     if (equal(d.get("kind", ""), String("reference"))) {
-        if (name.begins_with("User.") && (!p.has(name) || p[name].get_type() == Variant::NIL))
+        Variant resolved;
+        if (name.begins_with("User.") &&
+            (!NBNativeUserParameters::lookup_user_parameter(p, name, resolved) ||
+             resolved.get_type() == Variant::NIL))
             missing.append(name);
     } else if (equal(d.get("kind", ""), String("call"))) {
         Array args = d.get("arguments", Array());
@@ -339,7 +353,8 @@ bool Compiler::rate_supported(Variant v, const Dictionary &p) {
         String name = d.get("name", "");
         if (!equal(d.get("kind", ""), String("reference")) || !name.begins_with("User."))
             return false;
-        v = p.get(name, Variant());
+        Variant resolved;
+        v = NBNativeUserParameters::lookup_user_parameter(p, name, resolved) ? resolved : Variant();
     }
     return number(v) && std::isfinite(double(v)) && double(v) >= 0.0;
 }

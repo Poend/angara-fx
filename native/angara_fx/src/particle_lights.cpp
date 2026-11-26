@@ -319,6 +319,137 @@ Dictionary NBNativeParticleLights::generate(const Dictionary &c, const Array &pa
         lights.clear();
     return result;
 }
+Dictionary NBNativeParticleLights::generate_resident(const Dictionary &c,
+                                                     const Ref<NBNativeParticleView> &view,
+                                                     const Dictionary &parameters, const Transform3D &owner,
+                                                     bool local, int64_t primitive_id) {
+    if (String(c.get("source_mode", "")) != "Particles" || view.is_null())
+        return generate(c, Array(), parameters, owner, local, primitive_id);
+    Dictionary result;
+    TypedArray<String> errors = Array(c["errors"]).duplicate();
+    TypedArray<Dictionary> lights;
+    result["errors"] = errors;
+    result["lights"] = lights;
+    if (!errors.is_empty() || !bool(c["rendering_enabled"]))
+        return result;
+    String parameter = c["renderer_enabled_parameter"];
+    Variant enabled =
+        parameter != "" && parameter != "None" ? parameters.get(parameter, true) : Variant(true);
+    if (enabled.get_type() != Variant::BOOL) {
+        errors.append("Light renderer enable parameter must be boolean.");
+        return result;
+    }
+    if (!bool(enabled))
+        return result;
+    Dictionary defaults = c["defaults"], bindings = c["bindings"];
+    struct BoundSlot {
+        String attribute;
+        String type;
+        Variant default_value;
+        int64_t handle = -1;
+        bool from_particle = false;
+    };
+    BoundSlot slots[9];
+    for (int k = 0; k < 9; ++k) {
+        const auto &pair = BINDINGS[k];
+        Dictionary binding = bindings[pair[0]];
+        slots[k].type = binding["type"];
+        slots[k].default_value = parameters.get(binding["parameter"], defaults[pair[0]]);
+        if (!typed(slots[k].default_value, slots[k].type))
+            errors.append(String("Invalid renderer-bound light parameter: ") + String(binding["parameter"]));
+        slots[k].from_particle = bool(binding["particle"]) && bool(binding["exists"]);
+        if (slots[k].from_particle) {
+            slots[k].attribute = binding["attribute"];
+            slots[k].handle = view->attribute_handle(slots[k].attribute);
+        }
+    }
+    if (!errors.is_empty())
+        return result;
+    const int64_t count = view->get_count();
+    if (count <= 0)
+        return result;
+    if (!view->get_errors().is_empty()) {
+        errors.append_array(view->get_errors());
+        return result;
+    }
+    const int64_t id_handle = view->attribute_handle("Particles.UniqueID");
+    const double radius_scale = double(c["RadiusScale"]);
+    const Variant renderer_visibility = c["RendererVisibility"];
+    const bool alpha_scales = bool(c["bAlphaScalesBrightness"]);
+    const Vector3 color_add = c["ColorAdd"];
+    const bool inv_sq = bool(c["bUseInverseSquaredFalloff"]);
+    const Variant inv_exp_blend = c["inverse_exposure_blend"];
+    const Variant affects_trans = c["bAffectsTranslucency"];
+    const Variant allow_mega = c["bAllowMegaLights"];
+    const Variant mega_shadows = c["bMegaLightsCastShadows"];
+    const bool always_culled =
+        (!slots[2].from_particle && double(slots[2].default_value) * radius_scale <= 0.) ||
+        (!slots[4].from_particle && !bool(slots[4].default_value)) ||
+        (!slots[5].from_particle && slots[5].default_value != renderer_visibility);
+    if (always_culled) {
+        // Validate column types on lane 0 once to preserve exact error reporting, then exit in O(1).
+        for (int k = 0; k < 9; ++k) {
+            if (!slots[k].from_particle)
+                continue;
+            Variant v = view->has_attribute(slots[k].handle, 0) ? view->read(slots[k].handle, 0) : Variant();
+            if (!typed(v, slots[k].type))
+                errors.append(String("Missing/invalid native light attribute: ") + slots[k].attribute);
+        }
+        return result;
+    }
+    for (int64_t n = 0; n < count; ++n) {
+        Variant vals[9];
+        for (int k = 0; k < 9; ++k) {
+            if (!slots[k].from_particle) {
+                vals[k] = slots[k].default_value;
+                continue;
+            }
+            Variant v = view->has_attribute(slots[k].handle, n) ? view->read(slots[k].handle, n) : Variant();
+            if (!typed(v, slots[k].type))
+                errors.append(String("Missing/invalid native light attribute: ") + slots[k].attribute);
+            else
+                vals[k] = v;
+        }
+        if (!errors.is_empty())
+            break;
+        double radius = double(vals[2]) * radius_scale;
+        if (!bool(vals[4]) || vals[5] != renderer_visibility || radius <= 0.)
+            continue;
+        Color color = vals[1];
+        Vector3 rgb = Vector3(color.r, color.g, color.b) * (alpha_scales ? color.a : 1.) + color_add,
+                position = vals[0];
+        if (local) {
+            Vector3 world = owner.xform(Vector3(position.y, position.z, -position.x) * .01);
+            position = Vector3(-world.z, world.x, world.y) * 100.;
+        }
+        if (!position.is_finite() || !rgb.is_finite() || !std::isfinite(radius)) {
+            errors.append("Particle-light transform or color/radius overflow.");
+            break;
+        }
+        Variant id = view->has_attribute(id_handle, n) ? view->read(id_handle, n) : Variant(-1);
+        if (!int32(id)) {
+            errors.append("Invalid particle-light UniqueID.");
+            break;
+        }
+        Dictionary record;
+        record["position_ue_cm"] = Array::make(position.x, position.y, position.z);
+        record["color_linear"] = Array::make(rgb.x, rgb.y, rgb.z);
+        record["radius_cm"] = radius;
+        record["exponent"] = inv_sq ? Variant(0.) : vals[6];
+        record["inverse_exposure_blend"] = inv_exp_blend;
+        record["affects_translucency"] = affects_trans;
+        record["allow_megalights"] = allow_mega;
+        record["megalights_cast_shadows"] = mega_shadows;
+        record["volumetric_scattering"] = vals[3];
+        record["specular_scale"] = vals[7];
+        record["diffuse_scale"] = vals[8];
+        record["light_id"] = Array::make(int64_t(id), primitive_id);
+        lights.append(record);
+    }
+    if (!errors.is_empty())
+        lights.clear();
+    return result;
+}
 double NBNativeParticleLights::exposure_scale(double exposure, double inverse_blend) {
     return exposure > 0. ? UtilityFunctions::exp(-inverse_blend * UtilityFunctions::log(exposure)) : 1.;
 }

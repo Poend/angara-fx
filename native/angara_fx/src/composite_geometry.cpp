@@ -8,42 +8,36 @@
 #include <godot_cpp/classes/worker_thread_pool.hpp>
 #include <algorithm>
 namespace godot {
-namespace {
-Array ribbon_points(const NBRendererRows &rows) {
-    // Only these bound attributes enter ribbon topology, UVs and vertex interpolation.
-    constexpr const char *fields[] = {"id", "position", "normalized_age", "ribbon_width", "ribbon_facing",
-                                      "color", "dynamic", "dynamic1", "dynamic2", "dynamic3"};
-    struct Column { String key; int64_t handle; };
-    std::vector<Column> columns;
-    for (const char *field : fields) {
-        int64_t handle = rows.source->field_handle(field);
-        if (handle >= 0)
-            columns.push_back({field, handle});
-    }
-    Array points;
-    points.resize(rows.rows.size());
-    for (size_t i = 0; i < rows.rows.size(); ++i) {
-        Dictionary point;
-        for (const auto &column : columns) {
-            Variant value = rows.field(rows.rows[i], column.handle, Variant());
-            if (value.get_type() != Variant::NIL)
-                point[column.key] = value;
-        }
-        points[i] = point;
-    }
-    return points;
-}
-} // namespace
 NBGeometryPacket NBNativeRendererGeometry::composite_packet(const Array &states, Camera3D *camera,
                                                        const Transform3D &owner, const Dictionary &frame,
                                                        const Dictionary &builtins, int64_t tick) {
-    NBGeometryPacket result;
-    Node3D *profile_host=nullptr;
-    if(!states.is_empty()) {
-        Dictionary first=states[0];Object *raw=first.get("host",Variant());
-        auto *host=Object::cast_to<Node3D>(raw);
-        if(host && bool(host->get_meta("angara_fx_profile_renderer",false))) profile_host=host;
+    std::vector<NBCompositeInput> inputs;
+    inputs.reserve(size_t(states.size()));
+    Node3D *host = nullptr;
+    Dictionary parameters;
+    for (int n = 0; n < states.size(); ++n) {
+        Dictionary packet = states[n];
+        if (!host)
+            host = Object::cast_to<Node3D>(packet.get("host", Variant()).get_validated_object());
+        if (parameters.is_empty() && packet.has("parameters"))
+            parameters = packet["parameters"];
+        NBCompositeInput in;
+        in.state = packet["state"];
+        in.particles = packet["particles"];
+        in.offset_name = packet["offset_name"];
+        in.visible = bool(packet["visible"]);
+        in.resident_rows = bool(packet.get("resident_rows", false));
+        inputs.push_back(std::move(in));
     }
+    return composite_packet_native(inputs, host, parameters, camera, owner, frame, builtins, tick);
+}
+NBGeometryPacket NBNativeRendererGeometry::composite_packet_native(
+    const std::vector<NBCompositeInput> &inputs, Node3D *host, const Dictionary &parameters,
+    Camera3D *camera, const Transform3D &owner, const Dictionary &frame,
+    const Dictionary &builtins, int64_t tick) {
+    NBGeometryPacket result;
+    Node3D *profile_host =
+        (host && bool(host->get_meta("niagara_bridge_profile_renderer", false))) ? host : nullptr;
     Dictionary phases;
     auto phase_start=profile_host ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
     auto mark=[&](const char *name) {
@@ -57,28 +51,29 @@ NBGeometryPacket NBNativeRendererGeometry::composite_packet(const Array &states,
     auto merge = [&](const AABB &current) {
         bounds = bounds ? bounds->merge(current) : current;
     };
-    for (int n = 0; n < states.size(); ++n) {
-        Dictionary packet = states[n], state = packet["state"], emitter = state["emitter"],
-                   renderer = state["renderer"], plan = emitter["plan"];
+    for (size_t n = 0; n < inputs.size(); ++n) {
+        const NBCompositeInput &packet = inputs[n];
+        const Dictionary &state = packet.state;
+        Dictionary emitter = state["emitter"], renderer = state["renderer"], plan = emitter["plan"];
         Object *object = renderer.get("instance", Variant());
         auto *instance = Object::cast_to<Node3D>(object);
-        if (bool(renderer.get("scoped_hidden", false)) && instance)
+        if (bool(renderer.get("scoped_hidden", false)) && instance && instance->is_visible())
             instance->set_visible(false);
         if (bool(emitter.get("curve_parameters_invalid", false)))
             continue;
         Ref<Resource> source = renderer["source"];
-        bool visible = packet["visible"], local = plan["local_space"];
+        bool visible = packet.visible, local = plan["local_space"];
         Transform3D space = local ? owner : Transform3D();
-        Array filtered = packet["particles"], particles;
+        const Array &filtered = packet.particles;
+        Array particles;
         int64_t kind = state["kind"];
-        if (kind!=2 && bool(packet.get("resident_rows",false))) {
+        if (kind != 2 && packet.resident_rows) {
             mark("packet_setup");
-            NBRendererRows rows=NBNativeRendererViews::resident_rows(emitter,source,packet["parameters"],
-                                                                     owner.origin,frame,builtins);
+            NBRendererRows rows = NBNativeRendererViews::resident_rows(emitter, source, parameters,
+                                                                       owner.origin, frame, builtins);
             mark("resident_bindings");
             if (rows.source.is_valid()) {
-                Object *raw=packet.get("host",Variant());
-                if (auto *host=Object::cast_to<Node3D>(raw)) renderer_view_errors(host,emitter,source,rows.errors);
+                if (host) renderer_view_errors(host, emitter, source, rows.errors);
                 if (!rows.errors.is_empty()) continue;
                 rows.sort(source,camera,space);
                 mark("resident_sort");
@@ -90,12 +85,27 @@ NBGeometryPacket NBNativeRendererGeometry::composite_packet(const Array &states,
                     diagnostic["emitter"]=emitter_source->get("display_name");diagnostic["message"]="Mesh renderer has no valid compiled entry.";
                     diagnostics.append(diagnostic);continue;
                 }
-                int64_t mesh_index=rows.source->field_handle("mesh_index"),position=rows.source->field_handle("position"),
-                        velocity=rows.source->field_handle("velocity"),scale=rows.source->field_handle("mesh_scale"),orientation=rows.source->field_handle("mesh_orientation");
-                int64_t color=rows.source->field_handle("color"),subimage=rows.source->field_handle("subimage_index"),
-                        random=rows.source->field_handle("material_random"),age=rows.source->field_handle("normalized_age");
-                int64_t dynamic[4];for(int i=0;i<4;++i) dynamic[i]=rows.source->field_handle(i==0 ? String("dynamic") : String("dynamic")+String::num_int64(i));
-                String offset_name=packet["offset_name"];
+                static const String k_mesh_index("mesh_index"), k_position("position"), k_velocity("velocity"),
+                    k_mesh_scale("mesh_scale"), k_mesh_orientation("mesh_orientation"), k_color("color"),
+                    k_subimage_index("subimage_index"), k_material_random("material_random"),
+                    k_normalized_age("normalized_age"), k_dynamic("dynamic"), k_dynamic1("dynamic1"),
+                    k_dynamic2("dynamic2"), k_dynamic3("dynamic3");
+                int64_t mesh_index = kind == 3 ? rows.source->field_handle(k_mesh_index) : -1,
+                        position = kind == 3 ? rows.source->field_handle(k_position) : -1,
+                        velocity = kind == 3 ? rows.source->field_handle(k_velocity) : -1,
+                        scale = kind == 3 ? rows.source->field_handle(k_mesh_scale) : -1,
+                        orientation = kind == 3 ? rows.source->field_handle(k_mesh_orientation) : -1;
+                int64_t color = rows.source->field_handle(k_color),
+                        subimage = rows.source->field_handle(k_subimage_index),
+                        random = rows.source->field_handle(k_material_random),
+                        age = rows.source->field_handle(k_normalized_age);
+                int64_t dynamic[4] = {
+                    rows.source->field_handle(k_dynamic),
+                    rows.source->field_handle(k_dynamic1),
+                    rows.source->field_handle(k_dynamic2),
+                    rows.source->field_handle(k_dynamic3),
+                };
+                const String &offset_name = packet.offset_name;
                 bool fixed=!offset_name.begins_with("Particles.");
                 double shared=fixed ? camera_offset(offset_name,Dictionary(),emitter,frame,builtins) : 0.;
                 int64_t offset_handle=-1;
@@ -113,7 +123,7 @@ NBGeometryPacket NBNativeRendererGeometry::composite_packet(const Array &states,
                 const size_t chunk_size = std::clamp<size_t>((rows.rows.size() + 3) / 4, 32, 256);
                 // Mesh facing can consult scene resources. Sprite inputs are already
                 // retained, and the camera, mappings and sort order are finalized.
-                auto *pool = kind != 3 && rows.rows.size() >= 96 ? WorkerThreadPool::get_singleton() : nullptr;
+                auto *pool = kind != 3 && rows.rows.size() >= 256 ? WorkerThreadPool::get_singleton() : nullptr;
                 const bool parallel = pool && pool->get_caller_task_id() < 0 && pool->get_caller_group_id() < 0;
                 std::vector<AABB> row_bounds;
                 if (parallel) {
@@ -124,20 +134,20 @@ NBGeometryPacket NBNativeRendererGeometry::composite_packet(const Array &states,
                 auto emit_row = [&](size_t index) {
                     const auto &row = rows.rows[index];
                     if(kind==3 && int64_t(rows.field(row,mesh_index))!=int64_t(binding.get("source_index",0))) return;
-                    Variant offset_value=fixed ? Variant(shared) : rows.source->read(offset_handle,row.lane);
+                    const double offset_value = fixed ? shared : rows.source->read_native_or<double>(offset_handle, row.lane, 0.);
                     auto row_start=detail ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
                     Transform3D transform;Color color_value=rows.field_native<Color>(row,color),attributes_value;
                     if(kind==3) {
                         NBMeshRow particle;particle.position=rows.field_native<Vector3>(row,position);particle.velocity=rows.field_native<Vector3>(row,velocity);
                         particle.scale=rows.field_native<Vector3>(row,scale);particle.orientation=rows.field_native<Quaternion>(row,orientation);
-                        transform=mesh_transform_row(entry,particle,local,owner,camera,double(offset_value),binding.get("facing",Dictionary()));
+                        transform=mesh_transform_row(entry,particle,local,owner,camera,offset_value,binding.get("facing",Dictionary()));
                         attributes_value=Color(rows.field_native<double>(row,subimage),rows.field_native<double>(row,random),1,1);
                     } else {
                         const auto sprite=sprite_renderer_row(sprite_frame,columns,rows,row);
                         if(detail) {auto now=std::chrono::steady_clock::now();phases["detail_sprite_reads"]=double(phases.get("detail_sprite_reads",0.))+std::chrono::duration<double,std::micro>(now-row_start).count();row_start=now;}
                         const auto footprint=coverage_prepared(coverage_frame,sprite.size,space.xform(NBNativeValues::unreal_to_godot(sprite.position)));
                         if(detail) {auto now=std::chrono::steady_clock::now();phases["detail_coverage"]=double(phases.get("detail_coverage",0.))+std::chrono::duration<double,std::micro>(now-row_start).count();row_start=now;}
-                        transform=sprite_transform_row(sprite_frame,sprite,double(offset_value),footprint.size_ratio);color_value*=footprint.color_scale;
+                        transform=sprite_transform_row(sprite_frame,sprite,offset_value,footprint.size_ratio);color_value*=footprint.color_scale;
                         attributes_value=Color(rows.field_native<double>(row,subimage),rows.field_native<double>(row,random),sprite.uv_x*(sprite.size.x<0 ? -1. : 1.),sprite.uv_y*(sprite.size.y<0 ? -1. : 1.));
                     }
                     if(detail) {auto now=std::chrono::steady_clock::now();phases["detail_transform"]=double(phases.get("detail_transform",0.))+std::chrono::duration<double,std::micro>(now-row_start).count();row_start=now;}
@@ -175,18 +185,22 @@ NBGeometryPacket NBNativeRendererGeometry::composite_packet(const Array &states,
             }
         }
         if (kind == 2) {
-            if (bool(packet.get("resident_rows", false))) {
-                NBRendererRows rows = NBNativeRendererViews::resident_rows(emitter, source, packet["parameters"],
+            mark("packet_setup");
+            Dictionary geometry;
+            if (packet.resident_rows) {
+                NBRendererRows rows = NBNativeRendererViews::resident_rows(emitter, source, parameters,
                                                                           owner.origin, frame, builtins);
-                if (auto *host = Object::cast_to<Node3D>(packet["host"].get_validated_object()))
+                if (host)
                     renderer_view_errors(host, emitter, source, rows.errors);
                 if (rows.source.is_null() || !rows.errors.is_empty())
                     continue;
-                filtered = ribbon_points(rows);
+                geometry = NBNativeRibbonGeometry::build_resident(rows, source, space, camera,
+                                                                  renderer["history"], false);
+            } else {
+                geometry = NBNativeRibbonGeometry::build(filtered, source, space, camera,
+                                                         renderer["history"], false);
             }
-            Dictionary geometry = NBNativeRibbonGeometry::build(filtered, source, space, camera,
-                                                                renderer["history"], false),
-                       statistics;
+            Dictionary statistics;
             renderer["last_tick"] = tick;
             for (const char *key : {"points", "segments", "subdivisions"})
                 statistics[key] = geometry[key];
@@ -202,8 +216,10 @@ NBGeometryPacket NBNativeRendererGeometry::composite_packet(const Array &states,
             }
             renderer["geometry_error"] = geometry.get("error", "");
             Array arrays = geometry["arrays"];
-            if (arrays.is_empty())
+            if (arrays.is_empty()) {
+                mark("ribbon_geometry");
                 continue;
+            }
             PackedVector3Array positions = arrays[Mesh::ARRAY_VERTEX];
             for (int64_t index = 0; index < positions.size(); ++index)
                 bounds = bounds ? bounds->expand(positions[index]) : AABB(positions[index], Vector3());
@@ -217,10 +233,11 @@ NBGeometryPacket NBNativeRendererGeometry::composite_packet(const Array &states,
                 record.relative_times = geometry["relative_times"];
                 records.push_back(std::move(record));
             }
+            mark("ribbon_geometry");
             continue;
         }
         particles=sorted_particles(filtered,source,camera,space);
-        String offset_name = packet["offset_name"];
+        const String &offset_name = packet.offset_name;
         bool fixed_offset = !offset_name.begins_with("Particles.");
         double shared_offset =
             fixed_offset ? camera_offset(offset_name, Dictionary(), emitter, frame, builtins) : 0.;
@@ -285,7 +302,7 @@ NBGeometryPacket NBNativeRendererGeometry::composite_packet(const Array &states,
     }
     if (bounds) result.bounds = *bounds;
     mark("fallback_tail");
-    if(profile_host) profile_host->set_meta("angara_fx_geometry_timings_usec",phases);
+    if(profile_host) profile_host->set_meta("niagara_bridge_geometry_timings_usec",phases);
     return result;
 }
 Array NBNativeRendererGeometry::packet_records(const std::vector<NBGeometryRecord> &records) {

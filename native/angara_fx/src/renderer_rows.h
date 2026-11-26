@@ -23,11 +23,15 @@ struct NBRendererRows {
     template<class T> T field_native(const NBRendererRow &row,int64_t handle,const T &fallback=T()) const {
         if(handle>=0 && size_t(handle)<slots.size() && slots[size_t(handle)]>=0)
             return T(values[row.overlay_offset+size_t(slots[size_t(handle)])]);
-        return source->has_field(handle,row.lane) ? source->read_native<T>(handle,row.lane) : fallback;
+        return source->read_native_or<T>(handle,row.lane,fallback);
     }
     Variant attribute(const NBRendererRow &row, int64_t handle, const Variant &fallback) const;
     Variant special(const NBRendererRow &row, int64_t slot, const Variant &fallback) const;
     Dictionary overrides(const NBRendererRow &row) const;
     void sort(const Ref<Resource> &renderer, Camera3D *camera, const Transform3D &space);
+    void sort_pod(uint8_t mode, uint8_t custom_field, bool has_camera, const Vector3 &cam_pos,
+                  const Vector3 &cam_fwd, const Transform3D &space, int64_t position_handle,
+                  int64_t id_handle, int64_t custom_handle);
+    static uint8_t resolve_sort_policy(const Ref<Resource> &renderer, uint8_t &out_custom_field);
 };
 } // namespace godot

@@ -7,12 +7,12 @@ namespace godot {
 using namespace nbmaterial;
 TypedArray<String> NBNativeMaterialDerived::validate(const Ref<ShaderMaterial> &material,
                                                      const Ref<Script> &schema) {
-    return material.is_valid() && material->has_meta("angara_fx_system_program")
+    return material.is_valid() && material->has_meta("niagara_bridge_system_program")
                ? NBNativeMaterialPrograms::cached_validate_system(material, schema)
                : NBNativeMaterialPrograms::cached_validate(material, schema);
 }
 Dictionary NBNativeMaterialDerived::current_values(const Ref<ShaderMaterial> &material) {
-    return material->has_meta("angara_fx_system_program")
+    return material->has_meta("niagara_bridge_system_program")
                ? NBNativeMaterialPrograms::system_values(material)
                : NBNativeMaterialPrograms::current_values(material);
 }
@@ -21,7 +21,7 @@ Dictionary NBNativeMaterialDerived::distortion(const Ref<ShaderMaterial> &materi
     TypedArray<String> errors = validate(material, schema);
     if (!errors.is_empty())
         return dict({{"errors", errors}});
-    bool batch = material->has_meta("angara_fx_system_program");
+    bool batch = material->has_meta("niagara_bridge_system_program");
     Dictionary compiled;
     if (batch) {
         compiled = NBNativeMaterialComposer::build(NBNativeMaterialPrograms::source_contexts(material),
@@ -30,7 +30,7 @@ Dictionary NBNativeMaterialDerived::distortion(const Ref<ShaderMaterial> &materi
         if (!bool(compiled["supported"]))
             return dict({{"errors", errors}});
     } else {
-        Dictionary sealed = material->get_meta("angara_fx_material_program"), trace;
+        Dictionary sealed = material->get_meta("niagara_bridge_material_program"), trace;
         compiled = NBNativeMaterialCompiler::compile(
             sealed["graph"], Dictionary(),
             dict({{"embedded", true},
@@ -51,7 +51,7 @@ Dictionary NBNativeMaterialDerived::distortion(const Ref<ShaderMaterial> &materi
 }
 Dictionary NBNativeMaterialDerived::surface(const Ref<ShaderMaterial> &material, const Ref<Script> &schema,
                                             const Ref<Script> &fog_schema) {
-    bool batch = material.is_valid() && material->has_meta("angara_fx_system_program");
+    bool batch = material.is_valid() && material->has_meta("niagara_bridge_system_program");
     TypedArray<String> errors = batch ? NBNativeMaterialPrograms::validate_system(material, schema)
                                       : NBNativeMaterialPrograms::validate(material, schema);
     if (!errors.is_empty())
@@ -66,11 +66,11 @@ Dictionary NBNativeMaterialDerived::surface(const Ref<ShaderMaterial> &material,
     for (int64_t index = 0; index < contexts.size(); ++index) {
         Dictionary context = contexts[index];
         Ref<ShaderMaterial> source = context["material"];
-        Dictionary sealed = source->get_meta("angara_fx_material_program");
+        Dictionary sealed = source->get_meta("niagara_bridge_material_program");
         Ref<Resource> graph = sealed["graph"];
         Dictionary properties = graph->get("material_properties");
         String shading = text(properties, "ShadingModel", "MSM_DefaultLit");
-        if (shading == "MSM_DefaultLit") {
+        if (shading == "MSM_DefaultLit" || shading == "MSM_SingleLayerWater") {
             String mode = text(properties, "TranslucencyLightingMode", "TLM_VolumetricNonDirectional");
             PackedStringArray supported =
                 String("TLM_VolumetricNonDirectional,TLM_VolumetricDirectional,TLM_"
@@ -118,7 +118,7 @@ Dictionary NBNativeMaterialDerived::surface(const Ref<ShaderMaterial> &material,
         compiled = NBNativeMaterialComposer::build(contexts, "native_surface", schema);
         errors.append_array(compiled["errors"]);
     } else {
-        Dictionary sealed = material->get_meta("angara_fx_material_program"), trace;
+        Dictionary sealed = material->get_meta("niagara_bridge_material_program"), trace;
         compiled = NBNativeMaterialCompiler::compile(
             sealed["graph"], Dictionary(),
             dict({{"embedded", true},
@@ -163,7 +163,7 @@ Dictionary NBNativeMaterialDerived::surface(const Ref<ShaderMaterial> &material,
     for (int64_t index = 0; index < contexts.size(); ++index) {
         Dictionary context = contexts[index];
         Ref<ShaderMaterial> source = context["material"];
-        Dictionary sealed = source->get_meta("angara_fx_material_program");
+        Dictionary sealed = source->get_meta("niagara_bridge_material_program");
         Ref<Resource> graph = sealed["graph"];
         Dictionary properties = graph->get("material_properties");
         String condition = batch ? "nb_context_slot == " + String::num_int64(index) : String("true");

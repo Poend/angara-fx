@@ -1,4 +1,5 @@
 #include "raster_pass.h"
+#include "gpu_persistent.h"
 #include <godot_cpp/classes/project_settings.hpp>
 #include "lighting_volume.h"
 #include "raster_buffers.h"
@@ -15,6 +16,7 @@
 #include <godot_cpp/classes/rd_pipeline_color_blend_state_attachment.hpp>
 #include <godot_cpp/classes/texture2d.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
+#include <cstring>
 namespace godot {
 Dictionary NBNativeRasterPass::gpu_program(RenderingDevice *rd, const Dictionary &draw,
                                            const RID &framebuffer, bool precision) {
@@ -76,7 +78,20 @@ Dictionary NBNativeRasterPass::gpu_program(RenderingDevice *rd, const Dictionary
 // Holding the packed array keeps its COW allocation alive. Editing even one
 // element detaches it, so the next draw uploads the new contents immediately.
 RID NBNativeRasterPass::geometry_set(RenderingDevice *rd, const PackedByteArray &bytes, const RID &shader) {
-    auto &entry = geometries[bytes.ptr()];
+    auto found = geometries.find(bytes.ptr());
+    if (found == geometries.end() && !bytes.is_empty()) {
+        for (auto it = geometries.begin(); it != geometries.end(); ++it) {
+            if (it->second.used != draw_generation && it->second.data.size() == bytes.size() &&
+                it->second.buffer.is_valid() && rd->buffer_update(it->second.buffer, 0, bytes.size(), bytes) == OK) {
+                GeometryBuffer reused = std::move(it->second);
+                geometries.erase(it);
+                reused.data = bytes;
+                found = geometries.emplace(bytes.ptr(), std::move(reused)).first;
+                break;
+            }
+        }
+    }
+    auto &entry = found != geometries.end() ? found->second : geometries[bytes.ptr()];
     entry.used = draw_generation;
     if (!entry.buffer.is_valid()) {
         entry.data = bytes;
@@ -92,7 +107,24 @@ RID NBNativeRasterPass::geometry_set(RenderingDevice *rd, const PackedByteArray 
     return set;
 }
 RID NBNativeRasterPass::index_array(RenderingDevice *rd, const PackedInt32Array &indices) {
-    auto &entry = index_buffers[indices.ptr()];
+    auto found = index_buffers.find(indices.ptr());
+    if (found == index_buffers.end() && !indices.is_empty()) {
+        const size_t byte_len = size_t(indices.size()) * sizeof(int32_t);
+        for (auto it = index_buffers.begin(); it != index_buffers.end(); ++it) {
+            if (it->second.used != draw_generation && it->second.data.size() == indices.size() &&
+                it->second.buffer.is_valid() && it->second.array.is_valid()) {
+                bool same = std::memcmp(it->second.data.ptr(), indices.ptr(), byte_len) == 0;
+                if (same || rd->buffer_update(it->second.buffer, 0, uint32_t(byte_len), indices.to_byte_array()) == OK) {
+                    IndexBuffer reused = std::move(it->second);
+                    index_buffers.erase(it);
+                    reused.data = indices;
+                    found = index_buffers.emplace(indices.ptr(), std::move(reused)).first;
+                    break;
+                }
+            }
+        }
+    }
+    auto &entry = found != index_buffers.end() ? found->second : index_buffers[indices.ptr()];
     entry.used = draw_generation;
     if (!entry.buffer.is_valid()) {
         entry.data = indices;
@@ -146,6 +178,12 @@ Array NBNativeRasterPass::prepare_draws(RenderingDevice *rd, const Array &draws,
         if (gpu.is_empty())
             continue;
         Dictionary program = draw["program"], values = Dictionary(draw["values"]).duplicate();
+        static const String k_sim_ov("sim_time_override"), k_emit_ov("emit_scale_override"),
+            k_sim_time("simulation_time"), k_emit_scale("nb_unlit_emission_scale");
+        if (draw.has(k_sim_ov))
+            values[k_sim_time] = draw[k_sim_ov];
+        if (draw.has(k_emit_ov))
+            values[k_emit_scale] = draw[k_emit_ov];
         values.merge(frame_values, true);
         Transform3D model = draw["model"], modelview = view_transform * model;
         values["PROJECTION_MATRIX"] = projection;
@@ -170,12 +208,18 @@ Array NBNativeRasterPass::prepare_draws(RenderingDevice *rd, const Array &draws,
             RID texture = name == "nb_depth_texture" ? depth : fallback;
             if (lighting_textures.has(name))
                 texture = lighting_textures[name];
+            String effective_hints = hints;
             if (textures.has(name)) {
                 Ref<Texture> live = textures[name];
                 texture = RenderingServer::get_singleton()->texture_get_rd_texture(
                     live->get_rid(), hints.contains("source_color"));
+                // 1D curve LUTs (height == 1, width > 1) and live 3D simulation volumes must never wrap at edges.
+                if (auto *t2d = Object::cast_to<Texture2D>(live.ptr())) {
+                    if (t2d->get_height() == 1 && t2d->get_width() > 1)
+                        effective_hints = effective_hints.replace("repeat_enable", "repeat_disable");
+                }
             }
-            RID state = draw_sampler(rd, hints);
+            RID state = draw_sampler(rd, effective_hints);
             uniforms.append(uniform(RenderingDevice::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE,
                                     description["binding"], Array::make(state, texture)));
         }
@@ -258,6 +302,19 @@ void NBNativeRasterPass::render_frame(RenderData *data) {
                 Dictionary policy = group["policy"];
                 if (int64_t(group["refractive_surfaces"]) > 0 && bool(policy["supported"]))
                     policies[policy["key"]] = policy;
+            }
+        }
+    }
+    if (NBNativeGPUPersistent::has_depth_collision_emitters()) {
+        auto *rd_dc = RenderingServer::get_singleton()->get_rendering_device();
+        Ref<RenderSceneBuffersRD> dc_bufs = data->get_render_scene_buffers();
+        auto *dc_scene = data->get_render_scene_data();
+        if (rd_dc && dc_bufs.is_valid() && dc_bufs->get_view_count() == 1 && dc_scene) {
+            RID dc_depth = dc_bufs->get_depth_layer(0);
+            if (dc_depth.is_valid()) {
+                Vector2i dc_size = dc_bufs->get_internal_size();
+                NBNativeGPUPersistent::dispatch_depth_collisions_rt(
+                    rd_dc, dc_depth, dc_scene->get_cam_projection(), dc_scene->get_cam_transform(), dc_size);
             }
         }
     }

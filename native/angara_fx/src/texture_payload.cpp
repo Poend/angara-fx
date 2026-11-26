@@ -144,6 +144,11 @@ Dictionary NBNativeTextureBuilder::build(const Dictionary &indexed, const Dictio
                   source);
             return result;
         }
+        if (name == "PF_B8G8R8A8") {
+            uint8_t *px = encoded.ptrw();
+            for (int64_t p = 0; p + 3 < encoded.size(); p += 4)
+                std::swap(px[p], px[p + 2]);
+        }
         bytes.append_array(encoded);
         records.append(metadata);
     }
@@ -201,7 +206,7 @@ Dictionary NBNativeTextureBuilder::build(const Dictionary &indexed, const Dictio
         provenance["source_resource_mips"]=resource;
         provenance["first_source_mip"]=first_level;
     }
-    texture->set_meta("angara_fx_native_texture", provenance);
+    texture->set_meta("niagara_bridge_native_texture", provenance);
     result["texture"] = texture;
     result["provenance"] = provenance;
     return result;

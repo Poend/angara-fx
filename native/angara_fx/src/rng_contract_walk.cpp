@@ -199,6 +199,19 @@ Dictionary NBNativeRNGContract::walk(const String &name, const Array &args, cons
             value["component_tags"] = component_tags(expression, environment);
             value["type"] = type;
             store(target, value, environment);
+            // Propagate struct-field bindings on whole-struct copy (e.g. Out_RandomInfo = Output11;).
+            String src_prefix = expression + ".";
+            Array env_keys = environment.keys();
+            for (int k = 0; k < env_keys.size(); ++k) {
+                String ek = env_keys[k];
+                if (ek.begins_with(src_prefix)) {
+                    String dst_key = target + "." + ek.substr(src_prefix.length());
+                    Dictionary field_val = Dictionary(environment[ek]).duplicate();
+                    if (unknown_control)
+                        field_val["constant"] = String();
+                    store(dst_key, field_val, environment);
+                }
+            }
             continue;
         }
         matched = call_pattern->search(text);
@@ -226,6 +239,15 @@ Dictionary NBNativeRNGContract::walk(const String &name, const Array &args, cons
                             value["tags"] = unite(value["tags"], Array::make(-samples.size()));
                         }
                         store(child_args[i], value, environment);
+                        if (value.has("fields")) {
+                            Dictionary fields = value["fields"];
+                            Array fkeys = fields.keys();
+                            String dst_base = String(child_args[i]) + ".";
+                            for (int f = 0; f < fkeys.size(); ++f) {
+                                String fk = fkeys[f];
+                                store(dst_base + fk, fields[fk], environment);
+                            }
+                        }
                     }
                 }
             } else if (function.begins_with("SampleCurve_") || function.begins_with("SampleColorCurve_") ||
@@ -261,17 +283,30 @@ Dictionary NBNativeRNGContract::walk(const String &name, const Array &args, cons
             error("RNG-containing function occurs in an unsupported emitted statement.", line_number);
     }
     Dictionary outputs;
+    Array out_env_keys = environment.keys();
     for (int i = 0; i < parameters.size(); ++i) {
         Dictionary p = parameters[i];
         if (bool(p["out"])) {
-            Array dependencies = tags(p["name"], environment);
-            if (environment.has(p["name"]) || !dependencies.is_empty()) {
+            String pname = p["name"];
+            Array dependencies = tags(pname, environment);
+            String prefix = pname + ".";
+            Dictionary fields;
+            for (int k = 0; k < out_env_keys.size(); ++k) {
+                String ek = out_env_keys[k];
+                if (ek.begins_with(prefix))
+                    fields[ek.substr(prefix.length())] = Dictionary(environment[ek]).duplicate();
+            }
+            if (environment.has(pname) || !dependencies.is_empty() || !fields.is_empty()) {
                 Dictionary value;
-                value["value"] = resolve(p["name"], environment);
+                value["value"] = resolve(pname, environment);
+                if (environment.has(pname))
+                    value["constant"] = Dictionary(environment[pname]).get("constant", String());
                 value["tags"] = dependencies;
-                value["component_tags"] = component_tags(p["name"], environment);
+                value["component_tags"] = component_tags(pname, environment);
                 value["type"] = p["type"];
-                outputs[p["name"]] = value;
+                if (!fields.is_empty())
+                    value["fields"] = fields;
+                outputs[pname] = value;
             }
         }
     }

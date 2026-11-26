@@ -412,7 +412,7 @@ Dictionary NBNativeComponentBounds::collect_for_policy(const Array &emitters, co
     TypedArray<Vector2> sizes;
     TypedArray<double> widths;
     if (needs_particles) {
-      if(bool(emitter.get("gpu_births_only",false)) && !Array(emitter["particles"]).is_empty())
+      if((bool(emitter.get("gpu_births_only",false)) || bool(emitter.get("vm_births_only",false))) && !Array(emitter["particles"]).is_empty())
         NBNativeParticleView::materialize(emitter);
       Array particles = emitter["particles"];
       Ref<NBNativeParticleView> view = NBNativeParticleView::for_emitter(emitter);
@@ -495,8 +495,6 @@ String NBNativeComponentBounds::check_calculators(const Dictionary &item) {
           calculator.get(field + "_storage_half", Variant()).get_type() !=
               Variant::BOOL)
         return "Missing native bounds size accessor.";
-      if (bool(calculator[field + "_storage_half"]))
-        return "Half-precision bounds reduction is not implemented.";
       if (kind == "mesh") {
         if (!equal(calculator.get("local_space", Variant()),
                    item["local_space"]))
@@ -531,9 +529,7 @@ String NBNativeComponentBounds::check_calculators(const Dictionary &item) {
         "sprite_size_storage_half"})
     if (item.get(flag, Variant()).get_type() != Variant::BOOL)
       return String("Missing native compiled bounds accessor: ") + flag;
-  return bool(item["sprite_size_storage_half"])
-             ? "Half-precision SpriteSize bounds reduction is not implemented."
-             : String();
+  return String();
 }
 NBNativeComponentBounds::NBNativeComponentBounds() { reset(); }
 void NBNativeComponentBounds::reset() {
@@ -652,9 +648,9 @@ Dictionary NBNativeComponentBounds::configure(const Dictionary &supplied) {
     if (!bool(item["enabled"]))
       continue;
     String target = item.get("simulation_target", "");
-    if (!equal(item.get("stateful", Variant()), true) ||
+    if (item.get("stateful", Variant()).get_type() != Variant::BOOL ||
         item.get("local_space", Variant()).get_type() != Variant::BOOL ||
-        (target != "CPUSim" && target != "GPUComputeSim"))
+        (target != "CPUSim" && target != "GPUComputeSim" && target != "Stateless"))
       return configuration_error(
           "Stateless or unknown bounds emitter semantics are unsupported.");
     for (const char *field : {"component_override_fixed_bounds_local",
@@ -675,6 +671,9 @@ Dictionary NBNativeComponentBounds::configure(const Dictionary &supplied) {
           if (!diagnostic.is_empty())
             return configuration_error(diagnostic);
         }
+      } else if (mode == "Programmable" && valid_box(item.get("programmable_bounds_local", Variant())) &&
+                 bool(Dictionary(item["programmable_bounds_local"])["valid"])) {
+        // The projected gas program supplied its local simulation domain.
       } else
         return configuration_error("Unimplemented emitter bounds mode: " +
                                    UtilityFunctions::str(item.get(
@@ -704,6 +703,9 @@ Dictionary NBNativeComponentBounds::fixed_bounds(const Dictionary &source) const
   if (!bool(fixed["valid"]) &&
       String(source["calculate_bounds_mode"]) == "Fixed")
     fixed = source["authored_fixed_bounds_local"];
+  if (!bool(fixed["valid"]) && String(source["calculate_bounds_mode"]) == "Programmable" &&
+      source.has("programmable_bounds_local"))
+    fixed = source["programmable_bounds_local"];
   return fixed;
 }
 Dictionary
@@ -783,6 +785,32 @@ Dictionary NBNativeComponentBounds::step(const Array &snapshots,
   if (!std::isfinite(delta) || delta < 0. || !finite_transform(owner))
     return failure(Array::make(
         "Non-finite bounds clock or singular/non-finite owner transform."));
+  if (!system_tick && !component_tick) {
+    Dictionary displayed = component_local;
+    if (bool(component_local["valid"]))
+      displayed = expand(component_local, policy["component_bounds_scale"]);
+    else if (bool(Dictionary(policy["component_system_fixed_bounds_local"])["valid"]))
+      displayed = policy["component_system_fixed_bounds_local"];
+    else if (bool(contract["system_fixed_bounds_enabled"]))
+      displayed = contract["system_fixed_bounds_local"];
+    else
+      displayed = box(Array::make(-1., -1., -1.), Array::make(1., 1., 1.));
+    Dictionary world = to_world_godot(displayed, owner);
+    Dictionary result;
+    result["verified"] = true;
+    result["diagnostics"] = Array();
+    result["world_bounds_godot"] = aabb(world);
+    result["primitive_local_bounds_cm"] = displayed.duplicate(true);
+    result["system_local_bounds_cm"] = system_local.duplicate(true);
+    result["component_local_bounds_cm"] = component_local.duplicate(true);
+    result["component_bounds_updated"] = false;
+    result["force_update_time_seconds"] = force_time;
+    result["emitter_bounds"] = cached.duplicate(true);
+    result["precision_limit"] =
+        "Godot owner transform and final AABB use engine float32; intermediate "
+        "UE box scalars use float64.";
+    return result;
+  }
   Dictionary cache = cached.duplicate(true),
              local = system_local.duplicate(true);
   if (system_tick) {
@@ -870,6 +898,476 @@ Dictionary NBNativeComponentBounds::step(const Array &snapshots,
   result["primitive_local_bounds_cm"] = displayed.duplicate(true);
   result["system_local_bounds_cm"] = local.duplicate(true);
   result["component_local_bounds_cm"] = current.duplicate(true);
+  result["component_bounds_updated"] = updated;
+  result["force_update_time_seconds"] = timer;
+  result["emitter_bounds"] = cache.duplicate(true);
+  result["precision_limit"] =
+      "Godot owner transform and final AABB use engine float32; intermediate "
+      "UE box scalars use float64.";
+  return result;
+}
+Dictionary NBNativeComponentBounds::step_from_emitters(const Array &runtime_emitters,
+                                                       const Transform3D &owner,
+                                                       double delta) {
+  if (contract.is_empty())
+    return failure(errors.is_empty()
+                       ? Array::make("Native bounds are not configured.")
+                       : Array(errors));
+  if (!std::isfinite(delta) || delta < 0. || !finite_transform(owner))
+    return failure(Array::make(
+        "Non-finite bounds clock or singular/non-finite owner transform."));
+
+  struct BoundsBox {
+    bool valid = false;
+    double lo[3] = {0., 0., 0.};
+    double hi[3] = {0., 0., 0.};
+  };
+  auto to_bounds = [](const Dictionary &d) -> BoundsBox {
+    BoundsBox b;
+    b.valid = bool(d.get("valid", false));
+    if (b.valid) {
+      Array mn = d["min_cm"], mx = d["max_cm"];
+      for (int i = 0; i < 3; ++i) {
+        b.lo[i] = double(mn[i]);
+        b.hi[i] = double(mx[i]);
+      }
+    }
+    return b;
+  };
+  auto from_bounds = [](const BoundsBox &b) -> Dictionary {
+    if (!b.valid)
+      return invalid_box();
+    Dictionary d;
+    d["valid"] = true;
+    d["min_cm"] = Array::make(b.lo[0], b.lo[1], b.lo[2]);
+    d["max_cm"] = Array::make(b.hi[0], b.hi[1], b.hi[2]);
+    return d;
+  };
+  auto union_raw = [](const BoundsBox &l, const BoundsBox &r) -> BoundsBox {
+    if (!l.valid)
+      return r;
+    if (!r.valid)
+      return l;
+    BoundsBox out;
+    out.valid = true;
+    for (int i = 0; i < 3; ++i) {
+      out.lo[i] = std::min(l.lo[i], r.lo[i]);
+      out.hi[i] = std::max(l.hi[i], r.hi[i]);
+    }
+    return out;
+  };
+  auto expand_raw = [](const BoundsBox &b, double mult) -> BoundsBox {
+    BoundsBox out;
+    out.valid = true;
+    for (int i = 0; i < 3; ++i) {
+      double c = (b.lo[i] + b.hi[i]) * .5;
+      double e = (b.hi[i] - b.lo[i]) * .5;
+      out.lo[i] = c - e * mult;
+      out.hi[i] = c + e * mult;
+    }
+    return out;
+  };
+  auto contains_raw = [](const BoundsBox &outer, const BoundsBox &inner) -> bool {
+    for (int i = 0; i < 3; ++i)
+      if (inner.lo[i] < outer.lo[i] || inner.hi[i] > outer.hi[i])
+        return false;
+    return true;
+  };
+  auto xform_raw = [](const BoundsBox &b, const Basis &basis, const Vector3 &translation) -> BoundsBox {
+    double center[3], extent[3];
+    for (int i = 0; i < 3; ++i) {
+      center[i] = (b.lo[i] + b.hi[i]) * .5;
+      extent[i] = (b.hi[i] - b.lo[i]) * .5;
+    }
+    BoundsBox out;
+    out.valid = true;
+    for (int row = 0; row < 3; ++row) {
+      double value = translation[row], radius = 0.;
+      for (int col = 0; col < 3; ++col) {
+        double m = double(basis.get_column(col)[row]);
+        value += m * center[col];
+        radius += std::abs(m) * extent[col];
+      }
+      out.lo[row] = value - radius;
+      out.hi[row] = value + radius;
+    }
+    return out;
+  };
+
+  bool any_post_tick = false;
+  for (int n = 0; n < runtime_emitters.size(); ++n) {
+    Dictionary em = runtime_emitters[n];
+    if (bool(em.get("bounds_post_tick_completed", false))) {
+      any_post_tick = true;
+      break;
+    }
+  }
+
+  Dictionary cache = cached.duplicate(true);
+  BoundsBox local = to_bounds(system_local);
+  if (any_post_tick) {
+    Dictionary inputs;
+    for (int n = 0; n < runtime_emitters.size(); ++n) {
+      Dictionary em = runtime_emitters[n], plan = em["plan"];
+      Ref<Resource> source = plan["source"];
+      Variant raw_id = source->get("stable_id");
+      if (raw_id.get_type() != Variant::STRING)
+        return failure(Array::make("Bounds snapshot lacks stable identity or "
+                                   "explicit emitter PostTick status."));
+      String id = raw_id;
+      if (!emitters.has(id) || inputs.has(id))
+        return failure(
+            Array::make("Unknown/duplicate emitter in bounds snapshot."));
+      inputs[id] = em;
+    }
+    if (inputs.size() != emitters.size())
+      return failure(
+          Array::make("Bounds snapshots must cover every enabled source "
+                      "emitter, including non-rendered/empty emitters."));
+
+    const Basis convert = conversion();
+    const Transform3D inv_owner = owner.affine_inverse();
+    const Basis world_to_local_basis = convert.transposed() * inv_owner.basis * convert;
+    const Vector3 world_to_local_trans = convert.transposed().xform(inv_owner.origin) * 100.;
+    const Basis mesh_owner_basis = convert.transposed() * owner.basis * convert;
+    const Basis mesh_owner_basis_inv = mesh_owner_basis.inverse();
+
+    Array ids = emitters.keys();
+    for (int n = 0; n < ids.size(); ++n) {
+      Variant id = ids[n];
+      Dictionary em = inputs[id], source = emitters[id];
+      if (!bool(em.get("bounds_post_tick_completed", false)))
+        continue;
+      Dictionary plan = em["plan"];
+      if (!equal(plan["local_space"], source["local_space"]))
+        return failure(Array::make(
+            "Local-space edit differs from the verified bounds source."));
+
+      Dictionary fixed = fixed_bounds(source);
+      if (bool(fixed["valid"])) {
+        Dictionary entry;
+        entry["dynamic"] = false;
+        entry["box"] = fixed.duplicate(true);
+        cache[id] = entry;
+        continue;
+      }
+      if (String(source["simulation_target"]) == "GPUComputeSim") {
+        Dictionary entry;
+        entry["dynamic"] = false;
+        entry["box"] =
+            Dictionary(policy["gpu_dynamic_fallback_local"]).duplicate(true);
+        cache[id] = entry;
+        continue;
+      }
+
+      if (double(source["bounds_calculator_count"]) == 0.) {
+        Dictionary entry;
+        entry["dynamic"] = false;
+        entry["box"] = invalid_box();
+        cache[id] = entry;
+        continue;
+      }
+
+      if ((bool(em.get("gpu_births_only", false)) || bool(em.get("vm_births_only", false))) &&
+          !Array(em["particles"]).is_empty())
+        NBNativeParticleView::materialize(em);
+      Array particles = em["particles"];
+      Ref<NBNativeParticleView> view = NBNativeParticleView::for_emitter(em);
+      if (view.is_valid() && !view->get_errors().is_empty())
+        view.unref();
+      const int64_t count = view.is_valid() ? view->get_count() : particles.size();
+      if (count == 0) {
+        Dictionary entry;
+        entry["dynamic"] = false;
+        entry["box"] = invalid_box();
+        cache[id] = entry;
+        continue;
+      }
+
+      Array calc_list = calculators(source);
+      bool need_sprite = false, need_mesh = false, need_ribbon = false;
+      for (int c = 0; c < calc_list.size(); ++c) {
+        Dictionary calc = calc_list[c];
+        if (!bool(calc["position_accessor_valid"]))
+          continue;
+        String kind = calc["kind"];
+        if (kind == "mesh")
+          need_mesh |= bool(calc["scale_accessor_valid"]);
+        else if (kind == "sprite")
+          need_sprite |= bool(calc.get("sprite_size_accessor_valid", false));
+        else
+          need_ribbon |= bool(calc.get("ribbon_width_accessor_valid", false));
+      }
+
+      const double inf = std::numeric_limits<double>::infinity();
+      double min_p[3] = {inf, inf, inf}, max_p[3] = {-inf, -inf, -inf};
+      double max_sprite = -inf, max_ribbon = -inf;
+      double max_scale[3] = {-inf, -inf, -inf};
+
+      if (view.is_valid()) {
+        int64_t h_pos = view->field_handle("position");
+        int64_t h_size = need_sprite ? view->field_handle("size") : -1;
+        int64_t h_scale = need_mesh ? view->field_handle("mesh_scale") : -1;
+        int64_t h_width = need_ribbon ? view->field_handle("ribbon_width") : -1;
+        const bool fast_pos = view->has_typed_field<Vector3>(h_pos);
+        const bool fast_size = need_sprite && view->has_typed_field<Vector2>(h_size);
+        const bool fast_scale = need_mesh && view->has_typed_field<Vector3>(h_scale);
+        const bool fast_width = need_ribbon && view->has_typed_field<double>(h_width);
+        for (int64_t i = 0; i < count; ++i) {
+          Vector3 p;
+          if (fast_pos) {
+            p = view->read_native_or<Vector3>(h_pos, i);
+          } else {
+            Variant raw = view->read(h_pos, i);
+            if (raw.get_type() != Variant::VECTOR3)
+              return failure(Array::make("Invalid source particle position in bounds snapshot."));
+            p = raw;
+          }
+          if (!p.is_finite())
+            return failure(Array::make("Invalid source particle position in bounds snapshot."));
+          min_p[0] = std::min(min_p[0], double(p.x));
+          min_p[1] = std::min(min_p[1], double(p.y));
+          min_p[2] = std::min(min_p[2], double(p.z));
+          max_p[0] = std::max(max_p[0], double(p.x));
+          max_p[1] = std::max(max_p[1], double(p.y));
+          max_p[2] = std::max(max_p[2], double(p.z));
+
+          if (need_sprite) {
+            Vector2 v;
+            if (fast_size) {
+              v = view->read_native_or<Vector2>(h_size, i);
+            } else {
+              Variant raw = view->read(h_size, i);
+              if (raw.get_type() != Variant::VECTOR2)
+                return failure(Array::make("Invalid SpriteSize in source bounds."));
+              v = raw;
+            }
+            if (!v.is_finite())
+              return failure(Array::make("Invalid SpriteSize in source bounds."));
+            max_sprite = std::max(max_sprite, std::max(double(v.x), double(v.y)));
+          }
+          if (need_mesh) {
+            Vector3 s;
+            if (fast_scale) {
+              s = view->read_native_or<Vector3>(h_scale, i);
+            } else {
+              Variant raw = view->read(h_scale, i);
+              if (raw.get_type() != Variant::VECTOR3)
+                return failure(Array::make("Invalid source Scale in bounds snapshot."));
+              s = raw;
+            }
+            if (!s.is_finite())
+              return failure(Array::make("Invalid source Scale in bounds snapshot."));
+            max_scale[0] = std::max(max_scale[0], double(s.x));
+            max_scale[1] = std::max(max_scale[1], double(s.y));
+            max_scale[2] = std::max(max_scale[2], double(s.z));
+          }
+          if (need_ribbon) {
+            double w = 0.;
+            if (fast_width) {
+              w = view->read_native_or<double>(h_width, i);
+              if (!std::isfinite(w))
+                return failure(Array::make("Invalid RibbonWidth in source bounds."));
+            } else {
+              Variant raw = view->read(h_width, i);
+              if (!number(raw))
+                return failure(Array::make("Invalid RibbonWidth in source bounds."));
+              w = double(raw);
+            }
+            max_ribbon = std::max(max_ribbon, w);
+          }
+        }
+      } else {
+        for (int64_t i = 0; i < count; ++i) {
+          Dictionary part = particles[i];
+          Variant raw_p = part["position"];
+          if (raw_p.get_type() != Variant::VECTOR3 || !Vector3(raw_p).is_finite())
+            return failure(Array::make("Invalid source particle position in bounds snapshot."));
+          Vector3 p = raw_p;
+          min_p[0] = std::min(min_p[0], double(p.x));
+          min_p[1] = std::min(min_p[1], double(p.y));
+          min_p[2] = std::min(min_p[2], double(p.z));
+          max_p[0] = std::max(max_p[0], double(p.x));
+          max_p[1] = std::max(max_p[1], double(p.y));
+          max_p[2] = std::max(max_p[2], double(p.z));
+          if (need_sprite) {
+            Variant raw = part["size"];
+            if (raw.get_type() != Variant::VECTOR2 || !Vector2(raw).is_finite())
+              return failure(Array::make("Invalid SpriteSize in source bounds."));
+            Vector2 v = raw;
+            max_sprite = std::max(max_sprite, std::max(double(v.x), double(v.y)));
+          }
+          if (need_mesh) {
+            Variant raw = part["mesh_scale"];
+            if (raw.get_type() != Variant::VECTOR3 || !Vector3(raw).is_finite())
+              return failure(Array::make("Invalid source Scale in bounds snapshot."));
+            Vector3 s = raw;
+            max_scale[0] = std::max(max_scale[0], double(s.x));
+            max_scale[1] = std::max(max_scale[1], double(s.y));
+            max_scale[2] = std::max(max_scale[2], double(s.z));
+          }
+          if (need_ribbon) {
+            Variant raw = part["ribbon_width"];
+            if (!number(raw))
+              return failure(Array::make("Invalid RibbonWidth in source bounds."));
+            max_ribbon = std::max(max_ribbon, double(raw));
+          }
+        }
+      }
+
+      BoundsBox combined;
+      for (int c = 0; c < calc_list.size(); ++c) {
+        Dictionary calculator = calc_list[c];
+        if (!bool(calculator["position_accessor_valid"]))
+          continue;
+        BoundsBox cur;
+        cur.valid = true;
+        for (int i = 0; i < 3; ++i) {
+          cur.lo[i] = min_p[i];
+          cur.hi[i] = max_p[i];
+        }
+        double size = f32(.0001);
+        String kind = calculator["kind"];
+        if (kind == "mesh") {
+          double sc[3] = {1., 1., 1.};
+          if (bool(calculator["scale_accessor_valid"])) {
+            sc[0] = max_scale[0];
+            sc[1] = max_scale[1];
+            sc[2] = max_scale[2];
+          }
+          Array extents = calculator["mesh_extents_cm"];
+          double squared = 0.;
+          for (int i = 0; i < 3; ++i)
+            squared += UtilityFunctions::pow(double(extents[i]) * sc[i], 2.);
+          size = std::max(size, f32(std::sqrt(squared)));
+          Array local_arr = calculator["max_local_mesh_offset_cm"],
+                world_arr = calculator["max_world_mesh_offset_cm"];
+          bool local_space = calculator["local_space"];
+          const Basis &mb = local_space ? mesh_owner_basis_inv : mesh_owner_basis;
+          Array src_move = local_space ? world_arr : local_arr;
+          Array src_fix = local_space ? local_arr : world_arr;
+          for (int row = 0; row < 3; ++row) {
+            double moved_val = 0.;
+            for (int col = 0; col < 3; ++col)
+              moved_val += double(mb.get_column(col)[row]) * double(src_move[col]);
+            double offset = std::max(0., std::max(double(src_fix[row]), moved_val));
+            cur.lo[row] -= offset;
+            cur.hi[row] += offset;
+          }
+        } else {
+          bool sprite = kind == "sprite";
+          double val = 50.;
+          if (bool(calculator.get(sprite ? "sprite_size_accessor_valid"
+                                         : "ribbon_width_accessor_valid",
+                                  false)))
+            val = sprite ? max_sprite : max_ribbon;
+          size = std::max(size, std::abs(val) <= f32(.00000001) ? 1. : val);
+        }
+        for (int i = 0; i < 3; ++i) {
+          cur.lo[i] -= size;
+          cur.hi[i] += size;
+        }
+        combined = union_raw(combined, cur);
+      }
+      if (combined.valid && !bool(source["local_space"]))
+        combined = xform_raw(combined, world_to_local_basis, world_to_local_trans);
+      Dictionary entry;
+      entry["dynamic"] = combined.valid;
+      entry["box"] = from_bounds(combined);
+      cache[id] = entry;
+    }
+
+    // Aggregate
+    Dictionary fixed_component = policy["component_system_fixed_bounds_local"];
+    if (bool(fixed_component["valid"])) {
+      local = to_bounds(fixed_component);
+    } else if (bool(contract["system_fixed_bounds_enabled"])) {
+      local = to_bounds(contract["system_fixed_bounds_local"]);
+    } else {
+      BoundsBox dyn_box, fix_box;
+      Array vals = cache.values();
+      for (int n = 0; n < vals.size(); ++n) {
+        Dictionary entry = vals[n];
+        BoundsBox eb = to_bounds(entry["box"]);
+        if (bool(entry["dynamic"]))
+          dyn_box = union_raw(dyn_box, eb);
+        else
+          fix_box = union_raw(fix_box, eb);
+      }
+      Dictionary cvars = policy["cvars"];
+      if (dyn_box.valid) {
+        double snap = Dictionary(cvars[String(CVAR_PREFIX) + "DynamicSnapValue"])["value"];
+        double dyn_mult = Dictionary(cvars[String(CVAR_PREFIX) + "DynamicExpandMultiplier"])["value"];
+        for (int i = 0; i < 3; ++i) {
+          double center = (dyn_box.lo[i] + dyn_box.hi[i]) * .5;
+          double radius = (dyn_box.hi[i] - dyn_box.lo[i]) * .5;
+          double ext = snap > 1. ? std::ceil(radius / snap) * snap : radius;
+          dyn_box.lo[i] = center - ext * dyn_mult;
+          dyn_box.hi[i] = center + ext * dyn_mult;
+        }
+      }
+      if (fix_box.valid) {
+        double fix_mult = Dictionary(cvars[String(CVAR_PREFIX) + "FixedExpandMultiplier"])["value"];
+        fix_box = expand_raw(fix_box, fix_mult);
+      }
+      local = union_raw(dyn_box, fix_box);
+      if (!local.valid) {
+        local.valid = true;
+        local.lo[0] = local.lo[1] = local.lo[2] = -1.;
+        local.hi[0] = local.hi[1] = local.hi[2] = 1.;
+      }
+    }
+  }
+
+  BoundsBox current = to_bounds(component_local);
+  double timer = force_time;
+  bool updated = false;
+  if (any_post_tick) {
+    if (!local.valid)
+      return failure(
+          Array::make("Component PostTick has no established system bounds; "
+                      "supply actual initialization/tick chronology."));
+    timer = f32(timer + f32(delta));
+    if (!current.valid || !contains_raw(current, local) ||
+        timer > double(policy["max_time_before_force_update_transform_seconds"])) {
+      current = local;
+      timer = 0.;
+      updated = true;
+    }
+  }
+
+  BoundsBox displayed = current;
+  if (current.valid)
+    displayed = expand_raw(current, double(policy["component_bounds_scale"]));
+  else if (bool(Dictionary(policy["component_system_fixed_bounds_local"])["valid"]))
+    displayed = to_bounds(policy["component_system_fixed_bounds_local"]);
+  else if (bool(contract["system_fixed_bounds_enabled"]))
+    displayed = to_bounds(contract["system_fixed_bounds_local"]);
+  else {
+    displayed.valid = true;
+    displayed.lo[0] = displayed.lo[1] = displayed.lo[2] = -1.;
+    displayed.hi[0] = displayed.hi[1] = displayed.hi[2] = 1.;
+  }
+  BoundsBox world = xform_raw(displayed, owner.basis * conversion() * .01, owner.origin);
+
+  Dictionary local_dict = from_bounds(local);
+  Dictionary current_dict = from_bounds(current);
+  Dictionary displayed_dict = from_bounds(displayed);
+
+  cached = cache;
+  system_local = local_dict;
+  component_local = current_dict;
+  force_time = timer;
+
+  Dictionary result;
+  result["verified"] = true;
+  result["diagnostics"] = Array();
+  Vector3 wa(world.lo[0], world.lo[1], world.lo[2]);
+  Vector3 wz(world.hi[0], world.hi[1], world.hi[2]);
+  result["world_bounds_godot"] = AABB(wa, wz - wa);
+  result["primitive_local_bounds_cm"] = displayed_dict;
+  result["system_local_bounds_cm"] = local_dict.duplicate(true);
+  result["component_local_bounds_cm"] = current_dict.duplicate(true);
   result["component_bounds_updated"] = updated;
   result["force_update_time_seconds"] = timer;
   result["emitter_bounds"] = cache.duplicate(true);

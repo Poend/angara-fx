@@ -1,8 +1,11 @@
 #pragma once
 #include "grid_stages.h"
+#include "gpu_persistent.h"
 #include <godot_cpp/classes/ref_counted.hpp>
 #include <godot_cpp/classes/rendering_device.hpp>
 #include <godot_cpp/classes/resource.hpp>
+#include <atomic>
+#include <memory>
 #include <vector>
 namespace godot {
 class NBNativeGPUParticleBuffer;
@@ -27,14 +30,23 @@ class NBNativeGPUBackend : public RefCounted {
     Array particle_reader_columns;
     nbgrid::Execution grids;
     Ref<NBNativeGridVolumes> published_grids;
+    Ref<NBNativeGPUPersistent> persistent;
+    bool pending_depth_collision = false;
+    float depth_collision_restitution = 0.5f;
+    float depth_collision_friction = 0.2f;
+    float depth_collision_thickness = 0.25f;
     Array grid_parameter_layouts;
     std::vector<uint32_t> positive_grid_parameters;
+    Dictionary gas3d_program;
     Dictionary volume_textures;
     Dictionary phase_timings;
     bool profile_phases = false;
+    std::shared_ptr<std::atomic<uint32_t>> preview_dispatch_counter;
     String error_message;
     int64_t last_source_dispatch_counter = 0, last_dispatch_usec = 0, dispatch_count = 0,
             bytes_transferred = 0;
+    bool local_pending = false;
+    bool ensure_local();
     bool resize(int64_t count);
     bool bind_buffers();
     int64_t parameter_capacity = 0;
@@ -48,22 +60,60 @@ class NBNativeGPUBackend : public RefCounted {
   public:
     ~NBNativeGPUBackend();
     static bool device_available();
+    static PackedStringArray builtin_kernel_sources();
     static int64_t get_source_dispatch_counter();
+    void set_preview_dispatch_counter(const std::shared_ptr<std::atomic<uint32_t>> &counter) {
+        preview_dispatch_counter = counter;
+    }
+    uint32_t reserve_source_dispatches(uint32_t count);
     static void set_source_dispatch_counter(int64_t value);
     bool initialize(const Dictionary &compiled);
-    bool step_grids(const Dictionary &parameters, const Array &emitter_states);
+    bool configure(const Dictionary &compiled, bool defer_local);
+    bool step_grids(const Dictionary &parameters, const Array &emitter_states,
+                    const Dictionary &volume_state, const Array &scene_colliders);
     Dictionary grid_snapshot() const {
         return published_grids.is_valid() ? published_grids->snapshot()
                                           : (device ? grids.snapshot(device) : Dictionary());
     }
     Dictionary get_volume_textures() const {
+        if (published_grids.is_valid()) {
+            Dictionary g3d = published_grids->get_gas3d_textures();
+            if (!g3d.is_empty())
+                return g3d;
+        }
         return volume_textures.duplicate();
+    }
+    bool consume_volumes_dirty() {
+        return published_grids.is_valid() && published_grids->consume_gas3d_textures_dirty();
     }
     bool run(const Array &values, double delta, double time, double duration, bool local,
              const Transform3D &source, const Dictionary &parameters);
     bool run_buffer(const Ref<NBNativeGPUParticleBuffer> &buffer, double delta, double time,
                     double duration, bool local, const Transform3D &source,
                     const Dictionary &parameters, bool compact = true);
+    bool ensure_persistent();
+    bool has_persistent_active() const { return persistent.is_valid() && persistent->is_active(); }
+    void seed_persistent(const PackedByteArray &initial_bytes, int64_t initial_count);
+    void reset_persistent();
+    void set_depth_collision(bool enabled, float restitution = 0.5f, float friction = 0.2f, float thickness_m = 0.25f);
+    Ref<NBNativeGPUPersistent> get_persistent() const { return persistent; }
+    bool step_persistent(const PackedByteArray &birth_bytes, int64_t birth_count, double delta, double time,
+                         double duration, bool local, const Transform3D &source, const Dictionary &parameters);
+    void pack_sprites_persistent(const NBGPUSpritePackParams &params, const PackedByteArray &cpu_sprites_bytes,
+                                 int64_t pre_count, int64_t post_count);
+    bool readback_persistent(PackedByteArray &out_bytes, int64_t &out_count);
+    int64_t get_persistent_alive_count() const {
+        return persistent.is_valid() ? persistent->get_approx_alive_count() : 0;
+    }
+    uint64_t get_persistent_generation() const {
+        return persistent.is_valid() ? persistent->get_dispatch_generation() : 0;
+    }
+    int64_t get_persistent_render_capacity() const {
+        return persistent.is_valid() ? persistent->get_render_capacity() : 0;
+    }
+    Ref<Texture2D> get_persistent_render_texture() const {
+        return persistent.is_valid() ? persistent->get_render_texture() : Ref<Texture2D>();
+    }
     void dispose();
     void set_profile_phases(bool value) { profile_phases = value; }
     bool get_profile_phases() const { return profile_phases; }

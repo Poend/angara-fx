@@ -86,6 +86,8 @@ Dictionary Context::node(const Dictionary &n, const Dictionary &scope, int outpu
         value = expression(bool(options.get("batch", false)) ? "nb_particle_color" : "COLOR", 4);
         feature("particle");
         require("ParticleColor_uses_COLOR_requires_white_mesh_vertex_colors");
+    } else if (op == "VertexColor" || op == "DecalColor") {
+        value = expression("COLOR", 4);
     } else if (op == "ParticleRelativeTime") {
         value = expression("nb_particle_relative_time", 1);
         feature("particle");
@@ -186,6 +188,44 @@ Dictionary Context::node(const Dictionary &n, const Dictionary &scope, int outpu
     else if (op == "TextureSample" || op == "TextureSampleParameter2D" || op == "TextureSampleParameterVolume" || op == "ParticleSubUV" ||
              op == "TextureSampleParameterSubUV")
         value = texture(n, scope);
+    else if (op == "Convert") {
+        Array outs = p.get("ConvertOutputs", Array());
+        int out_w = 1;
+        if (output >= 0 && output < outs.size() && outs[output].get_type() == Variant::DICTIONARY) {
+            String otype = text(Dictionary(outs[output]), "Type", "Scalar");
+            if (otype.contains("Vector2") || otype == "1") out_w = 2;
+            else if (otype.contains("Vector3") || otype == "2") out_w = 3;
+            else if (otype.contains("Vector4") || otype == "3") out_w = 4;
+        }
+        int in_count = 0;
+        while (inputs.has("In" + String::num_int64(in_count))) ++in_count;
+        std::vector<int> map_in(out_w, 0), map_comp(out_w, 0);
+        for (int c = 0; c < out_w; ++c) {
+            map_in[c] = (c < in_count) ? c : 0;
+            map_comp[c] = (in_count <= 1) ? c : 0;
+        }
+        Array mappings = p.get("ConvertMappings", Array());
+        for (int64_t m = 0; m < mappings.size(); ++m) {
+            if (mappings[m].get_type() != Variant::DICTIONARY) continue;
+            Dictionary md = mappings[m];
+            if (int(md.get("OutputIndex", 0)) != output) continue;
+            int oc = int(md.get("OutputComponentIndex", 0));
+            if (oc >= 0 && oc < out_w) {
+                map_in[oc] = int(md.get("InputIndex", 0));
+                map_comp[oc] = int(md.get("InputComponentIndex", 0));
+            }
+        }
+        TypedArray<String> parts;
+        const char *xyzw = "xyzw";
+        for (int c = 0; c < out_w; ++c) {
+            String ikey = "In" + String::num_int64(map_in[c]);
+            Dictionary iv = inputs.has(ikey) ? input(n, ikey, scope, constant(0.0)) : constant(0.0);
+            int iw = MAX(1, width(iv));
+            int ic = CLAMP(map_comp[c], 0, iw - 1);
+            parts.append(iw == 1 ? code(iv) : "(" + code(iv) + ")." + String::chr(xyzw[ic]));
+        }
+        value = out_w == 1 ? expression(parts[0], 1) : expression("vec" + String::num_int64(out_w) + "(" + join(parts, ", ") + ")", out_w);
+    }
     else {
         value = node_math(op, n, scope, handled);
         if (!handled)
@@ -217,8 +257,8 @@ Dictionary Context::node(const Dictionary &n, const Dictionary &scope, int outpu
     PackedStringArray varying =
         String(
             "Time,PixelDepth,ScreenPosition,ViewProperty,TextureCoordinate,TextureSample,"
-            "TextureSampleParameter2D,TextureSampleParameterVolume,ParticleSubUV,TextureSampleParameterSubUV,ParticleColor,"
-            "ParticleRelativeTime,DynamicParameter,WorldPosition,ObjectPositionWS,CameraPositionWS,SceneDepth,VertexNormalWS,TwoSidedSign,CameraVectorWS,Fresnel,"
+            "TextureSampleParameter2D,TextureSampleParameterVolume,TextureSampleParameterCube,ParticleSubUV,TextureSampleParameterSubUV,ParticleColor,VertexColor,DecalColor,DecalLifetimeOpacity,"
+            "ParticleRelativeTime,ParticleRandom,CurveAtlasRowParameter,DynamicParameter,WorldPosition,LocalPosition,ObjectPositionWS,ActorPositionWS,ObjectOrientation,ParticlePositionWS,CameraPositionWS,SceneDepth,SceneColor,SceneTexture,BumpOffset,VertexNormalWS,TwoSidedSign,IsOrthographic,CameraVectorWS,Fresnel,DDX,DDY,Noise,"
             "Transform,TransformPosition,Custom,DepthFade,EyeAdaptation,EyeAdaptationInverse")
             .split(",");
     if (varying.has(op))

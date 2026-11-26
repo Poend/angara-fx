@@ -1,6 +1,8 @@
 #include "particle_context.h"
+#include "vm_datasets.h"
 #include "attribute_values.h"
 #include "runtime_control.h"
+#include "runtime_operation.h"
 #include "value_evaluator.h"
 #include <cmath>
 #include <godot_cpp/core/class_db.hpp>
@@ -89,6 +91,30 @@ Dictionary NBNativeParticleContext::for_particle(Dictionary particle, Dictionary
     String prefix = spawning || spawn_execution ? "spawn" : "update";
     result["_execution_index"] = particle.get(prefix + "_execution_index", 0);
     result["_execution_count"] = particle.get(prefix + "_execution_count", 1);
+    if (emitter.has("collision_world")) {
+        result["collision_world"] = emitter["collision_world"];
+        if (!emitter.has("collision_events"))
+            emitter["collision_events"] = Array();
+        result["collision_events"] = emitter["collision_events"];
+    }
+    if (emitter.has("_authored_events"))
+        result["_authored_events"] = emitter["_authored_events"];
+    result["_emitter_particles"] = emitter.get("particles", Array());
+    if (!emitter.has("_exported_data"))
+        emitter["_exported_data"] = Array();
+    result["_exported_data"] = emitter["_exported_data"];
+    if (!emitter.has("_grid2d_splats"))
+        emitter["_grid2d_splats"] = Array();
+    result["_grid2d_splats"] = emitter["_grid2d_splats"];
+    if (frame.has("camera_position"))
+        result["Engine.Camera.Position"] = frame["camera_position"];
+    if (frame.has("camera_forward"))
+        result["Engine.Camera.Forward"] = frame["camera_forward"];
+    if (frame.has("camera_fov"))
+        result["Engine.Camera.FOV"] = frame["camera_fov"];
+    Ref<Resource> em_src = plan.get("source", Variant());
+    if (em_src.is_valid())
+        result["_emitter_name"] = em_src->get("display_name");
     if (plan.has("lifecycle")) {
         result.merge(NBNativeLifecycle::context(emitter["lifecycle"], "Emitter"), true);
         result.merge(NBNativeLifecycle::context(frame.get("system", Dictionary()), "System"), true);
@@ -117,6 +143,24 @@ Dictionary NBNativeParticleContext::for_particle(Dictionary particle, Dictionary
     if (!plan.has("lifecycle"))
         result["Emitter.NormalizedLoopAge"] = double(result["Emitter.LoopedAge"]) / duration;
     result.merge(frame.get("parameters", Dictionary()), false);
+    if (emitter.has("_system_ref") || emitter.has("_system_flat")) {
+        Dictionary sflat;
+        if (emitter.has("_system_ref")) {
+            Ref<NBNativeVMSystem> sys = emitter["_system_ref"];
+            if (sys.is_valid())
+                sflat = sys->flat_values_cached();
+        } else {
+            sflat = emitter["_system_flat"];
+        }
+        if (!sflat.is_empty()) {
+            result.merge(sflat, false);
+            Array aliases = emitter.get("system_variable_aliases", Array());
+            for (int i = 0; i < aliases.size(); i += 2) {
+                if (!result.has(aliases[i + 1]))
+                    result[aliases[i + 1]] = sflat[aliases[i]];
+            }
+        }
+    }
     result.merge(emitter.get("variables", Dictionary()), false);
     Vector3 scale = source_transform.basis.get_scale();
     result["Engine.Owner.Scale"] = Vector3(scale.z, scale.x, scale.y);
@@ -157,6 +201,24 @@ Dictionary NBNativeParticleContext::for_emitter(Dictionary emitter, double delta
     result["Engine.Emitter.SimulationPosition"] =
         bool(plan["local_space"]) ? Vector3() : NBNativeValues::godot_to_unreal(source.origin);
     result.merge(frame.get("parameters", Dictionary()), false);
+    if (emitter.has("_system_ref") || emitter.has("_system_flat")) {
+        Dictionary sflat;
+        if (emitter.has("_system_ref")) {
+            Ref<NBNativeVMSystem> sys = emitter["_system_ref"];
+            if (sys.is_valid())
+                sflat = sys->flat_values_cached();
+        } else {
+            sflat = emitter["_system_flat"];
+        }
+        if (!sflat.is_empty()) {
+            result.merge(sflat, false);
+            Array aliases = emitter.get("system_variable_aliases", Array());
+            for (int i = 0; i < aliases.size(); i += 2) {
+                if (!result.has(aliases[i + 1]))
+                    result[aliases[i + 1]] = sflat[aliases[i]];
+            }
+        }
+    }
     result.merge(emitter.get("variables", Dictionary()), false);
     return result;
 }
@@ -187,6 +249,7 @@ void NBNativeParticleContext::assign_emitter(const Ref<Resource> &operation, Dic
     variables[operation->get("module_name")] = NBNativeAttributeValues::coerce(
         resolved, NBNativeAttributeValues::type_name(operation->get("target_type")));
     emitter["variables"] = variables;
+    emitter.erase("_vars_from_system_only");
 }
 void NBNativeParticleContext::refresh(Dictionary context, const Dictionary &particle,
                                       const Dictionary &builtins, const Dictionary &extra) {
@@ -213,24 +276,43 @@ void NBNativeParticleContext::refresh(Dictionary context, const Dictionary &part
     copy_field(context, particle, "Particles.SpriteRotation", builtins, extra, false);
     copy_field(context, particle, "Particles.UVScale", builtins, extra, false);
 }
+void NBNativeParticleContext::refresh_with_keys(Dictionary context, const Dictionary &particle,
+                                                const Array &read_names, bool has_reads,
+                                                const Dictionary &builtins, const Dictionary &extra) {
+    if (particle.has("attributes")) {
+        Dictionary attrs = particle["attributes"];
+        if (!attrs.is_empty())
+            context.merge(attrs, true);
+    }
+    if (has_reads) {
+        for (int n = 0; n < read_names.size(); ++n)
+            copy_field(context, particle, read_names[n], builtins, extra, false);
+        return;
+    }
+    refresh(context, particle, builtins, extra);
+}
 void NBNativeParticleContext::refresh_operation(const Ref<Resource> &operation, Dictionary context,
                                                 const Dictionary &particle, const Dictionary &writes,
                                                 const Dictionary &builtins, const Dictionary &extra) {
     if (operation.is_null())
         return;
-    String name = operation->get("module_name");
+    String name = NBNativeRuntimeOperations::fast_module_name(operation);
+    bool is_assign = NBNativeRuntimeOperations::fast_operation_kind(operation) == "assignment";
     Array names;
-    if (String(operation->get("operation_kind")) == "assignment")
+    if (is_assign) {
         names.append(name);
-    else
-        names = writes.get(name, Array());
-    if (names.is_empty()) {
+    } else if (writes.has(name)) {
+        names = writes[name];
+        if (names.is_empty())
+            return;
+    } else {
         refresh(context, particle, builtins, extra);
         return;
     }
-    Dictionary reads = context.get("_context_reads", Dictionary());
+    bool has_reads = context.has("_context_reads");
+    Dictionary reads = has_reads ? Dictionary(context["_context_reads"]) : Dictionary();
     for (int n = 0; n < names.size(); ++n) {
-        if (context.has("_context_reads") && !reads.has(names[n]))
+        if (has_reads && !reads.has(names[n]))
             continue;
         copy_field(context, particle, names[n], builtins, extra, true);
     }

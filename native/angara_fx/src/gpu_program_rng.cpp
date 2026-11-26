@@ -101,9 +101,10 @@ String Builder::native_range(const String &path, std::initializer_list<String> b
     return cat({"(", minimum, "+(", maximum, "-", minimum, ")*", random, ")"});
 }
 String Builder::curl() {
+    Array fields = contracts["curl_fields"];
     int quality = NBNativeCurlNoise::quality(operation);
     if (quality < 0)
-        return unsupported("Curl Noise procedural quality is not implemented.");
+        quality = std::max(0, int(fields.size()) - 1);
     if (!NBNativeCurlNoise::valid_seed(operation->call("get_input", "RandomSeed", 11)))
         return unsupported("Curl Noise requires a constant signed32 RandomSeed.");
     String name = "nb_curl_field_" + integer(quality);
@@ -111,9 +112,8 @@ String Builder::curl() {
     for (int i = 0; i < vector_fields.size(); ++i)
         if (nbcompiler::equal(Dictionary(vector_fields[i])["name"], name))
             exists = true;
-    Array fields = contracts["curl_fields"];
     if (!exists) {
-        if (vector_fields.is_empty())
+        if (!helpers.has(contracts["vector_sample"]))
             helpers.append(contracts["vector_sample"]);
         int binding = 3 + vector_fields.size();
         Dictionary field;

@@ -12,7 +12,12 @@ String Builder::expression(const Variant &value, const String &type, const Strin
         return literal(value, type);
     Dictionary d = value;
     String kind = d.get("kind", ""), name = d.get("name", "");
-    auto zero = [&]() { return cat({type, "(0.0)"}); };
+    auto zero = [&]() {
+        String zt = NBNativeAttributeValues::shader_type(type);
+        if (zt == "bool") return String("false");
+        if (zt == "int") return String("0");
+        return cat({zt.is_empty() ? String("float") : zt, "(0.0)"});
+    };
     if (kind == "reference") {
         if (module_outputs.has(name))
             return typed_read(module_outputs[name], module_output_types[name], type);
@@ -47,6 +52,16 @@ String Builder::expression(const Variant &value, const String &type, const Strin
         }
         if (references.has(name))
             return references[name];
+        if (name.begins_with("User.") && !user_parameters.has(name)) {
+            String lower = name.to_lower();
+            Array ukeys = user_parameters.keys();
+            for (int i = 0; i < ukeys.size(); ++i) {
+                if (String(ukeys[i]).to_lower() == lower) {
+                    name = String(ukeys[i]);
+                    break;
+                }
+            }
+        }
         if (((name.begins_with("User.") || name.begins_with("Emitter.")) && user_parameters.has(name)) ||
             ((name.begins_with("Emitter.") || name.begins_with("System.")) &&
              fields.has(name.get_slice(".", 1)))) {
@@ -94,6 +109,38 @@ String Builder::expression(const Variant &value, const String &type, const Strin
             }
             return typed_read(text, actual, type);
         }
+        if (name == "Transient.PhysicsDeltaTime")
+            return typed_read("dt", "float", type);
+        if (name == "Transient.PhysicsDrag")
+            return typed_read("p.drag", "float", type);
+        if (name == "Transient.PhysicsForce")
+            return typed_read("p.force", "vec3", type);
+        if (name == "Transient.PhysicsVelocity")
+            return typed_read("p.velocity", "vec3", type);
+        if (name == "Transient.PhysicsPosition")
+            return typed_read("p.position", "vec3", type);
+        if (name == "Particles.OwnerSpeed" || name == "Particles.Initial.OwnerSpeed")
+            return typed_read("0.0", "float", type);
+        if (name == "Particles.SampleTexture.SampledColor")
+            return unsupported("sampled color read without a bound SampleTexture output");
+        if (name == "Particles.CylinderLocation.CylinderNormal")
+            return typed_read("normalize(vec3(p.position.xy,0.0)+vec3(1e-5,0.0,0.0))", "vec3", type);
+        if (name == "Engine.Owner.Velocity")
+            return typed_read("vec3(0.0)", "vec3", type);
+        if (name == "Engine.Owner.Position")
+            return typed_read("params.data[1].xyz", "vec3", type);
+        if (name == "Engine.Owner.Scale")
+            return typed_read("vec3(1.0)", "vec3", type);
+        if (name == "Engine.Owner.Rotation")
+            return typed_read("vec4(0.0,0.0,0.0,1.0)", "vec4", type);
+        if (name == "Engine.Owner.SystemXAxis")
+            return typed_read("vec3(1.0,0.0,0.0)", "vec3", type);
+        if (name == "Engine.Owner.SystemYAxis")
+            return typed_read("vec3(0.0,1.0,0.0)", "vec3", type);
+        if (name == "Engine.Owner.SystemZAxis")
+            return typed_read("vec3(0.0,0.0,1.0)", "vec3", type);
+        if (name.begins_with("User."))
+            return zero();
         errors.append("Unsupported GPU reference: " + name);
         return zero();
     }
@@ -127,7 +174,7 @@ String Builder::expression(const Variant &value, const String &type, const Strin
     }
     if (type == "int" && name == "RandomRangeFloat")
         return cat({"int(", expression(value, "float", path), ")"});
-    if (named(name, {"RandomRangeFloat", "RandomRangeVector", "RandomRangeInt"})) {
+    if (named(name, {"RandomRangeFloat", "RandomRangeVector", "RandomRangeVector2D", "RandomRangeInt"})) {
         String minimum = expr("Minimum", 0.0, type, "minimum"),
                maximum = expr("Maximum", 1.0, type, "maximum");
         if (!source_rng.is_empty())
@@ -225,6 +272,47 @@ String Builder::expression(const Variant &value, const String &type, const Strin
     }
     if (name == "Vector2DFromFloat")
         return cat({"vec2(", expr("Value", 1.0, "float", "value"), ")"});
+    if (name == "DistanceBetweenPositions")
+        return cat({"length((", expr("Position1", Array::make(0, 0, 0), "vec3", "p1"), ")-(",
+                    expr("Position2", Array::make(0, 0, 0), "vec3", "p2"), "))"});
+    if (name == "MakeFloatFromVector") {
+        String comp = NBNativeValues::enum_name(arg("Channel", "X")).to_lower();
+        if (comp != "x" && comp != "y" && comp != "z")
+            comp = "x";
+        return cat({"(", expr("Vector", Array::make(0, 0, 0), "vec3", "vec"), ").", comp});
+    }
+    if (name == "Multiply_FloatByInt") {
+        return cat({"((", expr("A", 1.0, "float", "a"), ")*float(", expr("B", 1, "int", "b"), "))"});
+    }
+    if (name == "SelectLinearColorFromArray") {
+        return "vec4(1.0)";
+    }
+    if (name == "Round_Float")
+        return cat({"round(", expr("Float", 0.0, "float", "float"), ")"});
+    if (name == "ClampFloat")
+        return cat({"clamp(", expr("Float", 0.0, "float", "float"), ",",
+                    expr("Min", 0.0, "float", "min"), ",", expr("Max", 1.0, "float", "max"), ")"});
+    if (name == "MakeCustomFloatFromBool") {
+        String bkey = args.has("Bool") ? "Bool" : "Boolean";
+        String tkey = args.has("TrueFloat") ? "TrueFloat" : "TrueValue";
+        String fkey = args.has("FalseFloat") ? "FalseFloat" : "FalseValue";
+        return cat({"(", expr(bkey, false, "bool", bkey.to_lower()), "?",
+                    expr(tkey, 1.0, "float", tkey.to_lower()), ":",
+                    expr(fkey, 0.0, "float", fkey.to_lower()), ")"});
+    }
+    if (name == "LerpLinearColors")
+        return cat({"mix(", expr("A", Array::make(1, 1, 1, 1), "vec4", "a"), ",",
+                    expr("B", Array::make(1, 1, 1, 1), "vec4", "b"), ",",
+                    expr("Alpha", 0.5, "float", "alpha"), ")"});
+    if (name == "HueShiftLinearColor" || name == "HueShiftLinearColor@1.0") {
+        String col = expr("Color", Array::make(1, 1, 1, 1), "vec4", "color");
+        String shift = arg("HueShift").get_type() != Variant::NIL
+                           ? expr("HueShift", 0.0, "float", "hueshift")
+                           : expr("Hue", 0.0, "float", "hue");
+        return cat({"vec4(((", col, ").rgb*cos((", shift, ")*6.2831853)+cross(vec3(0.57735027),(", col,
+                    ").rgb)*sin((", shift, ")*6.2831853)+vec3(0.57735027)*dot(vec3(0.57735027),(", col,
+                    ").rgb)*(1.0-cos((", shift, ")*6.2831853))), (", col, ").a)"});
+    }
     if (name == "Add_Float" || name == "Multiply_Float") {
         double fallback = name == "Multiply_Float" ? 1.0 : 0.0;
         return cat({"(", expr("A", fallback, "float", "a"), name == "Multiply_Float" ? "*" : "+",

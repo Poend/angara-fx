@@ -4,8 +4,8 @@
 namespace godot::nbgpu {
 using nbcompiler::named;
 String Builder::initialize() {
-    if (!named(mode("ColorMode", "DirectSet"), {"DirectSet", "Unset", "RandomHue/Saturation/Value"}) ||
-        mode("PositionMode", "SimulationPosition") != "SimulationPosition")
+    if (!named(mode("ColorMode", "DirectSet"), {"DirectSet", "Unset", "RandomRange", "RandomHue/Saturation/Value"}) ||
+        !named(mode("PositionMode", "SimulationPosition"), {"SimulationPosition", "DirectSet", "Unset"}))
         return unsupported("initial color/position mode");
     String code, lifetime = mode("LifetimeMode", "DirectSet");
     if (lifetime == "Random")
@@ -19,7 +19,12 @@ String Builder::initialize() {
     String color = mode("ColorMode", "DirectSet");
     if (color == "DirectSet")
         code += cat({"p.color=", input("Color", Array::make(1, 1, 1, 1), "vec4"), ";\n"});
-    else if (color == "RandomHue/Saturation/Value") {
+    else if (color == "RandomRange") {
+        code += cat({"vec4 color_min=", input("ColorMinimum", Array::make(0, 0, 0, 1), "vec4"),
+                     ";vec4 color_max=", input("ColorMaximum", Array::make(1, 1, 1, 1), "vec4"),
+                     ";p.color.rgb=mix(color_min.rgb,color_max.rgb,", intrinsic("ColorRGB", {"0.0", "1.0"}, "float"),
+                     ");p.color.a=", intrinsic("ColorAlpha", {"color_min.a", "color_max.a"}, "float"), ";\n"});
+    } else if (color == "RandomHue/Saturation/Value") {
         Array adjustments = Array::make("0.0", "1.0", "1.0", "1.0"),
               components = Array::make("Hue", "Saturation", "Value", "Alpha");
         for (int i = 0; i < 4; ++i) {
@@ -118,6 +123,10 @@ String Builder::initialize() {
                                {input("SpriteRotationAngleMin", 0.0), input("SpriteRotationAngleMax", 360.0)},
                                "float"),
                      ");\n"});
+    else if (rotation == "DirectAngle" || rotation == "DirectSet")
+        code += cat({"p.rotation=radians(", input("SpriteRotationAngle", 0.0), ");\n"});
+    else if (rotation == "DirectNormalizedAngle")
+        code += cat({"p.rotation=(", input("SpriteRotationAngle", 0.0), ")*6.28318530718;\n"});
     else if (rotation != "Unset")
         return unsupported("sprite rotation mode");
     if (flag("WriteMaterialRandom", false))

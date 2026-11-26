@@ -1,4 +1,5 @@
 #include "particle_buffer.h"
+#include "user_parameters.h"
 #include "vm_datasets.h"
 #include "vm_scalar.h"
 #include "vm_columns.h"
@@ -178,6 +179,8 @@ void NBNativeVMDataset::_bind_methods() {
 TypedArray<String> NBNativeVMDataset::configure(const Variant &layout) {
     variables = Dictionary();
     columns = column_map();
+    compiled_variables.clear();
+    slot_by_name.clear();
     errors.clear();
     if (layout.get_type() != Variant::DICTIONARY ||
         Dictionary(layout).get("variables", Variant()).get_type() != Variant::ARRAY) {
@@ -217,6 +220,18 @@ TypedArray<String> NBNativeVMDataset::configure(const Variant &layout) {
                 binding["component"] = component;
                 target[index] = binding;
             }
+        }
+        if (errors.is_empty()) {
+            VariableSlot slot;
+            slot.name = name;
+            slot.type = String(row.get("type", ""));
+            slot.name_key = name;
+            slot.float32_start = iv(row, "float32_start");
+            slot.float32_components = iv(row, "float32_components");
+            slot.int32_start = iv(row, "int32_start");
+            slot.int32_components = iv(row, "int32_components");
+            slot_by_name[StringName(name)] = compiled_variables.size();
+            compiled_variables.push_back(std::move(slot));
         }
     }
     return errors;
@@ -325,28 +340,376 @@ Dictionary NBNativeVMDataset::unpack(const Dictionary &dataset, int lane) const 
         return result;
     }
     const Array floats = dataset.get("float32", Array()), ints = dataset.get("int32", Array());
-    Array names = variables.keys();
-    for (int n = 0; n < names.size(); n++) {
-        String name = names[n];
-        Dictionary row = variables[name], raw = raw_components();
-        auto read_columns = [&](const Array &input, Array target, int first, int count) {
+    const Variant f32_key = String("float32"), i32_key = String("int32");
+    for (const auto &slot : compiled_variables) {
+        Dictionary raw;
+        Array f_arr, i_arr;
+        auto read_columns = [&](const Array &input, Array &target, int first, int count) {
             for (int c = 0; c < count; c++) {
                 int index = first + c;
                 nbvm::ColumnView column(index >= 0 && index < input.size() ? input[index] : Variant());
                 if (lane >= column.size) {
-                    problems.append("Missing native dataset output: " + name);
+                    problems.append("Missing native dataset output: " + slot.name);
                     continue;
                 }
                 target.append(column.at(lane));
             }
         };
-        read_columns(floats, raw["float32"], iv(row, "float32_start"), iv(row, "float32_components"));
-        read_columns(ints, raw["int32"], iv(row, "int32_start"), iv(row, "int32_components"));
-        values[name] = raw;
+        read_columns(floats, f_arr, slot.float32_start, slot.float32_components);
+        read_columns(ints, i_arr, slot.int32_start, slot.int32_components);
+        raw[f32_key] = f_arr;
+        raw[i32_key] = i_arr;
+        values[slot.name_key] = raw;
     }
     if (!problems.is_empty())
         values.clear();
     return result;
+}
+Dictionary NBNativeVMDataset::unpack_flat(const Dictionary &dataset, int lane) const {
+    Dictionary result;
+    if (lane < 0 || !errors.is_empty())
+        return result;
+    const Array floats = dataset.get("float32", Array()), ints = dataset.get("int32", Array());
+    const Variant f32_key = String("float32"), i32_key = String("int32");
+    for (const auto &slot : compiled_variables) {
+        if (slot.int32_components == 0 && slot.float32_components == 1) {
+            int index = slot.float32_start;
+            nbvm::ColumnView column(index >= 0 && index < floats.size() ? floats[index] : Variant());
+            if (lane < column.size)
+                result[slot.name_key] = column.at(lane);
+            continue;
+        }
+        if (slot.float32_components == 0 && slot.int32_components == 1) {
+            int index = slot.int32_start;
+            nbvm::ColumnView column(index >= 0 && index < ints.size() ? ints[index] : Variant());
+            if (lane < column.size)
+                result[slot.name_key] = column.at(lane);
+            continue;
+        }
+        Array f_arr, i_arr;
+        for (int c = 0; c < slot.float32_components; ++c) {
+            int index = slot.float32_start + c;
+            nbvm::ColumnView column(index >= 0 && index < floats.size() ? floats[index] : Variant());
+            if (lane < column.size)
+                f_arr.append(column.at(lane));
+        }
+        for (int c = 0; c < slot.int32_components; ++c) {
+            int index = slot.int32_start + c;
+            nbvm::ColumnView column(index >= 0 && index < ints.size() ? ints[index] : Variant());
+            if (lane < column.size)
+                i_arr.append(column.at(lane));
+        }
+        if (slot.int32_components == 0)
+            result[slot.name_key] = f_arr;
+        else if (slot.float32_components == 0)
+            result[slot.name_key] = i_arr;
+        else {
+            Dictionary raw;
+            raw[f32_key] = f_arr;
+            raw[i32_key] = i_arr;
+            result[slot.name_key] = raw;
+        }
+    }
+    return result;
+}
+bool NBNativeVMDataset::read_flat_value(const Dictionary &dataset, const String &name, Variant &out, int lane) const {
+    if (lane < 0 || !errors.is_empty())
+        return false;
+    const size_t *found = slot_by_name.getptr(StringName(name));
+    if (!found)
+        return false;
+    static const String k_f32("float32"), k_i32("int32");
+    const Array floats = dataset.get(k_f32, Array());
+    const Array ints = dataset.get(k_i32, Array());
+    return read_flat_by_slot(floats, ints, int32_t(*found), out, lane);
+}
+int32_t NBNativeVMDataset::find_slot(const String &name) const {
+    const size_t *found = slot_by_name.getptr(StringName(name));
+    return found ? int32_t(*found) : -1;
+}
+int32_t NBNativeVMDataset::find_slot_sn(const StringName &name) const {
+    const size_t *found = slot_by_name.getptr(name);
+    return found ? int32_t(*found) : -1;
+}
+bool NBNativeVMDataset::read_flat_by_slot(const Array &floats, const Array &ints, int32_t slot_idx,
+                                          Variant &out, int lane) const {
+    if (lane < 0 || slot_idx < 0 || size_t(slot_idx) >= compiled_variables.size() || !errors.is_empty())
+        return false;
+    const auto &slot = compiled_variables[size_t(slot_idx)];
+    static const String k_f32("float32"), k_i32("int32");
+    if (slot.int32_components == 0 && slot.float32_components == 1) {
+        int index = slot.float32_start;
+        nbvm::ColumnView column(index >= 0 && index < floats.size() ? floats[index] : Variant());
+        if (lane >= column.size)
+            return false;
+        out = column.at(lane);
+        return true;
+    }
+    if (slot.float32_components == 0 && slot.int32_components == 1) {
+        int index = slot.int32_start;
+        nbvm::ColumnView column(index >= 0 && index < ints.size() ? ints[index] : Variant());
+        if (lane >= column.size)
+            return false;
+        out = column.at(lane);
+        return true;
+    }
+    Array f_arr, i_arr;
+    for (int c = 0; c < slot.float32_components; ++c) {
+        int index = slot.float32_start + c;
+        nbvm::ColumnView column(index >= 0 && index < floats.size() ? floats[index] : Variant());
+        if (lane < column.size)
+            f_arr.append(column.at(lane));
+    }
+    for (int c = 0; c < slot.int32_components; ++c) {
+        int index = slot.int32_start + c;
+        nbvm::ColumnView column(index >= 0 && index < ints.size() ? ints[index] : Variant());
+        if (lane < column.size)
+            i_arr.append(column.at(lane));
+    }
+    if (slot.int32_components == 0)
+        out = f_arr;
+    else if (slot.float32_components == 0)
+        out = i_arr;
+    else {
+        Dictionary raw;
+        raw[k_f32] = f_arr;
+        raw[k_i32] = i_arr;
+        out = raw;
+    }
+    return true;
+}
+bool NBNativeVMDataset::read_flat_by_slot_raw(const NBRawPodColumns &raw, int32_t slot_idx, Variant &out,
+                                              int lane) const {
+    if (lane < 0 || slot_idx < 0 || size_t(slot_idx) >= compiled_variables.size() || !errors.is_empty())
+        return false;
+    const auto &slot = compiled_variables[size_t(slot_idx)];
+    auto read_f = [](uint32_t w) -> double {
+        float f = 0.0f;
+        std::memcpy(&f, &w, sizeof(float));
+        return double(f);
+    };
+    if (slot.int32_components == 0 && slot.float32_components == 1) {
+        int index = slot.float32_start;
+        if (index < 0 || size_t(index) >= raw.floats.size() || size_t(lane) >= raw.floats[size_t(index)].size())
+            return false;
+        out = read_f(raw.floats[size_t(index)][size_t(lane)]);
+        return true;
+    }
+    if (slot.float32_components == 0 && slot.int32_components == 1) {
+        int index = slot.int32_start;
+        if (index < 0 || size_t(index) >= raw.ints.size() || size_t(lane) >= raw.ints[size_t(index)].size())
+            return false;
+        out = int64_t(int32_t(raw.ints[size_t(index)][size_t(lane)]));
+        return true;
+    }
+    static const String k_f32("float32"), k_i32("int32");
+    Array f_arr, i_arr;
+    for (int c = 0; c < slot.float32_components; ++c) {
+        int index = slot.float32_start + c;
+        if (index >= 0 && size_t(index) < raw.floats.size() && size_t(lane) < raw.floats[size_t(index)].size())
+            f_arr.append(read_f(raw.floats[size_t(index)][size_t(lane)]));
+    }
+    for (int c = 0; c < slot.int32_components; ++c) {
+        int index = slot.int32_start + c;
+        if (index >= 0 && size_t(index) < raw.ints.size() && size_t(lane) < raw.ints[size_t(index)].size())
+            i_arr.append(int64_t(int32_t(raw.ints[size_t(index)][size_t(lane)])));
+    }
+    if (slot.int32_components == 0)
+        out = f_arr;
+    else if (slot.float32_components == 0)
+        out = i_arr;
+    else {
+        Dictionary d;
+        d[k_f32] = f_arr;
+        d[k_i32] = i_arr;
+        out = d;
+    }
+    return true;
+}
+bool NBNativeVMDataset::read_flat_word_raw(const NBRawPodColumns &raw, int32_t slot_idx, int component, bool is_int,
+                                           uint32_t &out_word, int lane) const {
+    if (lane < 0 || slot_idx < 0 || size_t(slot_idx) >= compiled_variables.size() || !errors.is_empty())
+        return false;
+    const auto &slot = compiled_variables[size_t(slot_idx)];
+    if (is_int) {
+        if (component < 0 || component >= slot.int32_components)
+            return false;
+        int index = slot.int32_start + component;
+        if (index < 0 || size_t(index) >= raw.ints.size() || size_t(lane) >= raw.ints[size_t(index)].size())
+            return false;
+        out_word = raw.ints[size_t(index)][size_t(lane)];
+        return true;
+    } else {
+        if (component < 0 || component >= slot.float32_components)
+            return false;
+        int index = slot.float32_start + component;
+        if (index < 0 || size_t(index) >= raw.floats.size() || size_t(lane) >= raw.floats[size_t(index)].size())
+            return false;
+        out_word = raw.floats[size_t(index)][size_t(lane)];
+        return true;
+    }
+}
+bool NBNativeVMDataset::read_flat_word_by_slot(const Array &floats, const Array &ints, int32_t slot_idx,
+                                               int component, bool is_int, uint32_t &out_word, int lane) const {
+    if (lane < 0 || slot_idx < 0 || size_t(slot_idx) >= compiled_variables.size() || !errors.is_empty())
+        return false;
+    const auto &slot = compiled_variables[size_t(slot_idx)];
+    if (is_int) {
+        if (component < 0 || component >= slot.int32_components)
+            return false;
+        int index = slot.int32_start + component;
+        if (index < 0 || index >= ints.size())
+            return false;
+        Variant col = ints[index];
+        if (col.get_type() == Variant::PACKED_INT32_ARRAY) {
+            PackedInt32Array arr = col;
+            if (lane >= arr.size())
+                return false;
+            out_word = uint32_t(arr.ptr()[lane]);
+            return true;
+        }
+        nbvm::ColumnView cv(col);
+        if (lane >= cv.size)
+            return false;
+        out_word = uint32_t(int64_t(cv.at(lane)));
+        return true;
+    } else {
+        if (component < 0 || component >= slot.float32_components)
+            return false;
+        int index = slot.float32_start + component;
+        if (index < 0 || index >= floats.size())
+            return false;
+        Variant col = floats[index];
+        if (col.get_type() == Variant::PACKED_FLOAT32_ARRAY) {
+            PackedFloat32Array arr = col;
+            if (lane >= arr.size())
+                return false;
+            float f = arr.ptr()[lane];
+            std::memcpy(&out_word, &f, sizeof(uint32_t));
+            return true;
+        }
+        nbvm::ColumnView cv(col);
+        if (lane >= cv.size)
+            return false;
+        float f = float(double(cv.at(lane)));
+        std::memcpy(&out_word, &f, sizeof(uint32_t));
+        return true;
+    }
+}
+Array NBNativeVMDataset::variable_names() const {
+    Array out;
+    out.resize(int64_t(compiled_variables.size()));
+    for (size_t i = 0; i < compiled_variables.size(); ++i)
+        out[int64_t(i)] = compiled_variables[i].name_key;
+    return out;
+}
+bool NBNativeVMDataset::read_spawn_event(const Dictionary &dataset, const String &name, Dictionary &event,
+                                         int64_t order, String &error, int lane) const {
+    const size_t *found = slot_by_name.getptr(StringName(name));
+    if (!found) {
+        error = "Missing native SpawnInfo output.";
+        return false;
+    }
+    const VariableSlot &slot = compiled_variables[*found];
+    if (slot.float32_components != 2 || slot.int32_components != 2 || slot.type != "NiagaraSpawnInfo") {
+        error = "Invalid native SpawnInfo layout.";
+        return false;
+    }
+    const Array floats = dataset.get("float32", Array()), ints = dataset.get("int32", Array());
+    if (slot.float32_start + 1 >= floats.size() || slot.int32_start + 1 >= ints.size()) {
+        error = "Missing native SpawnInfo output.";
+        return false;
+    }
+    nbvm::ColumnView f0(floats[slot.float32_start]), f1(floats[slot.float32_start + 1]),
+        i0(ints[slot.int32_start]), i1(ints[slot.int32_start + 1]);
+    if (lane < 0 || lane >= f0.size || lane >= f1.size || lane >= i0.size || lane >= i1.size) {
+        error = "Missing native SpawnInfo output.";
+        return false;
+    }
+    event["count"] = std::max(int(int64_t(i0.at(lane))), 0);
+    event["start_dt"] = f0.at(lane);
+    event["interval"] = f1.at(lane);
+    event["group"] = i1.at(lane);
+    event["order"] = order;
+    return true;
+}
+bool NBNativeVMDataset::read_spawn_event_pod(const Array &floats, const Array &ints, int32_t slot_idx,
+                                             int &out_count, double &out_start_dt, double &out_interval,
+                                             int &out_group, String &error, int lane) const {
+    if (slot_idx < 0 || size_t(slot_idx) >= compiled_variables.size()) {
+        error = "Missing native SpawnInfo output.";
+        return false;
+    }
+    const VariableSlot &slot = compiled_variables[size_t(slot_idx)];
+    if (slot.float32_components != 2 || slot.int32_components != 2 || slot.type != "NiagaraSpawnInfo") {
+        error = "Invalid native SpawnInfo layout.";
+        return false;
+    }
+    if (slot.float32_start + 1 >= floats.size() || slot.int32_start + 1 >= ints.size() || lane < 0) {
+        error = "Missing native SpawnInfo output.";
+        return false;
+    }
+    Variant vf0 = floats[slot.float32_start], vf1 = floats[slot.float32_start + 1],
+            vi0 = ints[slot.int32_start], vi1 = ints[slot.int32_start + 1];
+    if (vf0.get_type() == Variant::PACKED_FLOAT32_ARRAY && vf1.get_type() == Variant::PACKED_FLOAT32_ARRAY &&
+        vi0.get_type() == Variant::PACKED_INT32_ARRAY && vi1.get_type() == Variant::PACKED_INT32_ARRAY) {
+        PackedFloat32Array f0 = vf0, f1 = vf1;
+        PackedInt32Array i0 = vi0, i1 = vi1;
+        if (lane >= f0.size() || lane >= f1.size() || lane >= i0.size() || lane >= i1.size()) {
+            error = "Missing native SpawnInfo output.";
+            return false;
+        }
+        out_count = std::max(int(i0.ptr()[lane]), 0);
+        out_start_dt = double(f0.ptr()[lane]);
+        out_interval = double(f1.ptr()[lane]);
+        out_group = int(i1.ptr()[lane]);
+        return true;
+    }
+    nbvm::ColumnView f0(vf0), f1(vf1), i0(vi0), i1(vi1);
+    if (lane >= f0.size || lane >= f1.size || lane >= i0.size || lane >= i1.size) {
+        error = "Missing native SpawnInfo output.";
+        return false;
+    }
+    out_count = std::max(int(int64_t(i0.at(lane))), 0);
+    out_start_dt = double(f0.at(lane));
+    out_interval = double(f1.at(lane));
+    out_group = int(int64_t(i1.at(lane)));
+    return true;
+}
+bool NBNativeVMDataset::read_spawn_event_raw(const NBRawPodColumns &raw, int32_t slot_idx, int &out_count,
+                                             double &out_start_dt, double &out_interval, int &out_group,
+                                             String &error, int lane) const {
+    if (slot_idx < 0 || size_t(slot_idx) >= compiled_variables.size()) {
+        error = "Missing native SpawnInfo output.";
+        return false;
+    }
+    const VariableSlot &slot = compiled_variables[size_t(slot_idx)];
+    if (slot.float32_components != 2 || slot.int32_components != 2 || slot.type != "NiagaraSpawnInfo") {
+        error = "Invalid native SpawnInfo layout.";
+        return false;
+    }
+    if (lane < 0 || size_t(slot.float32_start + 1) >= raw.floats.size() ||
+        size_t(slot.int32_start + 1) >= raw.ints.size()) {
+        error = "Missing native SpawnInfo output.";
+        return false;
+    }
+    const auto &f0 = raw.floats[size_t(slot.float32_start)];
+    const auto &f1 = raw.floats[size_t(slot.float32_start + 1)];
+    const auto &i0 = raw.ints[size_t(slot.int32_start)];
+    const auto &i1 = raw.ints[size_t(slot.int32_start + 1)];
+    if (size_t(lane) >= f0.size() || size_t(lane) >= f1.size() || size_t(lane) >= i0.size() ||
+        size_t(lane) >= i1.size()) {
+        error = "Missing native SpawnInfo output.";
+        return false;
+    }
+    float sf0 = 0.0f, sf1 = 0.0f;
+    std::memcpy(&sf0, &f0[size_t(lane)], sizeof(float));
+    std::memcpy(&sf1, &f1[size_t(lane)], sizeof(float));
+    out_count = std::max(int(int32_t(i0[size_t(lane)])), 0);
+    out_start_dt = double(sf0);
+    out_interval = double(sf1);
+    out_group = int(int32_t(i1[size_t(lane)]));
+    return true;
 }
 Variant NBNativeVMDataset::value(const Dictionary &raw) {
     Array floats = raw.get("float32", Array()), ints = raw.get("int32", Array());
@@ -448,6 +811,9 @@ TypedArray<String> NBNativeVMParticles::configure(const Dictionary &program, con
     external_defaults = Dictionary();
     variables = Array();
     columns = column_map();
+    dataset0_float_inputs.clear();
+    dataset0_int_inputs.clear();
+    compiled_view_fields.clear();
     event_layouts = Dictionary();
     event_layouts["inputs"] = Dictionary();
     event_layouts["outputs"] = Dictionary();
@@ -575,6 +941,56 @@ TypedArray<String> NBNativeVMParticles::configure(const Dictionary &program, con
         }
     }
     ready = errors.is_empty();
+    if (ready) {
+        Array in_mappings = program["inputs"];
+        for (int n = 0; n < in_mappings.size(); ++n) {
+            Dictionary row = in_mappings[n];
+            if (iv(row, "dataset") != 0)
+                continue;
+            int comp = iv(row, "component");
+            String type = row.get("type", "");
+            if (type == "float32") {
+                if (std::find(dataset0_float_inputs.begin(), dataset0_float_inputs.end(), comp) ==
+                    dataset0_float_inputs.end())
+                    dataset0_float_inputs.push_back(comp);
+            } else if (type == "int32") {
+                if (std::find(dataset0_int_inputs.begin(), dataset0_int_inputs.end(), comp) ==
+                    dataset0_int_inputs.end())
+                    dataset0_int_inputs.push_back(comp);
+            }
+        }
+        compiled_view_fields.reserve(size_t(variables.size()));
+        for (int n = 0; n < variables.size(); ++n) {
+            Dictionary row = variables[n];
+            CompiledViewField cf;
+            cf.name = row["name"];
+            cf.source_type = row["type"];
+            Type type = type_for(cf.source_type);
+            cf.width = type.width;
+            cf.integer = type.integer;
+            cf.kind = String(type.type) == "bool" ? 1 : String(type.type) == "color" ? 2 : String(type.type) == "quat" ? 3 : 0;
+            cf.f_start = iv(row, "float32_start");
+            cf.f_count = iv(row, "float32_components");
+            cf.i_start = iv(row, "int32_start");
+            cf.i_count = iv(row, "int32_components");
+            String attr_str = String("Particles.") + cf.name;
+            cf.attr_var = attr_str;
+            cf.attr_key = StringName(attr_str);
+            String field;
+            for (auto item : EXTRA) if (cf.name == item.attribute) { field = item.view; break; }
+            for (auto item : FIELDS) if (cf.name == item.attribute) { field = item.view; break; }
+            cf.has_field = !field.is_empty();
+            if (cf.has_field) {
+                cf.field_var = field;
+                cf.field_key = StringName(field);
+            }
+            if (cf.name == "UVScale") cf.special = 1;
+            else if (cf.name == "SpriteRotation") cf.special = 2;
+            else if (cf.name.begins_with("DynamicMaterialParameter")) cf.special = 3;
+            compiled_view_fields.push_back(std::move(cf));
+        }
+        executor->bake_default_constants(external_defaults, default_const_words, has_default_const);
+    }
     return errors;
 }
 Dictionary NBNativeVMParticles::parameter_values(const Dictionary &values) {
@@ -804,10 +1220,11 @@ Dictionary NBNativeVMParticles::project_dataset(const Dictionary &dataset, const
 }
 Ref<NBNativeParticleView> NBNativeVMParticles::create_view(const Dictionary &dataset, const Array &metadata,
                                                            const Array &layout, const PackedInt32Array &indices,
-                                                           const PackedInt32Array &counts) {
+                                                           const PackedInt32Array &counts,
+                                                           bool metadata_has_attributes) {
     Ref<NBNativeParticleView> view;
     view.instantiate();
-    view->initialize(metadata);
+    view->initialize(metadata, metadata_has_attributes);
     if ((!indices.is_empty() || !counts.is_empty()) && (indices.size() != metadata.size() || counts.size() != metadata.size())) {
         view->add_error("Invalid resident tick metadata columns.");
         return view;
@@ -867,27 +1284,276 @@ Ref<NBNativeParticleView> NBNativeVMParticles::create_view(const Dictionary &dat
         else if (!field.is_empty()) view->add_field(field, read);
         if(!field.is_empty() && !type.integer && type.width>0) {
             auto component=[binding](int64_t lane,int n){return float(binding->floats[size_t(n)].number_at(lane));};
-            if(name=="SpriteRotation")
+            bool all_packed = true;
+            for (int c = 0; c < type.width; ++c)
+                if (!binding->floats[size_t(c)].float_data)
+                    all_packed = false;
+            if(name=="SpriteRotation") {
                 view->add_native_field<double>(field,[component](int64_t lane){return double(component(lane,0))*(3.14159265358979323846/180.);});
-            else if(name.begins_with("DynamicMaterialParameter") || kind==2)
+                if (all_packed)
+                    view->set_fast_float_columns<double>(field, binding->floats[0].float_data, nullptr, nullptr, nullptr, 3.14159265358979323846/180.);
+            } else if(name.begins_with("DynamicMaterialParameter") || kind==2) {
                 view->add_native_field<Color>(field,[component](int64_t lane){return Color(component(lane,0),component(lane,1),component(lane,2),component(lane,3));});
-            else if(kind==3)
+                if (all_packed)
+                    view->set_fast_float_columns<Color>(field, binding->floats[0].float_data, binding->floats[1].float_data, binding->floats[2].float_data, binding->floats[3].float_data);
+            } else if(kind==3) {
                 view->add_native_field<Quaternion>(field,[component](int64_t lane){return Quaternion(component(lane,0),component(lane,1),component(lane,2),component(lane,3));});
-            else if(type.width==1)
+                if (all_packed)
+                    view->set_fast_float_columns<Quaternion>(field, binding->floats[0].float_data, binding->floats[1].float_data, binding->floats[2].float_data, binding->floats[3].float_data);
+            } else if(type.width==1) {
                 view->add_native_field<double>(field,[component](int64_t lane){return double(component(lane,0));});
-            else if(type.width==2 && name!="UVScale")
+                if (all_packed)
+                    view->set_fast_float_columns<double>(field, binding->floats[0].float_data);
+            } else if(type.width==2 && name!="UVScale") {
                 view->add_native_field<Vector2>(field,[component](int64_t lane){return Vector2(component(lane,0),component(lane,1));});
-            else if(type.width==3)
+                if (all_packed)
+                    view->set_fast_float_columns<Vector2>(field, binding->floats[0].float_data, binding->floats[1].float_data);
+            } else if(type.width==3) {
                 view->add_native_field<Vector3>(field,[component](int64_t lane){return Vector3(component(lane,0),component(lane,1),component(lane,2));});
+                if (all_packed)
+                    view->set_fast_float_columns<Vector3>(field, binding->floats[0].float_data, binding->floats[1].float_data, binding->floats[2].float_data);
+            }
         }
         if(name=="UVScale") {
             view->add_native_field<double>("uv_flip",[binding](int64_t lane){return double(float(binding->floats[0].number_at(lane)));});
             view->add_native_field<double>("uv_flip_y",[binding](int64_t lane){return double(float(binding->floats[1].number_at(lane)));});
+            if (binding->floats[0].float_data)
+                view->set_fast_float_columns<double>("uv_flip", binding->floats[0].float_data);
+            if (binding->floats[1].float_data)
+                view->set_fast_float_columns<double>("uv_flip_y", binding->floats[1].float_data);
         }
     }
     view->add_field("alive", [](int64_t) { return true; });
     view->add_field("newborn", [](int64_t) { return false; });
     if (!indices.is_empty()) {
+        view->add_field("update_execution_index", [indices, metadata](int64_t lane) -> Variant {
+            return indices[lane] >= 0 ? Variant(int64_t(indices[lane])) : Dictionary(metadata[lane]).get("update_execution_index", Variant());
+        });
+        view->add_field("update_execution_count", [indices, counts, metadata](int64_t lane) -> Variant {
+            return indices[lane] >= 0 ? Variant(int64_t(counts[lane])) : Dictionary(metadata[lane]).get("update_execution_count", Variant());
+        });
+    }
+    return view;
+}
+Ref<NBNativeParticleView> NBNativeVMParticles::create_view_compiled(const Dictionary &dataset,
+                                                                    const Array &metadata,
+                                                                    const PackedInt32Array &indices,
+                                                                    const PackedInt32Array &counts,
+                                                                    bool metadata_has_attributes) const {
+    if (compiled_view_fields.empty())
+        return create_view(dataset, metadata, variables, indices, counts, metadata_has_attributes);
+    if ((!indices.is_empty() || !counts.is_empty()) &&
+        (indices.size() != metadata.size() || counts.size() != metadata.size())) {
+        Ref<NBNativeParticleView> err_view;
+        err_view.instantiate();
+        err_view->initialize(metadata, metadata_has_attributes);
+        err_view->add_error("Invalid resident tick metadata columns.");
+        return err_view;
+    }
+    const int64_t lanes = metadata.size();
+    Array float_inputs = dataset.get("float32", Array()), int_inputs = dataset.get("int32", Array());
+    const int64_t f_total = float_inputs.size(), i_total = int_inputs.size();
+    // Pre-extract raw pointers for all packed columns once (avoids repeated Variant unpacks).
+    std::vector<const float *> f_ptrs(size_t(f_total), nullptr);
+    for (int64_t c = 0; c < f_total; ++c) {
+        if (float_inputs[c].get_type() == Variant::PACKED_FLOAT32_ARRAY) {
+            PackedFloat32Array arr = float_inputs[c];
+            if (arr.size() >= lanes)
+                f_ptrs[size_t(c)] = arr.ptr();
+        }
+    }
+    std::vector<const int32_t *> i_ptrs(size_t(i_total), nullptr);
+    for (int64_t c = 0; c < i_total; ++c) {
+        if (int_inputs[c].get_type() == Variant::PACKED_INT32_ARRAY) {
+            PackedInt32Array arr = int_inputs[c];
+            if (arr.size() >= lanes)
+                i_ptrs[size_t(c)] = arr.ptr();
+        }
+    }
+    // Verify all compiled fields can use the zero-allocation fast path; fall back if any column is non-packed or custom width 0.
+    for (const auto &cf : compiled_view_fields) {
+        if (cf.width <= 0)
+            return create_view(dataset, metadata, variables, indices, counts, metadata_has_attributes);
+        if (cf.integer) {
+            if (cf.width != 1 || cf.i_count < 1 || cf.i_start < 0 || cf.i_start >= i_total ||
+                !i_ptrs[size_t(cf.i_start)])
+                return create_view(dataset, metadata, variables, indices, counts, metadata_has_attributes);
+        } else {
+            if (cf.f_count < cf.width || cf.f_start < 0 || cf.f_start + cf.width > f_total)
+                return create_view(dataset, metadata, variables, indices, counts, metadata_has_attributes);
+            for (int k = 0; k < cf.width; ++k)
+                if (!f_ptrs[size_t(cf.f_start + k)])
+                    return create_view(dataset, metadata, variables, indices, counts, metadata_has_attributes);
+        }
+    }
+    Ref<NBNativeParticleView> view;
+    view.instantiate();
+    view->initialize(metadata, metadata_has_attributes);
+    view->retain_storage(float_inputs);
+    view->retain_storage(int_inputs);
+    view->reserve_readers(compiled_view_fields.size() * 2 + 8);
+    static const StringName sn_uv_flip("uv_flip"), sn_uv_flip_y("uv_flip_y");
+    static const Variant v_uv_flip = String("uv_flip"), v_uv_flip_y = String("uv_flip_y");
+    for (const auto &cf : compiled_view_fields) {
+        if (cf.integer) {
+            const int32_t *ip = i_ptrs[size_t(cf.i_start)];
+            const bool is_bool = (cf.kind == 1);
+            view->add_fast_int_attribute(cf.attr_key, cf.attr_var, ip, is_bool);
+            if (cf.has_field)
+                view->add_fast_int_field(cf.field_key, cf.field_var, ip, is_bool);
+        } else {
+            const float *p0 = f_ptrs[size_t(cf.f_start)];
+            const float *p1 = cf.width > 1 ? f_ptrs[size_t(cf.f_start + 1)] : nullptr;
+            const float *p2 = cf.width > 2 ? f_ptrs[size_t(cf.f_start + 2)] : nullptr;
+            const float *p3 = cf.width > 3 ? f_ptrs[size_t(cf.f_start + 3)] : nullptr;
+            const int attr_kind_tag = cf.width == 1 ? 1
+                                    : cf.width == 2 ? 2
+                                    : cf.width == 3 ? 3
+                                    : cf.kind == 2  ? 4
+                                    : cf.kind == 3  ? 5
+                                                    : 0;
+            const bool attr_vec4 = (cf.width == 4 && cf.kind != 2 && cf.kind != 3);
+            view->add_fast_float_attribute(cf.attr_key, cf.attr_var, attr_kind_tag, p0, p1, p2, p3, attr_vec4);
+            if (cf.special == 1) {
+                view->add_fast_float_field(sn_uv_flip, v_uv_flip, 1, p0);
+                view->add_fast_float_field(sn_uv_flip_y, v_uv_flip_y, 1, p1);
+            } else if (cf.special == 2) {
+                view->add_fast_float_field(cf.field_key, cf.field_var, 1, p0, nullptr, nullptr, nullptr,
+                                           3.14159265358979323846 / 180.);
+            } else if (cf.special == 3) {
+                view->add_fast_float_field(cf.field_key, cf.field_var, 4, p0, p1, p2, p3, 1., false);
+            } else if (cf.has_field) {
+                view->add_fast_float_field(cf.field_key, cf.field_var, attr_kind_tag, p0, p1, p2, p3, 1., attr_vec4);
+            }
+        }
+    }
+    view->add_field("alive", [](int64_t) { return true; });
+    view->add_field("newborn", [](int64_t) { return false; });
+    if (!indices.is_empty()) {
+        view->add_field("update_execution_index", [indices, metadata](int64_t lane) -> Variant {
+            return indices[lane] >= 0 ? Variant(int64_t(indices[lane])) : Dictionary(metadata[lane]).get("update_execution_index", Variant());
+        });
+        view->add_field("update_execution_count", [indices, counts, metadata](int64_t lane) -> Variant {
+            return indices[lane] >= 0 ? Variant(int64_t(counts[lane])) : Dictionary(metadata[lane]).get("update_execution_count", Variant());
+        });
+    }
+    return view;
+}
+Ref<NBNativeParticleView> NBNativeVMParticles::create_view_compiled_raw(
+    const std::shared_ptr<NBRawPodColumns> &raw_cols, const Array &metadata,
+    const PackedInt32Array &indices, const PackedInt32Array &counts, bool metadata_has_attributes,
+    const Ref<NBNativeParticleView> &reuse) const {
+    if (!raw_cols || compiled_view_fields.empty())
+        return Ref<NBNativeParticleView>();
+    if ((!indices.is_empty() || !counts.is_empty()) &&
+        (indices.size() != metadata.size() || counts.size() != metadata.size())) {
+        Ref<NBNativeParticleView> err_view;
+        err_view.instantiate();
+        err_view->initialize(metadata, metadata_has_attributes);
+        err_view->add_error("Invalid resident tick metadata columns.");
+        return err_view;
+    }
+    const size_t lanes = size_t(metadata.size());
+    const auto &rf = raw_cols->floats;
+    const auto &ri = raw_cols->ints;
+    for (const auto &cf : compiled_view_fields) {
+        if (cf.width <= 0)
+            return Ref<NBNativeParticleView>();
+        if (cf.integer) {
+            if (cf.width != 1 || cf.i_count < 1 || cf.i_start < 0 || size_t(cf.i_start) >= ri.size() ||
+                ri[size_t(cf.i_start)].size() < lanes)
+                return Ref<NBNativeParticleView>();
+        } else {
+            if (cf.f_count < cf.width || cf.f_start < 0 || size_t(cf.f_start + cf.width) > rf.size())
+                return Ref<NBNativeParticleView>();
+            for (int k = 0; k < cf.width; ++k)
+                if (rf[size_t(cf.f_start + k)].size() < lanes)
+                    return Ref<NBNativeParticleView>();
+        }
+    }
+    const bool want_tick_readers = !indices.is_empty();
+    const uint64_t my_id = get_instance_id();
+    if (reuse.is_valid() && reuse->compiled_schema_id == my_id && reuse->compiled_schema_rev == layout_revision &&
+        reuse->compiled_has_tick_readers == want_tick_readers &&
+        reuse->reader_count() >= (want_tick_readers ? reuse->compiled_tick_reader_start + 2 : 3)) {
+        reuse->reset_for_rebind(metadata, metadata_has_attributes, raw_cols);
+        // reader[0] is "attributes" created by NBNativeParticleView::initialize().
+        size_t ridx = 1;
+        for (const auto &cf : compiled_view_fields) {
+            if (cf.integer) {
+                const int32_t *ip = reinterpret_cast<const int32_t *>(ri[size_t(cf.i_start)].data());
+                reuse->rebind_reader_int(ridx++, ip);
+                if (cf.has_field)
+                    reuse->rebind_reader_int(ridx++, ip);
+            } else {
+                const float *p0 = reinterpret_cast<const float *>(rf[size_t(cf.f_start)].data());
+                const float *p1 = cf.width > 1 ? reinterpret_cast<const float *>(rf[size_t(cf.f_start + 1)].data()) : nullptr;
+                const float *p2 = cf.width > 2 ? reinterpret_cast<const float *>(rf[size_t(cf.f_start + 2)].data()) : nullptr;
+                const float *p3 = cf.width > 3 ? reinterpret_cast<const float *>(rf[size_t(cf.f_start + 3)].data()) : nullptr;
+                reuse->rebind_reader_float(ridx++, p0, p1, p2, p3);
+                if (cf.special == 1) {
+                    reuse->rebind_reader_float(ridx++, p0, nullptr, nullptr, nullptr);
+                    reuse->rebind_reader_float(ridx++, p1, nullptr, nullptr, nullptr);
+                } else if (cf.special == 2) {
+                    reuse->rebind_reader_float(ridx++, p0, nullptr, nullptr, nullptr);
+                } else if (cf.special == 3) {
+                    reuse->rebind_reader_float(ridx++, p0, p1, p2, p3);
+                } else if (cf.has_field) {
+                    reuse->rebind_reader_float(ridx++, p0, p1, p2, p3);
+                }
+            }
+        }
+        if (want_tick_readers)
+            reuse->rebind_tick_lambdas(reuse->compiled_tick_reader_start, indices, counts, metadata);
+        return reuse;
+    }
+    Ref<NBNativeParticleView> view;
+    view.instantiate();
+    view->initialize(metadata, metadata_has_attributes);
+    view->retain_native_storage(raw_cols);
+    view->reserve_readers(compiled_view_fields.size() * 2 + 8);
+    static const StringName sn_uv_flip("uv_flip"), sn_uv_flip_y("uv_flip_y");
+    static const Variant v_uv_flip = String("uv_flip"), v_uv_flip_y = String("uv_flip_y");
+    for (const auto &cf : compiled_view_fields) {
+        if (cf.integer) {
+            const int32_t *ip = reinterpret_cast<const int32_t *>(ri[size_t(cf.i_start)].data());
+            const bool is_bool = (cf.kind == 1);
+            view->add_fast_int_attribute(cf.attr_key, cf.attr_var, ip, is_bool);
+            if (cf.has_field)
+                view->add_fast_int_field(cf.field_key, cf.field_var, ip, is_bool);
+        } else {
+            const float *p0 = reinterpret_cast<const float *>(rf[size_t(cf.f_start)].data());
+            const float *p1 = cf.width > 1 ? reinterpret_cast<const float *>(rf[size_t(cf.f_start + 1)].data()) : nullptr;
+            const float *p2 = cf.width > 2 ? reinterpret_cast<const float *>(rf[size_t(cf.f_start + 2)].data()) : nullptr;
+            const float *p3 = cf.width > 3 ? reinterpret_cast<const float *>(rf[size_t(cf.f_start + 3)].data()) : nullptr;
+            const int attr_kind_tag = cf.width == 1 ? 1
+                                    : cf.width == 2 ? 2
+                                    : cf.width == 3 ? 3
+                                    : cf.kind == 2  ? 4
+                                    : cf.kind == 3  ? 5
+                                                    : 0;
+            const bool attr_vec4 = (cf.width == 4 && cf.kind != 2 && cf.kind != 3);
+            view->add_fast_float_attribute(cf.attr_key, cf.attr_var, attr_kind_tag, p0, p1, p2, p3, attr_vec4);
+            if (cf.special == 1) {
+                view->add_fast_float_field(sn_uv_flip, v_uv_flip, 1, p0);
+                view->add_fast_float_field(sn_uv_flip_y, v_uv_flip_y, 1, p1);
+            } else if (cf.special == 2) {
+                view->add_fast_float_field(cf.field_key, cf.field_var, 1, p0, nullptr, nullptr, nullptr,
+                                           3.14159265358979323846 / 180.);
+            } else if (cf.special == 3) {
+                view->add_fast_float_field(cf.field_key, cf.field_var, 4, p0, p1, p2, p3, 1., false);
+            } else if (cf.has_field) {
+                view->add_fast_float_field(cf.field_key, cf.field_var, attr_kind_tag, p0, p1, p2, p3, 1., attr_vec4);
+            }
+        }
+    }
+    view->add_field("alive", [](int64_t) { return true; });
+    view->add_field("newborn", [](int64_t) { return false; });
+    view->compiled_schema_id = my_id;
+    view->compiled_schema_rev = layout_revision;
+    view->compiled_has_tick_readers = want_tick_readers;
+    if (want_tick_readers) {
+        view->compiled_tick_reader_start = view->reader_count();
         view->add_field("update_execution_index", [indices, metadata](int64_t lane) -> Variant {
             return indices[lane] >= 0 ? Variant(int64_t(indices[lane])) : Dictionary(metadata[lane]).get("update_execution_index", Variant());
         });
@@ -968,6 +1634,70 @@ Dictionary NBNativeVMParticles::run_buffer(const Ref<NBNativeParticleBuffer> &bu
     return execute_dataset(input["dataset"], buffer->metadata(), current, previous, random, event_inputs, ids,
                            offset, buffer);
 }
+Dictionary NBNativeVMParticles::run_fast_spawn(int count, const Dictionary &default_meta,
+                                               const Dictionary &current, const Dictionary &previous,
+                                               const Ref<NBNativeVMRandom> &random,
+                                               const Dictionary &event_inputs, const Ref<NBNativeVMIDs> &ids,
+                                               int offset) {
+    if (!ready || count < 0 || offset < 0)
+        return failure("Invalid native fast spawn arguments.", "particles");
+    Dictionary primary;
+    primary["float32"] = Array();
+    primary["int32"] = Array();
+    primary["instance_offset"] = offset;
+    Array sets;
+    sets.append(primary);
+    Dictionary event_layout_inputs = event_layouts["inputs"];
+    Array event_indices = event_layout_inputs.keys();
+    for (int n = 0; n < event_indices.size(); n++) {
+        int index = int(int64_t(event_indices[n]));
+        if (event_inputs.get(index, Variant()).get_type() != Variant::DICTIONARY)
+            return failure("Missing native event input dataset.", "particles");
+        while (sets.size() <= index)
+            sets.append(Dictionary());
+        sets[index] = event_inputs[index];
+    }
+    Dictionary parameters;
+    parameters["current"] = current;
+    parameters["previous"] = previous;
+    Dictionary id_states;
+    if (ids.is_valid())
+        id_states[0] = ids;
+    Dictionary actual = executor->execute_frame(parameters, sets, count, random, id_states, true, &external_defaults);
+    if (!Array(actual["errors"]).is_empty()) {
+        Dictionary result;
+        result["errors"] = actual["errors"];
+        result["particles"] = Array();
+        return result;
+    }
+    Array output_sets = actual["datasets"], indices = actual["dataset_indices"];
+    Array kept = indices[0];
+    Array metadata;
+    metadata.resize(kept.size());
+    metadata.fill(default_meta);
+    Ref<NBNativeParticleBuffer> output;
+    output.instantiate();
+    const bool has_meta_attrs =
+        default_meta.has("attributes") && !Dictionary(default_meta["attributes"]).is_empty();
+    output->initialize(Ref<NBNativeVMParticles>(this), output_sets[0], metadata, false, has_meta_attrs);
+    Dictionary decoded, events;
+    decoded["buffer"] = output;
+    decoded["errors"] = TypedArray<String>();
+    decoded["datasets"] = output_sets;
+    decoded["events"] = events;
+    Dictionary layouts = event_layouts["outputs"];
+    if (!layouts.is_empty()) {
+        Array keys = layouts.keys(), counts = actual["dataset_counts"];
+        for (int n = 0; n < keys.size(); n++) {
+            int index = int(int64_t(keys[n]));
+            Dictionary row = layouts[index], event;
+            event["data"] = output_sets[index];
+            event["count"] = counts[index];
+            events[row["name"]] = event;
+        }
+    }
+    return decoded;
+}
 Dictionary NBNativeVMParticles::execute_dataset(const Dictionary &dataset, const Array &particles,
                                                 const Dictionary &current, const Dictionary &previous,
                                                 const Ref<NBNativeVMRandom> &random,
@@ -976,15 +1706,16 @@ Dictionary NBNativeVMParticles::execute_dataset(const Dictionary &dataset, const
     if (offset < 0)
         return failure("Negative native particle dataset offset.", "particles");
     Array sets;
-    Dictionary primary = dataset.duplicate();
-    for (String type : {String("float32"), String("int32")})
-        primary[type] = Array(primary.get(type, Array())).duplicate();
-    sets.append(primary);
-    primary["instance_offset"] = offset;
-    if (offset > 0)
-        for (String type : {String("float32"), String("int32")}) {
-            Array columns = primary[type];
-            for (int c = 0; c < columns.size(); c++) {
+    Dictionary primary;
+    if (capture_execution || (offset > 0 && (!dataset0_float_inputs.empty() || !dataset0_int_inputs.empty()))) {
+        primary = dataset.duplicate();
+        for (String type : {String("float32"), String("int32")})
+            primary[type] = Array(primary.get(type, Array())).duplicate();
+        primary["instance_offset"] = offset;
+        if (offset > 0) {
+            auto prefix_column = [&](Array &columns, int c) {
+                if (c < 0 || c >= columns.size())
+                    return;
                 Variant column = columns[c];
                 if (column.get_type() == Variant::PACKED_FLOAT32_ARRAY) {
                     PackedFloat32Array values = column, prefixed;
@@ -994,7 +1725,7 @@ Dictionary NBNativeVMParticles::execute_dataset(const Dictionary &dataset, const
                     if (values.size())
                         std::memcpy(target + offset, values.ptr(), values.size() * sizeof(float));
                     columns[c] = prefixed;
-                    continue;
+                    return;
                 }
                 if (column.get_type() == Variant::PACKED_INT32_ARRAY) {
                     PackedInt32Array values = column, prefixed;
@@ -1004,15 +1735,33 @@ Dictionary NBNativeVMParticles::execute_dataset(const Dictionary &dataset, const
                     if (values.size())
                         std::memcpy(target + offset, values.ptr(), values.size() * sizeof(int32_t));
                     columns[c] = prefixed;
-                    continue;
+                    return;
                 }
                 Array prefixed;
                 prefixed.resize(offset);
                 prefixed.fill(0);
                 prefixed.append_array(columns[c]);
                 columns[c] = prefixed;
+            };
+            if (capture_execution) {
+                for (String type : {String("float32"), String("int32")}) {
+                    Array columns = primary[type];
+                    for (int c = 0; c < columns.size(); c++)
+                        prefix_column(columns, c);
+                }
+            } else {
+                Array f_cols = primary["float32"], i_cols = primary["int32"];
+                for (int c : dataset0_float_inputs)
+                    prefix_column(f_cols, c);
+                for (int c : dataset0_int_inputs)
+                    prefix_column(i_cols, c);
             }
         }
+    } else {
+        primary = dataset.duplicate();
+        primary["instance_offset"] = offset;
+    }
+    sets.append(primary);
     Dictionary event_layout_inputs = event_layouts["inputs"];
     Array event_indices = event_layout_inputs.keys();
     for (int n = 0; n < event_indices.size(); n++) {
@@ -1026,8 +1775,8 @@ Dictionary NBNativeVMParticles::execute_dataset(const Dictionary &dataset, const
     Dictionary parameters;
     if (capture_execution) {
         Dictionary current_values = external_defaults.duplicate(), previous_values = external_defaults.duplicate();
-        current_values.merge(parameter_values(current), true);
-        previous_values.merge(parameter_values(previous), true);
+        NBNativeUserParameters::merge_user_parameters(current_values, parameter_values(current));
+        NBNativeUserParameters::merge_user_parameters(previous_values, parameter_values(previous));
         parameters["current"] = current_values;
         parameters["previous"] = previous_values;
         last_execution = Dictionary();
@@ -1071,15 +1820,30 @@ Dictionary NBNativeVMParticles::execute_dataset(const Dictionary &dataset, const
     Dictionary decoded, events;
     if (resident.is_valid()) {
         Array kept = indices[0], metadata;
-        for (int n = 0; n < kept.size(); ++n) {
-            int64_t index = kept[n];
-            if (index < 0 || index >= particles.size())
-                return failure("Invalid resident particle compaction index.", "particles");
-            metadata.append(particles[index]);
+        bool is_identity = (kept.size() == particles.size());
+        if (is_identity) {
+            for (int n = 0; n < kept.size(); ++n) {
+                if (int64_t(kept[n]) != n) {
+                    is_identity = false;
+                    break;
+                }
+            }
+        }
+        if (is_identity) {
+            metadata = particles;
+        } else {
+            metadata.resize(kept.size());
+            for (int n = 0; n < kept.size(); ++n) {
+                int64_t index = kept[n];
+                if (index < 0 || index >= particles.size())
+                    return failure("Invalid resident particle compaction index.", "particles");
+                metadata[n] = particles[index];
+            }
         }
         Ref<NBNativeParticleBuffer> output;
         output.instantiate();
-        output->initialize(Ref<NBNativeVMParticles>(this), output_sets[0], metadata);
+        output->initialize(Ref<NBNativeVMParticles>(this), output_sets[0], metadata, false,
+                           resident->metadata_has_attributes());
         output->inherit_tick_metadata(resident, kept);
         decoded["buffer"] = output;
         decoded["errors"] = TypedArray<String>();

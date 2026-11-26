@@ -1,6 +1,7 @@
 #pragma once
 #include "material_compiler.h"
 #include <godot_cpp/classes/shader_material.hpp>
+#include <vector>
 namespace godot {
 class NBNativeMaterialPrograms : public RefCounted {
     GDCLASS(NBNativeMaterialPrograms, RefCounted)
@@ -25,6 +26,7 @@ class NBNativeMaterialPrograms : public RefCounted {
     static TypedArray<Dictionary> source_contexts(const Ref<ShaderMaterial> &material);
     static void clear_cache();
     static int64_t shader_code_hash(const Ref<Shader> &shader);
+    static int64_t shader_code_hash_and_uniforms(const Ref<Shader> &shader, std::vector<Variant> &out_names);
     static String shader_code_sha256(const Ref<Shader> &shader);
     static Dictionary shader_cache_statistics();
 };

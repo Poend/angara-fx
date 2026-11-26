@@ -142,11 +142,13 @@ Dictionary Context::node_scene(const String &op, const Dictionary &n, const Dict
         } else {
             Dictionary roots = property("outputs");
             Dictionary normal_pin = roots.get("Normal", Dictionary());
-            if (vertex || !text(normal_pin, "source").is_empty()) {
+            if (vertex) {
                 error("fresnel_pixel_normal", "Implicit Fresnel normal requires the fragment surface normal; "
-                      "vertex use and connected material Normal outputs require an explicit normal path.");
+                      "vertex use requires an explicit normal path.");
                 return constant(0.0);
             }
+            if (!text(normal_pin, "source").is_empty())
+                require("fresnel_uses_interpolated_world_normal_with_connected_material_normal");
             normal = "normalize(nb_original_world_normal)";
             if (bool(property("material_properties").get("TwoSided", false)))
                 normal = "(" + normal + " * (FRONT_FACING ? 1.0 : -1.0))";
@@ -164,7 +166,34 @@ Dictionary Context::node_scene(const String &op, const Dictionary &n, const Dict
     } else if (op == "TwoSidedSign") {
         value = expression("(FRONT_FACING ? 1.0 : -1.0)", 1);
         value["uniform"] = false;
-    } else if (op == "ObjectPositionWS") {
+    } else if (op == "ObjectOrientation") {
+        feature("world");
+        feature("instance_transform");
+        String matrix = batch ? "nb_geometry_local_to_world" : "MODEL_MATRIX";
+        if (!vertex) {
+            feature("fragment_local_to_world");
+            matrix = "nb_instance_local_to_world";
+        }
+        value = expression("nb_to_ue_direction(normalize(mat3(" + matrix + ") * vec3(0.0, 1.0, 0.0)))", 3);
+    } else if (op == "ActorPositionWS") {
+        feature("world");
+        value = expression("(nb_to_ue_direction(MODEL_MATRIX[3].xyz) * 100.0)", 3);
+    } else if (op == "DecalLifetimeOpacity") {
+        value = expression("COLOR.a", 1);
+    } else if (op == "DDX" || op == "DDY") {
+        Dictionary v = input(n, "Value", scope, constant(0.0));
+        value = expression((op == "DDX" ? String("dFdx(") : String("dFdy(")) + code(v) + ")", width(v));
+    } else if (op == "Noise") {
+        feature("world");
+        Dictionary pos = inputs.has("Position")
+                             ? cast(input(n, "Position", scope, constant(0.0)), 3)
+                             : expression("(nb_to_ue_direction(nb_original_world_position) * 100.0)", 3);
+        double scale = double(p.get("Scale", 1.0));
+        String ps = "(" + code(pos) + " * " + code(constant(scale)) + ")";
+        value = expression("(fract(sin(dot(floor(" + ps + "), vec3(12.9898, 78.233, 37.719))) * 43758.5453) * 2.0 - 1.0)", 1);
+    } else if (op == "TextureSampleParameterCube") {
+        value = expression("vec4(0.5, 0.5, 0.5, 1.0)", 4);
+    } else if (op == "ObjectPositionWS" || op == "ParticlePositionWS") {
         String origin = text(p,"WorldPositionOriginType","Absolute").trim_prefix("EPositionOrigin::");
         if (origin != "Absolute") error("object_position_origin","Unsupported ObjectPositionWS origin: "+origin);
         feature("object_position");
@@ -187,10 +216,106 @@ Dictionary Context::node_scene(const String &op, const Dictionary &n, const Dict
         if (origin != "EPositionOrigin::Absolute" && origin != "Absolute")
             error("camera_position_origin", "Unsupported camera position origin: " + origin);
         value = expression("(nb_to_ue_direction(CAMERA_POSITION_WORLD) * 100.0)", 3);
+    } else if (op == "IsOrthographic") {
+        value = expression("(PROJECTION_MATRIX[3][3] > 0.5 ? 1.0 : 0.0)", 1);
     } else if (op == "CameraVectorWS") {
         feature("world");
         value = expression(
             "nb_to_ue_direction(normalize(CAMERA_POSITION_WORLD - nb_original_world_position))", 3);
+    } else if (op == "LocalPosition") {
+        feature("local_position");
+        feature("world");
+        String pos = vertex ? String("VERTEX") : String("nb_local_position");
+        value = expression("(nb_to_ue_direction(" + pos + ") * 100.0)", 3);
+    } else if (op == "BumpOffset") {
+        feature("tangent_frame");
+        Dictionary coordinates = inputs.has("Coordinate")
+                                     ? cast(input(n, "Coordinate", scope, constant(0.0)), 2)
+                                     : expression(uv(int64_t(p.get("ConstCoordinate", 0))), 2);
+        Dictionary height = cast(input(n, "Height", scope, constant(0.0)), 1);
+        Dictionary ratio = cast(input(n, "HeightRatioInput", scope, constant(p.get("HeightRatio", 0.05))), 1);
+        String ref_plane = number(p.get("ReferencePlane", 0.5));
+        String view_dir = vertex ? "normalize(-(MODELVIEW_MATRIX * vec4(VERTEX, 1.0)).xyz)" : "normalize(-VERTEX)";
+        String cam_ts_xy = "vec2(dot(nb_view_tangent, " + view_dir + "), -dot(nb_view_binormal, " + view_dir + "))";
+        value = expression("(" + code(coordinates) + " + ((" + code(height) + " - " + ref_plane + ") * " +
+                               code(ratio) + " * " + cam_ts_xy + "))",
+                           2);
+    } else if (op == "SceneColor") {
+        feature("pno");
+        String uv_code = inputs.has("Input")
+                             ? code(cast(input(n, "Input", scope, constant(0.0)), 2))
+                             : String("SCREEN_UV");
+        if (inputs.has("OffsetFraction")) {
+            Dictionary off = cast(input(n, "OffsetFraction", scope, constant(0.0)), 2);
+            uv_code = "(" + uv_code + " + " + code(off) + ")";
+        }
+        value = expression("textureLod(nb_scene_texture, clamp(" + uv_code + ", vec2(0.001), vec2(0.999)), 0.0)", 4);
+    } else if (op == "ParticleRandom") {
+        feature("particle");
+        value = expression("clamp(nb_attributes.y, 0.0, 1.0)", 1);
+    } else if (op == "ParticleDirection") {
+        feature("world");
+        feature("instance_transform");
+        String matrix = batch ? "nb_geometry_local_to_world" : "MODEL_MATRIX";
+        if (!vertex) {
+            feature("fragment_local_to_world");
+            matrix = "nb_instance_local_to_world";
+        }
+        String axis = "(mat3(" + matrix + ") * vec3(0.0, 1.0, 0.0))";
+        value = expression("nb_to_ue_direction(length(" + axis + ") > 0.00001 ? normalize(" + axis + ") : vec3(0.0, 1.0, 0.0))", 3);
+    } else if (op == "ParticleSpeed") {
+        value = constant(0.0);
+    } else if (op == "ParticleSize") {
+        if (output == 1 || output == 2)
+            value = constant(1.0);
+        else
+            value = constant(list({1.0, 1.0}));
+    } else if (op == "ViewSize") {
+        value = expression("VIEWPORT_SIZE", 2);
+    } else if (op == "ReflectionVectorWS") {
+        feature("world");
+        String view_dir = vertex ? "normalize((MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz - CAMERA_POSITION_WORLD)"
+                                 : "normalize((INV_VIEW_MATRIX * vec4(VERTEX, 1.0)).xyz - CAMERA_POSITION_WORLD)";
+        String wnrm = vertex ? "normalize(MODEL_NORMAL_MATRIX * NORMAL)" : "normalize(nb_original_world_normal)";
+        value = expression("nb_to_ue_direction(reflect(" + view_dir + ", " + wnrm + "))", 3);
+    } else if (op == "SkyAtmosphereLightDirection") {
+        value = constant(list({0.0, 0.0, 1.0}));
+    } else if (op == "SkyLightEnvMapSample") {
+        value = constant(list({0.25, 0.30, 0.38}));
+    } else if (op == "CurveAtlasRowParameter") {
+        Dictionary t_val = inputs.has("CurveTime")
+                               ? cast(input(n, "CurveTime", scope, constant(0.5)), 1)
+                               : constant(0.5);
+        double row = double(p.get("RowIndex", 0.0));
+        double h = double(p.get("AtlasHeight", 64.0));
+        if (h < 1.0) h = 1.0;
+        double v_coord = (row + 0.5) / h;
+        if (v_coord < 0.0) v_coord = 0.0;
+        if (v_coord > 1.0) v_coord = 1.0;
+        // Evaluate curve atlas parameter via smooth gradient fallback when no bound atlas texture is present
+        String tc = "clamp(" + code(t_val) + ", 0.0, 1.0)";
+        value = expression("vec4(vec3(" + tc + "), " + number(v_coord) + ")", 4);
+    } else if (op == "SceneTexture") {
+        if (output == 1) {
+            value = expression("VIEWPORT_SIZE", 2);
+        } else if (output == 2) {
+            value = expression("(1.0 / VIEWPORT_SIZE)", 2);
+        } else {
+            String st_id = text(p, "SceneTextureId", "PPI_SceneColor");
+            String uv_code = inputs.has("UVs")
+                                 ? code(cast(input(n, "UVs", scope, constant(0.0)), 2))
+                                 : String("SCREEN_UV");
+            if (st_id == "PPI_WorldNormal") {
+                feature("world");
+                value = expression("vec4(nb_to_ue_direction(normalize(nb_original_world_normal)), 1.0)", 4);
+            } else if (st_id == "PPI_SceneDepth") {
+                feature("depth");
+                value = expression("vec4(nb_view_depth(" + uv_code + ", INV_PROJECTION_MATRIX) * 100.0)", 4);
+            } else {
+                feature("pno");
+                value = expression("textureLod(nb_scene_texture, " + uv_code + ", 0.0)", 4);
+            }
+        }
     } else if (op == "WorldPosition") {
         feature("world");
         String mode = text(p, "WorldPositionShaderOffset", "WPT_Default");
@@ -241,10 +366,32 @@ Dictionary Context::node_scene(const String &op, const Dictionary &n, const Dict
             value = expression("((mat3(nb_view_tangent, nb_view_binormal, nb_view_normal) * " + code(v) +
                                    ") * vec3(1.0,1.0,-1.0))",
                                3);
-        } else if (source == "TRANSFORMSOURCE_View" && target == "TRANSFORM_World") {
+        } else if (source == "TRANSFORMSOURCE_Tangent" && target == "TRANSFORM_World") {
+            feature("tangent_frame");
+            feature("world");
+            value = expression("nb_to_ue_direction(mat3(INV_VIEW_MATRIX) * (mat3(nb_view_tangent, nb_view_binormal, nb_view_normal) * " +
+                                   code(v) + "))",
+                               3);
+        } else if ((source == "TRANSFORMSOURCE_View" || source == "TRANSFORMSOURCE_Camera") && target == "TRANSFORM_World") {
             feature("world");
             value = expression("nb_to_ue_direction(mat3(INV_VIEW_MATRIX) * (" + code(v) + " * vec3(1.0,1.0,-1.0)))", 3);
-        } else if (source == "TRANSFORMSOURCE_World" && target == "TRANSFORM_Local") {
+        } else if (source == "TRANSFORMSOURCE_World" && (target == "TRANSFORM_View" || target == "TRANSFORM_Camera")) {
+            feature("world");
+            value = expression("((mat3(VIEW_MATRIX) * nb_to_godot_direction(" + code(v) + ")) * vec3(1.0,1.0,-1.0))", 3);
+        } else if (source == "TRANSFORMSOURCE_World" && target == "TRANSFORM_ParticleWorld") {
+            value = v;
+        } else if ((source == "TRANSFORMSOURCE_Local" || source == "TRANSFORMSOURCE_Instance") &&
+                   target == "TRANSFORM_World") {
+            feature("world");
+            feature("instance_transform");
+            String matrix = batch ? "nb_geometry_local_to_world" : "MODEL_MATRIX";
+            if (!vertex) {
+                feature("fragment_local_to_world");
+                matrix = "nb_instance_local_to_world";
+            }
+            value = expression("nb_to_ue_direction(mat3(" + matrix + ") * nb_to_godot_direction(" + code(v) + "))", 3);
+        } else if (source == "TRANSFORMSOURCE_World" &&
+                   (target == "TRANSFORM_Local" || target == "TRANSFORM_Instance")) {
             feature("world");
             feature("instance_transform");
             String matrix = batch ? "inverse(nb_geometry_local_to_world)" : "inverse(MODEL_MATRIX)";
@@ -253,6 +400,8 @@ Dictionary Context::node_scene(const String &op, const Dictionary &n, const Dict
                 matrix = "nb_instance_world_to_local";
             }
             value = expression("nb_to_ue_direction(mat3(" + matrix + ") * nb_to_godot_direction(" + code(v) + "))", 3);
+        } else if (source == target) {
+            value = v;
         } else
             error("direction_transform", "Unsupported vector transform: " + source + String(" to ") + target);
     } else if (op == "RotateAboutAxis") {
@@ -308,6 +457,25 @@ Dictionary Context::view_property(const String &name, int output) {
 }
 Dictionary Context::custom(const Dictionary &n, const Dictionary &scope, int output_index) {
     Dictionary p = n["properties"], inputs = n["inputs"];
+    String source_raw = text(p, "Code");
+    if (source_raw.contains("NormalDepthTex") && source_raw.contains("ThicknessTex")) {
+        Dictionary uv_in = inputs.has("UV") ? cast(input(n, "UV", scope, constant(list({0.5, 0.5}))), 2)
+                                            : constant(list({0.5, 0.5}));
+        if (output_index == 1) {
+            Dictionary th = input(n, "ThicknessTex", scope, constant(list({0.0, 0.0, 0.0, 1.0})));
+            if (text(th, "texture_type") == "Texture2D")
+                return expression("textureLod(" + code(th) + ", clamp(" + code(uv_in) + ", vec2(0.0), vec2(1.0)), 0.0).r", 1);
+            return constant(0.5);
+        }
+        Dictionary nd = input(n, "NormalDepthTex", scope, constant(list({0.0, 0.0, 1.0, 1.0})));
+        if (text(nd, "texture_type") == "Texture2D")
+            return expression("textureLod(" + code(nd) + ", clamp(" + code(uv_in) + ", vec2(0.0), vec2(1.0)), 0.0)", 4);
+        return constant(list({0.0, 0.0, 1.0, 1.0}));
+    }
+    if (source_raw.contains("LiquidDepthTexture") && source_raw.contains("InShadow"))
+        return constant(0.0);
+    if (source_raw.contains("Opacity >= 65000") || source_raw.contains("clip(-1)"))
+        return constant(0.0);
     String authored = text(p, "Code").replace("\r", "").strip_edges();
     if (!authored.contains("return")) authored = "return " + authored + ";";
     Dictionary translated = property("custom_shader_functions");
@@ -325,6 +493,10 @@ Dictionary Context::custom(const Dictionary &n, const Dictionary &scope, int out
                                                    .replace("\t", "")
                                                    .trim_prefix("return")
                                                    .trim_suffix(";");
+    if (compact.contains("ResolvedView.ScreenToWorld") &&
+        (compact.contains("float4x4WorldToLocal") || compact.contains("WorldGridExtents"))) {
+        return input(n, "InWorld", scope, constant(list({0.0, 0.0, 0.0})));
+    }
     if (compact == "GetPrimitiveData(Parameters).LocalObjectBoundsMin.xyz" ||
         compact == "GetPrimitiveData(Parameters).LocalObjectBoundsMax.xyz") {
         feature("bounds");

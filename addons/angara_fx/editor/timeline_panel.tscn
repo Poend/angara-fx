@@ -4,42 +4,55 @@
 
 [node name="EmitterTracks" type="VBoxContainer"]
 layout_mode = 2
+theme_override_constants/separation = 4
 
-[node name="DurationControls" type="HFlowContainer" parent="."]
+[node name="TopBar" type="HBoxContainer" parent="."]
 layout_mode = 2
+theme_override_constants/separation = 8
 
-[node name="Caption" type="Label" parent="DurationControls"]
+[node name="Lifecycle" type="Label" parent="TopBar"]
 layout_mode = 2
-text = "Loop duration"
+size_flags_horizontal = 3
+text = "Select an emitter. Click ruler or bar to seek; drag bar edge to resize loop."
+clip_text = true
+text_overrun_behavior = 3
+theme_override_colors/font_color = Color(0.61, 0.65, 0.71, 1)
+theme_override_font_sizes/font_size = 11
 
-[node name="LoopDuration" type="SpinBox" parent="DurationControls"]
+[node name="DurationControls" type="HBoxContainer" parent="TopBar"]
 layout_mode = 2
-min_value = 0.0001
+theme_override_constants/separation = 6
+
+[node name="Caption" type="Label" parent="TopBar/DurationControls"]
+layout_mode = 2
+text = "Loop"
+theme_override_colors/font_color = Color(0.61, 0.65, 0.71, 1)
+theme_override_font_sizes/font_size = 11
+
+[node name="LoopDuration" type="SpinBox" parent="TopBar/DurationControls"]
+layout_mode = 2
+custom_minimum_size = Vector2(96, 0)
+min_value = 0.01
 max_value = 3600.0
-step = 0.0001
+step = 0.01
 allow_greater = true
 suffix = "s"
 editable = false
 
-[node name="Apply" type="Button" parent="DurationControls"]
+[node name="Apply" type="Button" parent="TopBar/DurationControls"]
+visible = false
 layout_mode = 2
 text = "Apply"
 disabled = true
 
-[node name="Lifecycle" type="Label" parent="."]
-layout_mode = 2
-text = "Select an emitter to edit its cycle duration."
-autowrap_mode = 3
-theme_override_font_sizes/font_size = 11
-
 [node name="Scroll" type="ScrollContainer" parent="."]
 layout_mode = 2
-custom_minimum_size = Vector2(0, 88)
+custom_minimum_size = Vector2(0, 96)
 size_flags_vertical = 3
 horizontal_scroll_mode = 0
 
 [node name="Timeline" type="Control" parent="Scroll"]
-custom_minimum_size = Vector2(220, 58)
+custom_minimum_size = Vector2(220, 56)
 layout_mode = 2
 size_flags_horizontal = 3
 mouse_filter = 0

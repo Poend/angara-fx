@@ -27,5 +27,6 @@ class NBNativeMaterialGraphLoader : public RefCounted {
     static String asset_path(const String &value);
     static String project_path(const String &value);
     static String manifest_key(const Dictionary &records, const String &path);
+    static void clear_caches();
 };
 } // namespace godot

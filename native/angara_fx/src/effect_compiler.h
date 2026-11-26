@@ -55,7 +55,7 @@ class Compiler {
                              const Ref<Resource> &emitter) const;
     void validate_operation(const Ref<Resource> &emitter, const Ref<Resource> &operation, Dictionary plan,
                             Dictionary result, const Dictionary &parameters, const Dictionary &scoped,
-                            const Dictionary &options) const;
+                            const Dictionary &options, const String &stage_name) const;
     void renderer(const Ref<Resource> &effect, const Ref<Resource> &emitter, const Ref<Resource> &source,
                   Dictionary plan, Dictionary result, const Dictionary &parameters,
                   const String &backend) const;

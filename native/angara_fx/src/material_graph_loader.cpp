@@ -3,9 +3,24 @@
 #include <godot_cpp/classes/json.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/templates/sort_array.hpp>
+#include <mutex>
+#include <string>
+#include <unordered_map>
 #include <vector>
 namespace godot {
 namespace {
+struct CachedManifest {
+    uint64_t mtime = 0;
+    String sha256;
+    Dictionary manifest;
+};
+struct CachedT3D {
+    String sha256;
+    Dictionary document;
+};
+std::mutex g_loader_cache_mutex;
+std::unordered_map<std::string, CachedManifest> *g_manifest_cache = nullptr;
+std::unordered_map<std::string, CachedT3D> *g_t3d_cache = nullptr;
 using nbdocument::dict;
 String text(const Dictionary &d, const String &key, const String &fallback = "") {
     return Variant(d.get(key, fallback)).stringify();
@@ -23,6 +38,13 @@ struct OutputOrder {
     }
 };
 } // namespace
+void NBNativeMaterialGraphLoader::clear_caches() {
+    std::lock_guard<std::mutex> lock(g_loader_cache_mutex);
+    delete g_manifest_cache;
+    g_manifest_cache = nullptr;
+    delete g_t3d_cache;
+    g_t3d_cache = nullptr;
+}
 String NBNativeMaterialGraphLoader::asset_path(const String &value) {
     return NBNativeT3DParser::object_path(value);
 }
@@ -49,16 +71,39 @@ Ref<Resource> NBNativeMaterialGraphLoader::load_graph(const String &manifest_pat
         issue(graph, "manifest_missing", "Material manifest not found: " + manifest_path);
         return graph;
     }
-    Variant raw = JSON::parse_string(FileAccess::get_file_as_string(manifest_path));
-    Dictionary manifest = raw.get_type() == Variant::DICTIONARY ? Dictionary(raw) : Dictionary();
-    if (raw.get_type() != Variant::DICTIONARY || int64_t(manifest.get("schema_version", 0)) != 1 ||
-        manifest.get("graphs", Variant()).get_type() != Variant::DICTIONARY ||
-        manifest.get("textures", Variant()).get_type() != Variant::DICTIONARY) {
-        issue(graph, "manifest_schema", "Unsupported material export manifest schema.");
-        return graph;
+    uint64_t mtime = FileAccess::get_modified_time(manifest_path);
+    std::string mkey = manifest_path.utf8().get_data();
+    Dictionary manifest;
+    String manifest_sha;
+    bool hit_manifest = false;
+    {
+        std::lock_guard<std::mutex> lock(g_loader_cache_mutex);
+        if (g_manifest_cache) {
+            auto it = g_manifest_cache->find(mkey);
+            if (it != g_manifest_cache->end() && it->second.mtime == mtime) {
+                manifest = it->second.manifest;
+                manifest_sha = it->second.sha256;
+                hit_manifest = true;
+            }
+        }
+    }
+    if (!hit_manifest) {
+        Variant raw = JSON::parse_string(FileAccess::get_file_as_string(manifest_path));
+        manifest = raw.get_type() == Variant::DICTIONARY ? Dictionary(raw) : Dictionary();
+        if (raw.get_type() != Variant::DICTIONARY || int64_t(manifest.get("schema_version", 0)) != 1 ||
+            manifest.get("graphs", Variant()).get_type() != Variant::DICTIONARY ||
+            manifest.get("textures", Variant()).get_type() != Variant::DICTIONARY) {
+            issue(graph, "manifest_schema", "Unsupported material export manifest schema.");
+            return graph;
+        }
+        manifest_sha = FileAccess::get_sha256(manifest_path);
+        std::lock_guard<std::mutex> lock(g_loader_cache_mutex);
+        if (!g_manifest_cache)
+            g_manifest_cache = new std::unordered_map<std::string, CachedManifest>();
+        (*g_manifest_cache)[mkey] = CachedManifest{mtime, manifest_sha, manifest};
     }
     Dictionary hashes = property(graph, "source_hashes");
-    hashes[manifest_path] = FileAccess::get_sha256(manifest_path);
+    hashes[manifest_path] = manifest_sha;
     graph->set("graph_dependencies", Dictionary(manifest["graphs"]).duplicate(true));
     graph->set("texture_dependencies", Dictionary(manifest["textures"]).duplicate(true));
     String path = manifest_key(property(graph, "graph_dependencies"), graph->get("source_material"));
@@ -150,12 +195,38 @@ Dictionary NBNativeMaterialGraphLoader::load_document(const Ref<Resource> &graph
         return Dictionary();
     }
     String file = project_path(text(descriptor, "file"));
-    if (!FileAccess::file_exists(file) || text(descriptor, "sha256").is_empty() ||
-        Variant(FileAccess::get_sha256(file)) != descriptor["sha256"]) {
+    String expected_sha = text(descriptor, "sha256");
+    if (!FileAccess::file_exists(file) || expected_sha.is_empty()) {
         issue(graph, "graph_hash", "Exported graph SHA-256 validation failed: " + file);
         return Dictionary();
     }
-    Dictionary document = NBNativeT3DParser::parse_file(file);
+    std::string fkey = file.utf8().get_data();
+    Dictionary document;
+    bool hit_t3d = false;
+    {
+        std::lock_guard<std::mutex> lock(g_loader_cache_mutex);
+        if (g_t3d_cache) {
+            auto it = g_t3d_cache->find(fkey);
+            if (it != g_t3d_cache->end() && it->second.sha256 == expected_sha) {
+                document = it->second.document.duplicate(false);
+                hit_t3d = true;
+            }
+        }
+    }
+    if (!hit_t3d) {
+        if (FileAccess::get_sha256(file) != expected_sha) {
+            issue(graph, "graph_hash", "Exported graph SHA-256 validation failed: " + file);
+            return Dictionary();
+        }
+        document = NBNativeT3DParser::parse_file(file);
+        Array diagnostics = document["diagnostics"];
+        if (diagnostics.is_empty()) {
+            std::lock_guard<std::mutex> lock(g_loader_cache_mutex);
+            if (!g_t3d_cache)
+                g_t3d_cache = new std::unordered_map<std::string, CachedT3D>();
+            (*g_t3d_cache)[fkey] = CachedT3D{expected_sha, document};
+        }
+    }
     Array diagnostics = document["diagnostics"];
     for (int64_t i = 0; i < diagnostics.size(); ++i) {
         Dictionary diagnostic = Dictionary(diagnostics[i]).duplicate();
@@ -295,6 +366,16 @@ Dictionary NBNativeMaterialGraphLoader::normalize(const Dictionary &document, co
                 if (entries[j].get_type() == Variant::DICTIONARY) {
                     Dictionary entry = entries[j];
                     inputs[text(entry, "InputName")] = pin(entry.get("Input", Dictionary()), document, graph);
+                }
+        }
+        if (op == "Convert") {
+            Variant raw = properties.get("ConvertInputs", Variant());
+            Array entries = raw.get_type() == Variant::ARRAY ? Array(raw) : Array();
+            for (int64_t j = 0; j < entries.size(); ++j)
+                if (entries[j].get_type() == Variant::DICTIONARY) {
+                    Dictionary entry = entries[j];
+                    Dictionary expr_in = entry.get("ExpressionInput", Dictionary());
+                    inputs["In" + String::num_int64(j)] = pin(expr_in, document, graph);
                 }
         }
         if (op == "MaterialFunctionCall") {

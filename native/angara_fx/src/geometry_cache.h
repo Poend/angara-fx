@@ -10,7 +10,7 @@ class NBNativeGeometryCache : public RefCounted {
     static Ref<NBNativeGeometryCache> singleton;
     static std::mutex singleton_lock;
     static Ref<NBNativeGeometryCache> instance();
-    Dictionary cached_packet(const Ref<Mesh> &mesh, int64_t surface);
+    Dictionary cached_packet(const Ref<Mesh> &mesh, int64_t surface, bool raster_only = false);
     void invalidate_mesh(int64_t identity);
     void clear();
 
@@ -19,6 +19,7 @@ class NBNativeGeometryCache : public RefCounted {
 
   public:
     static Dictionary packet(const Ref<Mesh> &mesh, int64_t surface);
+    static Dictionary raster_packet(const Ref<Mesh> &mesh, int64_t surface);
     static Dictionary build(const Ref<Mesh> &mesh, int64_t surface);
     static void seed_composite(const Ref<Mesh> &mesh,const Array &arrays);
     static void invalidate(int64_t identity);

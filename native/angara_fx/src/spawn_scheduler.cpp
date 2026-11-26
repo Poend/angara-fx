@@ -14,6 +14,7 @@ double f32(double v) {
 struct Birth {
     double time;
     int64_t order, index, count, group;
+    Dictionary event_payload;
 };
 Variant input(const Ref<Resource> &operation, const String &name, const Variant &fallback) {
     return NBNativeDocument::input_value(operation->get("inputs"), name, fallback);
@@ -112,6 +113,29 @@ Dictionary NBNativeSpawnScheduler::source(Dictionary emitter, const Dictionary &
             start = f32(interval * f32(1. - previous));
             count = int64_t(std::floor(total));
             carry[id] = f32(total - double(count));
+        } else if (name == "SpawnPerUnit") {
+            if (age < 0.)
+                continue;
+            Dictionary ctx = context.call(emitter, lifecycle_delta, time + delta);
+            double dist_cm = double(emitter.get("_step_distance_cm", 0.));
+            double tol = std::max(0., double(NBNativeValues::evaluate(input(op, "MovementTolerance", 0.1), ctx)));
+            if (dist_cm <= tol)
+                continue;
+            double per_unit = std::max(0., double(NBNativeValues::evaluate(input(op, "SpawnPerUnit", 1.0), ctx)));
+            double spacing = std::max(1e-4, double(NBNativeValues::evaluate(input(op, "SpawnSpacing", 10.0), ctx)));
+            int64_t max_frame = std::max<int64_t>(1, int64_t(NBNativeValues::evaluate(input(op, "MaxFrameSpawnCount", 500), ctx)));
+            Dictionary carry = emitter["rate_carry"];
+            String id = op->get("stable_id");
+            double previous = carry.get(id, 0.);
+            double total = previous + (dist_cm / spacing) * per_unit;
+            if (!std::isfinite(total) || total <= 0.)
+                continue;
+            count = std::min<int64_t>(max_frame, int64_t(std::floor(total)));
+            carry[id] = total - double(std::floor(total));
+            if (count > 0) {
+                interval = f32(lifecycle_delta / double(count));
+                start = f32(interval * 0.5);
+            }
         } else
             continue;
         Variant group = NBNativeValues::evaluate(input(op, "SpawnGroup", 0),
@@ -249,6 +273,72 @@ Dictionary NBNativeSpawnScheduler::legacy(Dictionary emitter, double time, doubl
             if (rate > 0)
                 for (int64_t index = 0; index < std::min(count, maximum + 1); ++index)
                     append(std::min(finish, time + (double(index + 1) - previous) / rate), index, count);
+        } else if (name == "SpawnPerUnit") {
+            Dictionary ctx =
+                context.is_valid() ? Dictionary(context.call(emitter, delta, finish)) : Dictionary();
+            double dist_cm = double(emitter.get("_step_distance_cm", 0.));
+            double tol = std::max(0., double(NBNativeValues::evaluate(input(operation, "MovementTolerance", 0.1), ctx)));
+            if (dist_cm <= tol)
+                continue;
+            double per_unit = std::max(0., double(NBNativeValues::evaluate(input(operation, "SpawnPerUnit", 1.0), ctx)));
+            double spacing = std::max(1e-4, double(NBNativeValues::evaluate(input(operation, "SpawnSpacing", 10.0), ctx)));
+            int64_t max_frame = std::max<int64_t>(1, int64_t(NBNativeValues::evaluate(input(operation, "MaxFrameSpawnCount", 500), ctx)));
+            Dictionary carry = emitter.get("rate_carry", Dictionary());
+            String id = operation->get("stable_id");
+            double previous = carry.get(id, 0.);
+            double total = previous + (dist_cm / spacing) * per_unit;
+            if (!std::isfinite(total) || total <= 0.)
+                continue;
+            int64_t raw_count = int64_t(std::floor(total + 1e-9));
+            carry[id] = total - double(raw_count);
+            emitter["rate_carry"] = carry;
+            int64_t count = std::min<int64_t>(max_frame, raw_count);
+            if (count > 0) {
+                double span = std::max(0., finish - time);
+                for (int64_t index = 0; index < std::min(count, maximum + 1); ++index) {
+                    double frac = (double(index) + 0.5) / double(count);
+                    append(time + span * frac, index, count);
+                }
+            }
+        } else if (name == "ReceiveEvent") {
+            Dictionary authored = emitter.get("_authored_events", Dictionary());
+            if (authored.is_empty())
+                continue;
+            Dictionary ctx =
+                context.is_valid() ? Dictionary(context.call(emitter, delta, finish)) : Dictionary();
+            String src_em = String(input(operation, "SourceEmitter", ""));
+            String ev_name = String(input(operation, "EventName", "Location"));
+            String key = src_em + ":" + ev_name;
+            if (!authored.has(key))
+                continue;
+            Array ev_list = authored[key];
+            if (ev_list.is_empty())
+                continue;
+            int64_t spawn_num = std::max<int64_t>(0, int64_t(NBNativeValues::evaluate(input(operation, "SpawnNumber", 1), ctx)));
+            double vel_scale = double(NBNativeValues::evaluate(input(operation, "VelocityInheritScale", 0.5), ctx));
+            bool inherit_color = bool(input(operation, "InheritColor", true));
+            int64_t total_ev_spawns = ev_list.size() * spawn_num;
+            int64_t idx_counter = 0;
+            for (int e = 0; e < ev_list.size() && int64_t(pending.size()) <= maximum; ++e) {
+                Dictionary ev = ev_list[e];
+                Dictionary payload;
+                payload["position"] = ev.get("position", Vector3());
+                payload["velocity"] = ev.get("velocity", Vector3());
+                payload["velocity_scale"] = vel_scale;
+                payload["color"] = ev.get("color", Color(1, 1, 1, 1));
+                payload["inherit_color"] = inherit_color;
+                for (int64_t s = 0; s < spawn_num && int64_t(pending.size()) <= maximum; ++s) {
+                    Birth b;
+                    b.time = finish;
+                    b.order = int64_t(pending.size());
+                    b.index = idx_counter++;
+                    b.count = total_ev_spawns;
+                    b.group = group;
+                    b.event_payload = payload;
+                    pending.push_back(b);
+                }
+            }
+            authored.erase(key);
         }
     }
     std::stable_sort(pending.begin(), pending.end(), [](const Birth &a, const Birth &b) {
@@ -265,6 +355,8 @@ Dictionary NBNativeSpawnScheduler::legacy(Dictionary emitter, double time, doubl
         row["group"] = b.group;
         row["execution_index"] = b.index;
         row["execution_count"] = b.count;
+        if (!b.event_payload.is_empty())
+            row["event_payload"] = b.event_payload;
         births.append(row);
     }
     return result;

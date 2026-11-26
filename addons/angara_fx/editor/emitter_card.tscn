@@ -1,83 +1,123 @@
-[gd_scene load_steps=3 format=3]
-
-[sub_resource type="StyleBoxFlat" id="Card"]
-bg_color = Color(0.13, 0.15, 0.18, 1)
-border_width_left = 1
-border_width_top = 3
-border_width_right = 1
-border_width_bottom = 1
-border_color = Color(0.58, 0.44, 0.19, 1)
-content_margin_left = 5.0
-content_margin_top = 4.0
-content_margin_right = 5.0
-content_margin_bottom = 6.0
-corner_radius_top_left = 3
-corner_radius_top_right = 3
-corner_radius_bottom_left = 3
-corner_radius_bottom_right = 3
-
-[sub_resource type="StyleBoxFlat" id="Header"]
-bg_color = Color(0.29, 0.20, 0.095, 1)
-content_margin_left = 3.0
-content_margin_right = 3.0
-content_margin_top = 4.0
-content_margin_bottom = 4.0
+[gd_scene format=3]
 
 [node name="EmitterCard" type="PanelContainer"]
-custom_minimum_size = Vector2(220, 0)
+custom_minimum_size = Vector2(276, 0)
 layout_mode = 2
 size_flags_vertical = 0
-theme_override_styles/panel = SubResource("Card")
 
 [node name="Content" type="VBoxContainer" parent="."]
 layout_mode = 2
 theme_override_constants/separation = 3
 
-[node name="Header" type="HBoxContainer" parent="Content"]
+[node name="HeaderPanel" type="PanelContainer" parent="Content"]
 layout_mode = 2
 
-[node name="Enabled" type="CheckBox" parent="Content/Header"]
+[node name="Header" type="HBoxContainer" parent="Content/HeaderPanel"]
+layout_mode = 2
+theme_override_constants/separation = 4
+
+[node name="Enabled" type="CheckBox" parent="Content/HeaderPanel/Header"]
 layout_mode = 2
 button_pressed = true
+tooltip_text = "Enable or disable this emitter"
 
-[node name="Title" type="Button" parent="Content/Header"]
+[node name="Title" type="Button" parent="Content/HeaderPanel/Header"]
 layout_mode = 2
 size_flags_horizontal = 3
 text = "Emitter"
 alignment = 0
 clip_text = true
-theme_override_styles/normal = SubResource("Header")
-
-[node name="Properties" type="Button" parent="Content"]
-layout_mode = 2
-text = "Properties · CPU"
-alignment = 0
-clip_text = true
+text_overrun_behavior = 3
 flat = true
 
-[node name="Summary" type="Button" parent="Content"]
+[node name="IssueBtn" type="Button" parent="Content/HeaderPanel/Header"]
+visible = false
 layout_mode = 2
-text = "Emitter Summary"
-alignment = 0
-clip_text = true
+text = "!"
 flat = true
 
-[node name="Stages" type="VBoxContainer" parent="Content"]
+[node name="IsolateBtn" type="Button" parent="Content/HeaderPanel/Header"]
 layout_mode = 2
-theme_override_constants/separation = 3
+custom_minimum_size = Vector2(22, 20)
+toggle_mode = true
+text = "S"
+tooltip_text = "Isolate (solo) emitter in preview"
 
-[node name="Renderers" type="VBoxContainer" parent="Content"]
+[node name="Body" type="MarginContainer" parent="Content"]
+layout_mode = 2
+theme_override_constants/margin_left = 6
+theme_override_constants/margin_right = 6
+theme_override_constants/margin_top = 2
+theme_override_constants/margin_bottom = 2
+
+[node name="Inner" type="VBoxContainer" parent="Content/Body"]
+layout_mode = 2
+theme_override_constants/separation = 4
+
+[node name="QuickBar" type="HBoxContainer" parent="Content/Body/Inner"]
+layout_mode = 2
+theme_override_constants/separation = 4
+
+[node name="Properties" type="Button" parent="Content/Body/Inner/QuickBar"]
+layout_mode = 2
+size_flags_horizontal = 3
+text = "Properties"
+alignment = 0
+clip_text = true
+text_overrun_behavior = 3
+flat = true
+
+[node name="LocalSpaceToggle" type="Button" parent="Content/Body/Inner/QuickBar"]
+layout_mode = 2
+text = "WLD"
+tooltip_text = "Toggle Local / World simulation space"
+
+[node name="SimTargetToggle" type="Button" parent="Content/Body/Inner/QuickBar"]
+layout_mode = 2
+text = "CPU"
+tooltip_text = "Toggle CPU / GPU Compute simulation target"
+
+[node name="CountLabel" type="Label" parent="Content/Body/Inner/QuickBar"]
+layout_mode = 2
+custom_minimum_size = Vector2(28, 0)
+text = "0"
+horizontal_alignment = 2
+theme_override_colors/font_color = Color(0.61, 0.65, 0.71, 1)
+theme_override_font_sizes/font_size = 11
+
+[node name="Stages" type="VBoxContainer" parent="Content/Body/Inner"]
+layout_mode = 2
+theme_override_constants/separation = 4
+
+[node name="RenderSection" type="VBoxContainer" parent="Content/Body/Inner"]
 layout_mode = 2
 theme_override_constants/separation = 2
 
-[node name="AddRenderer" type="Button" parent="Content"]
+[node name="RenderHeader" type="PanelContainer" parent="Content/Body/Inner/RenderSection"]
 layout_mode = 2
-text = "+ Sprite Renderer"
-alignment = 0
+
+[node name="Row" type="HBoxContainer" parent="Content/Body/Inner/RenderSection/RenderHeader"]
+layout_mode = 2
+theme_override_constants/separation = 4
+
+[node name="Collapse" type="Button" parent="Content/Body/Inner/RenderSection/RenderHeader/Row"]
+layout_mode = 2
+custom_minimum_size = Vector2(18, 18)
 flat = true
 
-[node name="AddMeshRenderer" type="Button" parent="Content"]
+[node name="Title" type="Label" parent="Content/Body/Inner/RenderSection/RenderHeader/Row"]
 layout_mode = 2
-text = "+ Mesh Renderer"
-alignment = 0
-flat = true
+size_flags_horizontal = 3
+text = "Render"
+theme_override_colors/font_color = Color(0.90, 0.40, 0.40, 1)
+theme_override_font_sizes/font_size = 11
+
+[node name="AddRendererMenu" type="MenuButton" parent="Content/Body/Inner/RenderSection/RenderHeader/Row"]
+layout_mode = 2
+text = "+"
+flat = false
+tooltip_text = "Add renderer to emitter"
+
+[node name="Renderers" type="VBoxContainer" parent="Content/Body/Inner/RenderSection"]
+layout_mode = 2
+theme_override_constants/separation = 2

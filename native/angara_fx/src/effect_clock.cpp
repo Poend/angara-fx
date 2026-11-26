@@ -1,16 +1,27 @@
 #include "effect_controller.h"
 #include "effect_revision.h"
+#include "player_runtime_state.h"
 #include "collision_world.h"
+#include "particle_view.h"
+#include "vm_datasets.h"
+#include "particle_step.h"
+#include "renderer_geometry.h"
+#include <godot_cpp/classes/camera3d.hpp>
+#include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/node3d.hpp>
 #include <godot_cpp/classes/script.hpp>
+#include <godot_cpp/classes/viewport.hpp>
+#include <godot_cpp/classes/worker_thread_pool.hpp>
+#include <godot_cpp/core/object.hpp>
 #include <algorithm>
 #include <cmath>
 #include <chrono>
+#include <vector>
 namespace godot {
 void NBNativeEffectController::advance(Node3D *player, double seconds, const Ref<Script> &compiler) {
     if (!player || seconds <= 0. || !std::isfinite(seconds))
         return;
-    const bool profile=bool(player->get_meta("angara_fx_profile_renderer",false));
+    const bool profile=bool(player->get_meta("niagara_bridge_profile_renderer",false));
     Dictionary phases;
     auto phase_start=profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
     auto mark=[&](const char *name) {
@@ -19,10 +30,29 @@ void NBNativeEffectController::advance(Node3D *player, double seconds, const Ref
         phases[name]=double(phases.get(name,0.))+std::chrono::duration<double,std::micro>(now-phase_start).count();
         phase_start=now;
     };
-    player->call("_refresh_runtime_operations");
-    player->call("_check_native_bounds_inputs");
+    Ref<NBNativeEffectRevision> revision = player->get("_saved_revision");
+    NBNativeEffectRevision::RevisionScope revision_scope(revision.ptr());
+    const bool stock_refresh_ops = NBNativeParticleView::stock_player_method(player, "_refresh_runtime_operations");
+    bool needs_runtime_ops = !stock_refresh_ops;
+    if (stock_refresh_ops) {
+        Array emitters = player->get("_emitters");
+        for (int n = 0; n < emitters.size(); ++n) {
+            Dictionary emitter = emitters[n];
+            if (!emitter.has("native_vm") && !emitter.has("gpu")) {
+                needs_runtime_ops = true;
+                break;
+            }
+        }
+    }
+    if (needs_runtime_ops)
+        player->call("_refresh_runtime_operations");
+    if (revision.is_null() || !NBNativeParticleView::stock_player_method(player, "_check_native_bounds_inputs"))
+        player->call("_check_native_bounds_inputs");
     player->set("_instance_parameters", NBNativeEffectRevision::parameters(player, compiler));
-    player->call("_refresh_curve_parameters");
+    if (NBNativeParticleView::stock_player_method(player, "_refresh_curve_parameters") && compiler.is_valid())
+        refresh_curves(player, compiler->get("GPUProgram"));
+    else
+        player->call("_refresh_curve_parameters");
     bool variable = player->get("_source_variable_tick");
     double step_delta = variable ? double(float(seconds)) : double(player->get("_run_step"));
     Object *clock = player->get("_source_clock");
@@ -35,11 +65,18 @@ void NBNativeEffectController::advance(Node3D *player, double seconds, const Ref
         double accumulator = double(player->get("_accumulator")) + seconds;
         player->set("_accumulator", accumulator);
         double pending = std::floor((accumulator + 1e-8) / step_delta);
-        steps = pending >= 3600. ? 3600 : int64_t(pending);
+        int64_t cap = (seconds <= 0.25) ? ((seconds > 0.032) ? 1 : 2) : 3600;
+        steps = pending >= double(cap) ? cap : int64_t(pending);
+        if (seconds <= 0.25 && pending > double(cap)) {
+            double keep = std::min(accumulator, double(cap) * step_delta + step_delta * 0.5);
+            player->set("_accumulator", keep);
+        }
     }
     mark("preparation");
     Transform3D target = player->is_inside_tree() ? player->get_global_transform() : player->get_transform(),
                 source = player->get("_source_transform");
+    const bool stock_step = NBNativeParticleView::stock_player_method(player, "_step");
+    const bool stock_bounds = NBNativeParticleView::stock_player_method(player, "_advance_native_bounds");
     for (int64_t index = 0; index < steps; ++index) {
         player->set("_step_source_start", source.interpolate_with(target, double(index) / double(steps)));
         player->set("_step_source_end", source.interpolate_with(target, double(index + 1) / double(steps)));
@@ -54,8 +91,16 @@ void NBNativeEffectController::advance(Node3D *player, double seconds, const Ref
             player->set("_simulation_started", true);
         }
         mark("clock_before_step");
-        player->call("_step", step_delta);mark("simulation");
-        player->call("_advance_native_bounds", seconds);mark("bounds");
+        if (stock_step)
+            step(player, step_delta);
+        else
+            player->call("_step", step_delta);
+        mark("simulation");
+        if (stock_bounds)
+            advance_bounds(player, seconds);
+        else
+            player->call("_advance_native_bounds", seconds);
+        mark("bounds");
         int64_t tick = int64_t(player->get("_tick")) + 1;
         player->set("_tick", tick);
         Object *current_clock = player->get("_source_clock");
@@ -73,8 +118,11 @@ void NBNativeEffectController::advance(Node3D *player, double seconds, const Ref
     if (steps > 0)
         player->set("_source_transform", target);
     mark("clock_after_step");
-    player->call("_sync_renderers");mark("renderers");
-    if(profile) player->set_meta("angara_fx_advance_timings_usec",phases);
+    const auto *pstate_adv = NBPlayerStateStore::find(player);
+    if (!pstate_adv || !pstate_adv->skip_render_sync)
+        player->call("_sync_renderers");
+    mark("renderers");
+    if(profile) player->set_meta("niagara_bridge_advance_timings_usec",phases);
 }
 void NBNativeEffectController::seek(Node *player, double time) {
     if (!player || !std::isfinite(time))
@@ -127,7 +175,18 @@ void NBNativeEffectController::step(Node3D *player, double delta) {
             return;
         }
     }
-    player->call("_simulate_step", delta);
+    if (collision) {
+        Array ems = player->get("_emitters");
+        for (int ei = 0; ei < ems.size(); ++ei) {
+            Dictionary em = ems[ei];
+            if (em.has("collision_events") && em["collision_events"].get_type() == Variant::ARRAY)
+                Array(em["collision_events"]).clear();
+        }
+    }
+    if (NBNativeParticleView::stock_player_method(player, "_simulate_step"))
+        simulate(player, delta);
+    else
+        player->call("_simulate_step", delta);
     if (bool(player->get("_uses_collision"))) {
         Ref<NBNativeCollisionWorld> current = player->get("_collision_world");
         if (current.is_valid()) {
@@ -137,5 +196,519 @@ void NBNativeEffectController::step(Node3D *player, double delta) {
         }
     }
     player->set("_context_batch_active", false);
+}
+
+namespace {
+std::vector<uint64_t> g_registered_players;
+bool g_in_frame_batch = false;
+double g_frame_budget_ms = 0.0;
+double g_last_batch_ms = 0.0;
+double g_budget_pressure = 0.0;
+} // namespace
+
+void NBNativeEffectController::set_frame_budget_ms(double budget_ms) {
+    g_frame_budget_ms = (std::isfinite(budget_ms) && budget_ms > 0.0) ? budget_ms : 0.0;
+    if (g_frame_budget_ms <= 0.0) {
+        g_budget_pressure = 0.0;
+        g_last_batch_ms = 0.0;
+    }
+}
+
+double NBNativeEffectController::get_frame_budget_ms() {
+    return g_frame_budget_ms;
+}
+
+void NBNativeEffectController::register_player(Node3D *player) {
+    if (!player)
+        return;
+    const uint64_t id = player->get_instance_id();
+    if (std::find(g_registered_players.begin(), g_registered_players.end(), id) == g_registered_players.end())
+        g_registered_players.push_back(id);
+}
+
+void NBNativeEffectController::unregister_player(Node3D *player) {
+    if (!player)
+        return;
+    const uint64_t id = player->get_instance_id();
+    g_registered_players.erase(std::remove(g_registered_players.begin(), g_registered_players.end(), id),
+                               g_registered_players.end());
+}
+
+void NBNativeEffectController::set_skip_render_sync(Node *player, bool skip) {
+    if (!player)
+        return;
+    NBPlayerStateStore::get(player).skip_render_sync = skip;
+}
+
+void NBNativeEffectController::set_scoped_sig_locked(Node *player, bool locked) {
+    if (!player)
+        return;
+    NBPlayerStateStore::get(player).scoped_sig_locked = locked;
+}
+
+void NBNativeEffectController::invalidate_render_cache(Node *player) {
+    if (!player)
+        return;
+    auto &st = NBPlayerStateStore::get(player);
+    st.render_input_revision += 1;
+    st.scoped_sig_locked = false;
+    st.force_sync = true;
+}
+
+void NBNativeEffectController::invalidate_authoring_caches(Node *player) {
+    if (!player)
+        return;
+    auto &st = NBPlayerStateStore::get(player);
+    st.has_authored_events_cached = false;
+    st.scoped_sig_locked = false;
+}
+
+bool NBNativeEffectController::process_frame_batch(Node3D *trigger_player, double delta, const Ref<Script> &compiler) {
+    if (!trigger_player || g_in_frame_batch)
+        return false;
+    Engine *eng = Engine::get_singleton();
+    if (!eng)
+        return false;
+    const uint64_t cur_frame = eng->get_process_frames();
+    const auto *trigger_state = NBPlayerStateStore::find(trigger_player);
+    if (trigger_state && trigger_state->has_batched_frame && trigger_state->batched_frame == cur_frame)
+        return true;
+    const bool single_vm_eligible = trigger_state && trigger_state->single_vm_batch_eligible;
+    if (g_registered_players.empty() || (g_registered_players.size() == 1 && !single_vm_eligible))
+        return false;
+
+    // Prune dead instances and collect all live stock candidates.
+    std::vector<Node3D *> candidates;
+    candidates.reserve(g_registered_players.size());
+    size_t write_idx = 0;
+    bool trigger_included = false;
+    for (size_t i = 0; i < g_registered_players.size(); ++i) {
+        Object *obj = ObjectDB::get_instance(g_registered_players[i]);
+        auto *node = Object::cast_to<Node3D>(obj);
+        if (!node)
+            continue;
+        g_registered_players[write_idx++] = g_registered_players[i];
+        if (!node->is_inside_tree() || !node->is_processing() || !node->can_process())
+            continue;
+        if (auto *nst = NBPlayerStateStore::find(node)) {
+            if (nst->has_batched_frame && nst->batched_frame == cur_frame)
+                continue;
+        }
+        Ref<Script> scr = node->get_script();
+        if (scr.is_null() || scr->get_path() != "res://addons/angara_fx/runtime/effect_player.gd")
+            continue;
+        if (!bool(node->get("autoplay")) || !bool(node->get("playing")) ||
+            bool(node->get("_uses_collision")) || bool(node->get("_authoring_preview")))
+            continue;
+        if (bool(node->get("_fluid_needs_scene_step")) ||
+            !Array(node->get("_attached_volume_sequences")).is_empty())
+            continue;
+        if (node == trigger_player)
+            trigger_included = true;
+        candidates.push_back(node);
+    }
+    g_registered_players.resize(write_idx);
+    if (!trigger_included || (candidates.size() == 1 && !single_vm_eligible))
+        return false;
+
+    g_in_frame_batch = true;
+    const auto batch_wall_t0 = (g_frame_budget_ms > 0.0) ? std::chrono::steady_clock::now()
+                                                         : std::chrono::steady_clock::time_point();
+    // Optional adaptive Frame-Budget Scheduler (staggered 30Hz / 15Hz throttling by camera distance):
+    std::vector<uint8_t> budget_stride;
+    if (g_frame_budget_ms > 0.0 && candidates.size() >= 8) {
+        if (g_last_batch_ms > g_frame_budget_ms)
+            g_budget_pressure = std::min(1.0, g_budget_pressure + 0.15);
+        else if (g_last_batch_ms > 0.0 && g_last_batch_ms < g_frame_budget_ms * 0.85)
+            g_budget_pressure = std::max(0.0, g_budget_pressure - 0.05);
+        if (g_budget_pressure > 0.05) {
+            Camera3D *bcam = NBNativeRendererGeometry::render_camera(trigger_player);
+            const Vector3 cam_origin = bcam ? bcam->get_global_position() : Vector3();
+            std::vector<std::pair<double, size_t>> ranked(candidates.size());
+            for (size_t i = 0; i < candidates.size(); ++i)
+                ranked[i] = {bcam ? double(candidates[i]->get_global_position().distance_squared_to(cam_origin))
+                                  : double(i),
+                             i};
+            std::sort(ranked.begin(), ranked.end());
+            budget_stride.assign(candidates.size(), 1u);
+            const size_t n_total = candidates.size();
+            const size_t full_n = std::max<size_t>(4, size_t(double(n_total) * (1.0 - 0.80 * g_budget_pressure)));
+            const size_t half_n = std::min(n_total, full_n + (n_total - full_n) / 2);
+            for (size_t r = full_n; r < half_n; ++r)
+                budget_stride[ranked[r].second] = 2u;
+            for (size_t r = half_n; r < n_total; ++r)
+                budget_stride[ranked[r].second] = 4u;
+        }
+    }
+    const bool profile_batch = bool(trigger_player->get_meta("niagara_bridge_profile_renderer", false));
+    Dictionary batch_phases;
+    auto b_start = profile_batch ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
+    auto bmark = [&](const char *name) {
+        if (!profile_batch)
+            return;
+        auto now = std::chrono::steady_clock::now();
+        batch_phases[name] = double(batch_phases.get(name, 0.)) +
+                             std::chrono::duration<double, std::micro>(now - b_start).count();
+        b_start = now;
+    };
+    struct BatchItem {
+        Node3D *player = nullptr;
+        Ref<NBNativeEffectRevision> revision;
+        double eff_delta = 0.0;
+        double step_delta = 0.0;
+        int64_t steps = 0;
+        Transform3D source, target;
+        bool skip_render = false;
+        bool sys_updated = false;
+    };
+    std::vector<BatchItem> items;
+    items.reserve(candidates.size());
+    const Ref<Script> gpu_program = compiler.is_valid() ? Ref<Script>(compiler->get("GPUProgram")) : Ref<Script>();
+    int64_t max_steps = 0;
+
+    for (size_t ci = 0; ci < candidates.size(); ++ci) {
+        Node3D *p = candidates[ci];
+        double local_delta = delta;
+        if (!budget_stride.empty()) {
+            const uint8_t stride = budget_stride[ci];
+            auto &pst_b = NBPlayerStateStore::get(p);
+            if (stride > 1u) {
+                pst_b.budget_accum_delta += delta;
+                if (((uint64_t(ci) + cur_frame) % uint64_t(stride)) != 0ULL) {
+                    pst_b.batched_frame = cur_frame;
+                    pst_b.has_batched_frame = true;
+                    continue;
+                }
+                local_delta = std::min(pst_b.budget_accum_delta, 0.1);
+                pst_b.budget_accum_delta = 0.0;
+            } else if (pst_b.budget_accum_delta > 0.0) {
+                local_delta = std::min(delta + pst_b.budget_accum_delta, 0.1);
+                pst_b.budget_accum_delta = 0.0;
+            }
+        }
+        double eff_delta = double(p->call("_prepare_batch_step", local_delta));
+        if (eff_delta <= 0.0 || !std::isfinite(eff_delta)) {
+            auto &pst = NBPlayerStateStore::get(p);
+            pst.batched_frame = cur_frame;
+            pst.has_batched_frame = true;
+            continue;
+        }
+        BatchItem item;
+        item.player = p;
+        item.eff_delta = eff_delta;
+        const auto *pst = NBPlayerStateStore::find(p);
+        item.skip_render = pst && pst->skip_render_sync;
+        item.revision = p->get("_saved_revision");
+        {
+            NBNativeEffectRevision::RevisionScope rev_scope(item.revision.ptr());
+            Array emitters = p->get("_emitters");
+            bool needs_ops = false;
+            for (int n = 0; n < emitters.size(); ++n) {
+                Dictionary em = emitters[n];
+                if (!em.has("native_vm") && !em.has("gpu")) {
+                    needs_ops = true;
+                    break;
+                }
+            }
+            if (needs_ops)
+                p->call("_refresh_runtime_operations");
+            if (item.revision.is_null())
+                p->call("_check_native_bounds_inputs");
+            const int64_t up_hash = item.revision.is_valid() ? Dictionary(p->get("user_parameters")).hash() : 0;
+            if (!item.revision.is_valid() || !item.revision->has_inst_params_clean ||
+                item.revision->inst_params_clean_hash != up_hash) {
+                p->set("_instance_parameters", NBNativeEffectRevision::parameters(p, compiler));
+                if (item.revision.is_valid()) {
+                    item.revision->inst_params_clean_hash = up_hash;
+                    item.revision->has_inst_params_clean = true;
+                }
+            }
+            if (item.revision.is_valid())
+                item.revision->last_params_frame = cur_frame;
+            if (gpu_program.is_valid()) {
+                if (!item.revision.is_valid() || !item.revision->has_curves_clean ||
+                    item.revision->curves_clean_hash != up_hash) {
+                    refresh_curves(p, gpu_program);
+                }
+                if (item.revision.is_valid())
+                    item.revision->last_curves_frame = cur_frame;
+            }
+            bool variable = p->get("_source_variable_tick");
+            item.step_delta = variable ? double(float(eff_delta)) : double(p->get("_run_step"));
+            Object *clock = p->get("_source_clock");
+            if (clock)
+                item.steps = int64_t(clock->call("take_steps", eff_delta));
+            else if (variable)
+                item.steps = 1;
+            else {
+                double accumulator = double(p->get("_accumulator")) + eff_delta;
+                p->set("_accumulator", accumulator);
+                double pending = std::floor((accumulator + 1e-8) / item.step_delta);
+                int64_t cap = (eff_delta <= 0.25) ? ((eff_delta > 0.032) ? 1 : 2) : 3600;
+                item.steps = pending >= double(cap) ? cap : int64_t(pending);
+                if (eff_delta <= 0.25 && pending > double(cap)) {
+                    double keep = std::min(accumulator, double(cap) * item.step_delta + item.step_delta * 0.5);
+                    p->set("_accumulator", keep);
+                }
+            }
+            item.target = p->get_global_transform();
+            item.source = p->get("_source_transform");
+            if (item.steps > max_steps)
+                max_steps = item.steps;
+        }
+        items.push_back(std::move(item));
+    }
+    bmark("p0_prepare");
+
+    std::vector<NBSystemPodStep> sys_pods;
+    sys_pods.reserve(items.size());
+    std::vector<NBEmitterPodStep> all_pods;
+    all_pods.reserve(items.size() * 16);
+    for (int64_t s = 0; s < max_steps; ++s) {
+        sys_pods.clear();
+        all_pods.clear();
+        // Phase 0.5 (Main Thread -> WorkerThreadPool -> Main Thread): parallel POD SystemUpdate across ALL players!
+        for (auto &item : items) {
+            item.sys_updated = false;
+            if (s >= item.steps)
+                continue;
+            Node3D *p = item.player;
+            NBNativeEffectRevision::RevisionScope rev_scope(item.revision.ptr());
+            p->set("_step_source_start", item.source.interpolate_with(item.target, double(s) / double(item.steps)));
+            p->set("_step_source_end", item.source.interpolate_with(item.target, double(s + 1) / double(item.steps)));
+            if (!bool(p->get("_simulation_started"))) {
+                Array emitters = p->get("_emitters");
+                for (int n = 0; n < emitters.size(); ++n) {
+                    Dictionary emitter = emitters[n];
+                    p->call("_schedule_spawn", emitter, 0., true);
+                    if (emitter.has("gpu"))
+                        p->call("_run_gpu", emitter, 0., 0.);
+                }
+                p->set("_simulation_started", true);
+            }
+            p->set("_context_epoch", int64_t(p->get("_context_epoch")) + 1);
+            p->set("_context_batch_active", true);
+            Dictionary sys_st = p->get("_system_state");
+            if (bool(p->get("_lifecycle_failed")) || int64_t(sys_st.get("ExecutionState", 0)) >= 3)
+                continue;
+            Object *readers = p->get("_particle_readers");
+            if (!readers)
+                continue;
+            Ref<NBNativeVMSystem> nsys = p->get("_native_system");
+            if (nsys.is_valid() && nsys->is_update_pod_safe()) {
+                if (auto *rn = Object::cast_to<NBNativeVMReaders>(readers))
+                    rn->begin_frame();
+                else
+                    readers->call("begin_frame");
+                bool first = !bool(p->get("_system_updated"));
+                p->set("_system_updated", true);
+                int64_t update_mode = p->get("_system_update_on_spawn");
+                double lc_delta = double(float(first && update_mode == 1 ? .0001 : item.step_delta));
+                if (first && update_mode == 0)
+                    lc_delta = -1.;
+                p->set("_lifecycle_delta", lc_delta);
+                if (lc_delta >= 0.) {
+                    NBSystemPodStep sp;
+                    if (prepare_system_update_pod(p, item.step_delta, sp)) {
+                        sp.revision = item.revision.ptr();
+                        sys_pods.push_back(std::move(sp));
+                        item.sys_updated = true;
+                    } else {
+                        // Fall back cleanly inside simulate_collect_pods (reset _system_updated only if first).
+                        if (first)
+                            p->set("_system_updated", false);
+                    }
+                } else {
+                    item.sys_updated = true;
+                }
+            }
+        }
+        bmark("p05a_sys_prepare");
+        if (sys_pods.size() >= 2) {
+            auto *pool = WorkerThreadPool::get_singleton();
+            const bool parallel = pool && pool->get_caller_task_id() < 0 && pool->get_caller_group_id() < 0;
+            if (parallel) {
+                auto run_sys_one = [&](uint32_t idx) {
+                    NBNativeVMExecutor::run_pod_job(sys_pods[size_t(idx)].job);
+                };
+                const uint32_t bg = uint32_t(sys_pods.size() - 1);
+                const auto task = pool->add_native_group_task(
+                    [](void *data, uint32_t i) { (*static_cast<decltype(run_sys_one) *>(data))(i + 1); },
+                    &run_sys_one, int(bg), int(std::min<uint32_t>(bg, 16u)), true);
+                run_sys_one(0);
+                pool->wait_for_group_task_completion(task);
+            } else {
+                for (auto &sp : sys_pods)
+                    NBNativeVMExecutor::run_pod_job(sp.job);
+            }
+        } else if (sys_pods.size() == 1) {
+            NBNativeVMExecutor::run_pod_job(sys_pods[0].job);
+        }
+        bmark("p05b_sys_worker");
+        for (auto &sp : sys_pods) {
+            NBNativeEffectRevision::RevisionScope rev_scope(sp.revision);
+            commit_system_update_pod(sp);
+        }
+        bmark("p05c_sys_commit");
+
+        // Phase 1 (Main Thread): schedule_spawn + prepare POD emitter VM jobs across ALL players.
+        for (auto &item : items) {
+            if (s >= item.steps)
+                continue;
+            Node3D *p = item.player;
+            NBNativeEffectRevision::RevisionScope rev_scope(item.revision.ptr());
+            simulate_collect_pods(p, item.step_delta, all_pods, item.sys_updated);
+        }
+        bmark("p1_collect_pods");
+
+        // Phase 2 (WorkerThreadPool): execute ALL ~280 POD emitter jobs across ALL CPU cores in ONE wave!
+        if (all_pods.size() >= 2) {
+            auto *pool = WorkerThreadPool::get_singleton();
+            const bool parallel = pool && pool->get_caller_task_id() < 0 && pool->get_caller_group_id() < 0;
+            if (parallel) {
+                auto run_one = [&](uint32_t idx) {
+                    NBNativeVMParticleStep::run_pod_step(all_pods[size_t(idx)]);
+                };
+                const uint32_t bg_count = uint32_t(all_pods.size() - 1);
+                const auto task = pool->add_native_group_task(
+                    [](void *data, uint32_t i) { (*static_cast<decltype(run_one) *>(data))(i + 1); },
+                    &run_one, int(bg_count), int(std::min<uint32_t>(bg_count, 16u)), true);
+                run_one(0);
+                pool->wait_for_group_task_completion(task);
+            } else {
+                for (auto &ps : all_pods)
+                    NBNativeVMParticleStep::run_pod_step(ps);
+            }
+        } else if (all_pods.size() == 1) {
+            NBNativeVMParticleStep::run_pod_step(all_pods[0]);
+        }
+        bmark("p2_worker_pods");
+
+        // Phase 3 (Main Thread): commit ALL POD outputs + finish tick/bounds/clock for all stepped players.
+        for (auto &ps : all_pods) {
+            TypedArray<String> errs;
+            if (!NBNativeVMParticleStep::commit_pod_step(ps, errs)) {
+                ps.player->call("_native_vm_failure", ps.emitter, errs);
+                ps.emitter["bounds_post_tick_completed"] = false;
+                if (auto *lc = static_cast<NBNativeEffectRevision::CachedLCWords *>(ps.lc_cache_ptr))
+                    lc->hot_bounds_post_tick = false;
+            } else {
+                auto *lc = static_cast<NBNativeEffectRevision::CachedLCWords *>(ps.lc_cache_ptr);
+                if (!lc || !lc->hot_ready || lc->hot_has_ribbon)
+                    ribbon_history(ps.emitter);
+            }
+        }
+        bmark("p3a_commit_pods");
+        for (auto &item : items) {
+            if (s >= item.steps)
+                continue;
+            Node3D *p = item.player;
+            NBNativeEffectRevision::RevisionScope rev_scope(item.revision.ptr());
+            finish_simulate_after_pods(p);
+            p->set("_context_batch_active", false);
+            advance_bounds(p, item.eff_delta);
+            int64_t tick = int64_t(p->get("_tick")) + 1;
+            p->set("_tick", tick);
+            Object *current_clock = p->get("_source_clock");
+            if (current_clock) {
+                current_clock->call("finish_step");
+                p->set("simulation_time", current_clock->get("simulation_age"));
+            } else if (bool(p->get("_source_variable_tick"))) {
+                p->set("simulation_time", double(float(double(p->get("simulation_time")) + item.step_delta)));
+            } else {
+                p->set("simulation_time", double(tick) * item.step_delta);
+                p->set("_accumulator", double(p->get("_accumulator")) - item.step_delta);
+            }
+        }
+        bmark("p3b_finish_step");
+    }
+
+    // Phase 4: Parallel Composite Geometry + Vertex/Attribute/Refraction Packing across ALL players!
+    Dictionary builtins;
+    if (Ref<Script> ep_scr = trigger_player->get_script(); ep_scr.is_valid()) {
+        Ref<Script> attr_scr = ep_scr->get("Attributes");
+        if (attr_scr.is_valid())
+            builtins = attr_scr->get("BUILTINS");
+    }
+    std::vector<NBPlayerCompositeJob> comp_jobs;
+    comp_jobs.reserve(items.size());
+    std::vector<size_t> serial_render_indices;
+    serial_render_indices.reserve(items.size());
+    for (size_t idx = 0; idx < items.size(); ++idx) {
+        auto &item = items[idx];
+        Node3D *p = item.player;
+        if (item.steps > 0)
+            p->set("_source_transform", item.target);
+        if (item.skip_render) {
+            auto &pst = NBPlayerStateStore::get(p);
+            pst.batched_frame = cur_frame;
+            pst.has_batched_frame = true;
+            continue;
+        }
+        Camera3D *cam = NBNativeRendererGeometry::render_camera(p);
+        NBPlayerCompositeJob job;
+        if (!builtins.is_empty() &&
+            NBNativeRendererGeometry::prepare_player_composite_pod(p, cam, compiler, builtins, job)) {
+            comp_jobs.push_back(std::move(job));
+        } else if (job.already_handled) {
+            auto &pst = NBPlayerStateStore::get(p);
+            pst.batched_frame = cur_frame;
+            pst.has_batched_frame = true;
+        } else {
+            serial_render_indices.push_back(idx);
+        }
+    }
+    bmark("p4a_comp_prepare");
+
+    if (comp_jobs.size() >= 2) {
+        auto *pool = WorkerThreadPool::get_singleton();
+        const bool parallel = pool && pool->get_caller_task_id() < 0 && pool->get_caller_group_id() < 0;
+        if (parallel) {
+            auto run_comp = [&](uint32_t j) {
+                NBNativeRendererGeometry::run_player_composite_pod(comp_jobs[size_t(j)]);
+            };
+            const uint32_t bg = uint32_t(comp_jobs.size() - 1);
+            const auto task = pool->add_native_group_task(
+                [](void *data, uint32_t i) { (*static_cast<decltype(run_comp) *>(data))(i + 1); },
+                &run_comp, int(bg), int(std::min<uint32_t>(bg, 16u)), true);
+            run_comp(0);
+            pool->wait_for_group_task_completion(task);
+        } else {
+            for (auto &job : comp_jobs)
+                NBNativeRendererGeometry::run_player_composite_pod(job);
+        }
+    } else if (comp_jobs.size() == 1) {
+        NBNativeRendererGeometry::run_player_composite_pod(comp_jobs[0]);
+    }
+    bmark("p4b_comp_worker");
+
+    for (auto &job : comp_jobs) {
+        Node3D *p = job.host;
+        Camera3D *cam = NBNativeRendererGeometry::render_camera(p);
+        NBNativeRendererGeometry::commit_player_composite_pod(job, cam, compiler, builtins);
+        auto &pst = NBPlayerStateStore::get(p);
+        pst.batched_frame = cur_frame;
+        pst.has_batched_frame = true;
+    }
+    for (size_t idx : serial_render_indices) {
+        auto &item = items[idx];
+        Node3D *p = item.player;
+        NBNativeEffectRevision::RevisionScope rev_scope(item.revision.ptr());
+        p->call("_sync_renderers");
+        auto &pst = NBPlayerStateStore::get(p);
+        pst.batched_frame = cur_frame;
+        pst.has_batched_frame = true;
+    }
+    bmark("p4c_comp_commit");
+    if (profile_batch)
+        trigger_player->set_meta("niagara_bridge_batch_timings_usec", batch_phases);
+    if (g_frame_budget_ms > 0.0) {
+        const double elapsed_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - batch_wall_t0).count();
+        g_last_batch_ms = g_last_batch_ms > 0.0 ? (g_last_batch_ms * 0.7 + elapsed_ms * 0.3) : elapsed_ms;
+    }
+
+    g_in_frame_batch = false;
+    return true;
 }
 } // namespace godot

@@ -1,0 +1,15 @@
+[gd_resource type="ShaderMaterial" format=3]
+
+[ext_resource type="Shader" path="res://addons/angara_fx/materials/grid2d_fluid.gdshader" id="1"]
+
+[resource]
+shader = ExtResource("1")
+shader_parameter/fluid_mode = 0
+shader_parameter/use_fire = false
+shader_parameter/smoke_color = Color(0.86, 0.89, 0.94, 1)
+shader_parameter/fire_color = Color(1, 0.65, 0.25, 1)
+shader_parameter/density_gain = 1.65
+shader_parameter/fire_gain = 1.85
+shader_parameter/water_deep_color = Color(0.05, 0.26, 0.44, 1)
+shader_parameter/water_shallow_color = Color(0.18, 0.62, 0.78, 1)
+shader_parameter/foam_color = Color(0.92, 0.97, 1, 1)

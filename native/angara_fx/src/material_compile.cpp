@@ -23,25 +23,98 @@ Dictionary Context::run() {
     Dictionary properties = property("material_properties"), roots = property("outputs");
     String shading = text(properties, "ShadingModel", "MSM_DefaultLit"),
            blend = text(properties, "BlendMode", "BLEND_Opaque");
+    if (shading.is_empty() || shading == "<null>")
+        shading = "MSM_DefaultLit";
+    String domain = text(properties, "MaterialDomain", "MD_Surface");
+    bool volume_domain = domain == "MD_Volume";
+    bool single_layer_water = shading == "MSM_SingleLayerWater";
     bool alpha_composite = blend == "BLEND_AlphaComposite";
-    bool transparent = blend == "BLEND_Translucent" || blend == "BLEND_Additive" || alpha_composite;
-    if (text(properties, "MaterialDomain", "MD_Surface") != "MD_Surface")
-        error("material_domain", "Only Surface material domain is implemented.");
-    if (shading != "MSM_Unlit" && shading != "MSM_DefaultLit")
+    bool transparent = blend == "BLEND_Translucent" || blend == "BLEND_Additive" || alpha_composite || volume_domain || single_layer_water;
+    if (domain != "MD_Surface" && domain != "MD_DeferredDecal" && !volume_domain)
+        error("material_domain", "Only Surface, DeferredDecal and Volume material domains are implemented.");
+    if (domain == "MD_DeferredDecal")
+        require("deferred_decal_material_domain_compiled_as_surface");
+    if (volume_domain)
+        require("volume_material_domain_compiled_as_translucent_proxy");
+    if (shading != "MSM_Unlit" && shading != "MSM_DefaultLit" && !single_layer_water)
         error("shading_model", "Unsupported shading model: " + shading);
     if (blend != "BLEND_Opaque" && blend != "BLEND_Masked" && blend != "BLEND_Translucent" &&
         blend != "BLEND_Additive" && !alpha_composite)
         error("blend_mode", "Unsupported blend mode: " + blend);
-    if (bool(properties.get("bUseMaterialAttributes", false)))
-        error("material_attributes", "Material Attributes graph expansion is not implemented.");
     auto connected = [&](const String &name) {
         return roots.has(name) && !text(roots[name], "source").is_empty();
     };
+    Dictionary nodes_dict = node_map(graph->get("nodes"));
+    if (bool(properties.get("bUseMaterialAttributes", false))) {
+        bool unwrapped = false;
+        if (connected("MaterialAttributes")) {
+            Dictionary mapped_roots = roots.duplicate();
+            String cur_id = text(mapped_roots["MaterialAttributes"], "source");
+            for (int depth = 0; depth < 8 && !cur_id.is_empty(); ++depth) {
+                Dictionary ma_node = nodes_dict.get(cur_id, Dictionary());
+                String ma_op = text(ma_node, "op");
+                String ma_cls = text(ma_node, "class");
+                if (ma_op != "MakeMaterialAttributes" && ma_op != "SetMaterialAttributes" &&
+                    ma_cls != "MaterialExpressionMakeMaterialAttributes" &&
+                    ma_cls != "MaterialExpressionSetMaterialAttributes")
+                    break;
+                Dictionary ma_inputs = ma_node.get("inputs", Dictionary());
+                for (const char *pin : {"BaseColor", "Metallic", "Specular", "Roughness", "Anisotropy",
+                                         "EmissiveColor", "Opacity", "OpacityMask", "Normal", "Tangent",
+                                         "WorldPositionOffset", "SubsurfaceColor", "ClearCoat",
+                                         "AmbientOcclusion", "Refraction"}) {
+                    if (ma_inputs.has(pin) && !mapped_roots.has(pin))
+                        mapped_roots[pin] = ma_inputs[pin];
+                }
+                unwrapped = true;
+                if ((ma_op == "SetMaterialAttributes" || ma_cls == "MaterialExpressionSetMaterialAttributes") &&
+                    ma_inputs.has("MaterialAttributes"))
+                    cur_id = text(ma_inputs["MaterialAttributes"], "source");
+                else
+                    cur_id = String();
+            }
+            if (unwrapped) {
+                mapped_roots.erase("MaterialAttributes");
+                roots = mapped_roots;
+                require("material_attributes_make_unwrapped");
+            }
+        }
+        if (!unwrapped)
+            error("material_attributes", "Material Attributes graph expansion is not implemented.");
+    }
+    if (connected("FrontMaterial")) {
+        String fm_src = text(roots["FrontMaterial"], "source");
+        Dictionary fm_node = nodes_dict.get(fm_src, Dictionary());
+        String fm_cls = text(fm_node, "class");
+        String fm_op = text(fm_node, "op");
+        if (fm_op == "SubstrateSlabBSDF" || fm_op == "SubstrateUnlitBSDF" ||
+            fm_op == "SubstrateVolumetricFogCloudBSDF" ||
+            fm_cls == "MaterialExpressionSubstrateSlabBSDF" ||
+            fm_cls == "MaterialExpressionSubstrateUnlitBSDF" ||
+            fm_cls == "MaterialExpressionSubstrateVolumetricFogCloudBSDF") {
+            Dictionary fm_inputs = fm_node.get("inputs", Dictionary());
+            Dictionary mapped_roots = roots.duplicate();
+            auto map_pin = [&](const String &src_pin, const String &dst_pin) {
+                if (fm_inputs.has(src_pin) && !mapped_roots.has(dst_pin))
+                    mapped_roots[dst_pin] = fm_inputs[src_pin];
+            };
+            map_pin("DiffuseAlbedo", "BaseColor");
+            map_pin("Albedo", "BaseColor");
+            map_pin("EmissiveColor", "EmissiveColor");
+            map_pin("Roughness", "Roughness");
+            map_pin("Normal", "Normal");
+            map_pin("Coverage", "Opacity");
+            map_pin("Opacity", "Opacity");
+            mapped_roots.erase("FrontMaterial");
+            roots = mapped_roots;
+            require("substrate_front_material_mapped_to_standard_pbr");
+        }
+    }
     for (const char *name : {"MaterialAttributes", "FrontMaterial", "Displacement"})
         if (connected(name))
             error("material_output", String("Output requires a dedicated implementation: ") + name);
     Dictionary scope = dict({{"id", "root"},
-                             {"nodes", node_map(graph->get("nodes"))},
+                             {"nodes", nodes_dict},
                              {"bindings", Dictionary()},
                              {"function_paths", Array()},
                              {"stage", "fragment"}});
@@ -82,7 +155,7 @@ Dictionary Context::run() {
                        code(cast(root_pin("EmissiveColor", constant(list({0.0, 0.0, 0.0})), scope), 3)) +
                        ", vec3(0.0));");
         for (const char *name : {"Tangent", "SubsurfaceColor", "ClearCoat", "Anisotropy"})
-            if (connected(name))
+            if (connected(name) && !(volume_domain && String(name) == "SubsurfaceColor"))
                 error("material_output", String("Lit output requires a dedicated implementation: ") + name);
         require(surface ? "native_lighting_stage_requires_visual_comparison"
                         : "Godot_DefaultLit_BRDF_requires_visual_comparison");
@@ -100,10 +173,20 @@ Dictionary Context::run() {
             outputs.append("NORMAL = normalize(mat3(VIEW_MATRIX) * vec3((" + value + ").y, (" + value +
                            ").z, -(" + value + ").x));");
     }
-    if (transparent)
-        outputs.append("ALPHA = clamp(" + code(cast(root_pin("Opacity", constant(1.0), scope), 1)) +
-                       ", 0.0, 1.0);");
-    else if (blend == "BLEND_Masked") {
+    if (transparent) {
+        if (volume_domain && !connected("Opacity") && connected("SubsurfaceColor")) {
+            Dictionary ext = cast(root_pin("SubsurfaceColor", constant(list({0.0, 0.0, 0.0})), scope), 3);
+            outputs.append("vec3 nb_vol_ext = max(" + code(ext) + ", vec3(0.0));");
+            outputs.append("ALPHA = clamp(1.0 - exp(-max(nb_vol_ext.r, max(nb_vol_ext.g, nb_vol_ext.b))), 0.0, 1.0);");
+        } else if (single_layer_water) {
+            Dictionary op_val = connected("Opacity") ? cast(root_pin("Opacity", constant(0.65), scope), 1) : constant(0.65);
+            outputs.append("float nb_water_fresnel = pow(clamp(1.0 - max(dot(NORMAL, VIEW), 0.0), 0.0, 1.0), 4.0);");
+            outputs.append("ALPHA = clamp(mix(clamp(" + code(op_val) + ", 0.25, 0.92), 0.96, nb_water_fresnel), 0.2, 0.96);");
+        } else {
+            outputs.append("ALPHA = clamp(" + code(cast(root_pin("Opacity", constant(1.0), scope), 1)) +
+                           ", 0.0, 1.0);");
+        }
+    } else if (blend == "BLEND_Masked") {
         Variant clip = properties.get("OpacityMaskClipValue", 0.3333);
         if (!nbdocument::number(clip) || !std::isfinite(double(clip)))
             error("opacity_mask_clip", "OpacityMaskClipValue must be a finite scalar.");
@@ -126,10 +209,11 @@ Dictionary Context::run() {
     }
     if (connected("Refraction")) {
         String method = text(properties, "RefractionMethod", "RM_IndexOfRefraction");
+        bool supported_shading = shading == "MSM_Unlit" || shading == "MSM_DefaultLit" || single_layer_water;
         if ((method != "RM_PixelNormalOffset" && method != "RM_IndexOfRefraction") ||
-            shading != "MSM_Unlit" || (blend != "BLEND_Translucent" && !additive_refraction))
-            error("refraction_mode", "Refraction supports unlit translucent PixelNormalOffset or "
-                                     "IndexOfRefraction; appearance requires paired validation.");
+            !supported_shading || (blend != "BLEND_Translucent" && !additive_refraction))
+            error("refraction_mode", "Refraction supports unlit or default-lit translucent/additive "
+                                     "PixelNormalOffset or IndexOfRefraction; appearance requires paired validation.");
         else {
             if (!distortion)
                 feature("pno");
@@ -165,11 +249,17 @@ Dictionary Context::run() {
                                    "ALBEDO = textureLod(nb_scene_texture,nb_refracted_uv,0.0).rgb + ALBEDO * ALPHA; "
                                    "PREMUL_ALPHA_FACTOR = 1.0; ALPHA = 1.0; "
                                    "} else { PREMUL_ALPHA_FACTOR = ALPHA; ALPHA = 0.0; }");
-                else if (!surface)
+                else if (!surface && shading == "MSM_Unlit")
                     outputs.append("if (!nb_deferred_refraction && abs(" + code(refraction) +
-                                   "-1.0)>0.000001) { "
+                                   "-1.0)>0.000001 && any(notEqual(nb_refracted_uv, SCREEN_UV))) { "
                                    "ALBEDO=ALBEDO*ALPHA+textureLod(nb_scene_texture,nb_refracted_uv,0.0).rgb*"
                                    "(1.0-ALPHA); ALPHA=1.0; }");
+                else if (!surface)
+                    outputs.append("if (!nb_deferred_refraction && abs(" + code(refraction) +
+                                   "-1.0)>0.000001 && any(notEqual(nb_refracted_uv, SCREEN_UV))) { "
+                                   "ALBEDO *= ALPHA; "
+                                   "EMISSION = EMISSION * ALPHA + textureLod(nb_scene_texture,nb_refracted_uv,0.0).rgb * "
+                                   "(1.0 - ALPHA); ALPHA = 1.0; }");
             }
         }
     }
@@ -177,10 +267,9 @@ Dictionary Context::run() {
         String mode = text(properties, "PixelDepthOffsetMode", "PDOM_Legacy");
         if (mode != "PDOM_Legacy" && mode != "PDOM_CameraVector")
             error("pixel_depth_offset_mode", "Unsupported PixelDepthOffset mode: " + mode);
-        else if (transparent)
-            error("pixel_depth_offset_blend",
-                  "PixelDepthOffset is implemented for opaque and masked surfaces only.");
         else {
+            if (transparent)
+                require("PixelDepthOffset_translucent_parity_requires_source_comparison");
             Dictionary offset = cast(root_pin("PixelDepthOffset", constant(0.0), scope), 1);
             feature("pixel_depth_offset");
             require("PixelDepthOffset_shadow_and_lighting_parity_requires_source_comparison");
@@ -217,13 +306,15 @@ Dictionary Context::run() {
             outputs.append("PREMUL_ALPHA_FACTOR = 1.0;");
     } else if (blend == "BLEND_Additive")
         modes.append(premultiplied ? "blend_premul_alpha" : "blend_add");
-    else if (blend == "BLEND_Translucent")
+    else if (blend == "BLEND_Translucent" || (single_layer_water && blend == "BLEND_Opaque"))
         modes.append("blend_mix");
     if (transparent)
         modes.append("depth_draw_never");
+    if (bool(properties.get("bDisableDepthTest", false)))
+        modes.append("depth_test_disabled");
     Dictionary generated = shader_support();
     String light;
-    if (shading == "MSM_DefaultLit" && transparent && !surface) {
+    if ((shading == "MSM_DefaultLit" || single_layer_water) && transparent && !surface) {
         String lighting = text(properties, "TranslucencyLightingMode", "TLM_VolumetricNonDirectional");
         require("source_translucency_lighting_volume_sampling_not_reproduced:" + lighting);
         if (lighting == "TLM_VolumetricNonDirectional" ||
@@ -266,7 +357,7 @@ Dictionary Context::run() {
     for (int64_t i = 0; i < keys.size(); ++i) {
         Ref<Texture2D> texture = textures[keys[i]];
         Dictionary provenance =
-            texture.is_valid() ? Dictionary(texture->get_meta("angara_fx_native_texture", Dictionary()))
+            texture.is_valid() ? Dictionary(texture->get_meta("niagara_bridge_native_texture", Dictionary()))
                                : Dictionary();
         formats[keys[i]] = text(provenance, "native_format");
     }

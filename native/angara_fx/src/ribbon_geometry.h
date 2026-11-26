@@ -1,5 +1,6 @@
 #pragma once
 #include "particle_view.h"
+#include "renderer_rows.h"
 #include <godot_cpp/classes/ref_counted.hpp>
 #include <godot_cpp/classes/resource.hpp>
 #include <godot_cpp/classes/camera3d.hpp>
@@ -24,5 +25,7 @@ class NBNativeRibbonGeometry : public RefCounted {
     static Vector2 uv_vector(const Variant &value, const Vector2 &fallback);
     static Dictionary build(const Array &particles, const Ref<Resource> &source, const Transform3D &space,
                             Camera3D *camera, Dictionary history, bool advance_history);
+    static Dictionary build_resident(const NBRendererRows &rows, const Ref<Resource> &source, const Transform3D &space,
+                                     Camera3D *camera, Dictionary history, bool advance_history);
 };
 } // namespace godot

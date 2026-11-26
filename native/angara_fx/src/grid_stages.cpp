@@ -20,6 +20,10 @@ bool declaration(const Ref<Resource> &op) {
     return String(op->get("operation_kind")) == "assignment" &&
            String(op->get("target_type")) == "DI<Grid3DCollection>";
 }
+bool rt_declaration(const Ref<Resource> &op) {
+    return String(op->get("operation_kind")) == "assignment" &&
+           String(op->get("target_type")) == "DI<RenderTargetVolume>";
+}
 namespace {
 Variant input(const Ref<Resource> &op) {
     Array inputs = op->get("inputs");
@@ -235,6 +239,8 @@ String definition(const Ref<Resource> &op, const Dictionary &environment, Dictio
 }
 } // namespace
 String compile(const Ref<Resource> &emitter, Dictionary &result) {
+    if (is_gas3d_emitter(emitter))
+        return compile_gas3d(emitter, result);
     Dictionary grids, targets, readers, indices;
     Dictionary contracts = emitter->get("source_rng_contracts");
     Dictionary environment = contracts.get("grid3d_settings", Dictionary());
@@ -958,8 +964,14 @@ void render_call(const Callable &call, bool wait) {
 } // namespace
 void NBNativeGridVolumes::prepare(Ref<NBNativeGridVolumes> job, Dictionary program, Dictionary receipt) {
     auto *rd = RenderingServer::get_singleton()->get_rendering_device();
-    receipt["error"] = job->execution.initialize(rd, program);
-    receipt["textures"] = job->execution.textures();
+    job->is_gas3d = bool(program.get("gas3d", false));
+    if (job->is_gas3d) {
+        receipt["error"] = job->gas3d.initialize(rd, program);
+        receipt["textures"] = job->gas3d.textures();
+    } else {
+        receipt["error"] = job->execution.initialize(rd, program);
+        receipt["textures"] = job->execution.textures();
+    }
 }
 String NBNativeGridVolumes::initialize(const Dictionary &program, Dictionary &textures) {
     Dictionary receipt;
@@ -978,8 +990,19 @@ void NBNativeGridVolumes::step(const Array &parameters) {
         callable_mp_static(&NBNativeGridVolumes::advance).bind(Ref<NBNativeGridVolumes>(this), parameters),
         false);
 }
+void NBNativeGridVolumes::advance_gas3d(Ref<NBNativeGridVolumes> job, Dictionary frame_data) {
+    String error = job->gas3d.step(RenderingServer::get_singleton()->get_rendering_device(), frame_data, false);
+    ERR_FAIL_COND_MSG(!error.is_empty(), error);
+}
+void NBNativeGridVolumes::step_gas3d(const Dictionary &frame_data) {
+    render_call(
+        callable_mp_static(&NBNativeGridVolumes::advance_gas3d).bind(Ref<NBNativeGridVolumes>(this), frame_data),
+        false);
+}
 void NBNativeGridVolumes::read(Ref<NBNativeGridVolumes> job, Dictionary receipt) {
-    receipt["values"] = job->execution.snapshot(RenderingServer::get_singleton()->get_rendering_device());
+    receipt["values"] = job->is_gas3d
+                            ? Dictionary()
+                            : job->execution.snapshot(RenderingServer::get_singleton()->get_rendering_device());
 }
 Dictionary NBNativeGridVolumes::snapshot() {
     Dictionary receipt;
@@ -988,7 +1011,9 @@ Dictionary NBNativeGridVolumes::snapshot() {
     return receipt.get("values", Dictionary());
 }
 void NBNativeGridVolumes::release(Ref<NBNativeGridVolumes> job) {
-    job->execution.clear(RenderingServer::get_singleton()->get_rendering_device());
+    auto *rd = RenderingServer::get_singleton()->get_rendering_device();
+    job->gas3d.clear(rd);
+    job->execution.clear(rd);
 }
 void NBNativeGridVolumes::dispose() {
     render_call(callable_mp_static(&NBNativeGridVolumes::release).bind(Ref<NBNativeGridVolumes>(this)),

@@ -1,8 +1,13 @@
 #include "raster_pass.h"
+#include "composite_renderer.h"
+#include "effect_revision.h"
 #include "lighting_volume.h"
 #include "geometry_cache.h"
 #include "render_policy.h"
 #include "particle_lights.h"
+#include "material_programs.h"
+#include "material_derived.h"
+#include "raster_material_program.h"
 #include <godot_cpp/classes/rendering_server.hpp>
 #include <godot_cpp/classes/world3d.hpp>
 #include <godot_cpp/classes/multi_mesh_instance3d.hpp>
@@ -16,17 +21,96 @@
 #include <chrono>
 namespace godot {
 namespace {
-void collect_sampler(const Ref<ShaderMaterial> &material, const Dictionary &sampler, Dictionary &textures) {
-    String name = sampler["name"];
-    Variant value = material->get_shader_parameter(name);
+Variant cached_shader_param(const Ref<ShaderMaterial> &material, const StringName &name) {
+    if (auto *revision = NBNativeEffectRevision::current_revision) {
+        uint64_t id = material->get_instance_id();
+        Dictionary &params = revision->frame_shader_params[id];
+        if (params.has(name))
+            return params[name];
+        Variant v = material->get_shader_parameter(name);
+        params[name] = v;
+        return v;
+    }
+    return material->get_shader_parameter(name);
+}
+void invalidate_material_frame_cache(const Ref<ShaderMaterial> &material) {
+    if (auto *revision = NBNativeEffectRevision::current_revision) {
+        uint64_t id = material->get_instance_id();
+        revision->frame_live_values.erase(id << 1);
+        revision->frame_live_values.erase((id << 1) | 1ULL);
+        revision->frame_shader_params.erase(id);
+    }
+}
+void set_refraction_flag(const Ref<ShaderMaterial> &material, bool enabled) {
+    static const StringName sn_flag("nb_deferred_refraction");
+    Variant cur = cached_shader_param(material, sn_flag);
+    if (cur.get_type() == Variant::BOOL && bool(cur) == enabled)
+        return;
+    material->set_shader_parameter(sn_flag, enabled);
+    invalidate_material_frame_cache(material);
+}
+void collect_sampler_fast(const Ref<ShaderMaterial> &material, const StringName &name, bool is_3d,
+                          Dictionary &textures) {
+    Variant value = cached_shader_param(material, name);
     if (value.get_type() != Variant::OBJECT)
         return;
     Object *object = value.get_validated_object();
-    if ((String(sampler["type"]) == "sampler3D" && Object::cast_to<Texture3D>(object)) ||
-        (String(sampler["type"]) == "sampler2D" && Object::cast_to<Texture2D>(object)))
-        textures[name] = value;
+    if ((is_3d && Object::cast_to<Texture3D>(object)) || (!is_3d && Object::cast_to<Texture2D>(object)))
+        textures[String(name)] = value;
+}
+bool is_raster_builtin_field(const String &name) {
+    return name == "PROJECTION_MATRIX" || name == "INV_PROJECTION_MATRIX" || name == "VIEW_MATRIX" ||
+           name == "INV_VIEW_MATRIX" || name == "MODEL_MATRIX" || name == "MODELVIEW_MATRIX" ||
+           name == "MODEL_NORMAL_MATRIX" || name == "MODELVIEW_NORMAL_MATRIX" || name == "VIEWPORT_SIZE" ||
+           name == "nb_instance_color" || name == "INSTANCE_CUSTOM" || name == "INSTANCE_ID";
+}
+Ref<Script> resolve_graph_schema(Dictionary &deps, const Ref<Script> &material_program, const Ref<Script> &builder) {
+    Ref<Script> cached = deps.get("_cached_graph_schema", Variant());
+    if (cached.is_valid())
+        return cached;
+    if (material_program.is_valid()) {
+        Variant g = material_program->get("Graph");
+        if (g.get_type() == Variant::OBJECT)
+            cached = g;
+    }
+    if (cached.is_null() && builder.is_valid()) {
+        Variant p = builder->get("Program");
+        if (p.get_type() == Variant::OBJECT) {
+            Ref<Script> ps = p;
+            if (ps.is_valid()) {
+                Variant g = ps->get("Graph");
+                if (g.get_type() == Variant::OBJECT)
+                    cached = g;
+            }
+        }
+    }
+    if (cached.is_valid())
+        deps["_cached_graph_schema"] = cached;
+    return cached;
 }
 } // namespace
+const NBNativeRasterPass::CachedProgramLayout &NBNativeRasterPass::cached_program_layout(
+    const String &key, const Dictionary &program) {
+    if (auto *found = program_layouts.getptr(key))
+        return *found;
+    CachedProgramLayout layout;
+    Array fields = program["fields"], samplers = program["samplers"];
+    layout.extra_fields.reserve(size_t(fields.size()));
+    for (int n = 0; n < fields.size(); ++n) {
+        String name = Dictionary(fields[n])["name"];
+        if (!is_raster_builtin_field(name))
+            layout.extra_fields.emplace_back(name);
+    }
+    layout.samplers.reserve(size_t(samplers.size()));
+    for (int n = 0; n < samplers.size(); ++n) {
+        Dictionary s = samplers[n];
+        String type = s["type"];
+        if (type == "sampler3D" || type == "sampler2D")
+            layout.samplers.emplace_back(StringName(String(s["name"])), type == "sampler3D");
+    }
+    program_layouts[key] = std::move(layout);
+    return *program_layouts.getptr(key);
+}
 String NBNativeRasterPass::set_view_parameters(double exposure, double limit, const Vector4 &fog) {
     if (!std::isfinite(exposure) || exposure <= 0. || !std::isfinite(limit) || limit <= 0. ||
         !fog.is_finite() || fog.w < 0. || fog.w > 1. ||
@@ -152,14 +236,27 @@ TypedArray<String> NBNativeRasterPass::submit_surface(Node *owner, MeshInstance3
             errors.append("Native raster requires sealed triangle ShaderMaterials.");
             continue;
         }
-        bool batch = material->has_meta("angara_fx_system_material");
+        bool batch = material->has_meta("niagara_bridge_system_material");
         Ref<Script> program_type = batch ? system : material_program;
-        Array invalid = program_type->call("cached_validate", material);
+        const bool stock_prog = program_type.is_valid() &&
+            program_type->get_path() == (batch ? "res://addons/angara_fx/materials/conversion/system_material_program.gd"
+                                               : "res://addons/angara_fx/materials/conversion/material_program.gd");
+        const bool stock_raster = raster.is_valid() &&
+            raster->get_path() == "res://addons/angara_fx/materials/conversion/raster_material_program.gd";
+        Array invalid;
+        if (stock_prog) {
+            Ref<Script> graph_schema = resolve_graph_schema(dependencies, material_program, builder);
+            invalid = batch ? Array(NBNativeMaterialPrograms::cached_validate_system(material, graph_schema))
+                            : Array(NBNativeMaterialPrograms::cached_validate(material, graph_schema));
+        } else {
+            invalid = program_type->call("cached_validate", material);
+        }
         if (!invalid.is_empty()) {
             errors.append_array(invalid);
             continue;
         }
-        String key = raster->call("source_key", material);
+        String key = stock_raster ? NBNativeRasterProgram::source_key(material)
+                                  : String(raster->call("source_key", material));
         if (!programs.has(key))
             programs[key] = builder->call("build", material);
         Dictionary program = programs[key];
@@ -179,17 +276,21 @@ TypedArray<String> NBNativeRasterPass::submit_surface(Node *owner, MeshInstance3
                 continue;
             }
         }
-        Dictionary values = program_type->call("current_values", material), textures;
-        Array fields = program["fields"], samplers = program["samplers"];
-        for (int n = 0; n < fields.size(); ++n) {
-            String name = Dictionary(fields[n])["name"];
-            Variant live = material->get_shader_parameter(name);
+        Dictionary values = stock_prog ? (batch ? NBNativeMaterialPrograms::system_values(material)
+                                                : NBNativeMaterialPrograms::current_values(material))
+                                       : Dictionary(program_type->call("current_values", material));
+        Dictionary textures;
+        const CachedProgramLayout &layout = cached_program_layout(key, program);
+        for (const StringName &name : layout.extra_fields) {
+            if (values.has(name))
+                continue;
+            Variant live = cached_shader_param(material, name);
             if (live.get_type() != Variant::NIL)
-                values[name] = live;
+                values[String(name)] = live;
         }
-        for (int n = 0; n < samplers.size(); ++n)
-            collect_sampler(material, samplers[n], textures);
-        Dictionary packet = NBNativeGeometryCache::packet(mesh, surface);
+        for (const auto &entry : layout.samplers)
+            collect_sampler_fast(material, entry.first, entry.second, textures);
+        Dictionary packet = NBNativeGeometryCache::raster_packet(mesh, surface);
         PackedInt32Array indices = packet["indices"];
         if (indices.is_empty())
             continue;
@@ -277,7 +378,7 @@ void NBNativeRasterPass::remove_particle_lights(Node *owner) {
     }
 }
 void NBNativeRasterPass::submit_player(Node *owner, const Array &instances) {
-    const bool profile=owner && bool(owner->get_meta("angara_fx_profile_renderer",false));
+    const bool profile=owner && bool(owner->get_meta("niagara_bridge_profile_renderer",false));
     Dictionary phases;
     auto phase_start=profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
     auto mark=[&](const char *name) {
@@ -285,26 +386,42 @@ void NBNativeRasterPass::submit_player(Node *owner, const Array &instances) {
         auto now=std::chrono::steady_clock::now();
         phases[name]=double(phases.get(name,0.))+std::chrono::duration<double,std::micro>(now-phase_start).count();phase_start=now;
     };
-    Dictionary settings;
+    bool use_imported_policy = false;
+    bool high_precision_offsets = false;
     {
         std::lock_guard<std::mutex> guard(lock);
         if (disposed)
             return;
-        settings = options.duplicate();
+        static const String k_use_imp("use_imported_policy"), k_hpo("high_precision_offsets");
+        use_imported_policy = bool(options.get(k_use_imp, false));
+        high_precision_offsets = bool(options.get(k_hpo, false));
     }
     if (!owner)
         return;
+    Ref<NBNativeEffectRevision> owner_rev;
+    if (!NBNativeEffectRevision::current_revision) {
+        static const StringName sn_saved_rev("_saved_revision");
+        owner_rev = owner->get(sn_saved_rev);
+    }
+    NBNativeEffectRevision::RevisionScope rev_scope(
+        NBNativeEffectRevision::current_revision ? NBNativeEffectRevision::current_revision : owner_rev.ptr());
     Ref<Script> policy_type = dependencies["policy"], builder = dependencies["builder"],
                 raster = dependencies["raster"], cache = dependencies["geometry"];
     Dictionary policy;
-    if (bool(settings["use_imported_policy"]))
-        policy = NBNativeRenderPolicy::for_effect(owner->get("effect"));
-    else {
+    if (use_imported_policy) {
+        if (auto *revision = NBNativeEffectRevision::current_revision) {
+            if (!revision->saved_refraction_policy)
+                revision->saved_refraction_policy = NBNativeRenderPolicy::for_effect(owner->get("effect"));
+            policy = *revision->saved_refraction_policy;
+        } else {
+            policy = NBNativeRenderPolicy::for_effect(owner->get("effect"));
+        }
+    } else {
         policy["supported"] = true;
         policy["verified"] = false;
         policy["enabled"] = true;
-        policy["high_precision_offsets"] = settings["high_precision_offsets"];
-        policy["key"] = "enabled:" + UtilityFunctions::str(settings["high_precision_offsets"]);
+        policy["high_precision_offsets"] = high_precision_offsets;
+        policy["key"] = high_precision_offsets ? String("enabled:true") : String("enabled:false");
         policy["errors"] = Array();
         policy["limitations"] = Array();
     }
@@ -332,29 +449,87 @@ void NBNativeRasterPass::submit_player(Node *owner, const Array &instances) {
                 single->get_surface_override_material(surface).is_valid())
                 selected = single->get_surface_override_material(surface);
             Ref<ShaderMaterial> material = selected;
-            if (material.is_null() || material->get_shader().is_null() ||
-                material->get_shader_parameter("nb_deferred_refraction").get_type() == Variant::NIL)
+            static const StringName sn_refrac("nb_deferred_refraction");
+            if (material.is_null() || material->get_shader().is_null())
+                continue;
+            bool has_refrac_param = false;
+            if (auto *rev_r = NBNativeEffectRevision::current_revision) {
+                const uint64_t rkey =
+                    material->get_instance_id() ^ (material->get_shader()->get_instance_id() * 0x9e3779b97f4a7c15ULL);
+                auto rit = rev_r->saved_has_refraction.find(rkey);
+                if (rit != rev_r->saved_has_refraction.end()) {
+                    has_refrac_param = rit->second;
+                } else {
+                    has_refrac_param = (cached_shader_param(material, sn_refrac).get_type() != Variant::NIL);
+                    rev_r->saved_has_refraction.emplace(rkey, has_refrac_param);
+                }
+            } else {
+                has_refrac_param = (cached_shader_param(material, sn_refrac).get_type() != Variant::NIL);
+            }
+            if (!has_refrac_param)
                 continue;
             ++refractive_surfaces;
             if (!bool(policy["supported"])) {
                 errors.append_array(policy["errors"]);
                 errors.append_array(policy["limitations"]);
-                material->set_shader_parameter("nb_deferred_refraction", false);
+                set_refraction_flag(material, false);
                 continue;
             }
             mark("selection");
-            Array invalid = builder->call("validate", material);
+            const bool stock_builder = builder.is_valid() &&
+                builder->get_path() == "res://addons/angara_fx/materials/conversion/distortion_program.gd";
+            const bool stock_raster = raster.is_valid() &&
+                raster->get_path() == "res://addons/angara_fx/materials/conversion/raster_material_program.gd";
+            Array invalid;
+            if (stock_builder) {
+                auto *revision = NBNativeEffectRevision::current_revision;
+                const uint64_t vkey =
+                    material->get_instance_id() ^ (material->get_shader()->get_instance_id() * 0x9e3779b97f4a7c15ULL);
+                if (revision) {
+                    auto found = revision->saved_refraction_validation.find(vkey);
+                    if (found != revision->saved_refraction_validation.end()) {
+                        invalid = found->second;
+                    } else {
+                        Ref<Script> graph_schema = resolve_graph_schema(dependencies, Ref<Script>(), builder);
+                        invalid = NBNativeMaterialDerived::validate(material, graph_schema);
+                        revision->saved_refraction_validation.emplace(vkey, invalid);
+                    }
+                } else {
+                    Ref<Script> graph_schema = resolve_graph_schema(dependencies, Ref<Script>(), builder);
+                    invalid = NBNativeMaterialDerived::validate(material, graph_schema);
+                }
+            } else {
+                invalid = builder->call("validate", material);
+            }
             mark("validation");
             if (!bool(policy["enabled"])) {
                 errors.append_array(invalid);
-                material->set_shader_parameter("nb_deferred_refraction", invalid.is_empty());
+                set_refraction_flag(material, invalid.is_empty());
                 continue;
             }
             if (!invalid.is_empty()) {
                 errors.append_array(invalid);
                 continue;
             }
-            String key = raster->call("source_key", material);
+            String key;
+            if (stock_raster) {
+                auto *rev_k = NBNativeEffectRevision::current_revision;
+                const uint64_t kkey =
+                    material->get_instance_id() ^ (material->get_shader()->get_instance_id() * 0x9e3779b97f4a7c15ULL);
+                if (rev_k) {
+                    auto kit = rev_k->saved_source_keys.find(kkey);
+                    if (kit != rev_k->saved_source_keys.end()) {
+                        key = kit->second;
+                    } else {
+                        key = NBNativeRasterProgram::source_key(material);
+                        rev_k->saved_source_keys.emplace(kkey, key);
+                    }
+                } else {
+                    key = NBNativeRasterProgram::source_key(material);
+                }
+            } else {
+                key = String(raster->call("source_key", material));
+            }
             if (!programs.has(key))
                 programs[key] = builder->call("build", material);
             Dictionary program = programs[key];
@@ -364,60 +539,170 @@ void NBNativeRasterPass::submit_player(Node *owner, const Array &instances) {
                 continue;
             }
             mark("source_key_build");
-            material->set_shader_parameter("nb_deferred_refraction", true);
-            Dictionary values = builder->call("current_values", material), textures;
-            Array fields = program["fields"], samplers = program["samplers"];
-            for (int index = 0; index < fields.size(); ++index) {
-                String name = Dictionary(fields[index])["name"];
-                Variant value = material->get_shader_parameter(name);
-                if (value.get_type() != Variant::NIL)
-                    values[name] = value;
-            }
-            for (int index = 0; index < samplers.size(); ++index)
-                collect_sampler(material, samplers[index], textures);
-            mark("live_values");
-            Dictionary packet = NBNativeGeometryCache::packet(mesh, surface);
-            mark("geometry_packet");
-            if (Array(packet["arrays"]).is_empty())
+            set_refraction_flag(material, true);
+            const int64_t count = multimesh.is_null() ? 1
+                                : multimesh->get_visible_instance_count() < 0
+                                    ? multimesh->get_instance_count()
+                                    : multimesh->get_visible_instance_count();
+            if (count <= 0)
                 continue;
-            int64_t count = multimesh.is_null() ? 1
-                            : multimesh->get_visible_instance_count() < 0
-                                ? multimesh->get_instance_count()
-                                : multimesh->get_visible_instance_count();
-            for (int64_t index = 0; index < count; ++index) {
-                Transform3D model = instance->get_global_transform();
-                Dictionary instance_values = values.duplicate();
-                instance_values["INSTANCE_ID"] = index;
-                instance_values["nb_instance_color"] = Color(1, 1, 1, 1);
-                instance_values["INSTANCE_CUSTOM"] = Color(0, 0, 0, 0);
-                if (multimesh.is_valid()) {
-                    model = model * multimesh->get_instance_transform(index);
-                    if (multimesh->is_using_colors())
-                        instance_values["nb_instance_color"] = multimesh->get_instance_color(index);
-                    if (multimesh->is_using_custom_data())
-                        instance_values["INSTANCE_CUSTOM"] = multimesh->get_instance_custom_data(index);
+            Dictionary values, textures;
+            bool immutable_cached_single_values = false;
+            bool has_sim_override = false, has_emit_override = false;
+            Variant sim_override_val, emit_override_val;
+            static const String k_sim_time("simulation_time"), k_emit_scale("nb_unlit_emission_scale");
+            static const StringName sn_sim_time("simulation_time"), sn_emit_scale("nb_unlit_emission_scale");
+            if (stock_builder) {
+                auto *rev_lv = NBNativeEffectRevision::current_revision;
+                const uint64_t mid = material->get_instance_id();
+                if (rev_lv && rev_lv->cached_refr_mat_id == mid &&
+                    rev_lv->cached_refr_params_hash == rev_lv->last_synced_user_params_hash &&
+                    rev_lv->cached_refr_extras_ready && !rev_lv->cached_refr_base_values.is_empty()) {
+                    values = rev_lv->cached_refr_base_values;
+                    textures = rev_lv->cached_refr_textures;
+                    immutable_cached_single_values = multimesh.is_null();
+                    if (rev_lv->cached_refr_has_sim_time) {
+                        has_sim_override = true;
+                        sim_override_val = material->get_shader_parameter(sn_sim_time);
+                    }
+                    if (rev_lv->cached_refr_has_emit_scale) {
+                        has_emit_override = true;
+                        emit_override_val = material->get_shader_parameter(sn_emit_scale);
+                    }
+                } else {
+                    const CachedProgramLayout &layout = cached_program_layout(key, program);
+                    values = NBNativeMaterialDerived::current_values(material);
+                    for (const StringName &name : layout.extra_fields) {
+                        if (values.has(name))
+                            continue;
+                        Variant value = cached_shader_param(material, name);
+                        if (value.get_type() != Variant::NIL)
+                            values[String(name)] = value;
+                    }
+                    for (const auto &entry : layout.samplers)
+                        collect_sampler_fast(material, entry.first, entry.second, textures);
+                    if (rev_lv) {
+                        rev_lv->cached_refr_has_sim_time = values.has(k_sim_time);
+                        rev_lv->cached_refr_has_emit_scale = values.has(k_emit_scale);
+                        if (multimesh.is_null()) {
+                            values["INSTANCE_ID"] = int64_t(0);
+                            values["nb_instance_color"] = Color(1, 1, 1, 1);
+                            values["INSTANCE_CUSTOM"] = Color(0, 0, 0, 0);
+                            immutable_cached_single_values = true;
+                        }
+                        rev_lv->cached_refr_mat_id = mid;
+                        rev_lv->cached_refr_params_hash = rev_lv->last_synced_user_params_hash;
+                        rev_lv->cached_refr_base_values = values;
+                        rev_lv->cached_refr_textures = textures;
+                        rev_lv->cached_refr_extras_ready = true;
+                    }
                 }
+            } else {
+                const CachedProgramLayout &layout = cached_program_layout(key, program);
+                values = Dictionary(builder->call("current_values", material));
+                for (const StringName &name : layout.extra_fields) {
+                    if (values.has(name))
+                        continue;
+                    Variant value = cached_shader_param(material, name);
+                    if (value.get_type() != Variant::NIL)
+                        values[String(name)] = value;
+                }
+                for (const auto &entry : layout.samplers)
+                    collect_sampler_fast(material, entry.first, entry.second, textures);
+            }
+            mark("live_values");
+            Dictionary packet;
+            bool used_composite_subset = false;
+            {
+                Ref<NBNativeCompositeRenderer> comp = owner->get("_composite");
+                MeshInstance3D *comp_inst = comp.is_valid() ? comp->get_instance() : nullptr;
+                if (comp.is_valid() && comp->has_refraction_packet() &&
+                    (comp_inst == single || (multi && comp_inst && comp_inst->get_mesh() == mesh))) {
+                    packet = comp->get_refraction_packet();
+                    used_composite_subset = true;
+                }
+            }
+            if (!used_composite_subset)
+                packet = NBNativeGeometryCache::raster_packet(mesh, surface);
+            mark("geometry_packet");
+            static const String k_key("key"), k_program("program"), k_geometry("geometry"), k_indices("indices"),
+                k_values("values"), k_textures("textures"), k_model("model"),
+                k_sim_ov("sim_time_override"), k_emit_ov("emit_scale_override");
+            Variant pkt_geom = packet[k_geometry], pkt_idx = packet[k_indices];
+            if (PackedByteArray(pkt_geom).is_empty() || PackedInt32Array(pkt_idx).is_empty())
+                continue;
+            const Transform3D base_model = instance->get_global_transform();
+            const bool shared_comp_values = used_composite_subset && multimesh.is_valid() &&
+                                            !multimesh->is_using_colors() && !multimesh->is_using_custom_data();
+            Dictionary shared_vals;
+            if (shared_comp_values) {
+                shared_vals = values.duplicate();
+                if (has_sim_override)
+                    shared_vals[k_sim_time] = sim_override_val;
+                if (has_emit_override)
+                    shared_vals[k_emit_scale] = emit_override_val;
+                shared_vals["INSTANCE_ID"] = int64_t(0);
+                shared_vals["nb_instance_color"] = Color(1, 1, 1, 1);
+                shared_vals["INSTANCE_CUSTOM"] = Color(0, 0, 0, 0);
+            }
+            for (int64_t index = 0; index < count; ++index) {
+                Transform3D model = base_model;
                 Dictionary draw;
-                draw["key"] = key;
-                draw["program"] = program;
-                draw["geometry"] = packet["geometry"];
-                draw["indices"] = packet["indices"];
-                draw["values"] = instance_values;
-                draw["textures"] = textures;
-                draw["model"] = model;
+                draw[k_key] = key;
+                draw[k_program] = program;
+                draw[k_geometry] = pkt_geom;
+                draw[k_indices] = pkt_idx;
+                if (immutable_cached_single_values) {
+                    draw[k_values] = values;
+                    if (has_sim_override)
+                        draw[k_sim_ov] = sim_override_val;
+                    if (has_emit_override)
+                        draw[k_emit_ov] = emit_override_val;
+                } else if (shared_comp_values) {
+                    model = model * multimesh->get_instance_transform(index);
+                    draw[k_values] = shared_vals;
+                } else {
+                    Dictionary instance_values = values.duplicate();
+                    if (has_sim_override)
+                        instance_values[k_sim_time] = sim_override_val;
+                    if (has_emit_override)
+                        instance_values[k_emit_scale] = emit_override_val;
+                    instance_values["INSTANCE_ID"] = index;
+                    instance_values["nb_instance_color"] = Color(1, 1, 1, 1);
+                    instance_values["INSTANCE_CUSTOM"] = Color(0, 0, 0, 0);
+                    if (multimesh.is_valid()) {
+                        model = model * multimesh->get_instance_transform(index);
+                        if (multimesh->is_using_colors())
+                            instance_values["nb_instance_color"] = multimesh->get_instance_color(index);
+                        if (multimesh->is_using_custom_data())
+                            instance_values["INSTANCE_CUSTOM"] = multimesh->get_instance_custom_data(index);
+                    }
+                    draw[k_values] = instance_values;
+                }
+                draw[k_textures] = textures;
+                draw[k_model] = model;
                 draws.append(draw);
             }
             mark("draw_records");
         }
     }
     mark("tail");
-    if(profile) owner->set_meta("angara_fx_refraction_timings_usec",phases);
+    if(profile) owner->set_meta("niagara_bridge_refraction_timings_usec",phases);
+    Variant owner_wr;
+    if (auto *rev_wr = NBNativeEffectRevision::current_revision) {
+        if (rev_wr->cached_owner_weakref.get_type() == Variant::NIL)
+            rev_wr->cached_owner_weakref = UtilityFunctions::weakref(owner);
+        owner_wr = rev_wr->cached_owner_weakref;
+    } else {
+        owner_wr = UtilityFunctions::weakref(owner);
+    }
+    static const String k_owner("owner"), k_draws("draws"), k_policy("policy"), k_refr_surf("refractive_surfaces");
     std::lock_guard<std::mutex> guard(lock);
     Dictionary group;
-    group["owner"] = UtilityFunctions::weakref(owner);
-    group["draws"] = draws;
-    group["policy"] = policy;
-    group["refractive_surfaces"] = refractive_surfaces;
+    group[k_owner] = owner_wr;
+    group[k_draws] = draws;
+    group[k_policy] = policy;
+    group[k_refr_surf] = refractive_surfaces;
     players[owner->get_instance_id()] = group;
     Array previous_errors = report["errors"];
     for (int n = 0; n < errors.size(); ++n)

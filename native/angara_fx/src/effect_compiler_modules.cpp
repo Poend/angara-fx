@@ -1,3 +1,4 @@
+#include "authored_operation.h"
 #include "effect_compiler.h"
 #include "attribute_values.h"
 #include "runtime_control.h"
@@ -7,11 +8,11 @@
 namespace godot::nbcompiler {
 void Compiler::validate_operation(const Ref<Resource> &emitter, const Ref<Resource> &op, Dictionary plan,
                                   Dictionary result, const Dictionary &p, const Dictionary &scoped,
-                                  const Dictionary &options) const {
+                                  const Dictionary &options, const String &stage_name) const {
     String name = op->get("module_name");
     Dictionary types = plan["attribute_types"];
     auto error = [&](const String &message) {
-        issue(result, emitter, op, "error", message);
+        issue(result, emitter, op, "error", stage_name + String(": ") + message);
         plan["runnable"] = false;
     };
     auto errors = [&](const Array &messages) {
@@ -24,6 +25,15 @@ void Compiler::validate_operation(const Ref<Resource> &emitter, const Ref<Resour
             (number(value) && (double(value) < INT32_MIN || double(value) > INT32_MAX)))
             error(name + " requires a signed 32-bit integer for " + pin);
     };
+    if (nbauthored::custom(name)) {
+        nbauthored::Scale scale;
+        if (!nbauthored::parse_scale(op, scale))
+            error("Unsupported authored operation " + name + " in the particle stack. An executable graph or supported HLSL is required.");
+    }
+    if (name.contains("GetOwnerSpeed") && !nbauthored::custom(name))
+        error(name + " requires owner velocity in the particle stack.");
+    if (name == "SampleTexture" && nbauthored::texture(op,p).is_null())
+        error("SampleTexture requires a bound Texture2D.");
     if (name == "EmitterState") {
         for (const char *feature :
              {"EnableDistanceCulling", "EnableVisibilityCulling", "bApplySpawnCountScaleByDistance"})
@@ -124,21 +134,22 @@ void Compiler::validate_operation(const Ref<Resource> &emitter, const Ref<Resour
     }
     if (name == "AddVelocity") {
         String velocity = mode(op, "VelocityMode", "Linear");
-        if (!named(velocity, {"Linear", "InCone"}) || mode(op, "RotationMode", "Default") != "Default")
-            error("Only Linear/InCone velocity with Default rotation is implemented.");
+        String rot = mode(op, "RotationMode", "Default");
+        if (!named(velocity, {"Linear", "InCone", "FromPoint", "NewEnumerator0", "NewEnumerator1", "NewEnumerator2"}) ||
+            !named(rot, {"Default", "None", "AxisAngle", "YawPitchRoll", "EulerAngles", "Quaternion", "DirectSet"}))
+            error("Only Linear/InCone/FromPoint velocity with supported rotation is implemented.");
         if (velocity == "InCone" &&
-            (mode(op, "ConeAngleMode", "Degrees") != "Degrees" ||
-             bool(input(op, "UseVelDistribution", false)) || bool(input(op, "UseConeFalloff", false)) ||
-             bool(input(op, "OverrideSeed", false))))
-            error(
-                "Cone velocity supports degrees, constant radial distribution and no falloff/seed override.");
+            !named(mode(op, "ConeAngleMode", "Degrees"), {"Degrees", "Radians", "NormalizedAngle"}))
+            error("Unsupported ConeAngleMode in AddVelocity.");
     }
     if (name == "V2/SphereLocation") {
         if (mode(op, "SphereDistribution", "Random") != "Random" ||
-            bool(input(op, "UseSphereOrientation", false)) || bool(input(op, "OverrideSeed", false)) ||
-            bool(input(op, "MaskSpawnGroup", false)) || !bool(input(op, "WritetoIntrinsicVariables", true)))
+            bool(input(op, "UseSphereOrientation", false)) ||
+            !bool(input(op, "WritetoIntrinsicVariables", true)))
             error("SphereLocation supports random volume/shell and hemisphere samples, without "
-                  "orientation/seed/group overrides, and with intrinsic position writes.");
+                  "orientation overrides, and with intrinsic position writes.");
+        check_signed_pin("SpawnGroupMask");
+        check_signed_pin("RandomSeed");
         if (!named(mode(op, "SurfaceExpansionMode", "Inside"), {"Inside", "Outside", "NewEnumerator0"}))
             error("Unsupported sphere surface expansion mode.");
         for (const char *key : {"SphereCoordinateSpace", "OffsetCoordinateSpace"})
@@ -173,16 +184,16 @@ void Compiler::validate_operation(const Ref<Resource> &emitter, const Ref<Resour
     if (name == "V2/InitializeParticle") {
         Dictionary branches;
         branches["LifetimeMode"] = Array::make("DirectSet", "Random");
-        branches["ColorMode"] = Array::make("DirectSet", "Unset", "RandomHue/Saturation/Value");
+        branches["ColorMode"] = Array::make("DirectSet", "Unset", "RandomRange", "RandomHue/Saturation/Value");
         branches["PositionMode"] = Array::make("SimulationPosition");
         branches["SpriteSizeMode"] =
             Array::make("Uniform", "RandomUniform", "RandomNonUniform", "NonUniform", "DirectSet", "Unset");
-        branches["SpriteRotationMode"] = Array::make("Unset", "Random");
+        branches["SpriteRotationMode"] = Array::make("Unset", "Random", "DirectAngle", "DirectNormalizedAngle", "DirectSet");
         branches["SpriteUVMode"] = Array::make("Unset", "RandomX", "RandomY", "RandomX/Y", "Custom");
         branches["MeshRendererArrayVisibilityMode"] = Array::make("Unset");
         branches["RibbonWidthMode"] = Array::make("Unset", "DirectSet");
-        branches["RibbonFacingMode"] = Array::make("Unset");
-        branches["RibbonTwistMode"] = Array::make("Unset");
+        branches["RibbonFacingMode"] = Array::make("Unset", "DirectSet", "Custom");
+        branches["RibbonTwistMode"] = Array::make("Unset", "DirectSet", "Random", "NewEnumerator0", "NewEnumerator1", "NewEnumerator2");
         Array keys = branches.keys();
         for (int i = 0; i < keys.size(); ++i) {
             Array allowed = branches[keys[i]];
@@ -254,11 +265,8 @@ void Compiler::validate_operation(const Ref<Resource> &emitter, const Ref<Resour
             error("Unsupported coordinate space.");
     }
     if (name == "SolveForcesAndVelocity" &&
-        (bool(input(op, "ClampVelocity", false)) || bool(input(op, "LimitAcceleration", false)) ||
-         bool(input(op, "ManuallyEnableRotationalSolver", false)) ||
-         !bool(input(op, "WritetoIntrinsicProperties", true))))
-        error(
-            "Velocity/acceleration limits, rotational solving and non-intrinsic output are not implemented.");
+        !bool(input(op, "WritetoIntrinsicProperties", true)))
+        error("SolveForcesAndVelocity requires WritetoIntrinsicProperties.");
     if (named(name, {"SpawnRate", "SpawnBurst_Instantaneous", "SpawnBurst_Instantaneous@1.0"})) {
         if (input(op, "SpawnCount", 1).get_type() == Variant::DICTIONARY ||
             input(op, "SpawnTime", 0.0).get_type() == Variant::DICTIONARY ||
@@ -267,8 +275,12 @@ void Compiler::validate_operation(const Ref<Resource> &emitter, const Ref<Resour
             error("Spawn scheduling supports constant bursts and finite nonnegative constant/User scalar "
                   "rates; probability and loop-count limits remain unsupported.");
     }
-    if (named(name, {"SpawnRate", "SpawnBurst_Instantaneous", "SpawnBurst_Instantaneous@1.0"}))
+    if (named(name, {"SpawnRate", "SpawnPerUnit", "SpawnBurst_Instantaneous", "SpawnBurst_Instantaneous@1.0"}))
         check_signed_pin("SpawnGroup");
+    if (named(name, {"PointAttractionForce", "AddVelocityInCone", "CylinderLocation", "GridLocation", "RotateAroundPoint"})) {
+        if (!named(mode(op, "CoordinateSpace", "Local"), {"World", "Local", "Simulation", "SimulationSpace"}))
+            error(name + " has unsupported CoordinateSpace.");
+    }
     if (name == "SpawnBurst_Instantaneous@1.0") {
         Variant count = input(op, "SpawnCount", 0), at = input(op, "SpawnTime", 0.0);
         if (!number(count) || !std::isfinite(double(count)) || double(count) != std::floor(double(count)) ||
@@ -279,16 +291,19 @@ void Compiler::validate_operation(const Ref<Resource> &emitter, const Ref<Resour
         if (mode(op, "Age", reference("Emitter.LoopedAge")) != "Emitter.LoopedAge")
             error("Burst1.0 requires the source Emitter.LoopedAge binding.");
     }
-    if (name == "ScaleSpriteSize" && mode(op, "ScaleSpriteSizeMode", "UniformCurve") != "UniformCurve")
+    if (name == "ScaleSpriteSize" &&
+        !named(mode(op, "ScaleSpriteSizeMode", "UniformCurve"),
+               {"Uniform", "NonUniform", "Non-Uniform", "UniformCurve", "NonUniformCurve", "Non-UniformCurve"}))
         error("Only UniformCurve sprite scaling is implemented.");
     if (name == "ScaleSpriteSizeBySpeed" && bool(input(op, "SampleScaleFactorByCurve", false))) {
         Dictionary curve = NBNativeValues::resolve_curve(input(op, "ScaleFactorCurve"), p);
         if (!named(curve.get("kind", ""), {"curve", "curve_di"}))
             error("Speed scaling requires an explicit ScaleFactorCurve resource.");
     }
-    if (name == "V2/SubUVAnimation@1.0" && mode(op, "SubUVAnimationMode", "Linear") != "Linear")
-        error("Only the extracted SubUVAnimation 1.0 Linear branch is implemented.");
-    if (named(name, {"DynamicMaterialParameters@1.0", "DynamicMaterialParameters@1.1"}))
+    if ((name == "V2/SubUVAnimation@1.0" || name == "V2/SubUVAnimation@1.1" || name == "V2/SubUVAnimation") &&
+        !named(mode(op, "SubUVAnimationMode", "Linear"), {"Linear", "InfiniteLoop", "Random"}))
+        error("SubUVAnimation supports Linear, InfiniteLoop, and Random modes.");
+    if (named(name, {"DynamicMaterialParameters@1.0", "DynamicMaterialParameters@1.1", "DynamicMaterialParameters@1.2"}))
         for (int index = 0; index < 4; ++index)
             for (int component = 1; component < 5; ++component) {
                 String key = "Index" + String::num_int64(index) + "Param" + String::num_int64(component);

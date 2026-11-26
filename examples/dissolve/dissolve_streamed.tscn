@@ -1,0 +1,7 @@
+[gd_scene format=3]
+
+[ext_resource type="Script" path="res://examples/dissolve/streamed_gallery.gd" id="stream"]
+
+[node name="DissolveStreamed" type="Node3D"]
+script = ExtResource("stream")
+

@@ -15,8 +15,12 @@ bool format(const String &name, Format &out) {
         out = {Image::FORMAT_RGTC_R, 8, 4};
     else if (name == "PF_BC5")
         out = {Image::FORMAT_RGTC_RG, 16, 4};
+    else if (name == "PF_BC7")
+        out = {Image::FORMAT_BPTC_RGBA, 16, 4};
     else if (name == "PF_G8")
         out = {Image::FORMAT_R8, 1, 1};
+    else if (name == "PF_B8G8R8A8" || name == "PF_R8G8B8A8")
+        out = {Image::FORMAT_RGBA8, 4, 1};
     else
         return false;
     return true;
@@ -259,7 +263,7 @@ Ref<ImageTexture> NBNativeTextureBuilder::snapshot(const Ref<Texture2D> &texture
     Ref<ImageTexture> frozen = ImageTexture::create_from_image(image);
     frozen->set_name(source.get_file().get_slice(".", 0));
     frozen->set_meta(
-        "angara_fx_imported_texture",
+        "niagara_bridge_imported_texture",
         dict({{"schema_version", 1},
               {"source_path", source},
               {"source_file", file},
@@ -278,9 +282,9 @@ Ref<ImageTexture> NBNativeTextureBuilder::snapshot(const Ref<Texture2D> &texture
 }
 bool NBNativeTextureBuilder::matches_descriptor(const Ref<Texture2D> &texture, const Dictionary &descriptor,
                                                 const String &source) {
-    if (texture.is_null() || !texture->has_meta("angara_fx_native_texture"))
+    if (texture.is_null() || !texture->has_meta("niagara_bridge_native_texture"))
         return false;
-    Variant value = texture->get_meta("angara_fx_native_texture");
+    Variant value = texture->get_meta("niagara_bridge_native_texture");
     if (value.get_type() != Variant::DICTIONARY)
         return false;
     Dictionary p = value;
@@ -297,9 +301,13 @@ bool NBNativeTextureBuilder::matches_descriptor(const Ref<Texture2D> &texture, c
         return false;
     Dictionary sampling = descriptor.get("native_texture_evidence", Dictionary());
     if (sampling.get("kind", Variant()) == Variant("built_texture_export")) {
-        if (p.get("manifest", Variant()) !=
-                Variant(project_path(Variant(sampling.get("manifest", "")).stringify())) ||
-            p.get("manifest_sha256", Variant()) != sampling.get("manifest_sha256", Variant()))
+        String samp_payload = Variant(sampling.get("payload_sha256", "")).stringify();
+        String built_payload = Variant(p.get("payload_sha256", "")).stringify();
+        bool same_payload = !samp_payload.is_empty() && !built_payload.is_empty() && samp_payload == built_payload;
+        bool same_manifest = p.get("manifest", Variant()) ==
+                                 Variant(project_path(Variant(sampling.get("manifest", "")).stringify())) &&
+                             p.get("manifest_sha256", Variant()) == sampling.get("manifest_sha256", Variant());
+        if (!same_manifest && !same_payload && !samp_payload.is_empty())
             return false;
     } else if (!sampling.is_empty()) {
         bool paired = false;

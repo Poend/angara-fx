@@ -12,5 +12,6 @@ class NBNativeMaterialComposer : public RefCounted {
     static Array common_modes(const Array &modes);
     static Dictionary check_binding_limits(int64_t textures, int64_t samplers, const Dictionary &reported,
                                            const String &driver);
+    static void clear_cache();
 };
 } // namespace godot

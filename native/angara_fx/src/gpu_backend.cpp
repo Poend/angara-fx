@@ -1,6 +1,9 @@
 #include "gpu_backend.h"
+#include "builtin_compute.h"
+#include <godot_cpp/classes/resource_loader.hpp>
 #include "gpu_buffers.h"
 #include "grid_scatter.h"
+#include "particle_view.h"
 #include <godot_cpp/classes/rd_sampler_state.hpp>
 #include <godot_cpp/classes/rd_shader_source.hpp>
 #include <godot_cpp/classes/rd_shader_spirv.hpp>
@@ -13,9 +16,44 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <mutex>
+#include <unordered_map>
 namespace godot {
 namespace {
 std::atomic<uint32_t> source_counter{0};
+std::mutex shared_local_rd_mutex;
+RenderingDevice *shared_local_rd = nullptr;
+int64_t shared_local_rd_refs = 0;
+std::mutex g_gpu_backend_spirv_mutex;
+std::unordered_map<uint64_t, Ref<RDShaderSPIRV>> g_gpu_backend_spirv_cache;
+
+RenderingDevice *acquire_shared_local_rd() {
+    std::lock_guard<std::mutex> lock(shared_local_rd_mutex);
+    if (!shared_local_rd) {
+        shared_local_rd = RenderingServer::get_singleton()->create_local_rendering_device();
+        if (!shared_local_rd)
+            return nullptr;
+    }
+    ++shared_local_rd_refs;
+    return shared_local_rd;
+}
+
+void release_shared_local_rd(RenderingDevice *rd) {
+    if (!rd)
+        return;
+    std::lock_guard<std::mutex> lock(shared_local_rd_mutex);
+    const bool rs_alive = RenderingServer::get_singleton() && RenderingServer::get_singleton()->get_rendering_device();
+    if (rd == shared_local_rd) {
+        if (--shared_local_rd_refs <= 0) {
+            if (rs_alive)
+                memdelete(shared_local_rd);
+            shared_local_rd = nullptr;
+            shared_local_rd_refs = 0;
+        }
+    } else if (rs_alive) {
+        memdelete(rd);
+    }
+}
 }
 void NBNativeVectorFieldGPU::_bind_methods() {
     ClassDB::bind_static_method("NBNativeVectorFieldGPU", D_METHOD("_float32_to_half", "bits"),
@@ -66,6 +104,32 @@ PackedByteArray NBNativeVectorFieldGPU::texture_data(const Ref<Resource> &field)
     return bytes;
 }
 RID NBNativeVectorFieldGPU::create_texture(RenderingDevice *device, const Ref<Resource> &field) {
+    Ref<Texture2D> texture = field;
+    if (device && texture.is_valid()) {
+        Ref<Image> image = texture->get_image();
+        if (image.is_null() || image->is_empty() || (image->is_compressed() && image->decompress() != OK))
+            return RID();
+        image->clear_mipmaps();
+        auto rd_format = RenderingDevice::DATA_FORMAT_R32G32B32A32_SFLOAT;
+        switch (image->get_format()) {
+            case Image::FORMAT_RGBA8: rd_format = RenderingDevice::DATA_FORMAT_R8G8B8A8_UNORM; break;
+            case Image::FORMAT_RGBAH: rd_format = RenderingDevice::DATA_FORMAT_R16G16B16A16_SFLOAT; break;
+            case Image::FORMAT_RGBAF: break;
+            default: image->convert(Image::FORMAT_RGBAF); break;
+        }
+        Ref<RDTextureFormat> format;
+        format.instantiate();
+        format->set_format(rd_format);
+        format->set_texture_type(RenderingDevice::TEXTURE_TYPE_2D);
+        format->set_width(image->get_width());
+        format->set_height(image->get_height());
+        format->set_usage_bits(RenderingDevice::TEXTURE_USAGE_SAMPLING_BIT);
+        Ref<RDTextureView> view;
+        view.instantiate();
+        TypedArray<PackedByteArray> data;
+        data.append(image->get_data());
+        return device->texture_create(format, view, data);
+    }
     if (!device || field.is_null() || !field->has_method("validation_error") ||
         !String(field->call("validation_error")).is_empty())
         return RID();
@@ -104,7 +168,43 @@ RID NBNativeVectorFieldGPU::create_sampler(RenderingDevice *device, const Vector
                                  : RenderingDevice::SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE);
     return device->sampler_create(state);
 }
+namespace {
+Dictionary *packaged_spirv = nullptr;
+std::mutex packaged_mutex;
+bool loaded_pack = false;
+}
+PackedStringArray NBNativeGPUBackend::builtin_kernel_sources() {
+    PackedStringArray sources = nbgrid::gas_kernel_sources();
+    sources.append_array(persistent_kernel_sources());
+    sources.append_array(nbflip::flip_kernel_sources());
+    return sources;
+}
+void initialize_packaged_kernels() {
+    std::lock_guard<std::mutex> lock(packaged_mutex);
+    if (loaded_pack) return;
+    loaded_pack = true;
+    if (RenderingServer::get_singleton()->get_current_rendering_driver_name() != "vulkan") return;
+    const String path = "res://addons/angara_fx/native/builtin_compute.res";
+    auto *loader = ResourceLoader::get_singleton();
+    if (!loader->exists(path)) return;
+    Ref<Resource> library = loader->load(path);
+    if (library.is_valid()) packaged_spirv = new Dictionary(library->get_meta("spirv", Dictionary()));
+}
+Ref<RDShaderSPIRV> packaged_kernel(const String &source, const Dictionary &effect_library) {
+    std::lock_guard<std::mutex> lock(packaged_mutex);
+    if (RenderingServer::get_singleton()->get_current_rendering_driver_name() != "vulkan") return {};
+    const String digest = source.sha256_text();
+    PackedByteArray bytes = effect_library.get(digest, PackedByteArray());
+    if (bytes.is_empty() && packaged_spirv)
+        bytes = packaged_spirv->get(digest, PackedByteArray());
+    if (bytes.size() < 20 || bytes.decode_u32(0) != 0x07230203) return {};
+    Ref<RDShaderSPIRV> shader;
+    shader.instantiate();
+    shader->set_stage_bytecode(RenderingDevice::SHADER_STAGE_COMPUTE, bytes);
+    return shader;
+}
 void NBNativeGPUBackend::_bind_methods() {
+    ClassDB::bind_static_method("NBNativeGPUBackend", D_METHOD("builtin_kernel_sources"), &NBNativeGPUBackend::builtin_kernel_sources);
     ClassDB::bind_method(D_METHOD("grid_snapshot"), &NBNativeGPUBackend::grid_snapshot);
     ClassDB::bind_method(D_METHOD("get_volume_textures"), &NBNativeGPUBackend::get_volume_textures);
     ClassDB::bind_static_method("NBNativeGPUBackend", D_METHOD("device_available"),
@@ -118,6 +218,9 @@ void NBNativeGPUBackend::_bind_methods() {
                                   "source_transform", "user_parameters"),
                          &NBNativeGPUBackend::run);
     ClassDB::bind_method(D_METHOD("run_buffer", "buffer", "delta", "time", "duration", "local_space", "source_transform", "user_parameters", "compact"), &NBNativeGPUBackend::run_buffer, DEFVAL(true));
+    ClassDB::bind_method(D_METHOD("reset_persistent"), &NBNativeGPUBackend::reset_persistent);
+    ClassDB::bind_method(D_METHOD("set_depth_collision", "enabled", "restitution", "friction", "thickness_m"),
+                         &NBNativeGPUBackend::set_depth_collision, DEFVAL(0.5f), DEFVAL(0.2f), DEFVAL(0.25f));
     ClassDB::bind_method(D_METHOD("dispose"), &NBNativeGPUBackend::dispose);
     ClassDB::bind_method(D_METHOD("set_profile_phases", "value"), &NBNativeGPUBackend::set_profile_phases);
     ClassDB::bind_method(D_METHOD("get_profile_phases"), &NBNativeGPUBackend::get_profile_phases);
@@ -162,10 +265,17 @@ bool NBNativeGPUBackend::device_available() {
 int64_t NBNativeGPUBackend::get_source_dispatch_counter() {
     return source_counter.load();
 }
+uint32_t NBNativeGPUBackend::reserve_source_dispatches(uint32_t count) {
+    auto &counter = preview_dispatch_counter ? *preview_dispatch_counter : source_counter;
+    return counter.fetch_add(count, std::memory_order_relaxed) + 1;
+}
 void NBNativeGPUBackend::set_source_dispatch_counter(int64_t value) {
     source_counter.store(uint32_t(value));
 }
 bool NBNativeGPUBackend::initialize(const Dictionary &compiled) {
+    return configure(compiled, false);
+}
+bool NBNativeGPUBackend::configure(const Dictionary &compiled, bool defer_local) {
     dispose();
     error_message = String();
     program = compiled;
@@ -180,55 +290,92 @@ bool NBNativeGPUBackend::initialize(const Dictionary &compiled) {
                         "and headless have no compute device.";
         return false;
     }
-    device = RenderingServer::get_singleton()->create_local_rendering_device();
-    if (!device) {
-        error_message = "The renderer could not create a local compute device.";
-        return false;
-    }
     Dictionary grid_program = program.get("grid_stages", Dictionary());
     particle_reader_columns = program.get("reader_columns", Array());
     grid_parameter_layouts.clear();
     positive_grid_parameters.clear();
-    Array grid_passes = grid_program.get("stages", Array());
-    for (int i = 0; i < grid_passes.size(); ++i) {
-        Dictionary pass=grid_passes[i];
-        if(pass.has("scatter_pins")) {
-            grid_parameter_layouts.resize(grid_passes.size());
-            grid_parameter_layouts[i]=pass;
-            continue;
+    gas3d_program = Dictionary();
+    if (bool(grid_program.get("gas3d", false))) {
+        gas3d_program = grid_program;
+        published_grids.instantiate();
+    } else {
+        Array grid_passes = grid_program.get("stages", Array());
+        for (int i = 0; i < grid_passes.size(); ++i) {
+            Dictionary pass=grid_passes[i];
+            if(pass.has("scatter_pins")) {
+                grid_parameter_layouts.resize(grid_passes.size());
+                grid_parameter_layouts[i]=pass;
+                continue;
+            }
+            Array keys = Dictionary(grid_passes[i]).get("parameters", Array());
+            if (!keys.is_empty()) {
+                grid_parameter_layouts.resize(grid_passes.size());
+                grid_parameter_layouts[i] = keys;
+                positive_grid_parameters.resize(grid_passes.size());
+                positive_grid_parameters[i] = uint32_t(int64_t(Dictionary(grid_passes[i]).get("positive_parameters", 0)));
+            }
         }
-        Array keys = Dictionary(grid_passes[i]).get("parameters", Array());
-        if (!keys.is_empty()) {
-            grid_parameter_layouts.resize(grid_passes.size());
-            grid_parameter_layouts[i] = keys;
-            positive_grid_parameters.resize(grid_passes.size());
-            positive_grid_parameters[i] = uint32_t(int64_t(Dictionary(grid_passes[i]).get("positive_parameters", 0)));
+        Array layouts = Dictionary(grid_program.get("fields", Dictionary())).values();
+        for (int i = 0; i < layouts.size(); ++i) {
+            if (Dictionary(layouts[i]).has("target")) {
+                published_grids.instantiate();
+                break;
+            }
         }
     }
-    Array layouts = Dictionary(grid_program.get("fields", Dictionary())).values();
-    for (int i = 0; i < layouts.size(); ++i) {
-        if (Dictionary(layouts[i]).has("target")) {
-            published_grids.instantiate();
-            break;
-        }
+    initialize_packaged_kernels();
+    if (published_grids.is_valid()) {
+        error_message = published_grids->initialize(grid_program, volume_textures);
+        if (!error_message.is_empty()) { dispose(); return false; }
     }
-    error_message = published_grids.is_valid() ? published_grids->initialize(grid_program, volume_textures)
-                                               : grids.initialize(device, grid_program);
-    if (!error_message.is_empty()) {
-        dispose();
+    // Resident simulations use the main RenderingDevice. A local device is only needed for readback.
+    local_pending = true;
+    return (defer_local && (published_grids.is_valid() || grid_program.is_empty())) || ensure_local();
+}
+bool NBNativeGPUBackend::ensure_local() {
+    if (device) return true;
+    if (!local_pending) { error_message = "GPU backend is not initialized."; return false; }
+    local_pending = false;
+    device = acquire_shared_local_rd();
+    if (!device) {
+        error_message = "The renderer could not create a local compute device.";
         return false;
     }
-    Ref<RDShaderSource> source;
-    source.instantiate();
-    source->set_language(RenderingDevice::SHADER_LANGUAGE_GLSL);
-    source->set_stage_source(RenderingDevice::SHADER_STAGE_COMPUTE, program.get("source", ""));
-    Ref<RDShaderSPIRV> spirv = device->shader_compile_spirv_from_source(source);
-    String failure = spirv.is_null() ? String("No SPIR-V returned.")
-                                     : spirv->get_stage_compile_error(RenderingDevice::SHADER_STAGE_COMPUTE);
-    if (!failure.is_empty()) {
-        error_message = "GPU shader compilation failed: " + failure;
-        dispose();
-        return false;
+    if (published_grids.is_null()) {
+        error_message = grids.initialize(device, program.get("grid_stages", Dictionary()));
+        if (!error_message.is_empty()) { dispose(); return false; }
+    }
+    String glsl_src = program.get("source", "");
+    CharString utf8 = glsl_src.utf8();
+    uint64_t h = 14695981039346656037ULL ^ uint64_t(utf8.length());
+    const char *cp = utf8.get_data();
+    for (int i = 0; i < utf8.length(); ++i) {
+        h ^= uint8_t(cp[i]);
+        h *= 1099511628211ULL;
+    }
+    Ref<RDShaderSPIRV> spirv;
+    {
+        std::lock_guard<std::mutex> lk(g_gpu_backend_spirv_mutex);
+        auto it = g_gpu_backend_spirv_cache.find(h);
+        if (it != g_gpu_backend_spirv_cache.end())
+            spirv = it->second;
+    }
+    if (spirv.is_null()) spirv = packaged_kernel(glsl_src, program.get("effect_library", Dictionary()));
+    if (spirv.is_null()) {
+        Ref<RDShaderSource> source;
+        source.instantiate();
+        source->set_language(RenderingDevice::SHADER_LANGUAGE_GLSL);
+        source->set_stage_source(RenderingDevice::SHADER_STAGE_COMPUTE, glsl_src);
+        spirv = device->shader_compile_spirv_from_source(source);
+        String failure = spirv.is_null() ? String("No SPIR-V returned.")
+                                         : spirv->get_stage_compile_error(RenderingDevice::SHADER_STAGE_COMPUTE);
+        if (!failure.is_empty()) {
+            error_message = "GPU shader compilation failed: " + failure;
+            dispose();
+            return false;
+        }
+        std::lock_guard<std::mutex> lk(g_gpu_backend_spirv_mutex);
+        g_gpu_backend_spirv_cache[h] = spirv;
     }
     shader = device->shader_create_from_spirv(spirv);
     if (!shader.is_valid()) {
@@ -334,10 +481,7 @@ bool NBNativeGPUBackend::run(const Array &values, double delta, double time, dou
     };
     if (values.is_empty())
         return true;
-    if (!device) {
-        error_message = "GPU backend is not initialized.";
-        return false;
-    }
+    if (!ensure_local()) return false;
     int64_t started = Time::get_singleton()->get_ticks_usec();
     if (values.size() > capacity && !resize(values.size() * 2))
         return false;
@@ -386,7 +530,7 @@ PackedByteArray NBNativeGPUBackend::dispatch_bytes(const PackedByteArray &upload
             phase_start = now;
         }
     };
-    uint32_t counter = source_counter.fetch_add(1) + 1;
+    uint32_t counter = reserve_source_dispatches(1);
     last_source_dispatch_counter = counter;
     Dictionary parameters = user_values.duplicate();
     int32_t signed_counter;
@@ -394,10 +538,8 @@ PackedByteArray NBNativeGPUBackend::dispatch_bytes(const PackedByteArray &upload
     parameters["_NB.GPU.DispatchCounter"] = signed_counter;
     PackedFloat32Array floats =
         parameter_data(delta, time, duration, count, local, source, parameters);
-    PackedByteArray bytes = floats.to_byte_array(), zero;
-    zero.resize(16);
-    zero.fill(0);
-    if (device->buffer_update(output_count, 0, 16, zero) != OK) {
+    PackedByteArray bytes = floats.to_byte_array();
+    if (device->buffer_clear(output_count, 0, 16) != OK) {
         error_message = "Cannot reset GPU output allocation counter.";
         return PackedByteArray();
     }
@@ -471,10 +613,7 @@ bool NBNativeGPUBackend::run_buffer(const Ref<NBNativeGPUParticleBuffer> &buffer
     }
     if (!buffer->get_count())
         return true;
-    if (!device) {
-        error_message = "GPU backend is not initialized.";
-        return false;
-    }
+    if (!ensure_local()) return false;
     int64_t started = Time::get_singleton()->get_ticks_usec();
     if (profile_phases)
         phase_timings = Dictionary();
@@ -499,7 +638,94 @@ bool NBNativeGPUBackend::run_buffer(const Ref<NBNativeGPUParticleBuffer> &buffer
     bytes_transferred += upload.size() + output.size() + (8 + Array(program.get("parameters", Array())).size()) * 16;
     return true;
 }
-bool NBNativeGPUBackend::step_grids(const Dictionary &parameters, const Array &emitter_states) {
+bool NBNativeGPUBackend::step_grids(const Dictionary &parameters, const Array &emitter_states,
+                                    const Dictionary &volume_state, const Array &scene_colliders) {
+    if (bool(gas3d_program.get("gas3d", false)) && published_grids.is_valid()) {
+        Dictionary frame_data;
+        frame_data["parameters"] = parameters;
+        if (!scene_colliders.is_empty()) frame_data["colliders"] = scene_colliders;
+        frame_data["scatter_cfg"] = gas3d_program.get("scatter_cfg", Dictionary());
+        String ename = gas3d_program.get("emitter_name", "");
+        if (!ename.is_empty() && !volume_state.is_empty()) {
+            String pfx = ename + ".";
+            if (volume_state.has(pfx + "ScalarGrid"))
+                frame_data["scalar_size"] = volume_state[pfx + "ScalarGrid"];
+            if (volume_state.has(pfx + "SimGrid"))
+                frame_data["sim_size"] = volume_state[pfx + "SimGrid"];
+            if (volume_state.has(pfx + "LightingGrid"))
+                frame_data["light_size"] = volume_state[pfx + "LightingGrid"];
+        }
+        String reader = gas3d_program.get("reader_emitter", "");
+        if (!reader.is_empty()) {
+            Dictionary source_state;
+            for (int i = 0; i < emitter_states.size(); ++i) {
+                Dictionary cur = emitter_states[i];
+                Ref<Resource> em = Dictionary(cur["plan"])["source"];
+                if (em.is_valid() && String(em->get("display_name")) == reader) {
+                    source_state = cur;
+                    break;
+                }
+            }
+            if (!source_state.is_empty()) {
+                Object *src_gpu_obj = source_state.get("gpu", nullptr);
+                auto *src_native = Object::cast_to<NBNativeGPUBackend>(src_gpu_obj);
+                if (src_native && src_native->has_persistent_active() &&
+                    bool(source_state.get("gpu_births_only", false))) {
+                    Ref<NBNativeGPUPersistent> src_pers = src_native->get_persistent();
+                    Dictionary src_prog = src_native->get_program();
+                    Array attr_layout = src_prog.get("attribute_layout", Array());
+                    int32_t rad_slot = -1, dens_slot = -1, temp_slot = -1, vel_slot = -1;
+                    for (int a = 0; a < attr_layout.size(); ++a) {
+                        Dictionary row = attr_layout[a];
+                        String aname = row.get("name", "");
+                        int32_t vec4_idx = 48 + int32_t(int64_t(row.get("slot", a)));
+                        if (aname == "Particles.fluids_source_radius") rad_slot = vec4_idx;
+                        else if (aname == "Particles.fluids_source_density") dens_slot = vec4_idx;
+                        else if (aname == "Particles.fluids_source_temperature") temp_slot = vec4_idx;
+                        else if (aname == "Particles.fluids_source_velocity") vel_slot = vec4_idx;
+                    }
+                    PackedInt32Array layout_meta;
+                    layout_meta.resize(6);
+                    layout_meta.set(0, int32_t(src_pers->get_stride_vec4()));
+                    layout_meta.set(1, rad_slot);
+                    layout_meta.set(2, dens_slot);
+                    layout_meta.set(3, temp_slot);
+                    layout_meta.set(4, vel_slot);
+                    layout_meta.set(5, int32_t(std::max<int64_t>(0, src_pers->get_dispatch_upper_bound())));
+                    frame_data["gpu_source"] = src_pers;
+                    frame_data["gpu_source_layout"] = layout_meta;
+                } else {
+                    auto view = NBNativeParticleView::for_emitter(source_state);
+                    if (view.is_valid() && view->get_errors().is_empty() && view->get_count() > 0) {
+                        int64_t pos_h = view->field_handle("position");
+                        int64_t col_h = view->field_handle("color");
+                        int64_t rad_h = view->attribute_handle("Particles.fluids_source_radius");
+                        int64_t dens_h = view->attribute_handle("Particles.fluids_source_density");
+                        int64_t temp_h = view->attribute_handle("Particles.fluids_source_temperature");
+                        int64_t vel_h = view->attribute_handle("Particles.fluids_source_velocity");
+                        int64_t cnt = view->get_count();
+                        PackedFloat32Array words;
+                        words.resize(cnt * 12); // 3 x vec4 = 48 bytes/particle
+                        float *out = words.ptrw();
+                        for (int64_t i = 0; i < cnt; ++i, out += 12) {
+                            Vector3 pt = view->read(pos_h, i);
+                            Vector3 v = view->attribute_or(vel_h, i, Vector3());
+                            Color col = (col_h >= 0) ? Color(view->read(col_h, i)) : Color(1, 1, 1, 1);
+                            out[0] = pt.x; out[1] = pt.y; out[2] = pt.z;
+                            out[3] = float(double(view->attribute_or(rad_h, i, 0.0)));
+                            out[4] = v.x; out[5] = v.y; out[6] = v.z;
+                            out[7] = float(double(view->attribute_or(dens_h, i, 0.0)));
+                            out[8] = float(double(view->attribute_or(temp_h, i, 0.0)));
+                            out[9] = col.r; out[10] = col.g; out[11] = col.b;
+                        }
+                        frame_data["particles"] = words.to_byte_array();
+                    }
+                }
+            }
+        }
+        published_grids->step_gas3d(frame_data);
+        return true;
+    }
     Array stages;
     stages.resize(grid_parameter_layouts.size());
     for (int i = 0; i < stages.size(); ++i) {
@@ -537,24 +763,113 @@ bool NBNativeGPUBackend::step_grids(const Dictionary &parameters, const Array &e
     }
     return true;
 }
+bool NBNativeGPUBackend::ensure_persistent() {
+    if (persistent.is_valid() && persistent->is_initialized())
+        return true;
+    if (!device_available() || program.is_empty() || !particle_reader_columns.is_empty())
+        return false;
+    Ref<NBNativeGPUPersistent> driver;
+    driver.instantiate();
+    String err = driver->initialize(program);
+    if (!err.is_empty()) {
+        error_message = err;
+        return false;
+    }
+    persistent = driver;
+    if (pending_depth_collision && persistent.is_valid())
+        persistent->set_depth_collision(true, depth_collision_restitution, depth_collision_friction,
+                                        depth_collision_thickness);
+    return true;
+}
+void NBNativeGPUBackend::set_depth_collision(bool enabled, float restitution, float friction, float thickness_m) {
+    pending_depth_collision = enabled;
+    depth_collision_restitution = restitution;
+    depth_collision_friction = friction;
+    depth_collision_thickness = thickness_m;
+    if (persistent.is_valid())
+        persistent->set_depth_collision(enabled, restitution, friction, thickness_m);
+}
+void NBNativeGPUBackend::seed_persistent(const PackedByteArray &initial_bytes, int64_t initial_count) {
+    if (persistent.is_valid())
+        persistent->seed_particles(initial_bytes, initial_count);
+}
+void NBNativeGPUBackend::reset_persistent() {
+    if (persistent.is_valid() && persistent->is_initialized())
+        persistent->reset_state();
+}
+bool NBNativeGPUBackend::step_persistent(const PackedByteArray &birth_bytes, int64_t birth_count,
+                                         double delta, double time, double duration, bool local,
+                                         const Transform3D &source, const Dictionary &user_values) {
+    if (persistent.is_null() || !persistent->is_initialized())
+        return false;
+    int64_t started = Time::get_singleton()->get_ticks_usec();
+    if (profile_phases)
+        phase_timings = Dictionary();
+    uint32_t counter = reserve_source_dispatches(1);
+    last_source_dispatch_counter = counter;
+    Dictionary parameters = user_values.duplicate();
+    int32_t signed_counter;
+    std::memcpy(&signed_counter, &counter, 4);
+    parameters["_NB.GPU.DispatchCounter"] = signed_counter;
+    PackedFloat32Array floats = parameter_data(delta, time, duration, 0, local, source, parameters);
+    PackedByteArray bytes = floats.to_byte_array();
+    Array definitions = program.get("parameters", Array());
+    for (int n = 0; n < definitions.size(); ++n) {
+        Dictionary definition = definitions[n];
+        if (definition.get("type", "") == Variant("int")) {
+            uint32_t value = uint32_t(int64_t(parameters.get(definition.get("name", ""), 0)));
+            std::memcpy(bytes.ptrw() + (8 + n) * 16, &value, 4);
+        }
+    }
+    if (pending_depth_collision)
+        persistent->set_depth_effect_transform(local ? source : Transform3D());
+    if (!persistent->step(birth_bytes, birth_count, bytes)) {
+        error_message = persistent->get_error();
+        return false;
+    }
+    last_dispatch_usec = Time::get_singleton()->get_ticks_usec() - started;
+    if (profile_phases)
+        phase_timings["persistent_enqueue"] = last_dispatch_usec;
+    ++dispatch_count;
+    bytes_transferred += birth_bytes.size() + bytes.size();
+    return true;
+}
+void NBNativeGPUBackend::pack_sprites_persistent(const NBGPUSpritePackParams &params,
+                                                 const PackedByteArray &cpu_sprites_bytes,
+                                                 int64_t pre_count, int64_t post_count) {
+    if (persistent.is_valid() && persistent->is_initialized())
+        persistent->pack_sprites(params, cpu_sprites_bytes, pre_count, post_count);
+}
+bool NBNativeGPUBackend::readback_persistent(PackedByteArray &out_bytes, int64_t &out_count) {
+    if (persistent.is_null() || !persistent->is_initialized())
+        return false;
+    return persistent->readback(out_bytes, out_count);
+}
 void NBNativeGPUBackend::dispose() {
+    local_pending = false;
+    if (persistent.is_valid()) {
+        persistent->dispose();
+        persistent.unref();
+    }
     if (published_grids.is_valid()) {
         published_grids->dispose();
         published_grids.unref();
         volume_textures.clear();
     }
     if (device) {
-        grids.clear(device);
-        for (RID handle : {uniforms, pipeline, particles, parameter_buffer, shader, output_count})
-            if (handle.is_valid())
-                device->free_rid(handle);
-        for (RID handle : field_textures)
-            if (handle.is_valid())
-                device->free_rid(handle);
-        for (RID handle : field_samplers)
-            if (handle.is_valid())
-                device->free_rid(handle);
-        memdelete(device);
+        if (RenderingServer::get_singleton() && RenderingServer::get_singleton()->get_rendering_device()) {
+            grids.clear(device);
+            for (RID handle : {uniforms, pipeline, particles, parameter_buffer, shader, output_count})
+                if (handle.is_valid())
+                    device->free_rid(handle);
+            for (RID handle : field_textures)
+                if (handle.is_valid())
+                    device->free_rid(handle);
+            for (RID handle : field_samplers)
+                if (handle.is_valid())
+                    device->free_rid(handle);
+        }
+        release_shared_local_rd(device);
         device = nullptr;
     }
     field_textures.clear();
@@ -577,5 +892,12 @@ PackedFloat32Array NBNativeGPUBackend::parameter_data(double delta, double time,
                                                       int64_t count, bool local, const Transform3D &source,
                                                       const Dictionary &values) const {
     return NBNativeGPUBuffers::parameters(program, delta, time, duration, count, local, source, values);
+}
+void clear_gpu_backend_spirv_cache() {
+    loaded_pack = false;
+    delete packaged_spirv;
+    packaged_spirv = nullptr;
+    std::lock_guard<std::mutex> lk(g_gpu_backend_spirv_mutex);
+    g_gpu_backend_spirv_cache.clear();
 }
 } // namespace godot

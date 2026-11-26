@@ -1,0 +1,12 @@
+[gd_resource type="Compositor" format=3]
+
+[ext_resource type="Script" path="res://addons/angara_fx/runtime/refraction_pass.gd" id="refraction"]
+
+[sub_resource type="NBNativeRasterPass" id="Refraction"]
+resource_local_to_scene = true
+script = ExtResource("refraction")
+use_imported_policy = true
+
+[resource]
+resource_local_to_scene = true
+compositor_effects = Array[CompositorEffect]([SubResource("Refraction")])

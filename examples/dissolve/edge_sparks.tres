@@ -1,0 +1,226 @@
+[gd_resource type="Resource" format=3]
+
+[ext_resource type="Script" path="res://addons/angara_fx/document/nb_effect.gd" id="effect"]
+[ext_resource type="Script" path="res://addons/angara_fx/document/nb_stage.gd" id="stage"]
+[ext_resource type="Script" path="res://addons/angara_fx/document/nb_emitter.gd" id="emitter"]
+[ext_resource type="Script" path="res://addons/angara_fx/document/nb_renderer.gd" id="renderer"]
+[ext_resource type="Script" path="res://addons/angara_fx/document/nb_module.gd" id="module"]
+[ext_resource type="Script" path="res://addons/angara_fx/document/nb_input.gd" id="input"]
+[ext_resource type="Script" path="res://addons/angara_fx/document/nb_mesh_entry.gd" id="mesh_entry"]
+[ext_resource type="ArrayMesh" path="res://examples/dissolve/spark_cluster.res" id="mesh"]
+[ext_resource type="Material" path="res://examples/dissolve/spark_material.tres" id="material"]
+
+[sub_resource type="Resource" id="SystemSpawn"]
+script = ExtResource("stage")
+stable_id = "SystemSpawn"
+stage_name = "SystemSpawn"
+operations = Array[Resource]([])
+
+[sub_resource type="Resource" id="SystemUpdate"]
+script = ExtResource("stage")
+stable_id = "SystemUpdate"
+stage_name = "SystemUpdate"
+operations = Array[Resource]([])
+
+[sub_resource type="Resource" id="EmitterSpawn"]
+script = ExtResource("stage")
+stable_id = "EmitterSpawn"
+stage_name = "EmitterSpawn"
+operations = Array[Resource]([])
+
+[sub_resource type="Resource" id="loop_LoopBehavior"]
+script = ExtResource("input")
+input_name = "LoopBehavior"
+value = "Infinite"
+
+[sub_resource type="Resource" id="loop_LoopDuration"]
+script = ExtResource("input")
+input_name = "LoopDuration"
+value = 1
+
+[sub_resource type="Resource" id="loop_UseLoopDelay"]
+script = ExtResource("input")
+input_name = "UseLoopDelay"
+value = false
+
+[sub_resource type="Resource" id="loop"]
+script = ExtResource("module")
+stable_id = "loop"
+module_name = "EmitterState"
+inputs = Array[Resource]([SubResource("loop_LoopBehavior"), SubResource("loop_LoopDuration"), SubResource("loop_UseLoopDelay")])
+
+[sub_resource type="Resource" id="rate_SpawnRate"]
+script = ExtResource("input")
+input_name = "SpawnRate"
+value = 10.0
+
+[sub_resource type="Resource" id="rate_UseSpawnProbability"]
+script = ExtResource("input")
+input_name = "UseSpawnProbability"
+value = false
+
+[sub_resource type="Resource" id="rate"]
+script = ExtResource("module")
+stable_id = "rate"
+module_name = "SpawnRate"
+inputs = Array[Resource]([SubResource("rate_SpawnRate"), SubResource("rate_UseSpawnProbability")])
+
+[sub_resource type="Resource" id="EmitterUpdate"]
+script = ExtResource("stage")
+stable_id = "EmitterUpdate"
+stage_name = "EmitterUpdate"
+operations = Array[Resource]([SubResource("loop"), SubResource("rate")])
+
+[sub_resource type="Resource" id="init_LifetimeMode"]
+script = ExtResource("input")
+input_name = "LifetimeMode"
+value = "Random"
+
+[sub_resource type="Resource" id="init_LifetimeMin"]
+script = ExtResource("input")
+input_name = "LifetimeMin"
+value = 1.50
+
+[sub_resource type="Resource" id="init_LifetimeMax"]
+script = ExtResource("input")
+input_name = "LifetimeMax"
+value = 1.50
+
+[sub_resource type="Resource" id="init_PositionMode"]
+script = ExtResource("input")
+input_name = "PositionMode"
+value = "SimulationPosition"
+
+[sub_resource type="Resource" id="init_SpriteSizeMode"]
+script = ExtResource("input")
+input_name = "SpriteSizeMode"
+value = "RandomNonUniform"
+
+[sub_resource type="Resource" id="init_SpriteSizeMin"]
+script = ExtResource("input")
+input_name = "SpriteSizeMin"
+value = [1,1]
+
+[sub_resource type="Resource" id="init_SpriteSizeMax"]
+script = ExtResource("input")
+input_name = "SpriteSizeMax"
+value = [1,1]
+
+[sub_resource type="Resource" id="init_ColorMode"]
+script = ExtResource("input")
+input_name = "ColorMode"
+value = "DirectSet"
+
+[sub_resource type="Resource" id="init_Color"]
+script = ExtResource("input")
+input_name = "Color"
+value = [1,1,1,1]
+
+[sub_resource type="Resource" id="init"]
+script = ExtResource("module")
+stable_id = "init"
+module_name = "V2/InitializeParticle"
+inputs = Array[Resource]([SubResource("init_LifetimeMode"), SubResource("init_LifetimeMin"), SubResource("init_LifetimeMax"), SubResource("init_PositionMode"), SubResource("init_SpriteSizeMode"), SubResource("init_SpriteSizeMin"), SubResource("init_SpriteSizeMax"), SubResource("init_ColorMode"), SubResource("init_Color")])
+
+[sub_resource type="Resource" id="birth_WriteParameterIndex0"]
+script = ExtResource("input")
+input_name = "WriteParameterIndex0"
+value = true
+
+[sub_resource type="Resource" id="birth_Param0WriteEnabled"]
+script = ExtResource("input")
+input_name = "Param0WriteEnabled"
+value = true
+
+[sub_resource type="Resource" id="birth_Index0Param1"]
+script = ExtResource("input")
+input_name = "Index0Param1"
+value = {"kind":"reference","name":"Emitter.Age"}
+
+[sub_resource type="Resource" id="birth_Param1WriteEnabled"]
+script = ExtResource("input")
+input_name = "Param1WriteEnabled"
+value = true
+
+[sub_resource type="Resource" id="birth_Index0Param2"]
+script = ExtResource("input")
+input_name = "Index0Param2"
+value = {"kind":"call","name":"RandomRangeFloat","arguments":[{"name":"Minimum","value":0},{"name":"Maximum","value":1}]}
+
+[sub_resource type="Resource" id="birth_Param2WriteEnabled"]
+script = ExtResource("input")
+input_name = "Param2WriteEnabled"
+value = false
+
+[sub_resource type="Resource" id="birth_Param3WriteEnabled"]
+script = ExtResource("input")
+input_name = "Param3WriteEnabled"
+value = false
+
+[sub_resource type="Resource" id="birth"]
+script = ExtResource("module")
+stable_id = "birth"
+module_name = "DynamicMaterialParameters@1.1"
+inputs = Array[Resource]([SubResource("birth_WriteParameterIndex0"), SubResource("birth_Param0WriteEnabled"), SubResource("birth_Index0Param1"), SubResource("birth_Param1WriteEnabled"), SubResource("birth_Index0Param2"), SubResource("birth_Param2WriteEnabled"), SubResource("birth_Param3WriteEnabled")])
+
+[sub_resource type="Resource" id="ParticleSpawn"]
+script = ExtResource("stage")
+stable_id = "ParticleSpawn"
+stage_name = "ParticleSpawn"
+operations = Array[Resource]([SubResource("init"), SubResource("birth")])
+
+[sub_resource type="Resource" id="age_KillParticlesWhenLifetimeHasElapsed"]
+script = ExtResource("input")
+input_name = "KillParticlesWhenLifetimeHasElapsed"
+value = true
+
+[sub_resource type="Resource" id="age"]
+script = ExtResource("module")
+stable_id = "age"
+module_name = "ParticleState@1.1"
+inputs = Array[Resource]([SubResource("age_KillParticlesWhenLifetimeHasElapsed")])
+
+[sub_resource type="Resource" id="ParticleUpdate"]
+script = ExtResource("stage")
+stable_id = "ParticleUpdate"
+stage_name = "ParticleUpdate"
+operations = Array[Resource]([SubResource("age")])
+
+[sub_resource type="Resource" id="local"]
+script = ExtResource("input")
+input_name = "LocalSpace"
+value = true
+
+[sub_resource type="Resource" id="motionVectors"]
+script = ExtResource("input")
+input_name = "MotionVectorSetting"
+value = "Disable"
+
+[sub_resource type="Resource" id="cluster"]
+script = ExtResource("mesh_entry")
+mesh = ExtResource("mesh")
+
+[sub_resource type="Resource" id="cluster_renderer"]
+script = ExtResource("renderer")
+stable_id = "cluster_renderer"
+renderer_type = "MeshRenderer"
+mesh_entries = Array[Resource]([SubResource("cluster")])
+properties = Array[Resource]([SubResource("motionVectors")])
+material = ExtResource("material")
+
+[sub_resource type="Resource" id="edge"]
+script = ExtResource("emitter")
+stable_id = "edge_embers"
+display_name = "Surface embers"
+settings = Array[Resource]([SubResource("local")])
+stages = Array[Resource]([SubResource("EmitterSpawn"), SubResource("EmitterUpdate"), SubResource("ParticleSpawn"), SubResource("ParticleUpdate")])
+renderers = Array[Resource]([SubResource("cluster_renderer")])
+
+[resource]
+script = ExtResource("effect")
+stable_id = "dissolve_edge"
+display_name = "Dissolve • surface embers"
+stages = Array[Resource]([SubResource("SystemSpawn"), SubResource("SystemUpdate")])
+emitters = Array[Resource]([SubResource("edge")])
+
+

@@ -43,9 +43,14 @@ Dictionary NBNativeGeometryCache::build(const Ref<Mesh> &mesh, int64_t surface) 
     return result;
 }
 Dictionary NBNativeGeometryCache::packet(const Ref<Mesh> &mesh, int64_t surface) {
-    if (mesh.is_null() || !bool(mesh->get_meta("angara_fx_immutable_geometry", false)))
+    if (mesh.is_null() || !bool(mesh->get_meta("niagara_bridge_immutable_geometry", false)))
         return build(mesh, surface);
-    return instance()->cached_packet(mesh, surface);
+    return instance()->cached_packet(mesh, surface, false);
+}
+Dictionary NBNativeGeometryCache::raster_packet(const Ref<Mesh> &mesh, int64_t surface) {
+    if (mesh.is_null() || !bool(mesh->get_meta("niagara_bridge_immutable_geometry", false)))
+        return build(mesh, surface);
+    return instance()->cached_packet(mesh, surface, true);
 }
 void NBNativeGeometryCache::seed_composite(const Ref<Mesh> &mesh,const Array &arrays) {
     if(mesh.is_null() || arrays.size()!=Mesh::ARRAY_MAX) return;
@@ -67,7 +72,7 @@ void NBNativeGeometryCache::seed_composite(const Ref<Mesh> &mesh,const Array &ar
     Dictionary surfaces=Dictionary(owner->cache[identity])["surfaces"];
     surfaces.erase(0);
 }
-Dictionary NBNativeGeometryCache::cached_packet(const Ref<Mesh> &mesh, int64_t surface) {
+Dictionary NBNativeGeometryCache::cached_packet(const Ref<Mesh> &mesh, int64_t surface, bool raster_only) {
     std::lock_guard<std::recursive_mutex> guard(lock);
     int64_t identity = mesh->get_instance_id();
     bool matches = false;
@@ -104,18 +109,57 @@ Dictionary NBNativeGeometryCache::cached_packet(const Ref<Mesh> &mesh, int64_t s
         cache[identity] = entry;
     }
     Dictionary surfaces = Dictionary(cache[identity])["surfaces"];
-    if (!surfaces.has(surface)) {
-        if(surface==0 && prepared_arrays.has(identity)) {
-            Array decoded=NBNativeRasterBuffers::quantized_geometry_arrays(prepared_arrays[identity]);
-            if(decoded.is_empty()) surfaces[surface]=build(mesh,surface);
+    if (surfaces.has(surface)) {
+        Dictionary existing = surfaces[surface];
+        if (raster_only || !bool(existing.get("_raster_only", false)))
+            return existing;
+        // A full caller requested decoded arrays after a raster-only build.
+        if (surface == 0 && prepared_arrays.has(identity)) {
+            Array decoded = NBNativeRasterBuffers::quantized_geometry_arrays(prepared_arrays[identity]);
+            if (decoded.is_empty())
+                surfaces[surface] = build(mesh, surface);
             else {
-                Dictionary packet;packet["arrays"]=decoded;packet["indices"]=decoded[Mesh::ARRAY_INDEX];
-                packet["geometry"]=NBNativeRasterBuffers::geometry_bytes(decoded);
-                surfaces[surface]=packet;
+                existing["arrays"] = decoded;
+                existing.erase("_raster_only");
+                surfaces[surface] = existing;
             }
             prepared_arrays.erase(identity);
-        } else surfaces[surface] = build(mesh, surface);
+            return surfaces[surface];
+        }
+        surfaces[surface] = build(mesh, surface);
+        return surfaces[surface];
     }
+    if (surface == 0 && prepared_arrays.has(identity)) {
+        Array source = prepared_arrays[identity];
+        if (raster_only) {
+            bool ok = false;
+            PackedByteArray geom = NBNativeRasterBuffers::quantized_geometry_bytes_fused(source, ok);
+            if (!ok) {
+                prepared_arrays.erase(identity);
+                surfaces[surface] = build(mesh, surface);
+            } else {
+                Dictionary packet;
+                packet["indices"] = source[Mesh::ARRAY_INDEX];
+                packet["geometry"] = geom;
+                packet["arrays"] = Array();
+                packet["_raster_only"] = true;
+                surfaces[surface] = packet;
+            }
+        } else {
+            Array decoded = NBNativeRasterBuffers::quantized_geometry_arrays(source);
+            if (decoded.is_empty())
+                surfaces[surface] = build(mesh, surface);
+            else {
+                Dictionary packet;
+                packet["arrays"] = decoded;
+                packet["indices"] = decoded[Mesh::ARRAY_INDEX];
+                packet["geometry"] = NBNativeRasterBuffers::geometry_bytes(decoded);
+                surfaces[surface] = packet;
+            }
+            prepared_arrays.erase(identity);
+        }
+    } else
+        surfaces[surface] = build(mesh, surface);
     return surfaces[surface];
 }
 void NBNativeGeometryCache::invalidate_mesh(int64_t identity) {

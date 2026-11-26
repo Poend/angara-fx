@@ -1,10 +1,12 @@
 #include "renderer_geometry.h"
+#include "renderer_filter.h"
 #include "attribute_values.h"
 #include "raster_buffers.h"
 #include <godot_cpp/classes/shader_material.hpp>
 #include <godot_cpp/classes/standard_material3d.hpp>
 #include <godot_cpp/classes/viewport.hpp>
 #include <godot_cpp/classes/script.hpp>
+#include <godot_cpp/templates/hashfuncs.hpp>
 namespace godot {
 Dictionary NBNativeRendererGeometry::mesh_resource_parameters(Node *host, const Ref<Resource> &source) {
     Dictionary values, parameters = host->get("_instance_parameters");
@@ -113,6 +115,8 @@ Dictionary NBNativeRendererGeometry::renderer_view(Node3D *host, Dictionary emit
 }
 void NBNativeRendererGeometry::renderer_view_errors(Node3D *host,Dictionary emitter,
                                                      const Ref<Resource> &source,const Array &errors) {
+    if (errors.is_empty() && !emitter.has("renderer_filter_keys"))
+        return;
     if (!emitter.has("renderer_filter_keys"))
         emitter["renderer_filter_keys"] = Dictionary();
     Dictionary keys = emitter["renderer_filter_keys"];
@@ -149,7 +153,11 @@ void NBNativeRendererGeometry::refresh_coverage(Node *host, const Ref<Script> &p
         if(!object) return false;
         Ref<Script> script=object->get_script();return script.is_valid() && script->get_path()==path;
     };
+    auto *revision = NBNativeEffectRevision::current_revision;
     const bool plain_effect=stock(effect.ptr(),"res://addons/angara_fx/document/nb_effect.gd");
+    Dictionary cached_order;
+    bool order_loaded = false;
+    uint32_t order_verified_hash = 0, order_policy_hash = 0;
     for (int n = 0; n < emitters.size(); ++n) {
         Dictionary emitter = emitters[n], plan = emitter["plan"];
         Array renderers = emitter["renderers"];
@@ -159,7 +167,7 @@ void NBNativeRendererGeometry::refresh_coverage(Node *host, const Ref<Script> &p
             bool plain=plain_effect && stock(source.ptr(),"res://addons/angara_fx/document/nb_renderer.gd");
             // No extra reads of custom document properties. Exact stock input
             // records are plain data; callbacks retain the original fresh path.
-            if(plain && !NBNativeEffectRevision::current_revision) {
+            if(plain && !revision) {
                 Array inputs=source->get("properties");
                 for(int64_t i=0;i<inputs.size();++i) {
                     Ref<Resource> input=inputs[i];
@@ -169,22 +177,49 @@ void NBNativeRendererGeometry::refresh_coverage(Node *host, const Ref<Script> &p
             if(!plain) material_memo.clear();
             if (String(source->get("renderer_type")) != "SpriteRenderer")
                 continue;
-            Dictionary order = effect->get("source_renderer_order");
-            int64_t signature =
-                Array::make(order.get("verified", Variant()),
-                            order.get("sprite_pixel_coverage_policy", Variant()),
-                            source->call("get_input", "PixelCoverageMode", "Automatic"),
-                            source->call("get_input", "PixelCoverageBlend", 1.),
-                            NBNativeRasterBuffers::material_signature_memoized(source->get("material"),material_memo))
-                    .hash();
+            if (!order_loaded || !plain) {
+                cached_order = effect->get("source_renderer_order");
+                order_loaded = true;
+                order_verified_hash = cached_order.get("verified", Variant()).recursive_hash(1);
+                if (revision && revision->saved_coverage_policy_hash) {
+                    order_policy_hash = *revision->saved_coverage_policy_hash;
+                } else {
+                    order_policy_hash = cached_order.get("sprite_pixel_coverage_policy", Variant()).recursive_hash(1);
+                    if (revision && plain)
+                        revision->saved_coverage_policy_hash = order_policy_hash;
+                }
+            }
+            Variant cov_mode, cov_blend;
+            if (revision && plain) {
+                auto &entry = revision->saved_renderer_inputs[source->get_instance_id()];
+                if (!entry.coverage_ready) {
+                    entry.pixel_coverage_mode = NBNativeRendererFilter::input(source, "PixelCoverageMode", "Automatic");
+                    entry.pixel_coverage_blend = NBNativeRendererFilter::input(source, "PixelCoverageBlend", 1.);
+                    entry.coverage_ready = true;
+                }
+                cov_mode = entry.pixel_coverage_mode;
+                cov_blend = entry.pixel_coverage_blend;
+            } else {
+                cov_mode = source->call("get_input", "PixelCoverageMode", "Automatic");
+                cov_blend = source->call("get_input", "PixelCoverageBlend", 1.);
+            }
+            Variant mat_sig = NBNativeRasterBuffers::material_signature_memoized(source->get("material"), material_memo);
+            uint32_t h = hash_murmur3_one_32(Variant::ARRAY);
+            h = hash_murmur3_one_32(order_verified_hash, h);
+            h = hash_murmur3_one_32(order_policy_hash, h);
+            h = hash_murmur3_one_32(cov_mode.recursive_hash(1), h);
+            h = hash_murmur3_one_32(cov_blend.recursive_hash(1), h);
+            h = hash_murmur3_one_32(mat_sig.recursive_hash(1), h);
+            int64_t signature = int64_t(hash_fmix32(h));
             if(!plain) material_memo.clear();
             Variant previous = renderer.get("pixel_coverage_signature", Variant());
             if (previous.get_type() == Variant::INT && int64_t(previous) == signature)
                 continue;
             renderer["pixel_coverage_signature"] = signature;
-            Dictionary config = policy->call("configuration", source, order);
+            Dictionary config = policy->call("configuration", source, cached_order);
             // Configuration is an external callback and may mutate another graph.
             material_memo.clear();
+            if (revision) revision->frame_material_signatures.clear();
             renderer["pixel_coverage"] = config;
             if (!bool(config["verified"])) {
                 Ref<Resource> emitter_source = plan["source"];
@@ -210,7 +245,7 @@ bool NBNativeRendererGeometry::validate_temporal(Node3D *host) {
                 Ref<Material> material = materials[index];
                 if (material.is_null())
                     continue;
-                Dictionary conversion = material->get_meta("angara_fx_conversion", Dictionary());
+                Dictionary conversion = material->get_meta("niagara_bridge_conversion", Dictionary());
                 Array requirements = conversion.get("requirements", Array());
                 if (!requirements.has("temporal_view_requires_TAA_disabled_in_source_and_target"))
                     continue;

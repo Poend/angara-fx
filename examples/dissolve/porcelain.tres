@@ -1,0 +1,19 @@
+[gd_resource type="ShaderMaterial" format=3]
+
+[ext_resource type="Shader" path="res://examples/dissolve/surface.gdshader" id="shader"]
+[ext_resource type="Texture2D" path="res://examples/dissolve/armor_erosion.png" id="field"]
+[ext_resource type="Texture2D" path="res://examples/dissolve/combustion_noise.png" id="flow"]
+[ext_resource type="Texture2D" path="res://examples/dissolve/manny_01_color.png" id="color"]
+[ext_resource type="Texture2D" path="res://examples/dissolve/manny_01_detail.png" id="detail"]
+
+[resource]
+shader = ExtResource("shader")
+shader_parameter/fields = ExtResource("field")
+shader_parameter/flow_noise = ExtResource("flow")
+shader_parameter/sphere = false
+shader_parameter/armor_color = ExtResource("color")
+shader_parameter/armor_detail = ExtResource("detail")
+shader_parameter/chest_light = false
+shader_parameter/ceramic = Color(0.78, 0.80, 0.80, 1)
+shader_parameter/metalness = 0.68
+

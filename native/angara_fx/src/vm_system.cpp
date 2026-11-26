@@ -1,4 +1,8 @@
 #include "vm_datasets.h"
+#include "particle_buffer.h"
+#include "effect_revision.h"
+#include "user_parameters.h"
+#include "vm_scalar.h"
 #include <godot_cpp/core/class_db.hpp>
 #include <algorithm>
 using namespace godot;
@@ -25,6 +29,7 @@ void NBNativeVMSystem::_bind_methods() {
     ClassDB::bind_method(D_METHOD("get_interface_state"), &NBNativeVMSystem::get_interface_state);
     ClassDB::bind_method(D_METHOD("configure", "contracts", "parameters"), &NBNativeVMSystem::configure,
                          DEFVAL(Dictionary()));
+    ClassDB::bind_method(D_METHOD("reset_state"), &NBNativeVMSystem::reset_state);
     ClassDB::bind_method(D_METHOD("run", "stage", "parameters", "instance_inputs"), &NBNativeVMSystem::run);
     ClassDB::bind_method(D_METHOD("flat_values"), &NBNativeVMSystem::flat_values);
     ClassDB::bind_method(D_METHOD("spawn_events", "names"), &NBNativeVMSystem::spawn_events);
@@ -48,11 +53,34 @@ void NBNativeVMSystem::_bind_methods() {
         PropertyInfo(Variant::DICTIONARY, "last_execution", PROPERTY_HINT_NONE, "", PROPERTY_USAGE_NONE), "",
         "get_last_execution");
 }
+void NBNativeVMSystem::reset_state() {
+    interface_state = Dictionary();
+    state = Dictionary();
+    packed_state = Dictionary();
+    cached_flat_values = Dictionary();
+    raw_state.reset();
+    prev_raw_state.reset();
+    packed_state_dirty = false;
+    state_dirty = false;
+    previous_parameters = Dictionary();
+    last_execution = Dictionary();
+    ++step_epoch;
+    flat_cache_epoch = 0;
+    Array stage_keys = stages.keys();
+    for (int i = 0; i < stage_keys.size(); ++i) {
+        Dictionary stage = stages[stage_keys[i]];
+        Ref<NBNativeVMExecutor> executor = stage.get("executor", Variant());
+        if (executor.is_valid()) {
+            executor->set_system_interfaces(interface_state);
+        }
+    }
+}
 TypedArray<String> NBNativeVMSystem::configure(const Dictionary &contracts, const Dictionary &parameters) {
     stages = Dictionary();
     interface_state = Dictionary();
     state = Dictionary();
     packed_state = Dictionary();
+    state_dirty = false;
     previous_parameters = Dictionary();
     ready = false;
     TypedArray<String> errors;
@@ -105,12 +133,33 @@ TypedArray<String> NBNativeVMSystem::configure(const Dictionary &contracts, cons
             raw["int32"] = Array(row["int32"]).duplicate();
             defaults[row["name"]] = raw;
         }
+        Dictionary base_inputs;
+        Array param_defaults = contract["instance_parameter_defaults"];
+        for (int n = 0; n < param_defaults.size(); n++) {
+            Dictionary row = param_defaults[n];
+            if (row.get("name", Variant()).get_type() == Variant::STRING && row.has("value") &&
+                !base_inputs.has(row["name"]))
+                base_inputs[row["name"]] = row["value"];
+        }
+        Array input_layout = contract["instance_input_layout"];
+        for (int n = 0; n < input_layout.size(); n++) {
+            Dictionary row = input_layout[n];
+            if (base_inputs.has(row.get("name", "")))
+                continue;
+            if (row.get("parameter_store_bound", Variant()) == Variant(false) &&
+                row.get("constant_buffer_bound", Variant()) == Variant(false) &&
+                iv(row, "int32_components") == 1 && iv(row, "float32_components") == 0 &&
+                row.has("fresh_allocation_int32"))
+                base_inputs[row["name"]] = int64_t(row["fresh_allocation_int32"]);
+        }
         Dictionary stage;
         stage["executor"] = executor;
         stage["layout"] = layout;
         stage["input"] = input;
-        stage["contract"] = contract.duplicate(true);
+        stage["contract"] =
+            NBNativeEffectRevision::current_revision != nullptr ? contract : contract.duplicate(true);
         stage["defaults"] = defaults;
+        stage["base_inputs"] = base_inputs;
         stages[name] = stage;
     }
     if (errors.is_empty() && stages.size() == 2) {
@@ -120,7 +169,244 @@ TypedArray<String> NBNativeVMSystem::configure(const Dictionary &contracts, cons
             errors.append("System spawn/update native layouts differ.");
     }
     ready = errors.is_empty() && stages.size() == 2;
+    update_executor.unref();
+    update_defaults.clear();
+    update_default_const_words.clear();
+    update_has_default_const.clear();
+    update_ds1_plan.clear();
+    update_pod_ready = false;
+    raw_state.reset();
+    prev_raw_state.reset();
+    packed_state_dirty = false;
+    if (ready) {
+        Dictionary ustage = stages["SystemUpdate"];
+        update_executor = ustage["executor"];
+        update_defaults = ustage["defaults"];
+        Ref<NBNativeVMDataset> uinput = ustage["input"];
+        Dictionary base_inputs = ustage["base_inputs"];
+        if (update_executor.is_valid() && update_executor->is_pod_parallel_safe() &&
+            !update_executor->has_system_interfaces()) {
+            update_executor->bake_default_constants(update_defaults, update_default_const_words,
+                                                    update_has_default_const);
+            bool plan_ok = true;
+            Dictionary ucols = uinput.is_valid() ? uinput->get_columns() : Dictionary();
+            Dictionary uvars = uinput.is_valid() ? uinput->get_variables() : Dictionary();
+            Dictionary fcols = ucols.get("float32", Dictionary());
+            Dictionary icols = ucols.get("int32", Dictionary());
+            for (size_t ii = 0; ii < update_executor->inputs.size(); ++ii) {
+                const auto &b = update_executor->inputs[ii];
+                if (b.dataset != 1)
+                    continue;
+                const Dictionary &avail = b.integer ? icols : fcols;
+                if (!avail.has(b.component)) {
+                    plan_ok = false;
+                    break;
+                }
+                Dictionary col = avail[b.component];
+                String cname = col["name"];
+                int vcomp = iv(col, "component");
+                Dictionary row = uvars.get(cname, Dictionary());
+                int exp_comps = iv(row, b.integer ? "int32_components" : "float32_components");
+                int other_comps = iv(row, b.integer ? "float32_components" : "int32_components");
+                if (exp_comps <= 0 || other_comps != 0 || vcomp < 0 || vcomp >= exp_comps) {
+                    plan_ok = false;
+                    break;
+                }
+                DS1PlanEntry entry;
+                entry.name = cname;
+                entry.is_user = cname.begins_with("User.");
+                entry.integer = b.integer;
+                entry.var_comp = vcomp;
+                entry.expected_comps = exp_comps;
+                entry.input_index = int(ii);
+                if (base_inputs.has(cname)) {
+                    Dictionary raw = NBNativeVMDataset::components(base_inputs[cname], row);
+                    Array arr = raw[b.integer ? "int32" : "float32"];
+                    if (arr.size() == exp_comps) {
+                        const Variant &v = arr[vcomp];
+                        entry.base_word = b.integer ? uint32_t(int32_t(int64_t(v))) : nbvm::bits(float(double(v)));
+                        entry.has_base = true;
+                    }
+                }
+                update_ds1_plan.push_back(std::move(entry));
+            }
+            update_pod_ready = plan_ok;
+        }
+    }
     return errors;
+}
+namespace {
+bool extract_ds1_word(const Variant &input, bool integer, int comp, int expected_comps, uint32_t &out_word) {
+    if (input.get_type() == Variant::DICTIONARY) {
+        Dictionary d = input;
+        Variant arr_v = d.get(integer ? "int32" : "float32", Variant());
+        if (arr_v.get_type() != Variant::ARRAY)
+            return false;
+        Array arr = arr_v;
+        if (arr.size() != expected_comps || comp >= arr.size())
+            return false;
+        const Variant &v = arr[comp];
+        out_word = integer ? uint32_t(int32_t(int64_t(v))) : nbvm::bits(float(double(v)));
+        return true;
+    }
+    if (integer) {
+        if (expected_comps == 1 && comp == 0) {
+            if (input.get_type() == Variant::BOOL) {
+                out_word = bool(input) ? 0xFFFFFFFFu : 0u;
+                return true;
+            }
+            if (input.get_type() == Variant::INT || input.get_type() == Variant::FLOAT) {
+                out_word = uint32_t(int32_t(int64_t(input)));
+                return true;
+            }
+        }
+        if (input.get_type() == Variant::ARRAY) {
+            Array arr = input;
+            if (arr.size() == expected_comps && comp < arr.size()) {
+                out_word = uint32_t(int32_t(int64_t(arr[comp])));
+                return true;
+            }
+        }
+        return false;
+    }
+    switch (input.get_type()) {
+    case Variant::INT:
+    case Variant::FLOAT:
+        if (expected_comps == 1 && comp == 0) {
+            out_word = nbvm::bits(float(double(input)));
+            return true;
+        }
+        return false;
+    case Variant::VECTOR2:
+        if (expected_comps == 2 && comp < 2) {
+            Vector2 v = input;
+            out_word = nbvm::bits(comp == 0 ? v.x : v.y);
+            return true;
+        }
+        return false;
+    case Variant::VECTOR3:
+        if (expected_comps == 3 && comp < 3) {
+            Vector3 v = input;
+            out_word = nbvm::bits(comp == 0 ? v.x : (comp == 1 ? v.y : v.z));
+            return true;
+        }
+        return false;
+    case Variant::VECTOR4:
+        if (expected_comps == 4 && comp < 4) {
+            Vector4 v = input;
+            out_word = nbvm::bits(v[comp]);
+            return true;
+        }
+        return false;
+    case Variant::QUATERNION:
+        if (expected_comps == 4 && comp < 4) {
+            Quaternion v = input;
+            out_word = nbvm::bits(v[comp]);
+            return true;
+        }
+        return false;
+    case Variant::COLOR:
+        if (expected_comps == 4 && comp < 4) {
+            Color v = input;
+            out_word = nbvm::bits(v[comp]);
+            return true;
+        }
+        return false;
+    case Variant::ARRAY: {
+        Array arr = input;
+        if (arr.size() == expected_comps && comp < arr.size()) {
+            out_word = nbvm::bits(float(double(arr[comp])));
+            return true;
+        }
+        return false;
+    }
+    default:
+        return false;
+    }
+}
+} // namespace
+bool NBNativeVMSystem::prepare_update_pod(NBVMPodJob &out_job, const Dictionary &parameters, String &out_error) {
+    if (!is_update_pod_safe())
+        return false;
+    TypedArray<String> curve_errs = update_executor->update_user_curves(parameters);
+    if (!curve_errs.is_empty()) {
+        out_error = String(curve_errs[0]);
+        return false;
+    }
+    std::vector<uint32_t> ds1_words(update_executor->inputs.size(), 0);
+    for (const auto &entry : update_ds1_plan) {
+        Variant val;
+        bool found = false;
+        if (parameters.has(entry.name)) {
+            val = parameters[entry.name];
+            found = true;
+        } else if (entry.is_user) {
+            found = NBNativeUserParameters::lookup_user_parameter(parameters, entry.name, val);
+        }
+        if (found) {
+            uint32_t w = 0;
+            if (!extract_ds1_word(val, entry.integer, entry.var_comp, entry.expected_comps, w))
+                return false;
+            ds1_words[size_t(entry.input_index)] = w;
+        } else if (entry.has_base) {
+            ds1_words[size_t(entry.input_index)] = entry.base_word;
+        } else {
+            return false;
+        }
+    }
+    Dictionary frame;
+    frame["current"] = parameters;
+    frame["previous"] = previous_parameters;
+    if (raw_state != nullptr) {
+        Dictionary empty_ds;
+        return update_executor->prepare_pod_job(out_job, frame, empty_ds, 1, 0, Ref<NBNativeVMRandom>(), nullptr,
+                                                &update_defaults, out_error, &update_default_const_words,
+                                                &update_has_default_const, &ds1_words, &raw_state);
+    }
+    return update_executor->prepare_pod_job(out_job, frame, packed_state, 1, 0, Ref<NBNativeVMRandom>(), nullptr,
+                                            &update_defaults, out_error, &update_default_const_words,
+                                            &update_has_default_const, &ds1_words);
+}
+bool NBNativeVMSystem::commit_update_pod(NBVMPodJob &job, const Dictionary &parameters, TypedArray<String> &out_errors) {
+    if (!job.ok) {
+        out_errors.append(job.error_msg ? String(job.error_msg) : String("Native POD system update failed."));
+        return false;
+    }
+    if (job.out_count != 1) {
+        out_errors.append("Native system script removed its instance; scheduling unavailable.");
+        return false;
+    }
+    prev_raw_state = raw_state;
+    auto next_raw = std::make_shared<NBRawPodColumns>();
+    next_raw->floats = std::move(job.out_floats);
+    next_raw->ints = std::move(job.out_ints);
+    raw_state = std::move(next_raw);
+    packed_state_dirty = true;
+    state_dirty = true;
+    ++step_epoch;
+    previous_parameters = parameters;
+    return true;
+}
+void NBNativeVMSystem::ensure_packed_state() const {
+    if (!packed_state_dirty)
+        return;
+    if (raw_state != nullptr)
+        packed_state = NBNativeVMExecutor::build_pod_output_dataset(raw_state->floats, raw_state->ints);
+    packed_state_dirty = false;
+}
+void NBNativeVMSystem::ensure_state_unpacked() const {
+    if (!state_dirty)
+        return;
+    ensure_packed_state();
+    if (!packed_state.is_empty() && stages.has("SystemUpdate")) {
+        Ref<NBNativeVMDataset> layout = Dictionary(stages["SystemUpdate"])["layout"];
+        if (layout.is_valid()) {
+            Dictionary decoded = layout->unpack(packed_state);
+            if (Array(decoded["errors"]).is_empty())
+                state = decoded["values"];
+        }
+    }
+    state_dirty = false;
 }
 Dictionary NBNativeVMSystem::run(const String &name, const Dictionary &parameters,
                                  const Dictionary &instance_inputs) {
@@ -136,39 +422,40 @@ Dictionary NBNativeVMSystem::run_for_step(const String &name, const Dictionary &
         errors.append("Configure valid original system programs first.");
         return result;
     }
-    Dictionary stage = stages[name], contract = stage["contract"],
-               current = Dictionary(stage["defaults"]).duplicate(),
-               inputs = instance_inputs.duplicate();
+    const bool fast_path = !capture_execution && !copy_state;
+    if (fast_path && name == "SystemUpdate" && is_update_pod_safe()) {
+        NBVMPodJob pod_job;
+        String pod_err;
+        if (prepare_update_pod(pod_job, parameters, pod_err)) {
+            NBNativeVMExecutor::run_pod_job(pod_job);
+            commit_update_pod(pod_job, parameters, errors);
+            return result;
+        }
+    }
+    Dictionary stage = stages[name];
+    Dictionary stage_defaults = stage["defaults"];
     Ref<NBNativeVMExecutor> executor = stage["executor"];
     const Dictionary &program = executor->source_program();
-    current.merge(parameters, true);
-    Array defaults = contract["instance_parameter_defaults"];
-    for (int n = 0; n < defaults.size(); n++) {
-        Dictionary row = defaults[n];
-        if (row.get("name", Variant()).get_type() == Variant::STRING && row.has("value") &&
-            !inputs.has(row["name"]))
-            inputs[row["name"]] = row["value"];
-    }
-    Array input_layout = contract["instance_input_layout"];
-    for (int n = 0; n < input_layout.size(); n++) {
-        Dictionary row = input_layout[n];
-        if (inputs.has(row.get("name", "")))
-            continue;
-        if (row.get("parameter_store_bound", Variant()) == Variant(false) &&
-            row.get("constant_buffer_bound", Variant()) == Variant(false) &&
-            iv(row, "int32_components") == 1 && iv(row, "float32_components") == 0 &&
-            row.has("fresh_allocation_int32"))
-            inputs[row["name"]] = int64_t(row["fresh_allocation_int32"]);
+    const int input_count = std::max(iv(program, "input_dataset_count"), 1);
+    Dictionary inputs;
+    if (input_count > 1) {
+        inputs = Dictionary(stage["base_inputs"]).duplicate();
+        NBNativeUserParameters::merge_user_parameters(inputs, instance_inputs);
     }
     Array sets;
     Ref<NBNativeVMDataset> layout = stage["layout"], input = stage["input"];
-    for (int n = 0; n < std::max(iv(program, "input_dataset_count"), 1); n++) {
+    for (int n = 0; n < input_count; n++) {
         // Both stages share the validated source layout. The previous VM
         // output already has the component columns the next update consumes.
-        if (n == 0 && name == "SystemUpdate" && !packed_state.is_empty() && !capture_execution && !copy_state) {
-            sets.append(packed_state);
-            continue;
+        if (n == 0 && name == "SystemUpdate" && fast_path) {
+            ensure_packed_state();
+            if (!packed_state.is_empty()) {
+                sets.append(packed_state);
+                continue;
+            }
         }
+        if (n == 0 && state_dirty)
+            ensure_state_unpacked();
         Dictionary packed = (n == 0 ? layout : input)->pack(n == 0 ? state : inputs, program["inputs"], n);
         append(errors, packed["errors"]);
         sets.append(packed["dataset"]);
@@ -178,16 +465,28 @@ Dictionary NBNativeVMSystem::run_for_step(const String &name, const Dictionary &
     append(errors, executor->update_user_curves(parameters));
     if (!errors.is_empty())
         return result;
+    Dictionary current;
     Dictionary frame;
-    frame["current"] = current;
-    frame["previous"] = previous_parameters;
+    if (fast_path && name == "SystemUpdate") {
+        frame["current"] = parameters;
+        frame["previous"] = previous_parameters;
+    } else {
+        current = stage_defaults.duplicate();
+        NBNativeUserParameters::merge_user_parameters(current, parameters);
+        frame["current"] = current;
+        frame["previous"] = previous_parameters;
+    }
     Dictionary next_interfaces = interface_state;
     if (executor->has_system_interfaces()) {
-        next_interfaces = interface_state.duplicate(true);
+        if (!fast_path)
+            next_interfaces = interface_state.duplicate(true);
         next_interfaces.erase("@debug_boxes");
         executor->set_system_interfaces(next_interfaces);
     }
-    Dictionary actual = executor->execute(frame, sets, 1);
+    Dictionary actual = fast_path
+                            ? executor->execute_frame(frame, sets, 1, Ref<NBNativeVMRandom>(), Dictionary(),
+                                                      true, &stage_defaults)
+                            : executor->execute(frame, sets, 1);
     if (capture_execution) {
         last_execution = Dictionary();
         last_execution["parameters"] = frame.duplicate(true);
@@ -206,11 +505,27 @@ Dictionary NBNativeVMSystem::run_for_step(const String &name, const Dictionary &
         errors.append("Native system script removed its instance; scheduling unavailable.");
         return result;
     }
+    if (fast_path) {
+        raw_state.reset();
+        prev_raw_state.reset();
+        packed_state_dirty = false;
+        packed_state = datasets[0];
+        state_dirty = true;
+        ++step_epoch;
+        interface_state = next_interfaces;
+        previous_parameters = (name == "SystemUpdate") ? parameters : current;
+        return result;
+    }
     Dictionary decoded = layout->unpack(datasets[0]);
     append(errors, decoded["errors"]);
     if (errors.is_empty()) {
+        raw_state.reset();
+        prev_raw_state.reset();
+        packed_state_dirty = false;
         state = decoded["values"];
         packed_state = datasets[0];
+        state_dirty = false;
+        ++step_epoch;
         interface_state = next_interfaces;
         previous_parameters = current.duplicate(true);
         if (copy_state)
@@ -219,11 +534,56 @@ Dictionary NBNativeVMSystem::run_for_step(const String &name, const Dictionary &
     return result;
 }
 Dictionary NBNativeVMSystem::flat_values() const {
+    ensure_packed_state();
+    if (state_dirty && !packed_state.is_empty() && stages.has("SystemUpdate")) {
+        Ref<NBNativeVMDataset> layout = Dictionary(stages["SystemUpdate"])["layout"];
+        if (layout.is_valid())
+            return layout->unpack_flat(packed_state);
+    }
     Dictionary result;
     Array names = state.keys();
     for (int n = 0; n < names.size(); n++)
         result[names[n]] = NBNativeVMDataset::value(state[names[n]]);
     return result;
+}
+Dictionary NBNativeVMSystem::flat_values_cached() const {
+    if (flat_cache_epoch == step_epoch && !cached_flat_values.is_empty())
+        return cached_flat_values;
+    cached_flat_values = flat_values();
+    flat_cache_epoch = step_epoch;
+    return cached_flat_values;
+}
+Ref<NBNativeVMDataset> NBNativeVMSystem::get_update_layout() const {
+    if (!stages.has("SystemUpdate"))
+        return Ref<NBNativeVMDataset>();
+    return Dictionary(stages["SystemUpdate"]).get("layout", Variant());
+}
+bool NBNativeVMSystem::read_packed_value(const String &name, Variant &out) const {
+    if (raw_state != nullptr && stages.has("SystemUpdate")) {
+        Ref<NBNativeVMDataset> layout = Dictionary(stages["SystemUpdate"])["layout"];
+        if (layout.is_valid()) {
+            int32_t slot = layout->find_slot(name);
+            if (slot >= 0)
+                return layout->read_flat_by_slot_raw(*raw_state, slot, out);
+        }
+    }
+    ensure_packed_state();
+    if (!packed_state.is_empty() && stages.has("SystemUpdate")) {
+        Ref<NBNativeVMDataset> layout = Dictionary(stages["SystemUpdate"])["layout"];
+        if (layout.is_valid())
+            return layout->read_flat_value(packed_state, name, out);
+    }
+    if (state.has(name)) {
+        out = NBNativeVMDataset::value(state[name]);
+        return true;
+    }
+    return false;
+}
+Array NBNativeVMSystem::variable_names() const {
+    Ref<NBNativeVMDataset> layout = get_update_layout();
+    if (layout.is_valid())
+        return layout->variable_names();
+    return state.keys();
 }
 Dictionary NBNativeVMSystem::spawn_events(const Array &names) const {
     Dictionary result;
@@ -235,7 +595,26 @@ Dictionary NBNativeVMSystem::spawn_events(const Array &names) const {
         errors.append("Configure a valid native system before reading SpawnInfo.");
         return result;
     }
+    ensure_packed_state();
     Ref<NBNativeVMDataset> layout = Dictionary(stages["SystemUpdate"])["layout"];
+    if (state_dirty && !packed_state.is_empty()) {
+        for (int n = 0; n < names.size(); n++) {
+            if (names[n].get_type() != Variant::STRING) {
+                errors.append("Missing native SpawnInfo output.");
+                continue;
+            }
+            Dictionary event;
+            String err;
+            if (!layout->read_spawn_event(packed_state, String(names[n]), event, events.size(), err)) {
+                errors.append(err);
+                continue;
+            }
+            events.append(event);
+        }
+        if (!errors.is_empty())
+            events.clear();
+        return result;
+    }
     for (int n = 0; n < names.size(); n++) {
         if (names[n].get_type() != Variant::STRING || !state.has(names[n])) {
             errors.append("Missing native SpawnInfo output.");
@@ -279,31 +658,50 @@ Array NBNativeVMParameters::matrix(const Transform3D &v) {
     return Array::make(x.x, x.y, x.z, 0., y.x, y.y, y.z, 0., z.x, z.y, z.z, 0., v.origin.x, v.origin.y,
                        v.origin.z, 1.);
 }
-Dictionary NBNativeVMParameters::frame(const Dictionary &context, const Transform3D &owner,
-                                       const Transform3D &previous_owner, double delta, int total_spawned) {
-    Dictionary result = context.duplicate();
+NBNativeVMParameters::OwnerValues NBNativeVMParameters::owner_frame(const Transform3D &owner,
+                                                                      const Transform3D &previous_owner,
+                                                                      double delta) {
+    OwnerValues out;
+    out.owner = owner;
+    out.previous_owner = previous_owner;
+    out.delta = delta;
+    out.valid = true;
     Basis conversion(Vector3(0, 0, -1), Vector3(1, 0, 0), Vector3(0, 1, 0));
     auto to_unreal = [](Vector3 p) { return Vector3(-p.z, p.x, p.y) * 100.f; };
     Transform3D transform(conversion.inverse() * owner.basis * conversion, to_unreal(owner.origin)),
         unscaled(conversion.inverse() * Basis(owner.basis.get_rotation_quaternion()) * conversion,
                  transform.origin);
-    result["Engine.DeltaTime"] = float(delta);
-    result["Engine.InverseDeltaTime"] = delta > 0 ? float(1. / float(delta)) : 0.f;
-    result["Engine.Emitter.TotalSpawnedParticles"] = total_spawned;
-    result["Engine.Owner.Position"] = transform.origin;
-    result["Engine.Owner.LWCTile"] = Array::make(0., 0., 0., 0.);
-    result["Engine.Owner.Velocity"] =
-        delta > 0 ? to_unreal(owner.origin - previous_owner.origin) / float(delta) : Vector3();
-    result["Engine.Owner.Rotation"] = unscaled.basis.get_rotation_quaternion();
     Vector3 scale = owner.basis.get_scale();
-    result["Engine.Owner.Scale"] = Vector3(scale.z, scale.x, scale.y);
-    result["Engine.Owner.SystemXAxis"] = unscaled.basis.get_column(0);
-    result["Engine.Owner.SystemYAxis"] = unscaled.basis.get_column(1);
-    result["Engine.Owner.SystemZAxis"] = unscaled.basis.get_column(2);
-    result["Engine.Owner.SystemLocalToWorld"] = matrix(transform);
-    result["Engine.Owner.SystemWorldToLocal"] = matrix(transform.affine_inverse());
-    result["Engine.Owner.SystemLocalToWorldNoScale"] = matrix(unscaled);
-    result["Engine.Owner.SystemWorldToLocalNoScale"] = matrix(unscaled.affine_inverse());
+    out.fields.reserve(15);
+    out.fields.emplace_back(String("Engine.DeltaTime"), float(delta));
+    out.fields.emplace_back(String("Engine.InverseDeltaTime"), delta > 0 ? float(1. / float(delta)) : 0.f);
+    out.fields.emplace_back(String("Engine.Owner.Position"), transform.origin);
+    out.fields.emplace_back(String("Engine.Owner.LWCTile"), Array::make(0., 0., 0., 0.));
+    out.fields.emplace_back(String("Engine.Owner.Velocity"),
+                            delta > 0 ? to_unreal(owner.origin - previous_owner.origin) / float(delta)
+                                      : Vector3());
+    out.fields.emplace_back(String("Engine.Owner.Rotation"), unscaled.basis.get_rotation_quaternion());
+    out.fields.emplace_back(String("Engine.Owner.Scale"), Vector3(scale.z, scale.x, scale.y));
+    out.fields.emplace_back(String("Engine.Owner.SystemXAxis"), unscaled.basis.get_column(0));
+    out.fields.emplace_back(String("Engine.Owner.SystemYAxis"), unscaled.basis.get_column(1));
+    out.fields.emplace_back(String("Engine.Owner.SystemZAxis"), unscaled.basis.get_column(2));
+    out.fields.emplace_back(String("Engine.Owner.SystemLocalToWorld"), matrix(transform));
+    out.fields.emplace_back(String("Engine.Owner.SystemWorldToLocal"), matrix(transform.affine_inverse()));
+    out.fields.emplace_back(String("Engine.Owner.SystemLocalToWorldNoScale"), matrix(unscaled));
+    out.fields.emplace_back(String("Engine.Owner.SystemWorldToLocalNoScale"),
+                            matrix(unscaled.affine_inverse()));
+    return out;
+}
+void NBNativeVMParameters::apply_owner_frame(Dictionary &target, const OwnerValues &owner_values,
+                                             int total_spawned) {
+    for (const auto &entry : owner_values.fields)
+        target[entry.first] = entry.second;
+    target[String("Engine.Emitter.TotalSpawnedParticles")] = total_spawned;
+}
+Dictionary NBNativeVMParameters::frame(const Dictionary &context, const Transform3D &owner,
+                                       const Transform3D &previous_owner, double delta, int total_spawned) {
+    Dictionary result = context.duplicate();
+    apply_owner_frame(result, owner_frame(owner, previous_owner, delta), total_spawned);
     return result;
 }
 Dictionary NBNativeVMParameters::spawn(const Dictionary &frame, const String &name, int total, int count,

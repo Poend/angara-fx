@@ -33,3 +33,6 @@ const CONTRACTS = {
 
 static func build(plan: Dictionary,user_parameters: Dictionary={}) -> Dictionary:
 	return NBNativeGPUProgram.build(plan,user_parameters,CONTRACTS)
+
+static func translate_vm(spawn_program: Dictionary, update_program: Dictionary, dataset_layout: Dictionary, user_parameters: Dictionary = {}) -> Dictionary:
+	return NBNativeVMToGPU.translate_programs(spawn_program, update_program, dataset_layout, user_parameters, CONTRACTS)
