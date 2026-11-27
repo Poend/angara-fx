@@ -4,6 +4,7 @@ extends RefCounted
 ## (spray in air, surface foam advected by flow, underwater bubbles) for Grid3D FLIP emitters.
 
 const TO_NIAGARA := Basis(Vector3(0.0, 1.0, 0.0), Vector3(0.0, 0.0, 1.0), Vector3(-1.0, 0.0, 0.0))
+const WhitewaterShader = preload("../materials/flip3d_whitewater.gdshader")
 
 static func _seed_tank(cfg: Dictionary) -> PackedFloat32Array:
 	var h_m: float = float(cfg.get("water_height_m", 0.0))
@@ -114,6 +115,65 @@ static func _bind_sdf_to_emitter(emitter: Dictionary, sdf_tex: Texture3D, vel_te
 					sm.set_shader_parameter("has_coarse_sdf", false)
 				if vel_tex != null and sm.get_shader_parameter("velocity_field") != vel_tex:
 					sm.set_shader_parameter("velocity_field", vel_tex)
+
+static func _create_gpu_whitewater_mmi(emitter: Dictionary, flip: NBNativeFLIPFluid, cfg: Dictionary, sec_cfg: Dictionary) -> MultiMeshInstance3D:
+	var sec_tex: Texture2D = flip.get_secondary_texture()
+	var max_count: int = flip.get_secondary_max_count()
+	if sec_tex == null or max_count <= 0:
+		return null
+	var host: Node = null
+	for renderer: Dictionary in emitter.get("renderers", []):
+		var inst: Variant = renderer.get("instance")
+		if inst is Node and is_instance_valid(inst) and (inst as Node).get_parent() != null:
+			host = (inst as Node).get_parent()
+			break
+	if host == null:
+		return null
+	var quad := QuadMesh.new()
+	quad.size = Vector2(2.0, 2.0)
+	var mat := ShaderMaterial.new()
+	mat.shader = WhitewaterShader
+	mat.set_shader_parameter("particle_data", sec_tex)
+	mat.set_shader_parameter("tex_width", flip.get_secondary_tex_width())
+	mat.set_shader_parameter("base_sprite_size", float(sec_cfg.get("sprite_size_m", 0.032)))
+	mat.set_shader_parameter("spray_color", sec_cfg.get("spray_color", Vector3(0.90, 0.96, 1.0)))
+	mat.set_shader_parameter("foam_color", sec_cfg.get("foam_color", Vector3(0.86, 0.94, 0.98)))
+	quad.material = mat
+	var mm := MultiMesh.new()
+	mm.transform_format = MultiMesh.TRANSFORM_3D
+	mm.instance_count = max_count
+	mm.visible_instance_count = max_count
+	mm.mesh = quad
+	# Initialize all instance transforms to Identity so MODEL_MATRIX is valid in vertex()
+	var id_buf := PackedFloat32Array()
+	id_buf.resize(max_count * 12)
+	for i in range(max_count):
+		var o := i * 12
+		id_buf[o + 0] = 1.0
+		id_buf[o + 5] = 1.0
+		id_buf[o + 10] = 1.0
+	mm.buffer = id_buf
+	var bmin: Vector3 = cfg.get("bounds_min", Vector3(-4, 0, -4))
+	var bmax: Vector3 = cfg.get("bounds_max", Vector3(4, 4, 4))
+	var mmi := MultiMeshInstance3D.new()
+	mmi.name = "FLIPSecondaryWhitewater"
+	mmi.multimesh = mm
+	mmi.custom_aabb = AABB(bmin - Vector3(1.0, 1.0, 1.0), (bmax - bmin) + Vector3(2.0, 3.0, 2.0))
+	mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	host.add_child(mmi)
+	return mmi
+
+static func set_secondary_visibility(solvers: Array, spray_opacity: float = 0.88, foam_opacity: float = 0.82, bubble_opacity: float = 0.35) -> void:
+	for entry: Dictionary in solvers:
+		var mmi: Variant = entry.get("spray_mmi")
+		if mmi is MultiMeshInstance3D and is_instance_valid(mmi):
+			var mm := (mmi as MultiMeshInstance3D).multimesh
+			if mm != null and mm.mesh != null and mm.mesh.material is ShaderMaterial:
+				var sm := mm.mesh.material as ShaderMaterial
+				sm.set_shader_parameter("spray_opacity", spray_opacity)
+				sm.set_shader_parameter("foam_opacity", foam_opacity)
+				sm.set_shader_parameter("bubble_opacity", bubble_opacity)
+			(mmi as MultiMeshInstance3D).visible = (spray_opacity > 1e-4 or foam_opacity > 1e-4 or bubble_opacity > 1e-4)
 
 static func _create_spray_mmi(emitter: Dictionary, max_count: int) -> MultiMeshInstance3D:
 	if max_count <= 0:
@@ -326,14 +386,16 @@ static func setup(emitters: Array, existing: Array) -> Array:
 			push_warning("FLIP3D init failed: %s" % err)
 			continue
 		var sec_cfg: Dictionary = cfg.get("secondary", {"enabled": false})
-		var sec_max := int(sec_cfg.get("max_secondary_particles", 900)) if bool(sec_cfg.get("enabled", false)) else 0
 		var rng := RandomNumberGenerator.new()
-		rng.seed = 4242
+		rng.seed = int(cfg.get("rng_seed", 4242))
+		var gpu_mmi := _create_gpu_whitewater_mmi(emitter, flip, cfg, sec_cfg) if bool(sec_cfg.get("enabled", false)) else null
+		var sec_max := int(sec_cfg.get("max_secondary_particles", 900)) if (bool(sec_cfg.get("enabled", false)) and gpu_mmi == null) else 0
 		var entry := {
 			"emitter": emitter,
 			"flip": flip,
 			"cfg": cfg,
 			"sec_cfg": sec_cfg,
+			"gpu_secondary": gpu_mmi != null,
 			"rng": rng,
 			"rate_carry": 0.0,
 			"spray_carry": 0.0,
@@ -342,7 +404,7 @@ static func setup(emitters: Array, existing: Array) -> Array:
 			"ticks": 0,
 			"live_emit_rate": float(cfg.get("emit_rate", 0.0)),
 			"droplets": [],
-			"spray_mmi": _create_spray_mmi(emitter, sec_max),
+			"spray_mmi": gpu_mmi if gpu_mmi != null else _create_spray_mmi(emitter, sec_max),
 			"last_spray_cpu_us": 0.0,
 		}
 		var bcount: int = int(cfg.get("burst_count", 0))
@@ -492,11 +554,14 @@ static func step_all(solvers: Array, delta: float, frame_colliders: Array, param
 			flip.set_colliders(sub_cols)
 			flip.step(step_dt)
 
-			var t_sp0 := Time.get_ticks_usec()
-			_step_secondary(entry, cfg, sub_cols, step_dt, local_grav)
-			entry["last_spray_cpu_us"] = float(Time.get_ticks_usec() - t_sp0)
+			if not bool(entry.get("gpu_secondary", false)):
+				var t_sp0 := Time.get_ticks_usec()
+				_step_secondary(entry, cfg, sub_cols, step_dt, local_grav)
+				entry["last_spray_cpu_us"] = float(Time.get_ticks_usec() - t_sp0)
+			else:
+				entry["last_spray_cpu_us"] = 0.0
 
-		_bind_sdf_to_emitter(entry.get("emitter", {}), flip.get_surface_sdf_texture(), flip.get_surface_texture())
+		_bind_sdf_to_emitter(entry.get("emitter", {}), flip.get_surface_sdf_texture(), flip.get_surface_texture(), flip.get_surface_sdf_coarse_texture())
 
 static func dispose(solvers: Array) -> void:
 	for entry: Dictionary in solvers:

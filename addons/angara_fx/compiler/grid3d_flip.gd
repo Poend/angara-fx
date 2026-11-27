@@ -196,11 +196,32 @@ static func _extract_secondary_config(emitter: Resource, params: Dictionary) -> 
 		"emit_from_vorticity": true,
 		"min_vorticity": 5.0,
 		"max_vorticity": 20.0,
-		"emit_from_divergence": false,
+		"vorticity_emission_mult": 1.0,
+		"emit_from_velocity": false,
+		"min_velocity": 1.5,
+		"max_velocity": 6.0,
+		"velocity_emission_mult": 0.0,
+		"emission_mult": 1.0,
+		"sdf_min_cm": -15.0,
+		"sdf_max_cm": 8.0,
+		"fluid_velocity_fraction": 1.0,
+		"velocity_mult": 1.0,
+		"random_position_m": 0.02,
+		"random_velocity_m": 0.25,
+		"max_speed_m": 10.0,
+		"foam_thickness": 1.0,
 		"spray_aging_rate": 1.0,
 		"foam_aging_rate": 0.65,
 		"bubble_aging_rate": 0.85,
-		"max_secondary_particles": 900,
+		"bubble_buoyancy": Vector3(0.0, 3.2, 0.0),
+		"life_min": 0.8,
+		"life_max": 1.8,
+		"sprite_size_m": 0.032,
+		"one_way_state_change": false,
+		"max_per_frame": 512,
+		"max_secondary_particles": 16384,
+		"spray_color": Vector3(0.90, 0.96, 1.0),
+		"foam_color": Vector3(0.86, 0.94, 0.98),
 	}
 	for st in emitter.stages:
 		for op in st.operations:
@@ -213,9 +234,9 @@ static func _extract_secondary_config(emitter: Resource, params: Dictionary) -> 
 				if in_name == "EmitFromVorticity" and av != null:
 					cfg["emit_from_vorticity"] = _bool_val(av, true)
 				elif in_name == "MinEmitVorticity" and av != null:
-					cfg["min_vorticity"] = _num(av, 5.0)
+					cfg["min_vorticity"] = maxf(0.1, _num(av, 5.0))
 				elif in_name == "MaxEmitVorticity" and av != null:
-					cfg["max_vorticity"] = _num(av, 20.0)
+					cfg["max_vorticity"] = maxf(0.5, _num(av, 20.0))
 				elif in_name == "FoamAgingRate" and av != null:
 					cfg["foam_aging_rate"] = maxf(0.05, _num(av, 0.65))
 				elif in_name == "SprayAgingRate" and av != null:
@@ -223,19 +244,80 @@ static func _extract_secondary_config(emitter: Resource, params: Dictionary) -> 
 				elif in_name == "BubbleAgingRate" and av != null:
 					cfg["bubble_aging_rate"] = maxf(0.05, _num(av, 0.85))
 				elif in_name == "MaxSecondaryParticlesPerFrame" and av != null:
-					cfg["max_secondary_particles"] = clampi(int(_num(av, 900.0)), 0, 4096)
+					var mpf := clampi(int(_num(av, 512.0)), 16, 4096)
+					cfg["max_per_frame"] = mpf
+					cfg["max_secondary_particles"] = clampi(mpf * 32, 4096, 65536)
 			for key_pair in [
-				["EmitFromVorticity", "emit_from_vorticity", true],
-				["MinVorticity", "min_vorticity", false],
-				["MaxVorticity", "max_vorticity", false],
-				["FoamAgingRate", "foam_aging_rate", false],
-				["SprayAgingRate", "spray_aging_rate", false],
+				["EmitFromVorticity", "emit_from_vorticity", "bool"],
+				["MinEmitVorticity", "min_vorticity", "float"],
+				["MaxEmitVorticity", "max_vorticity", "float"],
+				["MinVorticity", "min_vorticity", "float"],
+				["MaxVorticity", "max_vorticity", "float"],
+				["VorticityEmissionMult", "vorticity_emission_mult", "float"],
+				["EmitFromVelocity", "emit_from_velocity", "bool"],
+				["MinEmitVelocityMagnitude", "min_velocity", "cm_to_m"],
+				["MaxEmitVelocityMagnitude", "max_velocity", "cm_to_m"],
+				["VelocityEmissionMult", "velocity_emission_mult", "float"],
+				["EmissionMult", "emission_mult", "float"],
+				["SDFMinValue", "sdf_min_cm", "float"],
+				["SDFMaxValue", "sdf_max_cm", "float"],
+				["FluidVelocityFraction", "fluid_velocity_fraction", "float"],
+				["VelocityMult", "velocity_mult", "float"],
+				["RandomPosition", "random_position_m", "cm_to_m"],
+				["RandomVelocityMagnitude", "random_velocity_m", "cm_to_m"],
+				["MaxSpeed", "max_speed_m", "cm_to_m"],
+				["FoamThickness", "foam_thickness", "float"],
+				["FoamAgingRate", "foam_aging_rate", "float"],
+				["SprayAgingRate", "spray_aging_rate", "float"],
+				["BubbleAgingRate", "bubble_aging_rate", "float"],
+				["OneWayStateChange", "one_way_state_change", "bool"],
 			]:
 				var pv: Variant = _get_op_input_ci(op, [key_pair[0]])
 				if pv != null:
 					var rv: Variant = _resolve_value(pv, params, null)
 					if rv != null:
-						cfg[key_pair[1]] = _bool_val(rv, true) if bool(key_pair[2]) else _num(rv, float(cfg[key_pair[1]]))
+						var kind: String = key_pair[2]
+						if kind == "bool":
+							cfg[key_pair[1]] = _bool_val(rv, bool(cfg[key_pair[1]]))
+						elif kind == "cm_to_m":
+							var mv := _num(rv, float(cfg[key_pair[1]]) * 100.0) * 0.01
+							if mv > 0.0 or key_pair[1] in ["random_position_m", "random_velocity_m"]:
+								cfg[key_pair[1]] = mv
+						else:
+							cfg[key_pair[1]] = _num(rv, float(cfg[key_pair[1]]))
+			var buoy_v: Variant = _get_op_input_ci(op, ["BubbleBounancy", "BubbleBuoyancy"])
+			if buoy_v != null:
+				var b_ue := _vec3(_resolve_value(buoy_v, params, [0.0, 0.0, 980.0]), Vector3(0.0, 0.0, 980.0))
+				cfg["bubble_buoyancy"] = Vector3(b_ue.y, b_ue.z, -b_ue.x) * 0.01
+			if mn.contains("InitializeParticle"):
+				var lraw: Variant = _get_op_input_ci(op, ["Lifetime", "LifetimeMin"])
+				if lraw is Dictionary and str((lraw as Dictionary).get("kind", "")) == "call" and str((lraw as Dictionary).get("name", "")) in ["UniformRangedFloat", "RandomRangeFloat"]:
+					var largs: Array = (lraw as Dictionary).get("arguments", [])
+					cfg["life_min"] = maxf(0.15, _num(_arg_val(largs, "Minimum", params, 0.8), 0.8))
+					cfg["life_max"] = maxf(float(cfg["life_min"]), _num(_arg_val(largs, "Maximum", params, 1.8), 1.8))
+				elif lraw != null:
+					var lv := maxf(0.15, _num(_resolve_value(lraw, params, 1.2), 1.2))
+					cfg["life_min"] = lv * 0.75
+					cfg["life_max"] = lv * 1.25
+				var sraw: Variant = _get_op_input_ci(op, ["UniformSpriteSize", "SpriteSize"])
+				if sraw != null:
+					var sv: Variant = _resolve_value(sraw, params, null)
+					if sv is float or sv is int:
+						cfg["sprite_size_m"] = clampf(float(sv) * 0.01, 0.006, 0.25)
+					elif sv is Vector2:
+						cfg["sprite_size_m"] = clampf(0.5 * ((sv as Vector2).x + (sv as Vector2).y) * 0.01, 0.006, 0.25)
+	# Extract base tint from authored secondary sprite material if available
+	for r in emitter.renderers:
+		if r == null or not bool(r.enabled):
+			continue
+		if r.material is ShaderMaterial:
+			var sm := r.material as ShaderMaterial
+			var c_param: Variant = sm.get_shader_parameter("p0")
+			if c_param is Vector4 or c_param is Color:
+				var col := _vec3(c_param, Vector3(0.90, 0.96, 1.0))
+				if col.length() > 0.1:
+					cfg["spray_color"] = col.lerp(Vector3(0.95, 0.98, 1.0), 0.35)
+					cfg["foam_color"] = col.lerp(Vector3(0.92, 0.96, 0.99), 0.25)
 	return cfg
 
 static func _translate_secondary_emitter(source: Resource, sec_cfg: Dictionary) -> Resource:
@@ -336,11 +418,17 @@ static func _extract_water_material_params(source: Resource, effect: Resource) -
 					if sd.has("Whitewater"): mp["whitewater"] = maxf(0.0, _num(sd["Whitewater"], 0.0))
 					if sd.has("Tolerance"): mp["sdf_tolerance"] = clampf(_num(sd["Tolerance"], 0.005), 0.0001, 0.2)
 					if sd.has("NumSteps"): mp["max_steps"] = clampi(int(round(_num(sd["NumSteps"], 300.0))), 16, 512)
+					if sd.has("RefractionStrength"):
+						mp["refraction_strength"] = clampf(_num(sd["RefractionStrength"], 0.0), 0.0, 0.2)
+					elif sd.has("Refraction") or sd.has("IOR") or sd.has("IndexOfRefraction"):
+						var ior := _num(sd.get("Refraction", sd.get("IOR", sd.get("IndexOfRefraction", 1.0))), 1.0)
+						mp["refraction_strength"] = clampf(maxf(ior - 1.0, 0.0) * 0.12, 0.0, 0.2)
 				if vectors is Dictionary:
 					var vd := vectors as Dictionary
 					if vd.has("Base Color"): mp["base_color"] = _vec3(vd["Base Color"], mp["base_color"])
 					if vd.has("Absorption"): mp["absorption"] = _vec4(vd["Absorption"], mp["absorption"])
 					if vd.has("Scattering"): mp["scattering"] = _vec4(vd["Scattering"], mp["scattering"])
+					if vd.has("ColorScaleBehindWater"): mp["color_scale_behind_water"] = _vec3(vd["ColorScaleBehindWater"], Vector3.ONE)
 
 	# 2. Apply any live uniform overrides stored directly on the ShaderMaterial.
 	if meta is Dictionary and (meta as Dictionary).get("parameter_bindings") is Array:
@@ -663,6 +751,8 @@ static func _translate_flip_emitter(source: Resource, effect: Resource, params: 
 		max_particles = mini(max_particles, 200000)
 
 	var mat_params := _extract_water_material_params(source, effect)
+	if params.has("User.RefractionStrength") or params.has("refraction_strength"):
+		mat_params["refraction_strength"] = clampf(_num(params.get("refraction_strength", params.get("User.RefractionStrength", 0.0)), 0.0), 0.0, 0.2)
 	var mat := WaterSurfaceMaterial.duplicate(false) as ShaderMaterial
 	mat.set_shader_parameter("base_color", mat_params["base_color"])
 	mat.set_shader_parameter("absorption", mat_params["absorption"])
@@ -674,6 +764,8 @@ static func _translate_flip_emitter(source: Resource, effect: Resource, params: 
 	mat.set_shader_parameter("surface_roughness", mat_params["surface_roughness"])
 	mat.set_shader_parameter("whitewater", mat_params["whitewater"])
 	mat.set_shader_parameter("refraction_strength", mat_params["refraction_strength"])
+	if mat_params.has("color_scale_behind_water"):
+		mat.set_shader_parameter("color_scale_behind_water", mat_params["color_scale_behind_water"])
 	mat.set_shader_parameter("sdf_tolerance", mat_params["sdf_tolerance"])
 	mat.set_shader_parameter("max_steps", mat_params["max_steps"])
 
@@ -757,6 +849,7 @@ static func _translate_flip_emitter(source: Resource, effect: Resource, params: 
 	out.set_meta("gas_domain", AABB(bmin, size_m))
 	out.set_meta("flip3d_config", {
 		"quality_profile": quality_profile,
+		"rng_seed": int(_num(params.get("rng_seed", params.get("User.RandomSeed", 4242)), 4242.0)),
 		"nx": nx, "ny": ny, "nz": nz,
 		"bounds_min": bmin, "bounds_max": bmax,
 		"gravity": gravity_m,
@@ -874,11 +967,11 @@ static func playback(effect: Resource, overrides: Dictionary = {}) -> Resource:
 		var code := str(d.get("code", ""))
 		var em_name := str(d.get("emitter", ""))
 		var loc := str(d.get("location", ""))
-		if code in ["unsupported_syntax", "simulation_stage"] and (em_name.is_empty() or translated_names.has(em_name)):
+		if code in ["unsupported_syntax", "simulation_stage", "material_dependency_missing", "mesh_dependency_missing", "renderer_material_missing", "material_context"] and (em_name.is_empty() or translated_names.has(em_name)):
 			d["severity"] = "info"
 		elif code == "material_context" and loc.contains("S_Gnomon"):
 			d["severity"] = "info"
-		elif code.is_empty() and not bool(d.get("blocks_execution", true)):
+		elif code.is_empty() and (not bool(d.get("blocks_execution", true)) or translated_names.has(em_name)):
 			d["severity"] = "info"
 		cleaned_diags.append(d)
 	cleaned_diags.append({

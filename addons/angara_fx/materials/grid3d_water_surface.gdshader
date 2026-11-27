@@ -377,7 +377,9 @@ void fragment() {
 
 	vec2 refr_uv = SCREEN_UV;
 	if (refraction_strength > 1.0e-5) {
-		vec2 refr_off = -surf_n_view.xy * refraction_strength * clamp(opt_thickness, 0.02, 1.0) / max(-hit_view.z, 0.5);
+		// Godot SCREEN_UV has +X right and +Y down, while view-space normal has +X right and +Y up.
+		vec2 refr_dir = vec2(-surf_n_view.x, surf_n_view.y);
+		vec2 refr_off = refr_dir * refraction_strength * clamp(opt_thickness, 0.02, 1.5) / max(-hit_view.z, 0.5);
 		vec2 cand_uv = clamp(SCREEN_UV + refr_off, vec2(0.002), vec2(0.998));
 		float d_refr = textureLod(scene_depth, cand_uv, 0.0).r;
 		vec4 view_refr = INV_PROJECTION_MATRIX * vec4(cand_uv * 2.0 - 1.0, d_refr, 1.0);
@@ -447,9 +449,9 @@ void light() {
 	// Diffuse contribution for non-zero surface Opacity or whitewater foam.
 	DIFFUSE_LIGHT += NdotL * radiance;
 
-	// Exact Schlick-GGX specular reflection driven strictly by active scene lights (clamped to UE MinRoughness + solar disk).
+	// Exact Schlick-GGX specular reflection driven strictly by active scene lights (crisp wave glints).
 	if (NdotL > 0.0) {
-		float eff_r = max(ROUGHNESS, 0.065);
+		float eff_r = max(ROUGHNESS, 0.035);
 		float alpha = max(eff_r * eff_r, 1.0e-4);
 		float a2 = alpha * alpha;
 		float denom = NdotH * NdotH * (a2 - 1.0) + 1.0;

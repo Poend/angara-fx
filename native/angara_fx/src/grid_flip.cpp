@@ -341,7 +341,7 @@ layout(set=0,binding=3,rgba16f) uniform writeonly image3D surf_img;
 layout(set=0,binding=4,std430) readonly buffer Colliders {
     vec4 bmin_cnt;
     vec4 bmax_pad;
-    ColliderGPU items[32];
+    ColliderGPU items[128];
 } cols;
 layout(set=0,binding=5,std430) readonly buffer MeshSDF { vec4 s[]; } mesh_sdf;
 layout(set=0,binding=6,std430) buffer TileMask { uint m[]; } tmask;
@@ -410,7 +410,7 @@ void main() {
     }
     vec3 v = vec3(0.0);
     float ctype = 2.0; // Air
-    int ncol = clamp(int(cols.bmin_cnt.w), 0, 32);
+    int ncol = clamp(int(cols.bmin_cnt.w), 0, 128);
     bool in_collider = false;
     vec3 solid_vel = vec3(0.0);
     if (!wall && ncol > 0) {
@@ -704,7 +704,7 @@ layout(set=0,binding=2,std430) readonly buffer VelOld { vec4 v[]; } vold;
 layout(set=0,binding=3,std430) readonly buffer Colliders {
     vec4 bmin_cnt;
     vec4 bmax_pad;
-    ColliderGPU items[32];
+    ColliderGPU items[128];
 } cols;
 layout(push_constant,std430) uniform Push {
     vec4 bmin_cnt;    // xyz=bounds_min, w=particle_count
@@ -817,7 +817,7 @@ void main() {
     }
     vec3 flip_v = vel + (pic_v - old_v) + pc.flip_pad.yzw;
     vel = mix(pic_v, flip_v, clamp(pc.flip_pad.x, 0.0, 1.0));
-    int ncol = clamp(int(cols.bmin_cnt.w), 0, 32);
+    int ncol = clamp(int(cols.bmin_cnt.w), 0, 128);
     vec3 cell_sz = ext / vec3(sz);
     float col_margin = 0.05 * min(cell_sz.x, min(cell_sz.y, cell_sz.z));
 
@@ -879,12 +879,294 @@ void main() {
     parts.p[idx].vel_p.xyz = vel;
 }
 )GLSL";
+
+const char *kSecondaryEmitGLSL = R"GLSL(
+#version 450
+layout(local_size_x=4,local_size_y=4,local_size_z=4) in;
+struct SecParticle { vec4 pos_age; vec4 vel_life; vec4 state_size_seed_alive; };
+layout(set=0,binding=0,std430) readonly buffer VelGrid { vec4 v[]; } vgrid;
+layout(set=0,binding=1,r16f) uniform readonly image3D sdf_grid;
+layout(set=0,binding=2,std430) writeonly buffer SecBuf { SecParticle p[]; } sec;
+layout(set=0,binding=3,std430) buffer SecCounter { uint c[]; } cnt;
+layout(push_constant,std430) uniform Push {
+    vec4 bmin_dt;
+    vec4 bmax_mult;
+    ivec4 gsize_flags;
+    ivec4 limits_seed;
+    vec4 vort_vel;
+    vec4 vthr_sdf;
+    vec4 spawn_v;
+    vec4 life_foam;
+} pc;
+uint pcg_hash(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+float rand01(inout uint s) {
+    s = pcg_hash(s);
+    return float(s & 0x00ffffffu) / float(0x01000000u);
+}
+float sample_sdf_cm(vec3 uvw) {
+    ivec3 ssz = imageSize(sdf_grid);
+    if (ssz.x <= 1) return 100.0;
+    vec3 tc = clamp(uvw * vec3(ssz) - 0.5, vec3(0.0), vec3(ssz - 1));
+    ivec3 i0 = ivec3(floor(tc));
+    ivec3 i1 = min(i0 + ivec3(1), ssz - 1);
+    vec3 f = tc - vec3(i0);
+    float c00 = mix(imageLoad(sdf_grid, ivec3(i0.x, i0.y, i0.z)).r, imageLoad(sdf_grid, ivec3(i1.x, i0.y, i0.z)).r, f.x);
+    float c10 = mix(imageLoad(sdf_grid, ivec3(i0.x, i1.y, i0.z)).r, imageLoad(sdf_grid, ivec3(i1.x, i1.y, i0.z)).r, f.x);
+    float c01 = mix(imageLoad(sdf_grid, ivec3(i0.x, i0.y, i1.z)).r, imageLoad(sdf_grid, ivec3(i1.x, i0.y, i1.z)).r, f.x);
+    float c11 = mix(imageLoad(sdf_grid, ivec3(i0.x, i1.y, i1.z)).r, imageLoad(sdf_grid, ivec3(i1.x, i1.y, i1.z)).r, f.x);
+    return mix(mix(c00, c10, f.y), mix(c01, c11, f.y), f.z);
+}
+void main() {
+    ivec3 sz = pc.gsize_flags.xyz;
+    ivec3 p = ivec3(gl_GlobalInvocationID.xyz);
+    if (any(greaterThanEqual(p, sz - 1)) || any(lessThan(p, ivec3(1)))) return;
+    int cell = p.x + sz.x * (p.y + sz.y * p.z);
+    vec4 vc = vgrid.v[cell];
+    if (vc.w > 0.5) return; // only fluid cells (ctype == 0)
+
+    vec3 ext = max(pc.bmax_mult.xyz - pc.bmin_dt.xyz, vec3(1e-5));
+    vec3 cell_sz = ext / vec3(sz);
+    vec3 uvw = (vec3(p) + 0.5) / vec3(sz);
+    float sdf_cm = sample_sdf_cm(uvw);
+    // Restrict emission to near-surface band (wave crests, sheets, and contact zones)
+    float min_cm = max(pc.vthr_sdf.z, -max(cell_sz.x, max(cell_sz.y, cell_sz.z)) * 220.0);
+    float max_cm = max(pc.vthr_sdf.w, max(cell_sz.x, max(cell_sz.y, cell_sz.z)) * 120.0);
+    if (sdf_cm < min_cm || sdf_cm > max_cm) return;
+
+    int sx = sz.x, sxy = sz.x * sz.y;
+    vec3 vxp = vgrid.v[cell + 1].xyz;
+    vec3 vxm = vgrid.v[cell - 1].xyz;
+    vec3 vyp = vgrid.v[cell + sx].xyz;
+    vec3 vym = vgrid.v[cell - sx].xyz;
+    vec3 vzp = vgrid.v[cell + sxy].xyz;
+    vec3 vzm = vgrid.v[cell - sxy].xyz;
+    vec3 inv2d = 0.5 / max(cell_sz, vec3(1e-4));
+    vec3 curl = vec3(
+        (vyp.z - vym.z) * inv2d.y - (vzp.y - vzm.y) * inv2d.z,
+        (vzp.x - vzm.x) * inv2d.z - (vxp.z - vxm.z) * inv2d.x,
+        (vxp.y - vxm.y) * inv2d.x - (vyp.x - vym.x) * inv2d.y
+    );
+    float vort = length(curl);
+    float spd = length(vc.xyz);
+
+    // Check surface crest / air-adjacency boost (breaking wave crests & thin sheets)
+    bool near_air = (vgrid.v[cell + sx].w > 1.5) || (vgrid.v[cell + 1].w > 1.5) || (vgrid.v[cell - 1].w > 1.5)
+                 || (vgrid.v[cell + sxy].w > 1.5) || (vgrid.v[cell - sxy].w > 1.5);
+    float energy = 0.0;
+    int flags = pc.gsize_flags.w;
+    if ((flags & 1) != 0 && pc.vort_vel.z > 0.0) {
+        float denom = max(pc.vort_vel.y - pc.vort_vel.x, 0.5);
+        energy += clamp((vort - pc.vort_vel.x) / denom, 0.0, 1.0) * pc.vort_vel.z;
+    }
+    if ((flags & 2) != 0 && pc.vort_vel.w > 0.0) {
+        float denom = max(pc.vthr_sdf.y - pc.vthr_sdf.x, 0.5);
+        energy += clamp((spd - pc.vthr_sdf.x) / denom, 0.0, 1.0) * pc.vort_vel.w;
+    }
+    if (near_air) energy *= 1.35;
+    if (energy <= 0.01) return;
+
+    uint seed = uint(pc.limits_seed.z) ^ (uint(cell) * 747796405u) ^ (uint(pc.limits_seed.w) * 2654435761u);
+    float prob = clamp(energy * pc.bmax_mult.w * pc.bmin_dt.w * 2.2, 0.0, 0.85);
+    if (rand01(seed) >= prob) return;
+
+    uint spawned = atomicAdd(cnt.c[0], 1u);
+    if (spawned >= uint(pc.limits_seed.y)) return;
+
+    uint max_sec = uint(max(pc.limits_seed.x, 1));
+    uint slot = atomicAdd(cnt.c[1], 1u) % max_sec;
+
+    vec3 jitter = (vec3(rand01(seed), rand01(seed), rand01(seed)) - 0.5) * (cell_sz + vec3(pc.spawn_v.z));
+    vec3 wpos = pc.bmin_dt.xyz + uvw * ext + jitter;
+    vec3 rvel = (vec3(rand01(seed), rand01(seed), rand01(seed)) - 0.5) * 2.0 * pc.spawn_v.w;
+    vec3 pvel = vc.xyz * (pc.spawn_v.x * pc.spawn_v.y) + rvel;
+    float ps = length(pvel);
+    if (ps > pc.life_foam.z && pc.life_foam.z > 0.1) {
+        pvel *= (pc.life_foam.z / ps);
+    }
+    float life = mix(pc.life_foam.x, pc.life_foam.y, rand01(seed));
+    float sdf_m = sdf_cm * 0.01;
+    float fband = pc.life_foam.w;
+    // Classify initial state: 0=spray (air/crest with upward/fast motion), 1=foam (surface), 2=bubble (submerged)
+    float st = 1.0;
+    if (sdf_m > fband * 0.35 || (near_air && pvel.y > 0.65 && sdf_m > -fband * 0.35)) {
+        st = 0.0;
+        if (pvel.y > 0.2) pvel.y += 0.35 * rand01(seed);
+    } else if (sdf_m < -fband) {
+        st = 2.0;
+    }
+    float size_m = mix(0.65, 1.45, rand01(seed));
+    sec.p[slot].pos_age = vec4(wpos, 0.0);
+    sec.p[slot].vel_life = vec4(pvel, max(life, 0.15));
+    sec.p[slot].state_size_seed_alive = vec4(st, size_m, rand01(seed), 1.0);
+}
+)GLSL";
+
+const char *kSecondaryUpdateGLSL = R"GLSL(
+#version 450
+layout(local_size_x=64,local_size_y=1,local_size_z=1) in;
+struct SecParticle { vec4 pos_age; vec4 vel_life; vec4 state_size_seed_alive; };
+layout(set=0,binding=0,std430) buffer SecBuf { SecParticle p[]; } sec;
+layout(set=0,binding=1,std430) readonly buffer VelGrid { vec4 v[]; } vgrid;
+layout(set=0,binding=2,r16f) uniform readonly image3D sdf_grid;
+layout(set=0,binding=3,rgba32f) uniform writeonly image2D pack_img;
+layout(push_constant,std430) uniform Push {
+    vec4 bmin_dt;
+    vec4 bmax_foam;
+    vec4 grav_flags;
+    vec4 buoy_maxs;
+    vec4 aging_pad;
+    ivec4 gsize_max;
+    ivec4 tex_pad;
+} pc;
+float sample_sdf_m(vec3 uvw) {
+    ivec3 ssz = imageSize(sdf_grid);
+    if (ssz.x <= 1) return 1.0;
+    vec3 tc = clamp(uvw * vec3(ssz) - 0.5, vec3(0.0), vec3(ssz - 1));
+    ivec3 i0 = ivec3(floor(tc));
+    ivec3 i1 = min(i0 + ivec3(1), ssz - 1);
+    vec3 f = tc - vec3(i0);
+    float c00 = mix(imageLoad(sdf_grid, ivec3(i0.x, i0.y, i0.z)).r, imageLoad(sdf_grid, ivec3(i1.x, i0.y, i0.z)).r, f.x);
+    float c10 = mix(imageLoad(sdf_grid, ivec3(i0.x, i1.y, i0.z)).r, imageLoad(sdf_grid, ivec3(i1.x, i1.y, i0.z)).r, f.x);
+    float c01 = mix(imageLoad(sdf_grid, ivec3(i0.x, i0.y, i1.z)).r, imageLoad(sdf_grid, ivec3(i1.x, i0.y, i1.z)).r, f.x);
+    float c11 = mix(imageLoad(sdf_grid, ivec3(i0.x, i1.y, i1.z)).r, imageLoad(sdf_grid, ivec3(i1.x, i1.y, i1.z)).r, f.x);
+    return 0.01 * mix(mix(c00, c10, f.y), mix(c01, c11, f.y), f.z);
+}
+vec4 sample_vel_type(vec3 uvw, ivec3 sz) {
+    vec3 gp = clamp(uvw * vec3(sz) - 0.5, vec3(0.0), vec3(sz - 1));
+    ivec3 i0 = ivec3(floor(gp));
+    ivec3 i1 = min(i0 + ivec3(1), sz - 1);
+    vec3 f = gp - vec3(i0);
+    int sx = sz.x, sxy = sz.x * sz.y;
+    vec3 v000 = vgrid.v[i0.x + sx * i0.y + sxy * i0.z].xyz;
+    vec3 v100 = vgrid.v[i1.x + sx * i0.y + sxy * i0.z].xyz;
+    vec3 v010 = vgrid.v[i0.x + sx * i1.y + sxy * i0.z].xyz;
+    vec3 v110 = vgrid.v[i1.x + sx * i1.y + sxy * i0.z].xyz;
+    vec3 v001 = vgrid.v[i0.x + sx * i0.y + sxy * i1.z].xyz;
+    vec3 v101 = vgrid.v[i1.x + sx * i0.y + sxy * i1.z].xyz;
+    vec3 v011 = vgrid.v[i0.x + sx * i1.y + sxy * i1.z].xyz;
+    vec3 v111 = vgrid.v[i1.x + sx * i1.y + sxy * i1.z].xyz;
+    vec3 v00 = mix(v000, v100, f.x);
+    vec3 v10 = mix(v010, v110, f.x);
+    vec3 v01 = mix(v001, v101, f.x);
+    vec3 v11 = mix(v011, v111, f.x);
+    vec3 vel = mix(mix(v00, v10, f.y), mix(v01, v11, f.y), f.z);
+    ivec3 nc = clamp(ivec3(floor(uvw * vec3(sz))), ivec3(0), sz - 1);
+    float ctype = vgrid.v[nc.x + sx * nc.y + sxy * nc.z].w;
+    return vec4(vel, ctype);
+}
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= uint(pc.gsize_max.w)) return;
+    int tw = max(pc.tex_pad.x, 1);
+    ivec2 tc0 = ivec2(int(idx) % tw, (int(idx) / tw) * 2);
+    ivec2 tc1 = ivec2(tc0.x, tc0.y + 1);
+
+    vec4 p_age = sec.p[idx].pos_age;
+    vec4 v_life = sec.p[idx].vel_life;
+    vec4 st_meta = sec.p[idx].state_size_seed_alive;
+    if (st_meta.w < 0.5) {
+        imageStore(pack_img, tc0, vec4(0.0));
+        imageStore(pack_img, tc1, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    float dt = pc.bmin_dt.w;
+    vec3 pos = p_age.xyz;
+    vec3 vel = v_life.xyz;
+    float life = max(v_life.w, 0.1);
+    int st = int(round(st_meta.x));
+    float rate = (st == 0) ? pc.aging_pad.x : ((st == 1) ? pc.aging_pad.y : pc.aging_pad.z);
+    float age = p_age.w + dt * max(rate, 0.05);
+
+    vec3 ext = max(pc.bmax_foam.xyz - pc.bmin_dt.xyz, vec3(1e-5));
+    vec3 uvw = (pos - pc.bmin_dt.xyz) / ext;
+    if (age >= life || any(lessThan(uvw, vec3(0.0))) || any(greaterThan(uvw, vec3(1.0)))) {
+        sec.p[idx].state_size_seed_alive.w = 0.0;
+        imageStore(pack_img, tc0, vec4(0.0));
+        imageStore(pack_img, tc1, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    vec4 vt = sample_vel_type(uvw, pc.gsize_max.xyz);
+    if (vt.w > 0.5 && vt.w < 1.5) {
+        // Inside solid boundary/collider -> KillParticles(IsInsideBoundary)
+        sec.p[idx].state_size_seed_alive.w = 0.0;
+        imageStore(pack_img, tc0, vec4(0.0));
+        imageStore(pack_img, tc1, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    float sdf_m = sample_sdf_m(uvw);
+    float fband = max(pc.bmax_foam.w, 0.015);
+    bool one_way = pc.grav_flags.w > 0.5;
+
+    if (st == 0) {
+        // Spray: ballistic flight in air; transitions to surface foam on water re-entry
+        vel = (vel + pc.grav_flags.xyz * dt) * exp(-0.28 * dt);
+        pos += vel * dt;
+        vec3 uvw2 = clamp((pos - pc.bmin_dt.xyz) / ext, vec3(0.0), vec3(1.0));
+        float sdf2 = sample_sdf_m(uvw2);
+        if (sdf2 <= fband * 0.25 && vel.y < 0.0) {
+            st = 1;
+            vel = mix(vel * 0.35, vt.xyz, 0.5);
+            vel.y = 0.0;
+        }
+    } else if (st == 1) {
+        // Surface foam: advected by local 3D FLIP velocity and projected onto local SDF == 0 isosurface
+        vel = mix(vel * exp(-1.8 * dt), vt.xyz, clamp(8.0 * dt, 0.0, 0.85));
+        pos += vel * dt;
+        vec3 uvw2 = clamp((pos - pc.bmin_dt.xyz) / ext, vec3(0.0), vec3(1.0));
+        float s0 = sample_sdf_m(uvw2);
+        ivec3 ssz = max(imageSize(sdf_grid), ivec3(2));
+        vec3 du = 1.0 / vec3(ssz);
+        vec3 g = vec3(
+            sample_sdf_m(min(uvw2 + vec3(du.x, 0.0, 0.0), vec3(1.0))) - sample_sdf_m(max(uvw2 - vec3(du.x, 0.0, 0.0), vec3(0.0))),
+            sample_sdf_m(min(uvw2 + vec3(0.0, du.y, 0.0), vec3(1.0))) - sample_sdf_m(max(uvw2 - vec3(0.0, du.y, 0.0), vec3(0.0))),
+            sample_sdf_m(min(uvw2 + vec3(0.0, 0.0, du.z), vec3(1.0))) - sample_sdf_m(max(uvw2 - vec3(0.0, 0.0, du.z), vec3(0.0)))
+        );
+        float gl = length(g);
+        if (gl > 1e-5) {
+            // Pull gently toward free surface (s0 == +0.008 m so foam sits cleanly above SDF raymarch hit)
+            pos -= (g / gl) * clamp(s0 - 0.008, -fband, fband) * clamp(14.0 * dt, 0.0, 0.85);
+        }
+        if (!one_way && s0 > fband * 2.2) {
+            st = 0;
+        } else if (!one_way && s0 < -fband * 2.0) {
+            st = 2;
+        }
+    } else {
+        // Underwater bubble: advected by flow + buoyancy; transitions to foam near surface
+        vel = mix(vel, vt.xyz, clamp(5.0 * dt, 0.0, 0.7)) + pc.buoy_maxs.xyz * dt;
+        vel *= exp(-2.0 * dt);
+        pos += vel * dt;
+        vec3 uvw2 = clamp((pos - pc.bmin_dt.xyz) / ext, vec3(0.0), vec3(1.0));
+        if (sample_sdf_m(uvw2) >= -fband * 0.6) {
+            st = 1;
+            vel.y = max(vel.y * 0.2, 0.0);
+        }
+    }
+
+    sec.p[idx].pos_age = vec4(pos, age);
+    sec.p[idx].vel_life = vec4(vel, life);
+    sec.p[idx].state_size_seed_alive.x = float(st);
+
+    float rel_age = clamp(age / life, 0.0, 1.0);
+    float packed = (float(st) + 1.0) * 10.0 + clamp(st_meta.y, 0.2, 4.0);
+    imageStore(pack_img, tc0, vec4(pos, packed));
+    imageStore(pack_img, tc1, vec4(vel, rel_age));
+}
+)GLSL";
 } // namespace
 
 PackedStringArray flip_kernel_sources() {
     PackedStringArray sources = surface_kernel_sources();
     for (auto *code : {kSeedTankGLSL, kEmitNozzleGLSL, kP2GGLSL, kNormalizeGLSL, kExtrapolateGLSL,
-                       kDivergenceGLSL, kPressureGLSL, kWallRhsGLSL, kCheckerboardGLSL, kProjectGLSL, kG2PGLSL}) {
+                       kDivergenceGLSL, kPressureGLSL, kWallRhsGLSL, kCheckerboardGLSL, kProjectGLSL, kG2PGLSL,
+                       kSecondaryEmitGLSL, kSecondaryUpdateGLSL}) {
         sources.append(code);
     }
     return sources;
@@ -1291,6 +1573,11 @@ String Execution::initialize(RenderingDevice *rd, const Dictionary &config, cons
         if (!p_emit_nozzle.sets[0].is_valid())
             return "Could not bind FLIP nozzle emitter.";
     }
+    if (config.has("secondary") && config["secondary"].get_type() == Variant::DICTIONARY) {
+        String sec_err = initialize_secondary(rd, config["secondary"]);
+        if (!sec_err.is_empty())
+            return sec_err;
+    }
     if (rd != RenderingServer::get_singleton()->get_rendering_device()) {
         rd->submit();
         rd->sync();
@@ -1447,6 +1734,9 @@ String Execution::step(RenderingDevice *rd, float dt, bool local) {
     if (tile_mask_buf.is_valid()) {
         const uint32_t tm_bytes = uint32_t(int64_t((grid_size.x + 15) / 16) * int64_t((grid_size.y + 3) / 4) * int64_t((grid_size.z + 1) / 2) * 4);
         rd->buffer_clear(tile_mask_buf, 0, tm_bytes);
+    }
+    if (sec_cfg.enabled && sec_counter_buf.is_valid()) {
+        rd->buffer_clear(sec_counter_buf, 0, 4);
     }
     clear_sdf_raster(rd);
     if (particle_count <= 0) {
@@ -1611,6 +1901,10 @@ String Execution::step(RenderingDevice *rd, float dt, bool local) {
 
     // 5. Surface SDF Rasterization & Separable Smoothing
     draw_sdf(rd, list);
+    // 6. GPU-resident Secondary Whitewater (Spray / Surface Foam / Bubbles)
+    if (sec_cfg.enabled) {
+        step_secondary_gpu(rd, list, dt);
+    }
     rd->compute_list_end();
     if (local) {
         rd->submit();
@@ -1690,6 +1984,183 @@ PackedFloat32Array Execution::read_particles(RenderingDevice *rd) const {
     return out;
 }
 
+String Execution::initialize_secondary(RenderingDevice *rd, const Dictionary &cfg) {
+    release_secondary(rd);
+    sec_cfg = SecondaryConfig();
+    sec_cfg.enabled = bool(cfg.get("enabled", false));
+    if (!sec_cfg.enabled || !rd || !sdf_images[0].is_valid()) {
+        sec_cfg.enabled = false;
+        return "";
+    }
+    sec_cfg.max_particles = std::clamp<int>(int(cfg.get("max_secondary_particles", 16384)), 256, 65536);
+    sec_cfg.max_per_frame = std::clamp<int>(int(cfg.get("max_per_frame", std::max(256, sec_cfg.max_particles / 16))), 16, 4096);
+    sec_cfg.emit_from_vorticity = bool(cfg.get("emit_from_vorticity", true));
+    sec_cfg.min_vorticity = std::max(0.1f, float(double(cfg.get("min_vorticity", 5.0))));
+    sec_cfg.max_vorticity = std::max(sec_cfg.min_vorticity + 0.5f, float(double(cfg.get("max_vorticity", 20.0))));
+    sec_cfg.vorticity_mult = std::max(0.0f, float(double(cfg.get("vorticity_emission_mult", 1.0))));
+    sec_cfg.emit_from_velocity = bool(cfg.get("emit_from_velocity", false));
+    sec_cfg.min_velocity = std::max(0.0f, float(double(cfg.get("min_velocity", 1.5))));
+    sec_cfg.max_velocity = std::max(sec_cfg.min_velocity + 0.25f, float(double(cfg.get("max_velocity", 6.0))));
+    sec_cfg.velocity_mult = std::max(0.0f, float(double(cfg.get("velocity_emission_mult", 0.0))));
+    sec_cfg.emission_mult = std::max(0.0f, float(double(cfg.get("emission_mult", 1.0))));
+    sec_cfg.sdf_min_cm = float(double(cfg.get("sdf_min_cm", -15.0)));
+    sec_cfg.sdf_max_cm = float(double(cfg.get("sdf_max_cm", 8.0)));
+    sec_cfg.fluid_vel_fraction = std::clamp(float(double(cfg.get("fluid_velocity_fraction", 1.0))), 0.0f, 2.0f);
+    sec_cfg.spawn_vel_mult = std::clamp(float(double(cfg.get("velocity_mult", 1.0))), 0.0f, 4.0f);
+    sec_cfg.random_pos_m = std::max(0.0f, float(double(cfg.get("random_position_m", 0.02))));
+    sec_cfg.random_vel_m = std::max(0.0f, float(double(cfg.get("random_velocity_m", 0.25))));
+    sec_cfg.max_speed_m = std::max(0.5f, float(double(cfg.get("max_speed_m", 10.0))));
+    sec_cfg.foam_thickness_cells = std::clamp(float(double(cfg.get("foam_thickness", 1.0))), 0.25f, 4.0f);
+    sec_cfg.spray_aging_rate = std::max(0.05f, float(double(cfg.get("spray_aging_rate", 1.0))));
+    sec_cfg.foam_aging_rate = std::max(0.05f, float(double(cfg.get("foam_aging_rate", 0.65))));
+    sec_cfg.bubble_aging_rate = std::max(0.05f, float(double(cfg.get("bubble_aging_rate", 0.85))));
+    sec_cfg.bubble_buoyancy = cfg.get("bubble_buoyancy", Vector3(0.0f, 3.2f, 0.0f));
+    sec_cfg.life_min = std::max(0.15f, float(double(cfg.get("life_min", 0.8))));
+    sec_cfg.life_max = std::max(sec_cfg.life_min, float(double(cfg.get("life_max", 1.8))));
+    sec_cfg.one_way_state_change = bool(cfg.get("one_way_state_change", false));
+    sec_step_counter = 0;
+
+    const uint32_t sec_bytes = uint32_t(sec_cfg.max_particles * 48);
+    PackedByteArray sec_init;
+    sec_init.resize(sec_bytes);
+    sec_init.fill(0);
+    sec_buf = rd->storage_buffer_create(sec_bytes, sec_init);
+
+    PackedByteArray cnt_init;
+    cnt_init.resize(16);
+    cnt_init.fill(0);
+    sec_counter_buf = rd->storage_buffer_create(16, cnt_init);
+
+    const int rows = (sec_cfg.max_particles + kSecondaryTexWidth - 1) / kSecondaryTexWidth;
+    sec_pack_size = Vector2i(kSecondaryTexWidth, std::max(1, rows) * 2);
+    Ref<RDTextureFormat> tf;
+    tf.instantiate();
+    tf->set_texture_type(RenderingDevice::TEXTURE_TYPE_2D);
+    tf->set_format(RenderingDevice::DATA_FORMAT_R32G32B32A32_SFLOAT);
+    tf->set_width(sec_pack_size.x);
+    tf->set_height(sec_pack_size.y);
+    tf->set_usage_bits(RenderingDevice::TEXTURE_USAGE_STORAGE_BIT | RenderingDevice::TEXTURE_USAGE_SAMPLING_BIT |
+                       RenderingDevice::TEXTURE_USAGE_CAN_COPY_TO_BIT | RenderingDevice::TEXTURE_USAGE_CAN_COPY_FROM_BIT);
+    Ref<RDTextureView> view;
+    view.instantiate();
+    sec_pack_img = rd->texture_create(tf, view);
+    if (!sec_buf.is_valid() || !sec_counter_buf.is_valid() || !sec_pack_img.is_valid()) {
+        release_secondary(rd);
+        return "Could not allocate FLIP secondary whitewater GPU resources.";
+    }
+    rd->texture_clear(sec_pack_img, Color(0, 0, 0, 0), 0, 1, 0, 1);
+    if (rd == RenderingServer::get_singleton()->get_rendering_device()) {
+        sec_pack_tex.instantiate();
+        sec_pack_tex->set_texture_rd_rid(sec_pack_img);
+    }
+
+    String err;
+    if (!(err = build_pass(rd, p_sec_emit, kSecondaryEmitGLSL)).is_empty()) {
+        release_secondary(rd);
+        return err;
+    }
+    if (!(err = build_pass(rd, p_sec_update, kSecondaryUpdateGLSL)).is_empty()) {
+        release_secondary(rd);
+        return err;
+    }
+    for (int v = 0; v < 2; ++v) {
+        TypedArray<RDUniform> ue;
+        ue.append(ssbo_uniform(0, vel_buf[v]));
+        ue.append(img_uniform(1, sdf_images[0]));
+        ue.append(ssbo_uniform(2, sec_buf));
+        ue.append(ssbo_uniform(3, sec_counter_buf));
+        p_sec_emit.sets[v] = rd->uniform_set_create(ue, p_sec_emit.shader, 0);
+
+        TypedArray<RDUniform> uu;
+        uu.append(ssbo_uniform(0, sec_buf));
+        uu.append(ssbo_uniform(1, vel_buf[v]));
+        uu.append(img_uniform(2, sdf_images[0]));
+        uu.append(img_uniform(3, sec_pack_img));
+        p_sec_update.sets[v] = rd->uniform_set_create(uu, p_sec_update.shader, 0);
+        if (!p_sec_emit.sets[v].is_valid() || !p_sec_update.sets[v].is_valid()) {
+            release_secondary(rd);
+            return "Could not bind FLIP secondary whitewater uniform sets.";
+        }
+    }
+    allocated_vram_bytes += int64_t(sec_bytes) + 16 + int64_t(sec_pack_size.x) * int64_t(sec_pack_size.y) * 16;
+    return "";
+}
+
+void Execution::step_secondary_gpu(RenderingDevice *rd, int64_t list, float dt) {
+    if (!sec_cfg.enabled || !rd || !p_sec_emit.pipeline.is_valid() || !p_sec_update.pipeline.is_valid())
+        return;
+    ++sec_step_counter;
+    Vector3 ext = bounds_max - bounds_min;
+    float dx = std::max(ext.x / float(std::max(grid_size.x, 1)),
+                        std::max(ext.y / float(std::max(grid_size.y, 1)), ext.z / float(std::max(grid_size.z, 1))));
+    float foam_band_m = std::max(0.015f, sec_cfg.foam_thickness_cells * dx);
+
+    // 1. Emit new secondary particles from local 3D FLIP vorticity / velocity near the free surface
+    {
+        PackedByteArray pc;
+        pc.resize(128);
+        pc.fill(0);
+        int flags = (sec_cfg.emit_from_vorticity ? 1 : 0) | (sec_cfg.emit_from_velocity ? 2 : 0);
+        pc.encode_float(0, bounds_min.x); pc.encode_float(4, bounds_min.y); pc.encode_float(8, bounds_min.z); pc.encode_float(12, dt);
+        pc.encode_float(16, bounds_max.x); pc.encode_float(20, bounds_max.y); pc.encode_float(24, bounds_max.z); pc.encode_float(28, sec_cfg.emission_mult);
+        pc.encode_s32(32, grid_size.x); pc.encode_s32(36, grid_size.y); pc.encode_s32(40, grid_size.z); pc.encode_s32(44, flags);
+        pc.encode_s32(48, sec_cfg.max_particles); pc.encode_s32(52, sec_cfg.max_per_frame); pc.encode_s32(56, int32_t(rng_seed)); pc.encode_s32(60, int32_t(sec_step_counter));
+        pc.encode_float(64, sec_cfg.min_vorticity); pc.encode_float(68, sec_cfg.max_vorticity); pc.encode_float(72, sec_cfg.vorticity_mult); pc.encode_float(76, sec_cfg.velocity_mult);
+        pc.encode_float(80, sec_cfg.min_velocity); pc.encode_float(84, sec_cfg.max_velocity); pc.encode_float(88, sec_cfg.sdf_min_cm); pc.encode_float(92, sec_cfg.sdf_max_cm);
+        pc.encode_float(96, sec_cfg.fluid_vel_fraction); pc.encode_float(100, sec_cfg.spawn_vel_mult); pc.encode_float(104, sec_cfg.random_pos_m); pc.encode_float(108, sec_cfg.random_vel_m);
+        pc.encode_float(112, sec_cfg.life_min); pc.encode_float(116, sec_cfg.life_max); pc.encode_float(120, sec_cfg.max_speed_m); pc.encode_float(124, foam_band_m);
+        rd->compute_list_bind_compute_pipeline(list, p_sec_emit.pipeline);
+        rd->compute_list_bind_uniform_set(list, p_sec_emit.sets[vel_idx], 0);
+        rd->compute_list_set_push_constant(list, pc, pc.size());
+        rd->compute_list_dispatch(list, (grid_size.x + 3) / 4, (grid_size.y + 3) / 4, (grid_size.z + 3) / 4);
+        rd->compute_list_add_barrier(list);
+    }
+
+    // 2. Classify & integrate Spray (ballistic), Foam (3D local SDF surface advection), and Bubbles (buoyant rise)
+    {
+        PackedByteArray pc;
+        pc.resize(112);
+        pc.fill(0);
+        pc.encode_float(0, bounds_min.x); pc.encode_float(4, bounds_min.y); pc.encode_float(8, bounds_min.z); pc.encode_float(12, dt);
+        pc.encode_float(16, bounds_max.x); pc.encode_float(20, bounds_max.y); pc.encode_float(24, bounds_max.z); pc.encode_float(28, foam_band_m);
+        pc.encode_float(32, gravity.x); pc.encode_float(36, gravity.y); pc.encode_float(40, gravity.z); pc.encode_float(44, sec_cfg.one_way_state_change ? 1.0f : 0.0f);
+        pc.encode_float(48, sec_cfg.bubble_buoyancy.x); pc.encode_float(52, sec_cfg.bubble_buoyancy.y); pc.encode_float(56, sec_cfg.bubble_buoyancy.z); pc.encode_float(60, sec_cfg.max_speed_m);
+        pc.encode_float(64, sec_cfg.spray_aging_rate); pc.encode_float(68, sec_cfg.foam_aging_rate); pc.encode_float(72, sec_cfg.bubble_aging_rate); pc.encode_float(76, 0.0f);
+        pc.encode_s32(80, grid_size.x); pc.encode_s32(84, grid_size.y); pc.encode_s32(88, grid_size.z); pc.encode_s32(92, sec_cfg.max_particles);
+        pc.encode_s32(96, kSecondaryTexWidth); pc.encode_s32(100, 0); pc.encode_s32(104, 0); pc.encode_s32(108, 0);
+        rd->compute_list_bind_compute_pipeline(list, p_sec_update.pipeline);
+        rd->compute_list_bind_uniform_set(list, p_sec_update.sets[vel_idx], 0);
+        rd->compute_list_set_push_constant(list, pc, pc.size());
+        rd->compute_list_dispatch(list, (sec_cfg.max_particles + 63) / 64, 1, 1);
+        rd->compute_list_add_barrier(list);
+    }
+}
+
+void Execution::release_secondary(RenderingDevice *rd) {
+    if (rd) {
+        free_pass(rd, p_sec_emit);
+        free_pass(rd, p_sec_update);
+        if (sec_pack_tex.is_valid())
+            sec_pack_tex->set_texture_rd_rid(RID());
+        if (sec_pack_img.is_valid()) {
+            rd->free_rid(sec_pack_img);
+            sec_pack_img = RID();
+        }
+        if (sec_buf.is_valid()) {
+            rd->free_rid(sec_buf);
+            sec_buf = RID();
+        }
+        if (sec_counter_buf.is_valid()) {
+            rd->free_rid(sec_counter_buf);
+            sec_counter_buf = RID();
+        }
+    }
+    sec_pack_tex.unref();
+    sec_pack_size = Vector2i(0, 0);
+    sec_cfg.enabled = false;
+    sec_step_counter = 0;
+}
+
 void Execution::clear(RenderingDevice *rd) {
     if (!rd)
         return;
@@ -1704,6 +2175,7 @@ void Execution::clear(RenderingDevice *rd) {
     free_pass(rd, p_checkerboard);
     free_pass(rd, p_project);
     free_pass(rd, p_g2p);
+    release_secondary(rd);
     release_sdf(rd);
     if (surface_tex.is_valid())
         surface_tex->set_texture_rd_rid(RID());
@@ -1768,6 +2240,9 @@ void NBNativeFLIPFluid::_bind_methods() {
     ClassDB::bind_method(D_METHOD("get_surface_texture"), &NBNativeFLIPFluid::get_surface_texture);
     ClassDB::bind_method(D_METHOD("get_surface_sdf_texture"), &NBNativeFLIPFluid::get_surface_sdf_texture);
     ClassDB::bind_method(D_METHOD("get_surface_sdf_coarse_texture"), &NBNativeFLIPFluid::get_surface_sdf_coarse_texture);
+    ClassDB::bind_method(D_METHOD("get_secondary_texture"), &NBNativeFLIPFluid::get_secondary_texture);
+    ClassDB::bind_method(D_METHOD("get_secondary_max_count"), &NBNativeFLIPFluid::get_secondary_max_count);
+    ClassDB::bind_method(D_METHOD("get_secondary_tex_width"), &NBNativeFLIPFluid::get_secondary_tex_width);
     ClassDB::bind_static_method("NBNativeFLIPFluid", D_METHOD("get_default_surface_shader_code"),
                                 &NBNativeFLIPFluid::get_default_surface_shader_code);
     ClassDB::bind_method(D_METHOD("dispose"), &NBNativeFLIPFluid::dispose);

@@ -1,6 +1,7 @@
 #pragma once
 #include <godot_cpp/classes/array_mesh.hpp>
 #include <godot_cpp/classes/rendering_device.hpp>
+#include <godot_cpp/classes/texture2drd.hpp>
 #include <godot_cpp/classes/texture3drd.hpp>
 #include <mutex>
 
@@ -12,11 +13,13 @@ void clear_flip_pipeline_cache();
 // GPU-resident 3D FLIP Liquid solver on RenderingDevice (Vulkan Compute).
 // Implements GPU tank/nozzle seeding, P2G (atomicAdd / NeighborGrid), Free-Surface & OBB/Sphere/Capsule
 // Moving+Rotating Boundaries, Velocity Extrapolation, Red-Black Checkerboard SOR Pressure Projection,
-// G2P (PIC/FLIP + open boundary ballistic exit), and separable Gaussian Surface SDF reconstruction.
+// G2P (PIC/FLIP + open boundary ballistic exit), separable Gaussian Surface SDF reconstruction,
+// and GPU-resident Secondary Whitewater (Spray / Surface Foam / Underwater Bubbles).
 class Execution {
   public:
     static constexpr int kMaxParticlesLimit = 2500000;
-    static constexpr int kMaxColliders = 32;
+    static constexpr int kMaxColliders = 128;
+    static constexpr int kSecondaryTexWidth = 256;
 
   private:
     Vector3i grid_size = Vector3i(32, 32, 32);
@@ -91,10 +94,51 @@ class Execution {
     Vector3i sdf_size, sdf_coarse_size;
     PackedByteArray sdf_raster_constants, sdf_smooth_constants[3], sdf_coarse_constants;
 
+    // GPU-resident Secondary Whitewater (Spray / Surface Foam / Underwater Bubbles)
+    struct SecondaryConfig {
+        bool enabled = false;
+        int max_particles = 16384;
+        int max_per_frame = 512;
+        bool emit_from_vorticity = true;
+        float min_vorticity = 5.0f;
+        float max_vorticity = 20.0f;
+        float vorticity_mult = 1.0f;
+        bool emit_from_velocity = false;
+        float min_velocity = 1.5f;
+        float max_velocity = 6.0f;
+        float velocity_mult = 0.0f;
+        float emission_mult = 1.0f;
+        float sdf_min_cm = -15.0f;
+        float sdf_max_cm = 8.0f;
+        float fluid_vel_fraction = 1.0f;
+        float spawn_vel_mult = 1.0f;
+        float random_pos_m = 0.02f;
+        float random_vel_m = 0.25f;
+        float max_speed_m = 10.0f;
+        float foam_thickness_cells = 1.0f;
+        float spray_aging_rate = 1.0f;
+        float foam_aging_rate = 0.65f;
+        float bubble_aging_rate = 0.85f;
+        Vector3 bubble_buoyancy = Vector3(0.0f, 3.2f, 0.0f);
+        float life_min = 0.8f;
+        float life_max = 1.8f;
+        bool one_way_state_change = false;
+    } sec_cfg;
+    uint32_t sec_step_counter = 0;
+    Pass p_sec_emit, p_sec_update;
+    RID sec_buf;         // max_secondary * 48 bytes (pos_age, vel_life, state_size_seed_alive)
+    RID sec_counter_buf; // 4 * uint32 (frame_spawned, write_cursor, pad, pad)
+    RID sec_pack_img;    // RGBA32F Texture2DRD (256 x ceil(max_secondary/256)*2)
+    Ref<Texture2DRD> sec_pack_tex;
+    Vector2i sec_pack_size = Vector2i(0, 0);
+
     String initialize_sdf(RenderingDevice *rd, const Dictionary &config);
     void clear_sdf_raster(RenderingDevice *rd);
     void draw_sdf(RenderingDevice *rd, int64_t list);
     void release_sdf(RenderingDevice *rd);
+    String initialize_secondary(RenderingDevice *rd, const Dictionary &config);
+    void step_secondary_gpu(RenderingDevice *rd, int64_t list, float dt);
+    void release_secondary(RenderingDevice *rd);
 
     String build_pass(RenderingDevice *rd, Pass &pass, const String &glsl);
     void free_pass(RenderingDevice *rd, Pass &pass);
@@ -122,6 +166,9 @@ class Execution {
     Ref<Texture3DRD> get_surface_texture() const { return surface_tex; }
     Ref<Texture3DRD> get_surface_sdf_texture() const { return sdf_texture; }
     Ref<Texture3DRD> get_surface_sdf_coarse_texture() const { return sdf_coarse_texture; }
+    Ref<Texture2DRD> get_secondary_texture() const { return sec_pack_tex; }
+    int get_secondary_max_count() const { return sec_cfg.enabled ? sec_cfg.max_particles : 0; }
+    int get_secondary_tex_width() const { return kSecondaryTexWidth; }
     void clear(RenderingDevice *rd);
 };
 } // namespace nbflip
@@ -178,6 +225,9 @@ class NBNativeFLIPFluid : public RefCounted {
     Ref<Texture3DRD> get_surface_texture() const;
     Ref<Texture3DRD> get_surface_sdf_texture() const { return execution.get_surface_sdf_texture(); }
     Ref<Texture3DRD> get_surface_sdf_coarse_texture() const { return execution.get_surface_sdf_coarse_texture(); }
+    Ref<Texture2DRD> get_secondary_texture() const { return execution.get_secondary_texture(); }
+    int get_secondary_max_count() const { return execution.get_secondary_max_count(); }
+    int get_secondary_tex_width() const { return execution.get_secondary_tex_width(); }
     static String get_default_surface_shader_code();
     void dispose();
 };
