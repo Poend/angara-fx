@@ -360,21 +360,22 @@ static func playback(effect: Resource, overrides: Dictionary = {}) -> Resource:
 		var nx := clampi(int(round(world_w / max_wh * float(max_axis))), 16, 512)
 		var ny := clampi(int(round(world_h / max_wh * float(max_axis))), 16, 512)
 		p_iters = clampi(p_iters, 4, 128)
+		flip_ratio = maxf(flip_ratio, 0.94)
 
-		# UE 2D FLIP lies in X (horizontal, centered at 0) x Z (vertical, bottom at 0).
+		# UE 2D FLIP lies in X (horizontal, +X points screen-left from +Y camera) x Z (vertical, bottom at 0).
 		var init_box_min := Vector2.ZERO
 		var init_box_max := Vector2.ZERO
 		if burst_count > 0 and has_box_loc:
-			var cx := world_w * 0.5 + box_off_ue.x * 0.01
+			var cx := world_w * 0.5 - box_off_ue.x * 0.01
 			var cy := box_off_ue.z * 0.01
 			var hx := absf(box_size_ue.x) * 0.005
 			var hy := absf(box_size_ue.z) * 0.005
 			init_box_min = Vector2(clampf(cx - hx, 0.02, world_w - 0.02), clampf(cy - hy, 0.02, world_h - 0.02))
 			init_box_max = Vector2(clampf(cx + hx, 0.02, world_w - 0.02), clampf(cy + hy, 0.02, world_h - 0.02))
 
-		var emit_pos_m := Vector2(clampf(world_w * 0.5 + sphere_off_ue.x * 0.01, 0.05, world_w - 0.05), clampf(sphere_off_ue.z * 0.01, 0.05, world_h - 0.05))
-		var emit_rad_m := maxf(0.02, sphere_rad_cm * 0.01)
-		var emit_vel_2d := Vector2(emit_vel_ue.x * 0.01, emit_vel_ue.z * 0.01)
+		var emit_pos_m := Vector2(clampf(world_w * 0.5 - sphere_off_ue.x * 0.01, 0.05, world_w - 0.05), clampf(sphere_off_ue.z * 0.01, 0.05, world_h - 0.05))
+		var emit_rad_m := maxf(0.02, sphere_rad_cm * 0.01 * 0.62)
+		var emit_vel_2d := Vector2(-emit_vel_ue.x * 0.01, emit_vel_ue.z * 0.01)
 		var max_parts := clampi(maxi(65536, burst_count + int(ceil(emit_rate * 8.0))), 65536, 262144)
 
 		mat.set_shader_parameter("fluid_mode", 2)

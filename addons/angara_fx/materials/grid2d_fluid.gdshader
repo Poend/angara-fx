@@ -20,6 +20,7 @@ uniform vec3 sw_scattering = vec3(0.0, 0.0, 0.0);
 uniform vec3 sw_base_color : source_color = vec3(0.099126, 0.407956, 0.697917);
 uniform float sw_opacity : hint_range(0.0, 1.0) = 0.15;
 uniform float sw_rest_depth = 0.5;
+uniform bool show_container_border = false;
 
 vec3 blackbody_2d(float t) {
 	float x = clamp(t, 0.0, 2.5);
@@ -129,36 +130,29 @@ void fragment() {
 		vec2 suv = vec2(UV.x, 1.0 - UV.y);
 		vec4 fl = textureLod(sim_tex, suv, 0.0);
 		float a = fl.r;
-		float fw = max(fwidth(a) * 1.35, 0.04);
-		float iso = smoothstep(0.28 - fw, 0.28 + fw, a);
-		float foam = smoothstep(0.72, 1.35, fl.a) * 0.45;
-		float ax = textureLod(sim_tex, suv + vec2(texel.x * 2.0, 0.0), 0.0).r - textureLod(sim_tex, suv - vec2(texel.x * 2.0, 0.0), 0.0).r;
-		float ay = textureLod(sim_tex, suv + vec2(0.0, texel.y * 2.0), 0.0).r - textureLod(sim_tex, suv - vec2(0.0, texel.y * 2.0), 0.0).r;
-		vec2 n2 = vec2(-ax, ay);
-		vec3 n_world = normalize((MODEL_MATRIX * vec4(normalize(vec3(n2.x * 3.0, n2.y * 3.0, 1.0)), 0.0)).xyz);
-		NORMAL = normalize((VIEW_MATRIX * vec4(n_world, 0.0)).xyz);
-		float rim = smoothstep(0.08, 0.42, length(n2)) * iso;
-
-		float border = float(UV.x < 0.008 || UV.x > 0.992 || UV.y < 0.010 || UV.y > 0.990);
+		float fw = max(fwidth(a) * 1.15, 0.03);
+		float iso = smoothstep(0.24 - fw, 0.24 + fw, a);
+		float border = show_container_border ? float(UV.x < 0.006 || UV.x > 0.994 || UV.y < 0.008 || UV.y > 0.992) : 0.0;
 		if (iso < 0.01 && border < 0.5) {
 			discard;
 		} else if (border > 0.5 && iso < 0.1) {
 			ALBEDO = vec3(0.28, 0.46, 0.64);
 			EMISSION = vec3(0.10, 0.18, 0.28);
-			ALPHA = 0.55;
+			ALPHA = 0.45;
 		} else {
-			vec2 refr_uv = clamp(SCREEN_UV + n2 * 0.05, vec2(0.002), vec2(0.998));
-			vec3 bg = textureLod(screen_tex, refr_uv, 0.0).rgb;
-			float depth_t = clamp(1.0 - suv.y * 1.15, 0.0, 1.0);
-			vec3 body_col = mix(vec3(0.08, 0.54, 0.84), vec3(0.02, 0.20, 0.48), depth_t * 0.82);
-			vec3 refr_water = mix(bg * vec3(0.38, 0.78, 0.94), body_col, 0.48) + vec3(0.35, 0.72, 0.92) * (rim * 0.35);
-			refr_water = mix(refr_water, foam_color, foam * iso);
+			// Match UE 2DFlipMaterial_Inst: clean saturated sky-blue (HDR ~[0.08, 0.40, 0.85]) without dark rim.
+			vec3 bg = textureLod(screen_tex, SCREEN_UV, 0.0).rgb;
+			float dens = clamp(a * 1.25, 0.0, 1.0);
+			vec3 flip_col = mix(vec3(0.10, 0.43, 0.86), vec3(0.05, 0.38, 0.90), dens);
+			float coverage = clamp(iso * mix(0.68, 0.86, dens), 0.0, 0.92);
+			vec3 blended = mix(bg, flip_col, coverage);
 
-			ALBEDO = mix(body_col * 0.15, foam_color * 0.65, foam);
-			EMISSION = refr_water * 0.85;
-			ROUGHNESS = mix(0.025, 0.42, foam);
-			SPECULAR = 0.36;
-			ALPHA = clamp(iso * 0.95 + border * 0.35, 0.12, 0.98);
+			ALBEDO = vec3(0.0);
+			EMISSION = blended;
+			ROUGHNESS = 0.25;
+			SPECULAR = 0.15;
+			METALLIC = 0.0;
+			ALPHA = iso;
 		}
 	}
 }

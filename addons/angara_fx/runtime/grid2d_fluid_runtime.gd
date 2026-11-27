@@ -28,8 +28,8 @@ static func _create_osc_sphere(emitter: Dictionary, osc: Dictionary) -> MeshInst
 	sm.radius = rad
 	sm.height = rad * 2.0
 	var mat := StandardMaterial3D.new()
-	mat.albedo_color = Color(0.56, 0.54, 0.50, 1.0)
-	mat.roughness = 0.65
+	mat.albedo_color = Color(0.46, 0.44, 0.40, 1.0)
+	mat.roughness = 0.68
 	mat.metallic = 0.0
 	sm.material = mat
 	var mi := MeshInstance3D.new()
@@ -37,8 +37,8 @@ static func _create_osc_sphere(emitter: Dictionary, osc: Dictionary) -> MeshInst
 	mi.mesh = sm
 	var scale_m := float(osc.get("scale_cm", 800.0)) * 0.01
 	var bias_m := float(osc.get("bias_cm", 0.0)) * 0.01
-	var waterline_y := float(osc.get("rest_height_m", 0.5)) * 0.5
-	# UE +X maps to Godot -Z (or UV.y along PlaneMesh Z); equator sits at waterline for half-submerged SLW tint.
+	var waterline_y := float(osc.get("rest_height_m", 0.5)) * 0.5 - rad * 0.12
+	# UE +X maps to Godot -Z (or UV.y along PlaneMesh Z); seated slightly submerged for UE-like meniscus.
 	mi.position = Vector3(0.0, waterline_y, -(bias_m + scale_m))
 	host.add_child(mi)
 	return mi
@@ -128,7 +128,7 @@ static func step_all(solvers: Array, delta: float, frame_colliders: Array, subst
 					var vx_ue_m := -amp_m * omega * sin(omega * age)
 					var z_godot := -x_ue_m
 					var vz_godot := -vx_ue_m
-					var waterline_y := float(osc.get("rest_height_m", float(cfg.get("rest_height", 0.5)))) * 0.5
+					var waterline_y := float(osc.get("rest_height_m", float(cfg.get("rest_height", 0.5)))) * 0.5 - rad_m * 0.12
 					var osc_mi: Variant = entry.get("osc_mesh")
 					if is_instance_valid(osc_mi):
 						(osc_mi as Node3D).position = Vector3(0.0, waterline_y, z_godot)
@@ -138,8 +138,8 @@ static func step_all(solvers: Array, delta: float, frame_colliders: Array, subst
 						imps.append({
 							"position_uv": uv_pos,
 							"radius_uv": rad_m / maxf(maxf(wsz.x, wsz.y), 0.01),
-							"height": -clampf(absf(vz_godot) * 0.65, 0.25, 4.0),
-							"velocity": Vector2(0.0, vz_godot * 2.8),
+							"height": -clampf(absf(vz_godot) * 1.15, 0.45, 6.5),
+							"velocity": Vector2(0.0, vz_godot * 4.2),
 						})
 				for c_var in frame_colliders:
 					if c_var is Dictionary:

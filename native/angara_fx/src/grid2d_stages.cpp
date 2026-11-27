@@ -638,7 +638,7 @@ void main() {
             int ix = c.x + dx;
             if (ix < 0 || ix >= sz.x) continue;
             float dist = length(vec2(ix, iy) - gp);
-            float w = max(0.0, 1.35 - dist) / 1.35;
+            float w = max(0.0, 1.0 - dist);
             if (w > 0.0) {
                 int cell = (ix + sz.x * iy) * 2;
                 atomicAdd(surf.s[cell + 0], int(round(w * 256.0)));
@@ -661,17 +661,17 @@ void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(p, sz))) return;
     float wsum = 0.0, spd_sum = 0.0, ksum = 0.0;
-    for (int dy = -2; dy <= 2; ++dy) {
-        for (int dx = -2; dx <= 2; ++dx) {
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
             ivec2 q = clamp(p + ivec2(dx, dy), ivec2(0), sz - 1);
             int c = (q.x + sz.x * q.y) * 2;
-            float k = exp(-0.35 * float(dx * dx + dy * dy));
+            float k = exp(-0.85 * float(dx * dx + dy * dy));
             wsum += k * float(surf.s[c + 0]) / 256.0;
             spd_sum += k * float(surf.s[c + 1]) / 64.0;
             ksum += k;
         }
     }
-    float cov = clamp(wsum / max(ksum * 1.15, 1e-4), 0.0, 1.0);
+    float cov = clamp(wsum / max(ksum * 0.95, 1e-4), 0.0, 1.0);
     float alpha = cov;
     vec2 vel = vnew.v[p.x + sz.x * p.y].xy;
     float foam = wsum > 1e-3 ? clamp((spd_sum / wsum) * 0.28, 0.0, 1.0) : 0.0;
