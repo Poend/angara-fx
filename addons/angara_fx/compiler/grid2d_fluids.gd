@@ -284,7 +284,8 @@ static func playback(effect: Resource, overrides: Dictionary = {}) -> Resource:
 		pm.subdivide_depth = clampi(ny - 1, 16, 192)
 		pm.material = mat
 		mesh = pm
-		center_m = Vector3(0.0, rest_h_m * 0.5, 0.0)
+		# UE Shallow Water plane rests at Z = 0.0 (BottomDepth = -50 cm is below Z = 0).
+		center_m = Vector3.ZERO
 		cfg = {
 			"mode": "shallow_water",
 			"width": nx,
@@ -360,7 +361,7 @@ static func playback(effect: Resource, overrides: Dictionary = {}) -> Resource:
 		var nx := clampi(int(round(world_w / max_wh * float(max_axis))), 16, 512)
 		var ny := clampi(int(round(world_h / max_wh * float(max_axis))), 16, 512)
 		p_iters = clampi(p_iters, 4, 128)
-		flip_ratio = maxf(flip_ratio, 0.94)
+		flip_ratio = maxf(flip_ratio, 0.96)
 
 		# UE 2D FLIP lies in X (horizontal, +X points screen-left from +Y camera) x Z (vertical, bottom at 0).
 		var init_box_min := Vector2.ZERO

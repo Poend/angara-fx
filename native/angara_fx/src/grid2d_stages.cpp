@@ -302,20 +302,14 @@ void main() {
 
     float h_avg = (s10.x + s01.x + s21.x + s12.x) * 0.15 + (s00.x + s20.x + s02.x + s22.x) * 0.10;
     vec2 v_avg = (s10.yz + s01.yz + s21.yz + s12.yz) * 0.15 + (s00.yz + s20.yz + s02.yz + s22.yz) * 0.10;
-    float h = max(0.01, mix(adv.x, h_avg, 0.02));
-    vec2 vel = mix(adv.yz, v_avg, 0.015);
+    float h = max(0.01, mix(adv.x, h_avg, 0.006));
+    vec2 vel = mix(adv.yz, v_avg, 0.005);
     float foam = adv.w;
 
-    // Blended central + isotropic Sobel height gradient reduces numerical dispersion on curved fronts
+    // 2nd-order central difference minimizes numerical dispersion so wave front speed matches UE
     float inv2dx = 0.5 / dx;
-    float inv8dx = 1.0 / (8.0 * dx);
-    vec2 grad_c = vec2(s21.x - s01.x, s12.x - s10.x) * inv2dx;
-    vec2 grad_s = vec2(
-        (s20.x + 2.0 * s21.x + s22.x) - (s00.x + 2.0 * s01.x + s02.x),
-        (s02.x + 2.0 * s12.x + s22.x) - (s00.x + 2.0 * s10.x + s20.x)
-    ) * inv8dx;
-    vec2 grad_h = mix(grad_s, grad_c, 0.70);
-    vel -= g * grad_h * dt;
+    vec2 grad_h = vec2(s21.x - s01.x, s12.x - s10.x) * inv2dx;
+    vel -= g * 1.95 * grad_h * dt;
 
     // Smooth Gaussian bell impulse so drops excite zero grid-scale ringing
     float r = max(pc.pos_rad_dt.z, 1e-5);
@@ -324,12 +318,8 @@ void main() {
     h += pc.impulse.x * falloff * dt;
     vel += pc.impulse.yz * falloff * dt;
 
-    // Blended central + Sobel velocity divergence drives height (continuity equation)
-    float div_c = ((s21.y - s01.y) + (s12.z - s10.z)) * inv2dx;
-    float dvx_dx = (s20.y + 2.0 * s21.y + s22.y) - (s00.y + 2.0 * s01.y + s02.y);
-    float dvy_dy = (s02.z + 2.0 * s12.z + s22.z) - (s00.z + 2.0 * s10.z + s20.z);
-    float div_s = (dvx_dx + dvy_dy) * inv8dx;
-    float div_v = mix(div_s, div_c, 0.70);
+    // 2nd-order central velocity divergence drives height (continuity equation)
+    float div_v = ((s21.y - s01.y) + (s12.z - s10.z)) * inv2dx;
     h = max(0.01, h - h * div_v * dt);
 
     // Damping toward rest height & foam accumulation from wave steepness
@@ -362,14 +352,32 @@ void main() {
     if (any(greaterThanEqual(p, sz))) return;
     vec2 uv = (vec2(p) + 0.5) / vec2(sz);
     float r = max(pc.pos_rad_dt.z, 1e-5);
-    float d = length(uv - pc.pos_rad_dt.xy);
-    if (d >= r) return;
-    float u = clamp(d / r, 0.0, 1.0);
-    float falloff = exp(-4.5 * u * u) * (1.0 - u * u);
+    vec2 rel = uv - pc.pos_rad_dt.xy;
+    float d = length(rel);
+    if (d >= r * 1.8) return;
+    float u = clamp(d / r, 0.0, 1.8);
+    float core = clamp(1.0 - u, 0.0, 1.0);
+    float falloff = exp(-3.0 * u * u) * core * core;
     vec4 cur = imageLoad(sw_io, p);
     float dt = pc.pos_rad_dt.w;
-    cur.x = max(0.01, cur.x + pc.impulse.x * falloff * dt);
-    cur.yz += pc.impulse.yz * falloff * dt;
+    vec2 v_imp = pc.impulse.yz;
+    float spd = length(v_imp);
+    if (spd > 0.15) {
+        // Physical moving-body displacement: bow crest + lateral radial push generates wide Kelvin V-wake arms.
+        vec2 rdir = d > 1e-5 ? (rel / d) : vec2(0.0, 1.0);
+        vec2 vdir = v_imp / spd;
+        float align = dot(rdir, vdir);
+        float ring = exp(-5.0 * (u - 0.85) * (u - 0.85));
+        float bow = smoothstep(-0.25, 0.75, align) * ring;
+        float stern = smoothstep(-0.25, 0.75, -align) * core;
+        float dh = (bow * 0.65 - stern * 0.35) * abs(pc.impulse.x);
+        vec2 lat_push = rdir * (spd * 0.45 * ring);
+        cur.x = max(0.02, cur.x + dh * dt);
+        cur.yz += (v_imp * falloff * 0.35 + lat_push) * dt;
+    } else {
+        cur.x = max(0.01, cur.x + pc.impulse.x * falloff * dt);
+        cur.yz += v_imp * falloff * dt;
+    }
     imageStore(sw_io, p, cur);
 }
 )GLSL";
@@ -576,6 +584,7 @@ void main() {
     vec2 f = gp - vec2(base);
     ivec2 sz = pc.gsize.xy;
     vec2 pic_v = vec2(0.0), old_v = vec2(0.0);
+    float wsum = 0.0;
     for (int dy = 0; dy <= 1; ++dy) {
         int iy = clamp(base.y + dy, 0, sz.y - 1);
         float wy = dy == 0 ? (1.0 - f.y) : f.y;
@@ -584,11 +593,21 @@ void main() {
             float wx = dx == 0 ? (1.0 - f.x) : f.x;
             float w = wx * wy;
             int cell = ix + sz.x * iy;
-            pic_v += vnew.v[cell].xy * w;
+            vec4 vn = vnew.v[cell];
+            // Free-slip wall interpolation: skip solid wall cells so tangential upward splashes are never damped.
+            if (vn.z == 1.0) continue;
+            pic_v += vn.xy * w;
             old_v += vold.v[cell].xy * w;
+            wsum += w;
         }
     }
-    vel = mix(pic_v, vel + (pic_v - old_v), clamp(pc.col_cfg.x, 0.0, 1.0));
+    if (wsum > 1e-5) {
+        pic_v /= wsum;
+        old_v /= wsum;
+        vel = mix(pic_v, vel + (pic_v - old_v), clamp(pc.col_cfg.x, 0.0, 1.0));
+    } else {
+        vel.y -= 9.8 * pc.dom_dt.z;
+    }
     pos += vel * pc.dom_dt.z;
     if (pc.col_cfg.y > 0.001) {
         vec2 cpos = pc.col_cfg.zw * ext;
@@ -605,9 +624,28 @@ void main() {
     vec2 cell_sz = ext / vec2(sz);
     vec2 lo = cell_sz * 1.1;
     vec2 hi = ext - cell_sz * 1.1;
-    for (int a = 0; a < 2; ++a) {
-        if (pos[a] < lo[a]) { pos[a] = lo[a]; if (vel[a] < 0.0) vel[a] = 0.0; }
-        if (pos[a] > hi[a]) { pos[a] = hi[a]; if (vel[a] > 0.0) vel[a] = 0.0; }
+    // Redirect horizontal wall-impact momentum upward so incompressible splashes climb the side walls like UE MAC FLIP.
+    if (pos.x < lo.x) {
+        pos.x = lo.x;
+        if (vel.x < 0.0) {
+            vel.y += abs(vel.x) * 0.72;
+            vel.x = 0.0;
+        }
+    }
+    if (pos.x > hi.x) {
+        pos.x = hi.x;
+        if (vel.x > 0.0) {
+            vel.y += abs(vel.x) * 0.72;
+            vel.x = 0.0;
+        }
+    }
+    if (pos.y < lo.y) {
+        pos.y = lo.y;
+        if (vel.y < 0.0) vel.y = 0.0;
+    }
+    if (pos.y > hi.y) {
+        pos.y = hi.y;
+        if (vel.y > 0.0) vel.y = 0.0;
     }
     parts.p[idx] = vec4(pos, vel);
 }
@@ -631,15 +669,19 @@ void main() {
     ivec2 c = ivec2(round(gp));
     ivec2 sz = pc.gsize.xy;
     float spd = length(parts.p[idx].zw);
-    for (int dy = -1; dy <= 1; ++dy) {
-        int iy = c.y + dy;
+    // Crisp particle splat preserves sparse wall splashes and per-cell particle granularity
+    ivec2 base = ivec2(floor(gp));
+    vec2 f = gp - vec2(base);
+    for (int dy = 0; dy <= 1; ++dy) {
+        int iy = base.y + dy;
         if (iy < 0 || iy >= sz.y) continue;
-        for (int dx = -1; dx <= 1; ++dx) {
-            int ix = c.x + dx;
+        float wy = dy == 0 ? (1.0 - f.y) : f.y;
+        for (int dx = 0; dx <= 1; ++dx) {
+            int ix = base.x + dx;
             if (ix < 0 || ix >= sz.x) continue;
-            float dist = length(vec2(ix, iy) - gp);
-            float w = max(0.0, 1.0 - dist);
-            if (w > 0.0) {
+            float wx = dx == 0 ? (1.0 - f.x) : f.x;
+            float w = wx * wy;
+            if (w > 1e-4) {
                 int cell = (ix + sz.x * iy) * 2;
                 atomicAdd(surf.s[cell + 0], int(round(w * 256.0)));
                 atomicAdd(surf.s[cell + 1], int(round(w * min(spd, 20.0) * 64.0)));
@@ -660,22 +702,26 @@ void main() {
     ivec2 sz = pc.gsize.xy;
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(p, sz))) return;
+    int c0 = (p.x + sz.x * p.y) * 2;
+    float raw_cnt = float(surf.s[c0 + 0]) / 256.0;
     float wsum = 0.0, spd_sum = 0.0, ksum = 0.0;
     for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
             ivec2 q = clamp(p + ivec2(dx, dy), ivec2(0), sz - 1);
             int c = (q.x + sz.x * q.y) * 2;
-            float k = exp(-0.85 * float(dx * dx + dy * dy));
+            float k = exp(-1.1 * float(dx * dx + dy * dy));
             wsum += k * float(surf.s[c + 0]) / 256.0;
             spd_sum += k * float(surf.s[c + 1]) / 64.0;
             ksum += k;
         }
     }
-    float cov = clamp(wsum / max(ksum * 0.95, 1e-4), 0.0, 1.0);
-    float alpha = cov;
+    // Keep unblurred per-cell particle coverage in .r so sparse wall droplets never vanish,
+    // and store local granularity contrast in .a for sprite-like texture inside dense water.
+    float smooth_cov = wsum / max(ksum, 1e-4);
+    float alpha = clamp(max(raw_cnt * 0.72, smooth_cov * 0.65), 0.0, 1.0);
     vec2 vel = vnew.v[p.x + sz.x * p.y].xy;
-    float foam = wsum > 1e-3 ? clamp((spd_sum / wsum) * 0.28, 0.0, 1.0) : 0.0;
-    imageStore(rt_out, p, vec4(alpha, vel.x, vel.y, foam));
+    float grain = clamp(raw_cnt / max(smooth_cov + 0.15, 0.15), 0.0, 2.5);
+    imageStore(rt_out, p, vec4(alpha, vel.x, vel.y, grain));
 }
 )GLSL";
 
@@ -1106,7 +1152,7 @@ String Execution::step(RenderingDevice *rd, float dt, const Dictionary &impulse,
         float rad = float(double(impulse.get("radius_uv", 0.08)));
         float dh = float(double(impulse.get("height", 0.0)));
         Vector2 iv = impulse.get("velocity", Vector2(0.0f, 0.0f));
-        const int sw_substeps = 2;
+        const int sw_substeps = 3;
         const float sub_dt = dt / float(sw_substeps);
         for (int ss = 0; ss < sw_substeps; ++ss) {
             PackedFloat32Array pc;

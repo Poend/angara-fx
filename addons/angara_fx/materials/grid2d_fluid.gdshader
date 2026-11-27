@@ -15,10 +15,10 @@ uniform vec3 water_deep_color : source_color = vec3(0.04, 0.25, 0.44);
 uniform vec3 water_shallow_color : source_color = vec3(0.14, 0.58, 0.78);
 uniform vec3 foam_color : source_color = vec3(0.92, 0.97, 1.0);
 // Single Layer Water parameters for Shallow Water (fluid_mode == 1), in m^-1.
-uniform vec3 sw_absorption = vec3(1.5625, 0.7071, 0.1139);
+uniform vec3 sw_absorption = vec3(0.54, 0.315, 0.138);
 uniform vec3 sw_scattering = vec3(0.0, 0.0, 0.0);
 uniform vec3 sw_base_color : source_color = vec3(0.099126, 0.407956, 0.697917);
-uniform float sw_opacity : hint_range(0.0, 1.0) = 0.15;
+uniform float sw_opacity : hint_range(0.0, 1.0) = 0.06;
 uniform float sw_rest_depth = 0.5;
 uniform bool show_container_border = false;
 
@@ -73,28 +73,23 @@ void fragment() {
 	} else if (fluid_mode == 1) {
 		vec4 sw = textureLod(sim_tex, UV, 0.0);
 		vec2 nxy = sw.rg * 2.0 - 1.0;
-		vec2 n_xp = textureLod(sim_tex, UV + vec2(texel.x * 2.0, 0.0), 0.0).rg * 2.0 - 1.0;
-		vec2 n_xm = textureLod(sim_tex, UV - vec2(texel.x * 2.0, 0.0), 0.0).rg * 2.0 - 1.0;
-		vec2 n_yp = textureLod(sim_tex, UV + vec2(0.0, texel.y * 2.0), 0.0).rg * 2.0 - 1.0;
-		vec2 n_ym = textureLod(sim_tex, UV - vec2(0.0, texel.y * 2.0), 0.0).rg * 2.0 - 1.0;
-		float curv = clamp(-((n_xp.x - n_xm.x) + (n_yp.y - n_ym.y)) * 0.85, 0.0, 0.35);
 
-		// Bounded normal slope prevents back-facing grazing normals that caused black crest arcs.
-		vec2 slope = clamp(nxy * 1.65, vec2(-0.85), vec2(0.85));
+		// Crisp bounded normal slope matches UE dark-blue wave ridges without black crest arcs.
+		vec2 slope = clamp(nxy * 2.2, vec2(-0.88), vec2(0.88));
 		vec3 n_world = normalize((MODEL_MATRIX * vec4(normalize(vec3(slope.x, 1.0, slope.y)), 0.0)).xyz);
 		vec3 n_view = normalize((VIEW_MATRIX * vec4(n_world, 0.0)).xyz);
 		float ndotv_raw = dot(n_view, VIEW);
-		if (ndotv_raw < 0.08) {
-			n_view = normalize(mix(n_view, VIEW, clamp((0.08 - ndotv_raw) * 2.0, 0.0, 0.85)));
+		if (ndotv_raw < 0.10) {
+			n_view = normalize(mix(n_view, VIEW, clamp((0.10 - ndotv_raw) * 2.0, 0.0, 0.85)));
 		}
 		NORMAL = n_view;
-		float ndotv = clamp(dot(NORMAL, VIEW), 0.12, 1.0);
+		float ndotv = clamp(dot(NORMAL, VIEW), 0.14, 1.0);
 		float fresnel = 0.02 + 0.58 * pow(1.0 - ndotv, 5.0);
 
 		// Depth-safe screen refraction so objects above the water surface are never smeared onto the water.
 		vec3 hit_view = VERTEX;
 		vec2 refr_uv = SCREEN_UV;
-		vec2 cand_uv = clamp(SCREEN_UV + slope * 0.018, vec2(0.002), vec2(0.998));
+		vec2 cand_uv = clamp(SCREEN_UV + slope * 0.024, vec2(0.002), vec2(0.998));
 		float d_refr = textureLod(depth_tex, cand_uv, 0.0).r;
 		vec4 view_refr_clip = INV_PROJECTION_MATRIX * vec4(cand_uv * 2.0 - 1.0, d_refr, 1.0);
 		float behind_refr = hit_view.z - view_refr_clip.z / max(view_refr_clip.w, 1.0e-7);
@@ -103,7 +98,7 @@ void fragment() {
 		}
 		vec3 bg = textureLod(screen_tex, refr_uv, 0.0).rgb;
 
-		// Single Layer Water depth absorption from scene depth buffer (underwater tinting + floor depth).
+		// Single Layer Water depth absorption calibrated to UE WaterMaterialSimple_Inst quiet-water HDR.
 		float raw_depth = textureLod(depth_tex, SCREEN_UV, 0.0).r;
 		float opt_thickness = max(sw_rest_depth * 2.0, 1.0);
 		if (raw_depth > 1.0e-6) {
@@ -115,36 +110,39 @@ void fragment() {
 		vec3 sigma_s = max(sw_scattering, vec3(0.0));
 		vec3 sigma_t = sigma_a + sigma_s;
 		vec3 transmit = exp(-opt_thickness * sigma_t);
-		vec3 water_body = bg * transmit;
-		vec3 scatter_tint = sw_base_color * (vec3(1.0) - transmit) * 0.12;
-		vec3 sky_refl = vec3(0.10, 0.24, 0.42) * fresnel * 0.22;
-		float foam = smoothstep(0.28, 0.88, sw.a) * 0.45;
+		// Steep wave slopes darken naturally via grazing Fresnel attenuation without hitting pure black.
+		float slope_shade = 1.0 - clamp(length(slope) * 0.42, 0.0, 0.55);
+		vec3 water_body = bg * transmit * slope_shade;
+		vec3 scatter_tint = sw_base_color * (vec3(1.0) - transmit) * 0.04;
 
-		ALBEDO = mix(sw_base_color * sw_opacity, foam_color * 0.65, foam);
-		EMISSION = (1.0 - foam) * (1.0 - sw_opacity * 0.5) * ((1.0 - fresnel * 0.35) * water_body + scatter_tint + sky_refl + vec3(0.08, 0.18, 0.28) * curv);
-		ROUGHNESS = mix(0.04, 0.42, foam);
-		SPECULAR = mix(0.32, 0.22, foam);
+		ALBEDO = sw_base_color * sw_opacity;
+		EMISSION = (1.0 - sw_opacity) * ((1.0 - fresnel * 0.45) * water_body + scatter_tint);
+		ROUGHNESS = 0.06;
+		SPECULAR = 0.28;
 		METALLIC = 0.0;
 		ALPHA = 1.0;
 	} else {
 		vec2 suv = vec2(UV.x, 1.0 - UV.y);
 		vec4 fl = textureLod(sim_tex, suv, 0.0);
 		float a = fl.r;
-		float fw = max(fwidth(a) * 1.15, 0.03);
-		float iso = smoothstep(0.24 - fw, 0.24 + fw, a);
 		float border = show_container_border ? float(UV.x < 0.006 || UV.x > 0.994 || UV.y < 0.008 || UV.y > 0.992) : 0.0;
-		if (iso < 0.01 && border < 0.5) {
+		if (a < 0.035 && border < 0.5) {
 			discard;
-		} else if (border > 0.5 && iso < 0.1) {
+		} else if (border > 0.5 && a < 0.04) {
 			ALBEDO = vec3(0.28, 0.46, 0.64);
 			EMISSION = vec3(0.10, 0.18, 0.28);
 			ALPHA = 0.45;
 		} else {
-			// Match UE 2DFlipMaterial_Inst: clean saturated sky-blue (HDR ~[0.08, 0.40, 0.85]) without dark rim.
+			// Translucent particle-sprite shading: preserves sparse wall splashes and per-particle granularity.
 			vec3 bg = textureLod(screen_tex, SCREEN_UV, 0.0).rgb;
-			float dens = clamp(a * 1.25, 0.0, 1.0);
-			vec3 flip_col = mix(vec3(0.10, 0.43, 0.86), vec3(0.05, 0.38, 0.90), dens);
-			float coverage = clamp(iso * mix(0.68, 0.86, dens), 0.0, 0.92);
+			float grain = clamp(fl.a, 0.2, 2.2);
+			// Fine particle sprite micro-texture driven by local grid coordinates + advected velocity phase
+			vec2 cell_p = floor(suv * tex_sz * 1.5);
+			float h_p = fract(sin(dot(cell_p, vec2(127.1, 311.7))) * 43758.5453);
+			float sprite_var = mix(0.76, 1.24, h_p) * mix(0.85, 1.18, clamp(grain * 0.55, 0.0, 1.0));
+			float dens = clamp(a * 1.15, 0.0, 1.0);
+			vec3 flip_col = mix(vec3(0.10, 0.44, 0.86), vec3(0.05, 0.38, 0.90), dens) * vec3(0.95, 0.98, sprite_var);
+			float coverage = clamp(smoothstep(0.03, 0.42, a) * mix(0.42, 0.84, dens) * mix(0.82, 1.12, h_p), 0.14, 0.92);
 			vec3 blended = mix(bg, flip_col, coverage);
 
 			ALBEDO = vec3(0.0);
@@ -152,7 +150,7 @@ void fragment() {
 			ROUGHNESS = 0.25;
 			SPECULAR = 0.15;
 			METALLIC = 0.0;
-			ALPHA = iso;
+			ALPHA = 1.0;
 		}
 	}
 }
