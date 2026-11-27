@@ -222,6 +222,9 @@ static func _extract_secondary_config(emitter: Resource, params: Dictionary) -> 
 		"max_secondary_particles": 16384,
 		"spray_color": Vector3(0.90, 0.96, 1.0),
 		"foam_color": Vector3(0.86, 0.94, 0.98),
+		"foam_brightness": 1.0,
+		"spray_brightness": 1.0,
+		"bubbles_brightness": 0.35,
 	}
 	for st in emitter.stages:
 		for op in st.operations:
@@ -320,6 +323,50 @@ static func _extract_secondary_config(emitter: Resource, params: Dictionary) -> 
 					cfg["foam_color"] = col.lerp(Vector3(0.92, 0.96, 0.99), 0.25)
 	return cfg
 
+static func _load_json_dict(path: String) -> Dictionary:
+	if path.is_empty() or not FileAccess.file_exists(path):
+		return {}
+	var txt := FileAccess.get_file_as_string(path)
+	if txt.is_empty():
+		return {}
+	var parsed: Variant = JSON.parse_string(txt)
+	return parsed as Dictionary if parsed is Dictionary else {}
+
+static func _find_source_material_json(effect: Resource, keywords: Array) -> Dictionary:
+	if effect == null:
+		return {}
+	var dirs: Array[String] = []
+	var sp := str(effect.get("source_path") if effect.get("source_path") != null else "")
+	if not sp.is_empty():
+		var sb := sp.get_base_dir()
+		dirs.append(sb.path_join("source/materials"))
+		dirs.append(sb.path_join("materials"))
+	var rp := effect.resource_path
+	if not rp.is_empty():
+		var rb := ProjectSettings.globalize_path(rp).get_base_dir()
+		dirs.append(rb.path_join("source/materials"))
+		dirs.append(rb.path_join("materials"))
+	for dpath in dirs:
+		var dir := DirAccess.open(dpath)
+		if dir == null:
+			continue
+		dir.list_dir_begin()
+		var fname := dir.get_next()
+		while not fname.is_empty():
+			if not dir.current_is_dir() and fname.ends_with("_parameters.json"):
+				var low := fname.to_lower()
+				var matched := true
+				for kw in keywords:
+					if not low.contains(str(kw).to_lower()):
+						matched = false
+						break
+				if matched:
+					dir.list_dir_end()
+					return _load_json_dict(dpath.path_join(fname))
+			fname = dir.get_next()
+		dir.list_dir_end()
+	return {}
+
 static func _translate_secondary_emitter(source: Resource, sec_cfg: Dictionary) -> Resource:
 	var out := Emitter.new()
 	out.stable_id = source.stable_id
@@ -351,6 +398,10 @@ static func _extract_water_material_params(source: Resource, effect: Resource) -
 		"surface_roughness": 0.02,
 		"whitewater": 0.0,
 		"refraction_strength": 0.0,
+		"sky_scatter_radiance": Vector3.ZERO,
+		"capillary_strength": 0.0,
+		"capillary_frequency": 0.018,
+		"glint_radiance": 1.0,
 		"sdf_tolerance": 0.005,
 		"max_steps": 300,
 	}
@@ -392,6 +443,9 @@ static func _extract_water_material_params(source: Resource, effect: Resource) -
 					chosen_mat = b.get("material") as ShaderMaterial
 					break
 	if chosen_mat == null:
+		var fallback_json := _find_source_material_json(effect, ["water"])
+		if not fallback_json.is_empty():
+			_apply_water_json_params(mp, fallback_json)
 		return mp
 
 	var meta: Variant = chosen_mat.get_meta("angara_fx_conversion", {})
@@ -454,7 +508,32 @@ static func _extract_water_material_params(source: Resource, effect: Resource) -
 				"Whitewater": mp["whitewater"] = maxf(0.0, _num(uval, mp["whitewater"]))
 				"Tolerance": mp["sdf_tolerance"] = clampf(_num(uval, mp["sdf_tolerance"]), 0.0001, 0.2)
 				"NumSteps": mp["max_steps"] = clampi(int(round(_num(uval, float(mp["max_steps"])))), 16, 512)
+	var mat_json := _find_source_material_json(effect, ["water"])
+	if not mat_json.is_empty():
+		_apply_water_json_params(mp, mat_json)
 	return mp
+
+static func _apply_water_json_params(mp: Dictionary, data: Dictionary) -> void:
+	var scalars: Variant = data.get("scalar_parameters", data.get("scalar", {}))
+	var vectors: Variant = data.get("vector_parameters", data.get("vector", {}))
+	if scalars is Dictionary:
+		var sd := scalars as Dictionary
+		if sd.has("Opacity"): mp["surface_opacity"] = clampf(_num(sd["Opacity"], mp["surface_opacity"]), 0.0, 1.0)
+		if sd.has("Specular"): mp["water_specular"] = clampf(_num(sd["Specular"], mp["water_specular"]), 0.0, 1.0)
+		if sd.has("Metallic"): mp["surface_metallic"] = clampf(_num(sd["Metallic"], mp["surface_metallic"]), 0.0, 1.0)
+		if sd.has("Roughness"): mp["surface_roughness"] = clampf(_num(sd["Roughness"], mp["surface_roughness"]), 0.0, 1.0)
+		if sd.has("Phase"): mp["phase_g"] = clampf(_num(sd["Phase"], mp["phase_g"]), -0.95, 0.95)
+		if sd.has("Whitewater"): mp["whitewater"] = maxf(0.0, _num(sd["Whitewater"], mp["whitewater"]))
+		if sd.has("Capillary strength"): mp["capillary_strength"] = clampf(_num(sd["Capillary strength"], mp["capillary_strength"]), 0.0, 2.0)
+		if sd.has("Capillary frequency"): mp["capillary_frequency"] = clampf(_num(sd["Capillary frequency"], mp["capillary_frequency"]), 0.001, 1.0)
+		if sd.has("Glint radiance"): mp["glint_radiance"] = clampf(_num(sd["Glint radiance"], mp["glint_radiance"]), 0.0, 5.0)
+	if vectors is Dictionary:
+		var vd := vectors as Dictionary
+		if vd.has("Base Color"): mp["base_color"] = _vec3(vd["Base Color"], mp["base_color"])
+		if vd.has("Absorption"): mp["absorption"] = _vec4(vd["Absorption"], mp["absorption"])
+		if vd.has("Scattering"): mp["scattering"] = _vec4(vd["Scattering"], mp["scattering"])
+		if vd.has("Sky scatter radiance"): mp["sky_scatter_radiance"] = _vec3(vd["Sky scatter radiance"], mp["sky_scatter_radiance"])
+		if vd.has("ColorScaleBehindWater"): mp["color_scale_behind_water"] = _vec3(vd["ColorScaleBehindWater"], Vector3.ONE)
 
 static func _translate_flip_emitter(source: Resource, effect: Resource, params: Dictionary, sec_cfg: Dictionary) -> Resource:
 	var controls: Resource = null
@@ -471,6 +550,8 @@ static func _translate_flip_emitter(source: Resource, effect: Resource, params: 
 	var kernel_op: Resource = null
 	var boundary_ops: Array[Resource] = []
 	var has_nq_raster := false
+	var has_rfx_tank_profile := false
+	var has_rfx_transport := false
 	var interp_spawning := false
 	var spawn_reads_sdf := false
 	var spawn_has_kill := false
@@ -520,6 +601,10 @@ static func _translate_flip_emitter(source: Resource, effect: Resource, params: 
 				boundary_ops.append(op)
 			elif mn.contains("Grid3D_FLIP_RasterizeNQParticles"):
 				has_nq_raster = true
+			elif mn.contains("RFX_TankInitialProfile"):
+				has_rfx_tank_profile = true
+			elif mn.contains("RFX_FreeSurfaceTransport"):
+				has_rfx_transport = true
 			elif op.operation_kind == "assignment" and st.stage_name == "ParticleSpawn":
 				if mn == "Particles.Velocity" or mn.ends_with(".Velocity"):
 					vel_assign_op = op
@@ -764,6 +849,10 @@ static func _translate_flip_emitter(source: Resource, effect: Resource, params: 
 	mat.set_shader_parameter("surface_roughness", mat_params["surface_roughness"])
 	mat.set_shader_parameter("whitewater", mat_params["whitewater"])
 	mat.set_shader_parameter("refraction_strength", mat_params["refraction_strength"])
+	mat.set_shader_parameter("sky_scatter_radiance", mat_params.get("sky_scatter_radiance", Vector3.ZERO))
+	mat.set_shader_parameter("capillary_strength", mat_params.get("capillary_strength", 0.0))
+	mat.set_shader_parameter("capillary_frequency", mat_params.get("capillary_frequency", 0.018))
+	mat.set_shader_parameter("glint_radiance", mat_params.get("glint_radiance", 1.0))
 	if mat_params.has("color_scale_behind_water"):
 		mat.set_shader_parameter("color_scale_behind_water", mat_params["color_scale_behind_water"])
 	mat.set_shader_parameter("sdf_tolerance", mat_params["sdf_tolerance"])
@@ -839,6 +928,10 @@ static func _translate_flip_emitter(source: Resource, effect: Resource, params: 
 		"material": mat_params,
 	}
 
+	var rfx_init_ue := _vec3(params.get("User.RFX Initial Flow", params.get("RFX Initial Flow", [0.0, 0.0, 0.0])), Vector3.ZERO)
+	var rfx_init_m := Vector3(rfx_init_ue.y, rfx_init_ue.z, -rfx_init_ue.x) * 0.01
+	var rfx_dom_orig_ue := _vec3(params.get("domain_origin_cm", [0.0, 0.0, 0.0]), Vector3.ZERO)
+
 	var out := Emitter.new()
 	out.stable_id = source.stable_id
 	out.display_name = source.display_name
@@ -865,6 +958,10 @@ static func _translate_flip_emitter(source: Resource, effect: Resource, params: 
 		"particles_per_cell": particles_per_cell,
 		"tank_oversampling": tank_oversampling,
 		"seed_tank_gpu": true,
+		"rfx_tank_profile": has_rfx_tank_profile and water_height_m > 1.0,
+		"rfx_free_surface_transport": has_rfx_transport,
+		"rfx_initial_flow": rfx_init_m,
+		"rfx_domain_origin_ue": rfx_dom_orig_ue,
 		"interpolated_spawning": interp_spawning,
 		"kill_spawn_inside_sdf": kill_spawn_inside_sdf,
 		"ue_reset_dispatches": 10,
@@ -946,6 +1043,19 @@ static func playback(effect: Resource, overrides: Dictionary = {}) -> Resource:
 			translated_names[str(emitter.display_name)] = true
 			if emitter.enabled:
 				sec_cfg = _extract_secondary_config(emitter, params)
+				var ww_json := _find_source_material_json(effect, ["whitewater"])
+				if not ww_json.is_empty():
+					var wvec: Variant = ww_json.get("vector_parameters", ww_json.get("vector", {}))
+					var wsc: Variant = ww_json.get("scalar_parameters", ww_json.get("scalar", {}))
+					if wvec is Dictionary and (wvec as Dictionary).has("Color"):
+						var c := _vec3((wvec as Dictionary)["Color"], Vector3(0.95, 0.98, 1.0))
+						sec_cfg["spray_color"] = c
+						sec_cfg["foam_color"] = c
+					if wsc is Dictionary:
+						var sd := wsc as Dictionary
+						if sd.has("Foam brightness"): sec_cfg["foam_brightness"] = clampf(_num(sd["Foam brightness"], 1.0), 0.05, 3.0)
+						if sd.has("Spray brightness"): sec_cfg["spray_brightness"] = clampf(_num(sd["Spray brightness"], 1.0), 0.05, 3.0)
+						if sd.has("Bubbles brightness"): sec_cfg["bubbles_brightness"] = clampf(_num(sd["Bubbles brightness"], 0.35), 0.0, 2.0)
 
 	var out := Effect.new()
 	out.stable_id = effect.stable_id

@@ -58,10 +58,10 @@ void vertex() {
 			vec3 vel_local = d1.xyz;
 			float spd = length(vel_local);
 
-			// Size profile: spray droplets are fine & crisp, foam expands slightly as it ages, bubbles are small.
+			// Size profile: spray droplets are crisp, foam stays delicate like UE WhitewaterMaterial.
 			float age_scale = (st_idx < 0.5)
-				? mix(0.85, 0.55, rel_age)
-				: ((st_idx < 1.5) ? mix(1.05, 1.45, rel_age) : mix(0.65, 0.85, rel_age));
+				? mix(0.68, 0.42, rel_age)
+				: ((st_idx < 1.5) ? mix(0.64, 0.86, rel_age) : mix(0.45, 0.60, rel_age));
 			float r = base_sprite_size * size_mult * age_scale;
 
 			// Camera-facing billboard axes in local space (MODEL_MATRIX transforms local -> world).
@@ -125,12 +125,13 @@ void fragment() {
 
 	float fade_in = smoothstep(0.0, 0.08, rel_age);
 	float fade_out = pow(max(1.0 - rel_age, 0.0), fade_power);
-	float alpha = clamp(radial * breakup * fade_in * fade_out * v_info.w, 0.0, 1.0);
+	float state_gain = (st_idx < 0.5) ? 0.55 : ((st_idx < 1.5) ? 0.46 : 0.22);
+	float alpha = clamp(radial * breakup * fade_in * fade_out * v_info.w * state_gain, 0.0, 1.0);
 	if (alpha < 0.025) {
 		discard;
 	}
 
-	vec3 col = (st_idx < 0.5) ? spray_color : ((st_idx < 1.5) ? foam_color : bubble_color);
+	vec3 col = (st_idx < 0.5) ? (spray_color * 0.55) : ((st_idx < 1.5) ? (foam_color * 0.58) : (bubble_color * 0.45));
 	ALBEDO = col;
 	ROUGHNESS = (st_idx < 0.5) ? 0.12 : 0.38;
 	SPECULAR = (st_idx < 0.5) ? 0.45 : 0.18;

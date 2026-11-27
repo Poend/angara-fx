@@ -6,6 +6,14 @@ extends RefCounted
 const TO_NIAGARA := Basis(Vector3(0.0, 1.0, 0.0), Vector3(0.0, 0.0, 1.0), Vector3(-1.0, 0.0, 0.0))
 const WhitewaterShader = preload("../materials/flip3d_whitewater.gdshader")
 
+static func _to_vec3_ue(v: Variant, fallback: Vector3) -> Vector3:
+	if v is Vector3:
+		return v
+	if v is Array and (v as Array).size() >= 3:
+		var a := v as Array
+		return Vector3(float(a[0]), float(a[1]), float(a[2]))
+	return fallback
+
 static func _seed_tank(cfg: Dictionary) -> PackedFloat32Array:
 	var h_m: float = float(cfg.get("water_height_m", 0.0))
 	if h_m <= 0.005:
@@ -519,6 +527,12 @@ static func step_all(solvers: Array, delta: float, frame_colliders: Array, param
 		var bcount: int = int(cfg.get("burst_count", 0))
 		var btime: float = float(cfg.get("burst_time", 0.0))
 		var total_span := float(steps_to_run) * step_dt
+		if bool(cfg.get("rfx_free_surface_transport", false)):
+			var bow_c := _to_vec3_ue(user_params.get("User.RFX Bow Centre", user_params.get("RFX Bow Centre", Vector3(0.0, 0.0, -500.0))), Vector3(0.0, 0.0, -500.0))
+			var bow_m := _to_vec3_ue(user_params.get("User.RFX Bow Motion", user_params.get("RFX Bow Motion", Vector3.ZERO)), Vector3.ZERO)
+			var rel_f := _to_vec3_ue(user_params.get("User.RFX Release Flow", user_params.get("RFX Release Flow", Vector3.ZERO)), Vector3.ZERO)
+			var dom_o := _to_vec3_ue(user_params.get("domain_origin_cm", cfg.get("rfx_domain_origin_ue", Vector3.ZERO)), Vector3.ZERO)
+			flip.set_rfx_transport(bow_c, bow_m, rel_f, dom_o)
 
 		for s in range(steps_to_run):
 			var prev_age: float = float(entry.get("age", 0.0))

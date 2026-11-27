@@ -132,6 +132,18 @@ class Execution {
     Ref<Texture2DRD> sec_pack_tex;
     Vector2i sec_pack_size = Vector2i(0, 0);
 
+    // Optional RFX_TankInitialProfile & RFX_FreeSurfaceTransport extensions (from imported UE graph)
+    bool rfx_tank_profile = false;
+    bool rfx_free_surface_transport = false;
+    Vector3 rfx_initial_flow = Vector3(0.0f, 0.0f, 0.0f);
+    Vector3 rfx_bow_centre_ue = Vector3(0.0f, 0.0f, 0.0f);
+    Vector3 rfx_bow_motion_ue = Vector3(0.0f, 0.0f, 0.0f);
+    Vector3 rfx_release_flow_ue = Vector3(0.0f, 0.0f, 0.0f);
+    Vector3 rfx_domain_origin_ue = Vector3(0.0f, 0.0f, 0.0f);
+    RID rfx_flight_buf;  // max_particles * 32 bytes: vec4(flight_ue.xyz, age), vec4(site_ue.xyz, pad)
+    RID rfx_params_buf;  // 80 bytes: bow_centre_ue, bow_motion_ue, release_flow_ue, domain_origin_ue, flags_maxsec
+    bool rfx_params_dirty = true;
+
     String initialize_sdf(RenderingDevice *rd, const Dictionary &config);
     void clear_sdf_raster(RenderingDevice *rd);
     void draw_sdf(RenderingDevice *rd, int64_t list);
@@ -150,6 +162,7 @@ class Execution {
     void set_gravity(const Vector3 &g) { gravity = g; }
     void set_colliders(const Array &colliders);
     void set_mesh_colliders(const Array &mesh_entries);
+    void set_rfx_transport(const Vector3 &bow_centre_ue, const Vector3 &bow_motion_ue, const Vector3 &release_flow_ue, const Vector3 &domain_origin_ue);
     void set_profiling_enabled(bool enabled) { profiling_enabled = enabled; }
     Dictionary get_stage_timings() const;
     String step(RenderingDevice *rd, float dt, bool local = true);
@@ -190,6 +203,7 @@ class NBNativeFLIPFluid : public RefCounted {
     static void update_gravity(Ref<NBNativeFLIPFluid> job, Vector3 g);
     static void update_colliders(Ref<NBNativeFLIPFluid> job, Array colliders);
     static void update_mesh_colliders(Ref<NBNativeFLIPFluid> job, Array mesh_entries);
+    static void update_rfx_transport(Ref<NBNativeFLIPFluid> job, Vector3 bow_centre_ue, Vector3 bow_motion_ue, Vector3 release_flow_ue, Vector3 domain_origin_ue);
     static void advance(Ref<NBNativeFLIPFluid> job, float dt);
     static void rebuild_sdf_rt(Ref<NBNativeFLIPFluid> job);
     static void read(Ref<NBNativeFLIPFluid> job, Dictionary receipt);
@@ -209,6 +223,7 @@ class NBNativeFLIPFluid : public RefCounted {
     void set_gravity(const Vector3 &g);
     void set_colliders(const Array &colliders);
     void set_mesh_colliders(const Array &mesh_entries);
+    void set_rfx_transport(const Vector3 &bow_centre_ue, const Vector3 &bow_motion_ue, const Vector3 &release_flow_ue, const Vector3 &domain_origin_ue);
     void set_profiling_enabled(bool enabled);
     Dictionary get_stage_timings() const;
     void step(float dt);

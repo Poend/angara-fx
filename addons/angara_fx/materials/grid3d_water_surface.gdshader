@@ -24,6 +24,10 @@ uniform float refraction_strength : hint_range(0.0, 0.2) = 0.0;
 uniform float sdf_tolerance : hint_range(0.0001, 0.2) = 0.005;
 uniform int max_steps : hint_range(8, 512) = 300;
 uniform bool slw_use_scene_depth = true;
+uniform vec3 sky_scatter_radiance = vec3(0.0, 0.0, 0.0);
+uniform float capillary_strength : hint_range(0.0, 2.0) = 0.0;
+uniform float capillary_frequency : hint_range(0.001, 0.5) = 0.018;
+uniform float glint_radiance : hint_range(0.0, 4.0) = 1.0;
 
 varying vec3 back_uvw;
 varying flat vec3 eye_uvw;
@@ -391,12 +395,25 @@ void fragment() {
 	vec3 behind_color = textureLod(scene_color, refr_uv, 0.0).rgb * color_scale_behind_water;
 
 	// Beer-Lambert optical attenuation + single-scattering albedo (UE cm^-1 -> * 100 m^-1).
-	// In UE M_WaterSDF, ScatteringCoefficients is scaled by Whitewater (0 in M_WaterSDF_Inst).
+	// In UE M_WaterSDF, ScatteringCoefficients is scaled by Whitewater (0 in M_WaterSDF_Inst, a=0.0001),
+	// whereas custom SLW materials (e.g. M_RFX_WaterSurface, a=0.0038) use active volumetric scattering directly.
 	vec3 sigma_a = max(absorption.rgb * absorption.a * 100.0, vec3(0.0));
-	vec3 sigma_s = max(scattering.rgb * scattering.a * 100.0 * whitewater, vec3(0.0));
+	float scatter_scale = (scattering.a > 0.0005) ? 1.0 : whitewater;
+	vec3 sigma_s = max(scattering.rgb * scattering.a * 100.0 * scatter_scale, vec3(0.0));
 	vec3 sigma_t = sigma_a + sigma_s;
 	vec3 transmit = exp(-opt_thickness * sigma_t);
 	vec3 light_transmit = exp(-light_vertical_depth * sigma_t);
+
+	if (capillary_strength > 1.0e-4) {
+		float cf = capillary_frequency * 180.0;
+		vec3 cp = hit_world * cf;
+		float eps = 0.15;
+		float gx = noise3d(cp + vec3(eps, 0.0, 0.0)) - noise3d(cp - vec3(eps, 0.0, 0.0));
+		float gz = noise3d(cp + vec3(0.0, 0.0, eps)) - noise3d(cp - vec3(0.0, 0.0, eps));
+		vec3 cap_world = vec3(gx, 0.0, gz) * (capillary_strength * 0.18);
+		vec3 cap_view = (VIEW_MATRIX * vec4(cap_world, 0.0)).xyz;
+		surf_n_view = normalize(surf_n_view + cap_view);
+	}
 
 	float foam = 0.0;
 	if (whitewater > 1.0e-4) {
@@ -422,9 +439,11 @@ void fragment() {
 	vec3 scatter_albedo = (sigma_s / max(sigma_t, vec3(1.0e-5))) * (vec3(1.0) - transmit) * (1.0 - surface_opacity) * (1.0 - foam);
 
 	NORMAL = surf_n_view;
-	ALBEDO = mix(surface_opacity * base_color, foam_rgb * 0.65, foam);
+	float diffuse_op = (scattering.a > 0.0005) ? 0.0 : surface_opacity;
+	ALBEDO = mix(diffuse_op * base_color, foam_rgb * 0.65, foam);
 	float bg_fresnel = slw_use_scene_depth ? ((sign_at_entry < 0.0) ? (1.0 - fresnel_view) : 1.0) : (1.0 - fresnel_view);
-	EMISSION = (1.0 - surface_opacity) * (1.0 - foam) * bg_fresnel * behind_color * light_transmit * transmit;
+	vec3 sky_inscatter = sky_scatter_radiance * (vec3(1.0) - transmit) * (1.0 - surface_opacity) * (1.0 - foam);
+	EMISSION = (1.0 - surface_opacity) * (1.0 - foam) * bg_fresnel * behind_color * light_transmit * transmit + sky_inscatter;
 	BACKLIGHT = scatter_albedo;
 	ROUGHNESS = max(mix(surface_roughness, 0.45, foam), 0.015);
 	// Map UE Specular (f0 = 0.08 * s) to Godot SPECULAR (f0 = 0.16 * SPECULAR^2).
@@ -462,7 +481,7 @@ void light() {
 		float Vis = 0.5 / max(gv + gl, 1.0e-6);
 		float f0 = 0.08 * water_specular;
 		float F = f0 + (1.0 - f0) * pow(1.0 - VdotH, 5.0);
-		SPECULAR_LIGHT += (D * Vis * F) * NdotL * radiance;
+		SPECULAR_LIGHT += (D * Vis * F) * NdotL * radiance * glint_radiance;
 	}
 
 	// Single Layer Water Henyey-Greenstein volumetric in-scattering.
@@ -472,6 +491,6 @@ void light() {
 		float hg_denom = max(1.0 + g * g - 2.0 * g * cos_theta, 1.0e-4);
 		float hg = (1.0 - g * g) / (4.0 * PI * hg_denom * sqrt(hg_denom));
 		float wrap_nl = max(dot(N, L) * 0.5 + 0.5, 0.0);
-		SPECULAR_LIGHT += BACKLIGHT * (hg * 4.0 * PI) * wrap_nl * radiance;
+		SPECULAR_LIGHT += BACKLIGHT * hg * (LIGHT_COLOR * ATTENUATION) * wrap_nl;
 	}
 }
