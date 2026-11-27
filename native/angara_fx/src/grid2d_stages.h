@@ -85,9 +85,11 @@ class Execution {
     RID flip_vel_old_buf;
     RID flip_press_buf[2];
     RID flip_surf_accum_buf;
+    RID flip_pos_img;
+    Ref<Texture2DRD> flip_pos_texture;
     int flip_vel_idx = 0;
     int flip_press_idx = 0;
-    Pass p_flip_p2g, p_flip_norm, p_flip_div, p_flip_press, p_flip_proj, p_flip_g2p, p_flip_splat, p_flip_publish;
+    Pass p_flip_p2g, p_flip_norm, p_flip_div, p_flip_press, p_flip_proj, p_flip_g2p, p_flip_splat, p_flip_publish, p_flip_pack;
 
     String build_pass(RenderingDevice *rd, Pass &pass, const String &glsl);
     void free_pass(RenderingDevice *rd, Pass &pass);
@@ -96,6 +98,8 @@ class Execution {
     String initialize(RenderingDevice *rd, const Dictionary &config);
     String step(RenderingDevice *rd, float dt, const Dictionary &impulse, bool local = true);
     Ref<Texture2DRD> get_texture() const { return texture; }
+    Ref<Texture2DRD> get_particle_texture() const { return flip_pos_texture; }
+    int get_active_particle_count() const { return flip_particle_count; }
     PackedFloat32Array snapshot(RenderingDevice *rd) const;
     void clear(RenderingDevice *rd);
 };
@@ -120,6 +124,8 @@ class NBNativeGrid2D : public RefCounted {
     String initialize(const Dictionary &config, bool local_device = false);
     void step(float dt, const Dictionary &impulse = Dictionary());
     Ref<Texture2DRD> get_texture() const;
+    Ref<Texture2DRD> get_particle_texture() const;
+    int get_active_particle_count() const;
     PackedFloat32Array snapshot();
     void dispose();
 };

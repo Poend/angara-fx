@@ -2,6 +2,8 @@
 extends RefCounted
 ## Manages NBNativeGrid2D GPU solvers for translated Grid2D fluid systems (Gas 2D, ShallowWater 2D, FLIP 2D).
 
+const FLIP2D_SPRITE_SHADER := preload("../materials/grid2d_flip_sprites.gdshader")
+
 static func _bind_tex(emitter: Dictionary, tex: Texture2D) -> void:
 	if tex == null:
 		return
@@ -43,6 +45,54 @@ static func _create_osc_sphere(emitter: Dictionary, osc: Dictionary) -> MeshInst
 	host.add_child(mi)
 	return mi
 
+static func _create_flip2d_sprites(emitter: Dictionary, grid: NBNativeGrid2D, cfg: Dictionary) -> Dictionary:
+	var host: Node = null
+	for renderer: Dictionary in emitter.get("renderers", []):
+		var inst: Variant = renderer.get("instance")
+		if inst is Node and is_instance_valid(inst) and (inst as Node).get_parent() != null:
+			host = (inst as Node).get_parent()
+			break
+	if host == null:
+		return {}
+	var pos_tex: Texture2D = grid.get_particle_texture()
+	if pos_tex == null:
+		return {}
+	var world_w := maxf(1.0, float(cfg.get("world_w", 10.24)))
+	var world_h := maxf(1.0, float(cfg.get("world_h", 5.12)))
+	var max_parts := clampi(int(cfg.get("max_particles", 65536)), 1024, 262144)
+	var active := clampi(grid.get_active_particle_count(), 0, max_parts)
+
+	var mat := ShaderMaterial.new()
+	mat.shader = FLIP2D_SPRITE_SHADER
+	mat.set_shader_parameter("pos_tex", pos_tex)
+	mat.set_shader_parameter("world_wh", Vector2(world_w, world_h))
+	mat.set_shader_parameter("active_count", active)
+
+	var qm := QuadMesh.new()
+	# Match UE 2DFlipMaterial_Inst 4x4 cm translucent sprite quads.
+	qm.size = Vector2(0.048, 0.048)
+	qm.material = mat
+
+	var mm := MultiMesh.new()
+	mm.transform_format = MultiMesh.TRANSFORM_3D
+	mm.mesh = qm
+	mm.instance_count = max_parts
+	# Initialize all instance transforms to identity (Godot does not pre-fill MultiMesh.buffer).
+	var id_buf := PackedFloat32Array([1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0])
+	while id_buf.size() < max_parts * 12:
+		id_buf.append_array(id_buf)
+	id_buf.resize(max_parts * 12)
+	mm.buffer = id_buf
+	mm.visible_instance_count = active
+	mm.custom_aabb = AABB(Vector3(-world_w * 0.5 - 0.5, -0.5, -0.5), Vector3(world_w + 1.0, world_h + 1.0, 1.0))
+
+	var mmi := MultiMeshInstance3D.new()
+	mmi.name = "Flip2DParticles"
+	mmi.multimesh = mm
+	mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	host.add_child(mmi)
+	return {"node": mmi, "mm": mm, "mat": mat, "max_particles": max_parts, "active": active}
+
 static func setup(emitters: Array, existing: Array) -> Array:
 	dispose(existing)
 	var out: Array = []
@@ -67,6 +117,7 @@ static func setup(emitters: Array, existing: Array) -> Array:
 			})
 		_bind_tex(emitter, grid.get_texture())
 		var osc: Dictionary = cfg.get("oscillating_collider", {"enabled": false})
+		var flip_spr: Dictionary = _create_flip2d_sprites(emitter, grid, cfg) if mode == "flip" else {}
 		out.append({
 			"emitter": emitter,
 			"grid": grid,
@@ -74,6 +125,7 @@ static func setup(emitters: Array, existing: Array) -> Array:
 			"age": 0.0,
 			"rate_carry": 0.0,
 			"osc_mesh": _create_osc_sphere(emitter, osc),
+			"flip_sprites": flip_spr,
 		})
 	return out
 
@@ -170,6 +222,9 @@ static func step_all(solvers: Array, delta: float, frame_colliders: Array, subst
 						impulse["emit_pos_m"] = cfg.get("emit_pos_m", Vector2(5.12, 2.0))
 						impulse["emit_radius_m"] = float(cfg.get("emit_radius_m", 0.5))
 						impulse["emit_vel"] = cfg.get("emit_vel", Vector2(5.0, 0.0))
+						var fs_emit: Dictionary = entry.get("flip_sprites", {})
+						if not fs_emit.is_empty():
+							fs_emit["active"] = mini(int(fs_emit.get("max_particles", 65536)), int(fs_emit.get("active", 0)) + n_emit)
 				if not frame_colliders.is_empty() and frame_colliders[0] is Dictionary:
 					var c0 := frame_colliders[0] as Dictionary
 					var ww := maxf(0.1, float(cfg.get("world_w", 10.24)))
@@ -185,9 +240,31 @@ static func step_all(solvers: Array, delta: float, frame_colliders: Array, subst
 			grid.step(step_dt, impulse)
 
 		_bind_tex(entry.get("emitter", {}), grid.get_texture())
+		var fs: Dictionary = entry.get("flip_sprites", {})
+		if not fs.is_empty():
+			var act := maxi(int(fs.get("active", 0)), grid.get_active_particle_count())
+			act = clampi(act, 0, int(fs.get("max_particles", 65536)))
+			fs["active"] = act
+			var mm_var: Variant = fs.get("mm")
+			if mm_var is MultiMesh:
+				(mm_var as MultiMesh).visible_instance_count = act
+			var mat_var: Variant = fs.get("mat")
+			if mat_var is ShaderMaterial:
+				var sm := mat_var as ShaderMaterial
+				sm.set_shader_parameter("active_count", act)
+				var pt := grid.get_particle_texture()
+				if pt != null and sm.get_shader_parameter("pos_tex") != pt:
+					sm.set_shader_parameter("pos_tex", pt)
 
 static func dispose(solvers: Array) -> void:
 	for entry: Dictionary in solvers:
+		var fs: Dictionary = entry.get("flip_sprites", {})
+		var fnode: Variant = fs.get("node")
+		if is_instance_valid(fnode):
+			var fn := fnode as Node
+			if fn.get_parent() != null:
+				fn.get_parent().remove_child(fn)
+			fn.queue_free()
 		var omi: Variant = entry.get("osc_mesh")
 		if is_instance_valid(omi):
 			var node := omi as Node

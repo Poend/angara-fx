@@ -293,7 +293,7 @@ static func playback(effect: Resource, overrides: Dictionary = {}) -> Resource:
 			"world_size_m": size_m,
 			"dx": dx_m,
 			"gravity": grav_m,
-			"damping": 0.005,
+			"damping": 0.30,
 			"rest_height": rest_h_m,
 			"foam_decay": 1.2,
 			"initial_drop_uv": drop_uv,
@@ -382,6 +382,7 @@ static func playback(effect: Resource, overrides: Dictionary = {}) -> Resource:
 		mat.set_shader_parameter("fluid_mode", 2)
 		mat.set_shader_parameter("use_fire", false)
 		mat.set_shader_parameter("height_scale", 0.0)
+		mat.set_shader_parameter("use_sprite_renderer", true)
 		var qm := QuadMesh.new()
 		qm.size = Vector2(world_w, world_h)
 		qm.material = mat

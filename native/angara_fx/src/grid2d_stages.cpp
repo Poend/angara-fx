@@ -370,10 +370,10 @@ void main() {
         float ring = exp(-5.0 * (u - 0.85) * (u - 0.85));
         float bow = smoothstep(-0.25, 0.75, align) * ring;
         float stern = smoothstep(-0.25, 0.75, -align) * core;
-        float dh = (bow * 0.65 - stern * 0.35) * abs(pc.impulse.x);
-        vec2 lat_push = rdir * (spd * 0.45 * ring);
+        float dh = (bow * 0.42 - stern * 0.22) * abs(pc.impulse.x);
+        vec2 lat_push = rdir * (spd * 0.30 * ring);
         cur.x = max(0.02, cur.x + dh * dt);
-        cur.yz += (v_imp * falloff * 0.35 + lat_push) * dt;
+        cur.yz += (v_imp * falloff * 0.25 + lat_push) * dt;
     } else {
         cur.x = max(0.01, cur.x + pc.impulse.x * falloff * dt);
         cur.yz += v_imp * falloff * dt;
@@ -628,20 +628,25 @@ void main() {
     if (pos.x < lo.x) {
         pos.x = lo.x;
         if (vel.x < 0.0) {
-            vel.y += abs(vel.x) * 0.72;
+            vel.y += abs(vel.x) * 0.96;
             vel.x = 0.0;
         }
     }
     if (pos.x > hi.x) {
         pos.x = hi.x;
         if (vel.x > 0.0) {
-            vel.y += abs(vel.x) * 0.72;
+            vel.y += abs(vel.x) * 0.96;
             vel.x = 0.0;
         }
     }
     if (pos.y < lo.y) {
         pos.y = lo.y;
-        if (vel.y < 0.0) vel.y = 0.0;
+        if (vel.y < 0.0) {
+            if (abs(vel.x) > 0.2) {
+                vel.x += (vel.x >= 0.0 ? 1.0 : -1.0) * abs(vel.y) * 0.22;
+            }
+            vel.y = 0.0;
+        }
     }
     if (pos.y > hi.y) {
         pos.y = hi.y;
@@ -725,6 +730,20 @@ void main() {
 }
 )GLSL";
 
+const char *kFlip2DPackPosGLSL = R"GLSL(
+#version 450
+layout(local_size_x=64,local_size_y=1,local_size_z=1) in;
+layout(set=0,binding=0,std430) readonly buffer Particles { vec4 p[]; } parts;
+layout(set=0,binding=1,rgba32f) uniform writeonly image2D pos_out;
+layout(push_constant,std430) uniform Push { ivec4 cnt; } pc;
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= uint(pc.cnt.x)) return;
+    ivec2 tc = ivec2(int(idx & 511u), int(idx >> 9u));
+    imageStore(pos_out, tc, parts.p[idx]);
+}
+)GLSL";
+
 } // namespace
 
 PackedStringArray grid2d_kernel_sources() {
@@ -733,7 +752,8 @@ PackedStringArray grid2d_kernel_sources() {
                        kGasPressureGLSL, kGasProjectGLSL, kGasAdvectScalarGLSL,
                        kShallowWaterStepGLSL, kSwImpulseGLSL,
                        kFlip2DP2GGLSL, kFlip2DNormGLSL, kFlip2DDivGLSL, kFlip2DPressGLSL,
-                       kFlip2DProjGLSL, kFlip2DG2PGLSL, kFlip2DSplatGLSL, kFlip2DPublishGLSL}) {
+                       kFlip2DProjGLSL, kFlip2DG2PGLSL, kFlip2DSplatGLSL, kFlip2DPublishGLSL,
+                       kFlip2DPackPosGLSL}) {
         out.append(code);
     }
     return out;
@@ -1011,6 +1031,15 @@ String Execution::initialize(RenderingDevice *rd, const Dictionary &config) {
         if (!(err = build_pass(rd, p_flip_g2p, kFlip2DG2PGLSL)).is_empty()) return err;
         if (!(err = build_pass(rd, p_flip_splat, kFlip2DSplatGLSL)).is_empty()) return err;
         if (!(err = build_pass(rd, p_flip_publish, kFlip2DPublishGLSL)).is_empty()) return err;
+        if (!(err = build_pass(rd, p_flip_pack, kFlip2DPackPosGLSL)).is_empty()) return err;
+
+        int pos_rows = std::max(1, (flip_max_particles + 511) / 512);
+        flip_pos_img = create_image_2d(rd, Vector2i(512, pos_rows), RenderingDevice::DATA_FORMAT_R32G32B32A32_SFLOAT, Color(0, 0, 0, 0));
+        if (!flip_pos_img.is_valid())
+            return "Could not allocate Grid2D FLIP particle position texture.";
+        if (flip_pos_texture.is_null())
+            flip_pos_texture.instantiate();
+        flip_pos_texture->set_texture_rd_rid(flip_pos_img);
 
         {
             TypedArray<RDUniform> u; u.append(u_ssbo(0, flip_particle_buf)); u.append(u_ssbo(1, flip_p2g_accum_buf));
@@ -1023,6 +1052,10 @@ String Execution::initialize(RenderingDevice *rd, const Dictionary &config) {
         {
             TypedArray<RDUniform> u; u.append(u_ssbo(0, flip_particle_buf)); u.append(u_ssbo(1, flip_surf_accum_buf));
             p_flip_splat.sets[0] = rd->uniform_set_create(u, p_flip_splat.shader, 0);
+        }
+        {
+            TypedArray<RDUniform> u; u.append(u_ssbo(0, flip_particle_buf)); u.append(img_uniform(1, flip_pos_img));
+            p_flip_pack.sets[0] = rd->uniform_set_create(u, p_flip_pack.shader, 0);
         }
         for (int v = 0; v < 2; ++v) {
             TypedArray<RDUniform> ud; ud.append(u_ssbo(0, flip_vel_buf[v])); ud.append(u_ssbo(1, flip_press_buf[0]));
@@ -1061,6 +1094,13 @@ String Execution::initialize(RenderingDevice *rd, const Dictionary &config) {
             rd->compute_list_bind_uniform_set(l, p_flip_publish.sets[0], 0);
             rd->compute_list_set_push_constant(l, ppc, ppc.size());
             rd->compute_list_dispatch(l, (size.x + 7) / 8, (size.y + 7) / 8, 1);
+            rd->compute_list_add_barrier(l);
+            PackedByteArray kpc; kpc.resize(16);
+            kpc.encode_s32(0, flip_particle_count); kpc.encode_s32(4, 0); kpc.encode_s32(8, 0); kpc.encode_s32(12, 0);
+            rd->compute_list_bind_compute_pipeline(l, p_flip_pack.pipeline);
+            rd->compute_list_bind_uniform_set(l, p_flip_pack.sets[0], 0);
+            rd->compute_list_set_push_constant(l, kpc, kpc.size());
+            rd->compute_list_dispatch(l, (flip_particle_count + 63) / 64, 1, 1);
             rd->compute_list_end();
         }
         return "";
@@ -1321,6 +1361,14 @@ String Execution::step(RenderingDevice *rd, float dt, const Dictionary &impulse,
             rd->compute_list_bind_uniform_set(flist, p_flip_publish.sets[flip_vel_idx], 0);
             rd->compute_list_set_push_constant(flist, ppc, ppc.size());
             rd->compute_list_dispatch(flist, gx, gy, 1);
+            rd->compute_list_add_barrier(flist);
+
+            PackedByteArray kpc; kpc.resize(16);
+            kpc.encode_s32(0, flip_particle_count); kpc.encode_s32(4, 0); kpc.encode_s32(8, 0); kpc.encode_s32(12, 0);
+            rd->compute_list_bind_compute_pipeline(flist, p_flip_pack.pipeline);
+            rd->compute_list_bind_uniform_set(flist, p_flip_pack.sets[0], 0);
+            rd->compute_list_set_push_constant(flist, kpc, kpc.size());
+            rd->compute_list_dispatch(flist, pg, 1, 1);
         }
         rd->compute_list_end();
         if (local) { rd->submit(); rd->sync(); }
@@ -1488,11 +1536,14 @@ void Execution::clear(RenderingDevice *rd) {
     free_pass(rd, p_sw_step);
     free_pass(rd, p_sw_impulse);
     free_pass(rd, p_sw_publish);
-    for (Pass *p : {&p_flip_p2g, &p_flip_norm, &p_flip_div, &p_flip_press, &p_flip_proj, &p_flip_g2p, &p_flip_splat, &p_flip_publish})
+    for (Pass *p : {&p_flip_p2g, &p_flip_norm, &p_flip_div, &p_flip_press, &p_flip_proj, &p_flip_g2p, &p_flip_splat, &p_flip_publish, &p_flip_pack})
         free_pass(rd, *p);
     for (RID *r : {&flip_particle_buf, &flip_p2g_accum_buf, &flip_vel_buf[0], &flip_vel_buf[1], &flip_vel_old_buf, &flip_press_buf[0], &flip_press_buf[1], &flip_surf_accum_buf}) {
         if (r->is_valid()) { rd->free_rid(*r); *r = RID(); }
     }
+    if (flip_pos_texture.is_valid())
+        flip_pos_texture->set_texture_rd_rid(RID());
+    if (flip_pos_img.is_valid()) { rd->free_rid(flip_pos_img); flip_pos_img = RID(); }
     flip_particle_count = flip_max_particles = flip_write_cursor = flip_vel_idx = flip_press_idx = 0;
     if (texture.is_valid())
         texture->set_texture_rd_rid(RID());
@@ -1526,6 +1577,8 @@ void NBNativeGrid2D::_bind_methods() {
     ClassDB::bind_method(D_METHOD("initialize", "config", "local_device"), &NBNativeGrid2D::initialize, DEFVAL(false));
     ClassDB::bind_method(D_METHOD("step", "dt", "impulse"), &NBNativeGrid2D::step, DEFVAL(Dictionary()));
     ClassDB::bind_method(D_METHOD("get_texture"), &NBNativeGrid2D::get_texture);
+    ClassDB::bind_method(D_METHOD("get_particle_texture"), &NBNativeGrid2D::get_particle_texture);
+    ClassDB::bind_method(D_METHOD("get_active_particle_count"), &NBNativeGrid2D::get_active_particle_count);
     ClassDB::bind_method(D_METHOD("snapshot"), &NBNativeGrid2D::snapshot);
     ClassDB::bind_method(D_METHOD("dispose"), &NBNativeGrid2D::dispose);
 }
@@ -1572,6 +1625,14 @@ void NBNativeGrid2D::step(float dt, const Dictionary &impulse) {
 
 Ref<Texture2DRD> NBNativeGrid2D::get_texture() const {
     return execution.get_texture();
+}
+
+Ref<Texture2DRD> NBNativeGrid2D::get_particle_texture() const {
+    return execution.get_particle_texture();
+}
+
+int NBNativeGrid2D::get_active_particle_count() const {
+    return execution.get_active_particle_count();
 }
 
 void NBNativeGrid2D::read(Ref<NBNativeGrid2D> job, Dictionary receipt) {

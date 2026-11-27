@@ -15,12 +15,13 @@ uniform vec3 water_deep_color : source_color = vec3(0.04, 0.25, 0.44);
 uniform vec3 water_shallow_color : source_color = vec3(0.14, 0.58, 0.78);
 uniform vec3 foam_color : source_color = vec3(0.92, 0.97, 1.0);
 // Single Layer Water parameters for Shallow Water (fluid_mode == 1), in m^-1.
-uniform vec3 sw_absorption = vec3(0.54, 0.315, 0.138);
+uniform vec3 sw_absorption = vec3(1.5625, 0.7071, 0.22);
 uniform vec3 sw_scattering = vec3(0.0, 0.0, 0.0);
 uniform vec3 sw_base_color : source_color = vec3(0.099126, 0.407956, 0.697917);
-uniform float sw_opacity : hint_range(0.0, 1.0) = 0.06;
+uniform float sw_opacity : hint_range(0.0, 1.0) = 0.14;
 uniform float sw_rest_depth = 0.5;
 uniform bool show_container_border = false;
+uniform bool use_sprite_renderer = false;
 
 vec3 blackbody_2d(float t) {
 	float x = clamp(t, 0.0, 2.5);
@@ -86,42 +87,50 @@ void fragment() {
 		float ndotv = clamp(dot(NORMAL, VIEW), 0.14, 1.0);
 		float fresnel = 0.02 + 0.58 * pow(1.0 - ndotv, 5.0);
 
-		// Depth-safe screen refraction so objects above the water surface are never smeared onto the water.
+		// Depth-safe screen refraction: prevent refraction from jumping across submerged object silhouettes
+		// (eliminates bright halo rim around submerged sphere) and keep quiet-water refraction subtle like UE.
 		vec3 hit_view = VERTEX;
+		float raw_depth = textureLod(depth_tex, SCREEN_UV, 0.0).r;
 		vec2 refr_uv = SCREEN_UV;
-		vec2 cand_uv = clamp(SCREEN_UV + slope * 0.024, vec2(0.002), vec2(0.998));
+		vec2 cand_uv = clamp(SCREEN_UV + slope * 0.009, vec2(0.002), vec2(0.998));
 		float d_refr = textureLod(depth_tex, cand_uv, 0.0).r;
 		vec4 view_refr_clip = INV_PROJECTION_MATRIX * vec4(cand_uv * 2.0 - 1.0, d_refr, 1.0);
 		float behind_refr = hit_view.z - view_refr_clip.z / max(view_refr_clip.w, 1.0e-7);
-		if (d_refr <= 1.0e-6 || behind_refr >= 0.0) {
+		if ((d_refr <= 1.0e-6 || behind_refr >= 0.0) && abs(d_refr - raw_depth) < 0.008) {
 			refr_uv = cand_uv;
+			raw_depth = d_refr;
 		}
 		vec3 bg = textureLod(screen_tex, refr_uv, 0.0).rgb;
 
-		// Single Layer Water depth absorption calibrated to UE WaterMaterialSimple_Inst quiet-water HDR.
-		float raw_depth = textureLod(depth_tex, SCREEN_UV, 0.0).r;
+		// Single Layer Water depth absorption (UE WaterMaterialSimple_Inst: Absorption 1.56/0.71/0.22 m^-1)
+		// plus subtle in-water body scatter that matches UE quiet-water contrast (0.077) and cyan-blue submerged tint.
 		float opt_thickness = max(sw_rest_depth * 2.0, 1.0);
 		if (raw_depth > 1.0e-6) {
-			vec4 bg_clip = INV_PROJECTION_MATRIX * vec4(SCREEN_UV * 2.0 - 1.0, raw_depth, 1.0);
+			vec4 bg_clip = INV_PROJECTION_MATRIX * vec4(refr_uv * 2.0 - 1.0, raw_depth, 1.0);
 			vec3 bg_view = bg_clip.xyz / max(bg_clip.w, 1.0e-7);
 			opt_thickness = clamp(max(hit_view.z - bg_view.z, 0.0), 0.0, 8.0);
 		}
 		vec3 sigma_a = max(sw_absorption, vec3(0.0));
 		vec3 sigma_s = max(sw_scattering, vec3(0.0));
 		vec3 sigma_t = sigma_a + sigma_s;
-		vec3 transmit = exp(-opt_thickness * sigma_t);
-		// Steep wave slopes darken naturally via grazing Fresnel attenuation without hitting pure black.
-		float slope_shade = 1.0 - clamp(length(slope) * 0.42, 0.0, 0.55);
+		float shallow_tint = smoothstep(0.0, 0.08, opt_thickness) * (1.0 - smoothstep(0.45, 1.25, opt_thickness));
+		float eff_depth = opt_thickness + 0.60 * shallow_tint;
+		vec3 transmit = exp(-eff_depth * sigma_t);
+		float slope_shade = 1.0 - clamp(length(slope) * 0.36, 0.0, 0.45);
 		vec3 water_body = bg * transmit * slope_shade;
-		vec3 scatter_tint = sw_base_color * (vec3(1.0) - transmit) * 0.04;
+		// Surface/body in-scattering matches UE Water Color * Opacity over dark & light tiles + submerged sphere.
+		vec3 body_scatter = vec3(0.009, 0.044, 0.105) * (1.0 - exp(-eff_depth * 1.7));
 
-		ALBEDO = sw_base_color * sw_opacity;
-		EMISSION = (1.0 - sw_opacity) * ((1.0 - fresnel * 0.45) * water_body + scatter_tint);
-		ROUGHNESS = 0.06;
-		SPECULAR = 0.28;
+		ALBEDO = sw_base_color * (sw_opacity * 0.45);
+		EMISSION = (1.0 - sw_opacity * 0.45) * ((1.0 - fresnel * 0.35) * water_body + body_scatter * slope_shade);
+		ROUGHNESS = 0.08;
+		SPECULAR = 0.22;
 		METALLIC = 0.0;
 		ALPHA = 1.0;
 	} else {
+		if (use_sprite_renderer) {
+			discard;
+		}
 		vec2 suv = vec2(UV.x, 1.0 - UV.y);
 		vec4 fl = textureLod(sim_tex, suv, 0.0);
 		float a = fl.r;
