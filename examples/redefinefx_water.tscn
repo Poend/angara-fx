@@ -1,0 +1,12 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://redefinefx_water_scene.gd" id="1"]
+
+[node name="RedefineFXWaterScene" type="Node3D"]
+script = ExtResource("1")
+effect_path = "res://imported/redefinefx_iter4/NS_RedefineFX_Water/effect.tres"
+assets_dir = "res://redefinefx_assets/scene_assets"
+contract_dir = "res://redefinefx_assets/contract"
+auto_run_f6 = true
+initial_shot = "A"
+seed_value = 101

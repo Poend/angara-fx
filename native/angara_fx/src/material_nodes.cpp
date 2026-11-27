@@ -82,6 +82,11 @@ Dictionary Context::node(const Dictionary &n, const Dictionary &scope, int outpu
         Variant initial =
             params.get(name, p.get("DefaultValue", channels == 1 ? Variant(0.0) : Variant(Dictionary())));
         value = parameter(kind, name, initial, channels);
+    } else if (op == "CollectionParameter") {
+        String name = text(p, "ParameterName", "Param");
+        Dictionary scalars = parameters.get("scalar", Dictionary());
+        Variant initial = scalars.get(name, p.get("DefaultValue", Variant(1.0)));
+        value = parameter("scalar", name, initial, 1);
     } else if (op == "ParticleColor") {
         value = expression(bool(options.get("batch", false)) ? "nb_particle_color" : "COLOR", 4);
         feature("particle");

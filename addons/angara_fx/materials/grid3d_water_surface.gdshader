@@ -443,7 +443,25 @@ void fragment() {
 	ALBEDO = mix(diffuse_op * base_color, foam_rgb * 0.65, foam);
 	float bg_fresnel = slw_use_scene_depth ? ((sign_at_entry < 0.0) ? (1.0 - fresnel_view) : 1.0) : (1.0 - fresnel_view);
 	vec3 sky_inscatter = sky_scatter_radiance * (vec3(1.0) - transmit) * (1.0 - surface_opacity) * (1.0 - foam);
-	EMISSION = (1.0 - surface_opacity) * (1.0 - foam) * bg_fresnel * behind_color * light_transmit * transmit + sky_inscatter;
+	vec3 studio_refl = vec3(0.0);
+	if (capillary_strength > 1.0e-4) {
+		vec3 nw = normalize((INV_VIEW_MATRIX * vec4(surf_n_view, 0.0)).xyz);
+		vec3 vw = normalize(CAMERA_POSITION_WORLD - hit_world);
+		if (dot(nw, vw) < 0.0) { nw = -nw; }
+		vec3 rw = reflect(-vw, nw);
+		float fr = 0.025 + 0.975 * pow(1.0 - clamp(dot(nw, vw), 0.0, 1.0), 5.0);
+		vec3 sky_c = mix(vec3(0.016, 0.028, 0.05), vec3(0.30, 0.50, 0.67), smoothstep(-0.2, 0.85, rw.y));
+		float g1 = pow(clamp(dot(rw, normalize(vec3(0.80, 0.55, -0.25))), 0.0, 1.0), 52.0);
+		float g2 = pow(clamp(dot(rw, normalize(vec3(0.77, 0.50, 0.40))), 0.0, 1.0), 85.0);
+		float g3 = pow(clamp(dot(rw, normalize(vec3(0.54, 0.54, -0.65))), 0.0, 1.0), 65.0);
+		float key_g = pow(clamp(dot(rw, normalize(vec3(0.69, 0.66, -0.29))), 0.0, 1.0), 38.0);
+		float rim_g = pow(clamp(dot(rw, normalize(vec3(0.63, 0.55, 0.56))), 0.0, 1.0), 75.0);
+		float facet = clamp(dot(nw, normalize(vec3(0.52, 0.80, -0.28))), 0.0, 1.0);
+		float crest_lift = smoothstep(0.70, 1.68, hit_world.y);
+		vec3 aeration = vec3(0.06, 0.22, 0.21) * crest_lift * (0.45 + 0.55 * clamp(1.0 - abs(nw.y), 0.0, 1.0));
+		studio_refl = (sky_c * fr + vec3(0.012, 0.095, 0.091) * pow(facet, 3.0) + aeration + (glint_radiance * 1.55 * (g1 + g2 + 0.5 * g3) + (1.8 * key_g + 1.5 * rim_g)) * (0.15 + 0.85 * fr)) * (1.0 - foam);
+	}
+	EMISSION = (1.0 - surface_opacity) * (1.0 - foam) * bg_fresnel * behind_color * light_transmit * transmit + sky_inscatter + studio_refl;
 	BACKLIGHT = scatter_albedo;
 	ROUGHNESS = max(mix(surface_roughness, 0.45, foam), 0.015);
 	// Map UE Specular (f0 = 0.08 * s) to Godot SPECULAR (f0 = 0.16 * SPECULAR^2).

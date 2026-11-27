@@ -112,7 +112,7 @@ void main() {
         // Exact UE RFX_TankInitialProfile reservoir profile (UE +X = Godot -Z, UE +Y = Godot +X, UE +Z = Godot +Y)
         float u = 1.0 - (float(iz) + 0.5) / float(max(pc.gsize_pad.z, 1));
         float v = (float(ix) + 0.5) / float(max(pc.gsize_pad.x, 1));
-        float wz = (float(iy) + 0.5) / float(max(pc.gsize_pad.y, 1));
+        float wz = (float(max(iy - 2, 0)) + 0.5) / float(max(pc.gsize_pad.y - 2, 1));
         float start = 0.763 + 0.046 * cos(6.28318 * v);
         float crest = smoothstep(start, start + 0.132, u);
         float high = 0.605 + 0.078 * sin(6.28318 * v) + 0.025 * cos(18.85 * v);
@@ -388,6 +388,11 @@ bool eval_colliders(vec3 wpos, int ncol, out vec3 out_vwall) {
             vec3 he = c.ext_type.xyz * sc;
             vec3 q = abs(loc) - he;
             sd = length(max(q, vec3(0.0))) + min(max(q.x, max(q.y, q.z)), 0.0);
+        } else if (ctype == 3) {
+            float r = c.pos_rad.w * max(sc.x, sc.z);
+            float hh = c.ext_type.y * sc.y;
+            vec2 d = vec2(length(loc.xz) - r, abs(loc.y) - hh);
+            sd = min(max(d.x, d.y), 0.0) + length(max(d, vec2(0.0)));
         } else {
             float r = c.pos_rad.w * max(sc.x, sc.z);
             float hh = c.ext_type.y * sc.y;
@@ -398,7 +403,7 @@ bool eval_colliders(vec3 wpos, int ncol, out vec3 out_vwall) {
             best_sd = sd;
             hit = true;
             vec3 rot_v = vec3(dot(c.grad_r0.xyz, rel), dot(c.grad_r1.xyz, rel), dot(c.grad_r2.xyz, rel));
-            float vm = (c.vel_mult.w > 1.2) ? ((ctype == 2) ? 0.32 : 0.85) : c.vel_mult.w;
+            float vm = (c.vel_mult.w > 1.2) ? ((ctype == 2 || ctype == 3) ? 0.52 : 0.90) : c.vel_mult.w;
             out_vwall = (c.vel_mult.xyz + rot_v) * vm;
         }
     }
@@ -776,6 +781,23 @@ bool collide_analytical(vec3 wpos, int ncol, float margin, out vec3 pushed_pos, 
                 else if (q.y >= q.x && q.y >= q.z) { sd = q.y; n_world = u1 * sgn.y; }
                 else { sd = q.z; n_world = u2 * sgn.z; }
             }
+        } else if (ctype == 3) {
+            float r = c.pos_rad.w * max(sc.x, sc.z);
+            float hh = c.ext_type.y * sc.y;
+            float rl = length(loc.xz);
+            vec2 d = vec2(rl - r, abs(loc.y) - hh);
+            sd = min(max(d.x, d.y), 0.0) + length(max(d, vec2(0.0)));
+            vec3 n_loc;
+            if (d.x > 0.0 && d.y > 0.0) {
+                vec2 nr = rl > 1e-5 ? (loc.xz / rl) : vec2(1.0, 0.0);
+                n_loc = normalize(vec3(nr.x * d.x, (loc.y >= 0.0 ? 1.0 : -1.0) * d.y, nr.y * d.x));
+            } else if (d.x >= d.y) {
+                vec2 nr = rl > 1e-5 ? (loc.xz / rl) : vec2(1.0, 0.0);
+                n_loc = vec3(nr.x, 0.0, nr.y);
+            } else {
+                n_loc = vec3(0.0, loc.y >= 0.0 ? 1.0 : -1.0, 0.0);
+            }
+            n_world = normalize(u0 * n_loc.x + u1 * n_loc.y + u2 * n_loc.z);
         } else {
             float r = c.pos_rad.w * max(sc.x, sc.z);
             float hh = c.ext_type.y * sc.y;
@@ -790,7 +812,7 @@ bool collide_analytical(vec3 wpos, int ncol, float margin, out vec3 pushed_pos, 
             vec3 new_rel = pushed_pos - c.pos_rad.xyz;
             vec3 rot_v = vec3(dot(c.grad_r0.xyz, new_rel), dot(c.grad_r1.xyz, new_rel), dot(c.grad_r2.xyz, new_rel));
             out_nrm = n_world;
-            float vm = min(c.vel_mult.w, 1.0) * ((ctype == 2 && c.vel_mult.w > 1.2) ? 0.30 : 1.0);
+            float vm = min(c.vel_mult.w, 1.0) * (((ctype == 2 || ctype == 3) && c.vel_mult.w > 1.2) ? 0.52 : 1.0);
             out_vwall = (c.vel_mult.xyz + rot_v) * vm;
             hit = true;
         }
@@ -824,11 +846,11 @@ void apply_rfx_transport(uint idx, vec3 pos_pre, inout vec3 pos, inout vec3 vel,
     float h2 = fract(sin(float(idx % 14081u) * 2.132) * 18613.43);
     float scatter = step(0.68, h);
     vec3 target = vec3(
-        forward * ((1.35 - 0.44 * rim + 0.17 * (h2 - 0.5)) * speed) + vec2(-forward.y, forward.x) * (lateral * 1.40 + (h2 - 0.5) * 62.0 * scatter),
-        min(410.0, 1.32 * speed + 0.30 * max(in_motion.z, 0.0)) * (1.0 - 0.23 * rim) * (0.94 + 0.09 * h2 + 0.14 * scatter)
+        forward * ((1.46 - 0.46 * rim + 0.18 * (h2 - 0.5)) * speed) + vec2(-forward.y, forward.x) * (lateral * 1.55 + (h2 - 0.5) * 68.0 * scatter),
+        min(492.0, 1.46 * speed + 0.36 * max(in_motion.z, 0.0)) * (1.0 - 0.23 * rim) * (0.94 + 0.09 * h2 + 0.15 * scatter)
     );
-    out_res += max(0.0, target.z - in_inc.z) * vec3(0.0, 0.0, 1.0) * lift * 0.72;
-    out_res.xy = mix(out_res.xy, target.xy, 0.46 * lift);
+    out_res += max(0.0, target.z - in_inc.z) * vec3(0.0, 0.0, 1.0) * lift * 0.83;
+    out_res.xy = mix(out_res.xy, target.xy, 0.49 * lift);
 
     float age = rfx_f.f[idx].flight_age.w;
     vec3 flight = rfx_f.f[idx].flight_age.xyz;
@@ -1062,13 +1084,13 @@ void main() {
         energy += clamp((spd - pc.vthr_sdf.x) / denom, 0.0, 1.0) * pc.vort_vel.w;
     }
     if (near_air) {
-        energy += clamp((spd - 0.85) / 2.6, 0.0, 0.35);
-        energy *= 1.30;
+        energy += clamp((spd - 0.55) / 2.2, 0.0, 0.55);
+        energy *= 1.45;
     }
     if (energy <= 0.01) return;
 
     uint seed = uint(pc.limits_seed.z) ^ (uint(cell) * 747796405u) ^ (uint(pc.limits_seed.w) * 2654435761u);
-    float prob = clamp(energy * pc.bmax_mult.w * pc.bmin_dt.w * 3.6, 0.0, 0.88);
+    float prob = clamp(energy * pc.bmax_mult.w * pc.bmin_dt.w * 4.2, 0.0, 0.90);
     if (rand01(seed) >= prob) return;
 
     uint spawned = atomicAdd(cnt.c[0], 1u);
@@ -1091,10 +1113,15 @@ void main() {
     // Classify initial state: 0=spray (air/crest with upward/fast motion), 1=foam (surface), 2=bubble (submerged)
     float st = 1.0;
     float r_st = rand01(seed);
-    if (sdf_m > fband * 0.30 || (near_air && sdf_m > -fband * 0.45 && (pvel.y > 0.32 || (spd > 1.05 && r_st < 0.24)))) {
+    if (sdf_m > fband * 0.30 || (near_air && sdf_m > -fband * 0.45 && (pvel.y > 0.30 || (spd > 0.95 && r_st < 0.28)))) {
         st = 0.0;
-        pvel.y = max(pvel.y, 0.85 + 1.35 * rand01(seed));
-        wpos.y += cell_sz.y * 0.45;
+        // High bow sheets already have elevation; low foot wakes need a ballistic vertical kick
+        if (wpos.y > 0.78) {
+            pvel.y = clamp(pvel.y * 0.45, -0.5, 1.4);
+        } else {
+            pvel.y = clamp(max(pvel.y, 1.15 + 1.85 * rand01(seed)), 0.8, 3.6);
+            wpos.y += cell_sz.y * 0.55;
+        }
     } else if (sdf_m < -fband) {
         st = 2.0;
     }
@@ -1230,8 +1257,8 @@ void main() {
         );
         float gl = length(g);
         if (gl > 1e-5) {
-            // Pull gently toward free surface (s0 == +0.008 m so foam sits cleanly above SDF raymarch hit)
-            pos -= (g / gl) * clamp(s0 - 0.008, -fband, fband) * clamp(14.0 * dt, 0.0, 0.85);
+            // Pull gently toward free surface (s0 == +0.025 m so foam sits cleanly above SDF raymarch depth buffer)
+            pos -= (g / gl) * clamp(s0 - 0.025, -fband, fband) * clamp(14.0 * dt, 0.0, 0.85);
         }
         if (!one_way && s0 > fband * 2.2) {
             st = 0;
@@ -1812,7 +1839,7 @@ String Execution::step(RenderingDevice *rd, float dt, bool local) {
                 Dictionary c = pending_colliders[i];
                 Vector3 pos = c.get("position", Vector3());
                 String ctype_s = String(c.get("type", "sphere")).to_lower();
-                int ctype = (ctype_s == "box") ? 1 : ((ctype_s == "capsule") ? 2 : 0);
+                int ctype = (ctype_s == "box") ? 1 : ((ctype_s == "capsule") ? 2 : ((ctype_s == "cylinder") ? 3 : 0));
                 float rad = float(double(c.get("radius", 0.5)));
                 Vector3 ext = c.get("extents", Vector3(0.5f, 0.5f, 0.5f));
                 Vector3 vel = c.get("velocity", Vector3());

@@ -435,7 +435,7 @@ static func _to_flip_colliders(raw: Array) -> Array:
 		var ctype := str(c.get("type", "sphere")).to_lower()
 		if ctype == "mesh":
 			ctype = "box"
-		elif ctype not in ["sphere", "box", "capsule"]:
+		elif ctype not in ["sphere", "box", "capsule", "cylinder"]:
 			ctype = "sphere"
 
 		# Support both Niagara-space rows from fluid_collision_domain.gd and direct Godot-meter test dicts.

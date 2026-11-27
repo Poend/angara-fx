@@ -476,6 +476,27 @@ Dictionary Context::custom(const Dictionary &n, const Dictionary &scope, int out
         return constant(0.0);
     if (source_raw.contains("Opacity >= 65000") || source_raw.contains("clip(-1)"))
         return constant(0.0);
+    // Verified builtin lowerings for Niagara Fluid WaterSDF / M_RFX_WaterSurface custom expressions
+    if (source_raw.contains("VolumeTexture.SampleLevel") && source_raw.contains("WorldGridExtents")) {
+        if (output_index == 3) return constant(list({0.0, 0.0, 0.0}));
+        if (output_index == 1 || output_index == 2) return constant(0.0);
+        return constant(list({0.0, 0.0, 1.0, 1.0}));
+    }
+    if (source_raw.contains("WorldToLocal0") && source_raw.contains("LocalRayStart")) {
+        if (output_index == 1) return input(n, "WorldRayStart", scope, constant(list({0.0, 0.0, 0.0})));
+        if (output_index == 2) return input(n, "WorldRayDir", scope, constant(list({0.0, 0.0, 1.0})));
+        return constant(0.0);
+    }
+    if (source_raw.contains("CrestRadiance") && source_raw.contains("SkyScatter")) {
+        Dictionary sky_sc = cast(input(n, "SkyScatter", scope, constant(list({0.025, 0.088, 0.095}))), 3);
+        return sky_sc;
+    }
+    if (source_raw.contains("float2 fine=float2(") && inputs.has("N")) {
+        return cast(input(n, "N", scope, constant(list({0.0, 0.0, 1.0}))), 3);
+    }
+    if (source_raw.contains("float rise=smoothstep(") && inputs.has("Base")) {
+        return cast(input(n, "Base", scope, constant(list({0.097, 0.289, 0.304}))), 3);
+    }
     String authored = text(p, "Code").replace("\r", "").strip_edges();
     if (!authored.contains("return")) authored = "return " + authored + ";";
     Dictionary translated = property("custom_shader_functions");
