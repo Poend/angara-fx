@@ -25,7 +25,24 @@ static func _sha(bytes: PackedByteArray) -> String:
 	ctx.update(bytes)
 	return ctx.finish().hex_encode()
 
+const EXTERNAL_THRESHOLD := 16384
+
+## Size-only fixture: the value of one field is `size` filler bytes.
+static func boundary_fields(size: int) -> Dictionary:
+	var b := PackedByteArray()
+	b.resize(size)
+	return {&"source_snapshot": b}
+
+## Strict rule: external only when total encoded bytes of all fields > threshold.
+static func needs_external(fields: Dictionary) -> bool:
+	var total := 0
+	for k in fields:
+		total += (fields[k] as PackedByteArray).size()
+	return total > EXTERNAL_THRESHOLD
+
 func _init() -> void:
+	for n in [16383, 16384, 16385]:
+		print("boundary total=", n, " external=", needs_external(boundary_fields(n)))
 	var fields := control_fields()
 	for k in fields:
 		print("field ", k, " bytes=", fields[k].size(), " sha256=", _sha(fields[k]))

@@ -35,7 +35,7 @@ Properties/methods: `source_payload: Resource`, `source_changes: Dictionary`, `a
 
 - Sidecar file name: `source_payloads/<logical_id>.res`, where `logical_id = sha256_hex(var_to_bytes(fields))` with `fields` built in canonical order above (keys `StringName`). Saved with compression.
 - `logical_id` ≠ SHA-256 of the physical `.res` file; the physical hash is used for integrity and rollback.
-- External is used only when the total encoded bytes of the fields of one document/emitter exceed **16 384**; small, empty or other-typed values stay inline.
+- External is used only when the total encoded bytes (sum of PackedByteArray.size() over all fields of one document/emitter) **strictly exceed 16 384** (	otal > 16384; exactly 16 384 stays inline); small, empty or other-typed values stay inline.
 - N creates new payloads with the **canonical** script. A legacy sidecar (35 existing `.res`, legacy script) may be reused unchanged on reimport.
 
 ## 5. Control examples
@@ -54,6 +54,11 @@ Canonical-order `fields` (each value is `var_to_bytes` of the dictionary shown):
 `logical_id` = `a2ea5c5fa04630d6c104c843fc26d4f70f089062dc7194b4ad3b046d66e47844`
 → `source_payloads/a2ea5c5fa04630d6c104c843fc26d4f70f089062dc7194b4ad3b046d66e47844.res`.
 (Control fields are far below 16 384 bytes, so in a real import they would stay inline; the example fixes only the hashing recipe.)
+
+### 5.0 Threshold boundary (size-only fixture)
+
+One field source_snapshot = N filler bytes (
+eeds_external in the examples script): N=16383 ? inline; **N=16384 ? inline**; N=16385 ? external sidecar.
 
 ### 5.1 Inline (legacy documents, no payload)
 
