@@ -206,7 +206,7 @@ Dictionary NBNativeTextureBuilder::build(const Dictionary &indexed, const Dictio
         provenance["source_resource_mips"]=resource;
         provenance["first_source_mip"]=first_level;
     }
-    texture->set_meta("niagara_bridge_native_texture", provenance);
+    texture->set_meta("angara_fx_native_texture", provenance);
     result["texture"] = texture;
     result["provenance"] = provenance;
     return result;

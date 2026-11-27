@@ -92,7 +92,7 @@ void NBNativeEffectController::simulate(Node *player, double delta) {
     Ref<NBNativeEffectRevision> revision = rev_v.get_type() == Variant::OBJECT ? Ref<NBNativeEffectRevision>(rev_v) : Ref<NBNativeEffectRevision>();
     NBNativeEffectRevision::RevisionScope revision_scope(revision.ptr());
     StepCacheScope step_cache(player, delta);
-    const bool profile=bool(player->get_meta("niagara_bridge_profile_renderer",false));
+    const bool profile=bool(player->get_meta("angara_fx_profile_renderer",false));
     Dictionary phases;
     auto phase_start=profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
     auto mark=[&](const char *name) {
@@ -401,7 +401,7 @@ void NBNativeEffectController::simulate(Node *player, double delta) {
     flush_pending_pods();
     mark("emitter_tail");
     finish_simulate_after_pods(player);
-    if(profile) player->set_meta("niagara_bridge_simulation_timings_usec",phases);
+    if(profile) player->set_meta("angara_fx_simulation_timings_usec",phases);
 }
 
 void NBNativeEffectController::finish_simulate_after_pods(Node *player) {
@@ -534,7 +534,7 @@ void NBNativeEffectController::simulate_collect_pods(Node *player, double delta,
         }
         out_pods.resize(player_pod_start);
     };
-    const bool profile_p1 = bool(player->get_meta("niagara_bridge_profile_renderer", false));
+    const bool profile_p1 = bool(player->get_meta("angara_fx_profile_renderer", false));
     double t_setup = 0., t_sched = 0., t_prep = 0., t_fallback = 0.;
     int n_pod = 0, n_skip = 0, n_fb = 0;
     auto p1_now = [&]() { return profile_p1 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point(); };
@@ -822,7 +822,7 @@ void NBNativeEffectController::simulate_collect_pods(Node *player, double delta,
         d["n_pod"] = n_pod;
         d["n_skip"] = n_skip;
         d["n_fb"] = n_fb;
-        player->set_meta("niagara_bridge_p1_timings_usec", d);
+        player->set_meta("angara_fx_p1_timings_usec", d);
     }
 }
 } // namespace godot

@@ -236,7 +236,7 @@ TypedArray<String> NBNativeRasterPass::submit_surface(Node *owner, MeshInstance3
             errors.append("Native raster requires sealed triangle ShaderMaterials.");
             continue;
         }
-        bool batch = material->has_meta("niagara_bridge_system_material");
+        bool batch = material->has_meta("angara_fx_system_material");
         Ref<Script> program_type = batch ? system : material_program;
         const bool stock_prog = program_type.is_valid() &&
             program_type->get_path() == (batch ? "res://addons/angara_fx/materials/conversion/system_material_program.gd"
@@ -378,7 +378,7 @@ void NBNativeRasterPass::remove_particle_lights(Node *owner) {
     }
 }
 void NBNativeRasterPass::submit_player(Node *owner, const Array &instances) {
-    const bool profile=owner && bool(owner->get_meta("niagara_bridge_profile_renderer",false));
+    const bool profile=owner && bool(owner->get_meta("angara_fx_profile_renderer",false));
     Dictionary phases;
     auto phase_start=profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
     auto mark=[&](const char *name) {
@@ -687,7 +687,7 @@ void NBNativeRasterPass::submit_player(Node *owner, const Array &instances) {
         }
     }
     mark("tail");
-    if(profile) owner->set_meta("niagara_bridge_refraction_timings_usec",phases);
+    if(profile) owner->set_meta("angara_fx_refraction_timings_usec",phases);
     Variant owner_wr;
     if (auto *rev_wr = NBNativeEffectRevision::current_revision) {
         if (rev_wr->cached_owner_weakref.get_type() == Variant::NIL)

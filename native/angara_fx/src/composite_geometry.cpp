@@ -37,7 +37,7 @@ NBGeometryPacket NBNativeRendererGeometry::composite_packet_native(
     const Dictionary &builtins, int64_t tick) {
     NBGeometryPacket result;
     Node3D *profile_host =
-        (host && bool(host->get_meta("niagara_bridge_profile_renderer", false))) ? host : nullptr;
+        (host && bool(host->get_meta("angara_fx_profile_renderer", false))) ? host : nullptr;
     Dictionary phases;
     auto phase_start=profile_host ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
     auto mark=[&](const char *name) {
@@ -302,7 +302,7 @@ NBGeometryPacket NBNativeRendererGeometry::composite_packet_native(
     }
     if (bounds) result.bounds = *bounds;
     mark("fallback_tail");
-    if(profile_host) profile_host->set_meta("niagara_bridge_geometry_timings_usec",phases);
+    if(profile_host) profile_host->set_meta("angara_fx_geometry_timings_usec",phases);
     return result;
 }
 Array NBNativeRendererGeometry::packet_records(const std::vector<NBGeometryRecord> &records) {

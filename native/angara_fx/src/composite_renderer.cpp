@@ -149,7 +149,7 @@ void NBNativeCompositeRenderer::configure(Node3D *parent, const Ref<ShaderMateri
     }
     material = value;
     cached_mixed_lighting =
-        bool(Dictionary(material->get_meta("niagara_bridge_system_material", Dictionary())).get("mixed_lighting", false));
+        bool(Dictionary(material->get_meta("angara_fx_system_material", Dictionary())).get("mixed_lighting", false));
     cached_mesh_meta_set = false;
     material->set_render_priority(priority);
     bounds_context["materials"] = Array::make(material);
@@ -772,7 +772,7 @@ void NBNativeCompositeRenderer::update_packet(const std::vector<NBGeometryRecord
     dyn_idx_cap = 0;
     dyn_prev_ic = 0;
     if (!cached_mesh_meta_set) {
-        mesh->set_meta("niagara_bridge_immutable_geometry", true);
+        mesh->set_meta("angara_fx_immutable_geometry", true);
         cached_mesh_meta_set = true;
     }
     uint64_t flags = (uint64_t(Mesh::ARRAY_CUSTOM_RGBA_FLOAT) << Mesh::ARRAY_FORMAT_CUSTOM0_SHIFT) |
@@ -1355,7 +1355,7 @@ void NBNativeCompositeRenderer::commit_pod_upload(const NBCompositePodUpload &up
     }
     Ref<ArrayMesh> mesh = draw_mesh;
     if (!cached_mesh_meta_set) {
-        mesh->set_meta("niagara_bridge_immutable_geometry", true);
+        mesh->set_meta("angara_fx_immutable_geometry", true);
         cached_mesh_meta_set = true;
     }
     RenderingServer *rs = RenderingServer::get_singleton();

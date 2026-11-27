@@ -67,7 +67,7 @@ Variant NBNativeRasterBuffers::material_signature_memoized(const Ref<Material> &
         std::vector<Variant> uniform_names;
         int64_t code_hash = NBNativeMaterialPrograms::shader_code_hash_and_uniforms(shader, uniform_names);
         hash = hash_murmur3_one_32(Variant(code_hash).recursive_hash(1), hash);
-        Dictionary program = material->get_meta("niagara_bridge_material_program", Dictionary());
+        Dictionary program = material->get_meta("angara_fx_material_program", Dictionary());
         uint32_t header_hash = 0, defaults_hash = 0;
         bool program_hashes_cached = false;
         if (current_revision) {

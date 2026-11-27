@@ -78,7 +78,7 @@ var _saved_revision: NBNativeEffectRevision
 var _fluid_domain := preload("fluid_collision_domain.gd").new()
 var _fluid_frame_colliders: Array = []
 var _fluid_needs_scene_step: bool:
-	get: return not fluid_collider_nodes.is_empty() or not _fluid_domain.overlaps.is_empty() or not _fluid_frame_colliders.is_empty()
+	get: return not _flip3d_solvers.is_empty() or not _grid2d_fluid_solvers.is_empty() or not fluid_collider_nodes.is_empty() or not _fluid_domain.overlaps.is_empty() or not _fluid_frame_colliders.is_empty()
 @export_group("")
 var _attached_volume_sequences: Array[Dictionary] = []
 ## Instance-only parameter values, keyed by their full Niagara name (User.Name).
@@ -271,6 +271,11 @@ var _refraction_distance_culled: bool = false
 var _base_spawn_count_scale: float = -1.0
 var _pool_reparenting: bool = false
 var _dropped_realtime_seconds: float = 0.0
+## Whole fixed ticks dropped by the per-frame budget of the player's own accumulator.
+var _dropped_substeps: int = 0
+## Collision players step from _physics_process; its queue holds at most 0.1 s.
+var _physics_input_seconds: float = 0.0
+var _dropped_physics_seconds: float = 0.0
 var _missing_camera_reported: bool = false
 var _hidden_effect_reported: bool = false
 var _shared_master_role: bool = false
@@ -563,7 +568,11 @@ func _process(delta: float) -> void:
 
 func _physics_process(delta: float) -> void:
 	if _uses_collision and autoplay and playing:
-		_physics_pending_delta = minf(_physics_pending_delta + delta, 0.1)
+		var queued_before := _physics_pending_delta
+		var queued := queued_before + delta
+		_physics_pending_delta = minf(queued, 0.1)
+		_dropped_physics_seconds += queued - _physics_pending_delta
+		_physics_input_seconds += _physics_pending_delta - queued_before
 		var cur_frame := Engine.get_process_frames()
 		if cur_frame == _last_physics_render_frame:
 			return
@@ -606,6 +615,9 @@ func fast_reset_for_pool() -> bool:
 	_frustum_culled = false
 	_set_skip_render_sync(false)
 	_dropped_realtime_seconds = 0.0
+	_dropped_substeps = 0
+	_physics_input_seconds = 0.0
+	_dropped_physics_seconds = 0.0
 	_missing_camera_reported = false
 	_hidden_effect_reported = false
 	var xform := global_transform
@@ -703,6 +715,9 @@ func restart_with_compiled_plan(target_effect: Resource, prepared_plan: Dictiona
 	_frustum_culled = false
 	_set_skip_render_sync(false)
 	_dropped_realtime_seconds = 0.0
+	_dropped_substeps = 0
+	_physics_input_seconds = 0.0
+	_dropped_physics_seconds = 0.0
 	_missing_camera_reported = false
 	_hidden_effect_reported = false
 	NBNativeEffectController.invalidate_authoring_caches(self)
@@ -737,6 +752,9 @@ func restart() -> void:
 	_frustum_culled = false
 	_set_skip_render_sync(false)
 	_dropped_realtime_seconds = 0.0
+	_dropped_substeps = 0
+	_physics_input_seconds = 0.0
+	_dropped_physics_seconds = 0.0
 	_missing_camera_reported = false
 	_hidden_effect_reported = false
 	NBNativeEffectController.invalidate_authoring_caches(self)
@@ -938,7 +956,7 @@ func get_lifecycle_snapshot() -> Dictionary:
 	return {"system": _system_state.duplicate(true), "emitters": emitters, "failed": _lifecycle_failed}
 
 func get_clock_statistics() -> Dictionary:
-	return {"source_fixed_tick": _source_clock != null, "source_variable_tick":_source_variable_tick, "simulation_step": _run_step, "simulation_age": simulation_time, "simulation_ticks": _tick, "engine_age": _source_clock.engine_age if _source_clock != null else simulation_time + _accumulator, "max_substeps": _source_clock.max_substeps if _source_clock != null else (1 if _source_variable_tick else 3600), "dropped_substeps": _source_clock.dropped_substeps if _source_clock != null else 0, "dropped_realtime_seconds": _dropped_realtime_seconds}
+	return {"source_fixed_tick": _source_clock != null, "source_variable_tick":_source_variable_tick, "simulation_step": _run_step, "simulation_age": simulation_time, "simulation_ticks": _tick, "engine_age": _source_clock.engine_age if _source_clock != null else simulation_time + _accumulator, "max_substeps": _source_clock.max_substeps if _source_clock != null else (1 if _source_variable_tick else 3600), "dropped_substeps": (_source_clock.dropped_substeps if _source_clock != null else 0) + _dropped_substeps, "dropped_realtime_seconds": _dropped_realtime_seconds, "physics_input_seconds": _physics_input_seconds, "dropped_physics_seconds": _dropped_physics_seconds}
 
 func _resync_shared_registration() -> void:
 	if _shared_follower_active and is_inside_tree():
@@ -1009,8 +1027,11 @@ func advance(seconds: float) -> void:
 			emitter["_exported_data"].clear()
 		if emitter.has("_grid2d_splats"):
 			emitter["_grid2d_splats"].clear()
+	var prev_tick := _tick
 	NBNativeEffectController.advance(self,seconds,Compiler)
-	_flush_post_step_interfaces(seconds)
+	var ticks_advanced := 1 if _source_variable_tick else maxi(0, _tick - prev_tick)
+	var step_dt := seconds if _source_variable_tick else _run_step
+	_flush_post_step_interfaces(seconds, ticks_advanced, step_dt)
 	if not _attached_volume_sequences.is_empty():
 		for entry: Dictionary in _attached_volume_sequences:
 			var seq: NBNativeVolumeSequence = entry.get("sequence")
@@ -1333,6 +1354,17 @@ func get_fluid_telemetry() -> Array[Dictionary]:
 			"domain_m": "%.2fx%.2fx%.2fm" % [sz.x, sz.y, sz.z],
 			"cell_cm": "%.2f cm" % cell_cm,
 			"particles": "%d particles" % pc,
+			"particle_count": pc,
+			"total_births": flip.get_total_emitted_births(),
+			"vram_bytes": flip.get_allocated_vram_bytes(),
+			"solver_age_s": float(entry.get("age", 0.0)),
+			"solver_ticks": int(entry.get("ticks", 0)),
+			"spray_droplets": (entry.get("droplets", []) as Array).size(),
+			"spray_cpu_us": float(entry.get("last_spray_cpu_us", 0.0)),
+			"stage_timings": flip.get_stage_timings(),
+			"quality_profile": str(cfg.get("quality_profile", "source")),
+			"authored_parameters": cfg.get("authored_parameters", {}),
+			"effective_parameters": cfg.get("effective_parameters", {}),
 			"summary": "%dx%dx%d FLIP (%dk)" % [gs.x, gs.y, gs.z, pc / 1000],
 		})
 	for entry: Dictionary in _grid2d_fluid_solvers:
@@ -1346,6 +1378,7 @@ func get_fluid_telemetry() -> Array[Dictionary]:
 			"resolution": "%dx%d" % [w, h],
 			"domain_m": "2D Grid",
 			"cell_cm": "%.2f cm" % cell_cm,
+			"solver_age_s": float(entry.get("age", 0.0)),
 			"particles": "GPU 2D Compute",
 			"summary": "%dx%d 2D (%s)" % [w, h, m],
 		})
@@ -1377,7 +1410,7 @@ func _sync_audio_spectrum_if_needed() -> void:
 	_instance_parameters["User.AudioSpectrum"] = _audio_bands_cache
 	_instance_parameters["User.AudioAmplitude"] = peak
 
-func _flush_post_step_interfaces(delta: float) -> void:
+func _flush_post_step_interfaces(delta: float, substeps: int = -1, step_dt: float = 1.0 / 60.0) -> void:
 	for emitter: Dictionary in _emitters:
 		var exp: Array = emitter.get("_exported_data", [])
 		if not exp.is_empty():
@@ -1405,10 +1438,11 @@ func _flush_post_step_interfaces(delta: float) -> void:
 			var g: Grid2D = _grid2d_map[k]
 			if g != null:
 				g.step(delta)
+	var pbasis := global_transform.basis if is_inside_tree() else transform.basis
 	if not _flip3d_solvers.is_empty():
-		Flip3D.step_all(_flip3d_solvers, delta, _fluid_frame_colliders, user_parameters.get("Emitter.SceneColliders", []))
+		Flip3D.step_all(_flip3d_solvers, delta, _fluid_frame_colliders, user_parameters.get("Emitter.SceneColliders", []), substeps, step_dt, pbasis, user_parameters, source_spawn_count_scale)
 	if not _grid2d_fluid_solvers.is_empty():
-		Grid2DFluid.step_all(_grid2d_fluid_solvers, delta, _fluid_frame_colliders)
+		Grid2DFluid.step_all(_grid2d_fluid_solvers, delta, _fluid_frame_colliders, substeps, step_dt, source_spawn_count_scale)
 
 func _update_curated(emitter: Dictionary, delta: float) -> void:
 	var frame := _context_frame()

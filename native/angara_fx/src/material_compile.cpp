@@ -357,7 +357,7 @@ Dictionary Context::run() {
     for (int64_t i = 0; i < keys.size(); ++i) {
         Ref<Texture2D> texture = textures[keys[i]];
         Dictionary provenance =
-            texture.is_valid() ? Dictionary(texture->get_meta("niagara_bridge_native_texture", Dictionary()))
+            texture.is_valid() ? Dictionary(texture->get_meta("angara_fx_native_texture", Dictionary()))
                                : Dictionary();
         formats[keys[i]] = text(provenance, "native_format");
     }

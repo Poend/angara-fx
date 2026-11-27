@@ -16,9 +16,9 @@ String NBNativeRasterProgram::source_key(const Ref<ShaderMaterial> &material) {
         if (found != revision->saved_source_keys.end())
             return found->second;
     }
-    bool system = material->has_meta("niagara_bridge_system_program");
+    bool system = material->has_meta("angara_fx_system_program");
     Dictionary data =
-        material->get_meta(system ? "niagara_bridge_system_program" : "niagara_bridge_material_program");
+        material->get_meta(system ? "angara_fx_system_program" : "angara_fx_material_program");
     String source = text(data, system ? "context_sha256" : "graph_sha256");
     Array formats;
     if (system) {
@@ -26,7 +26,7 @@ String NBNativeRasterProgram::source_key(const Ref<ShaderMaterial> &material) {
         for (int64_t i = 0; i < contexts.size(); ++i) {
             Dictionary context = contexts[i];
             Ref<ShaderMaterial> source = context["material"];
-            Dictionary program = source->get_meta("niagara_bridge_material_program");
+            Dictionary program = source->get_meta("angara_fx_material_program");
             formats.append(program["native_texture_formats"]);
         }
     } else

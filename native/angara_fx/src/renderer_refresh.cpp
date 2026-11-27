@@ -245,7 +245,7 @@ bool NBNativeRendererGeometry::validate_temporal(Node3D *host) {
                 Ref<Material> material = materials[index];
                 if (material.is_null())
                     continue;
-                Dictionary conversion = material->get_meta("niagara_bridge_conversion", Dictionary());
+                Dictionary conversion = material->get_meta("angara_fx_conversion", Dictionary());
                 Array requirements = conversion.get("requirements", Array());
                 if (!requirements.has("temporal_view_requires_TAA_disabled_in_source_and_target"))
                     continue;

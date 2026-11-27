@@ -3,30 +3,72 @@ render_mode cull_front, depth_draw_always, specular_schlick_ggx;
 
 // Signed centimetres in a unit cube scaled to the simulated domain.
 uniform sampler3D surface_sdf : filter_linear, repeat_disable;
+uniform sampler3D surface_sdf_coarse : filter_nearest, repeat_disable;
+uniform bool has_coarse_sdf = false;
 uniform sampler3D velocity_field : filter_linear, repeat_disable;
-uniform sampler2D scene_color : hint_screen_texture, filter_linear_mipmap, repeat_disable;
+uniform sampler2D scene_color : hint_screen_texture, filter_linear, repeat_disable;
 uniform sampler2D scene_depth : hint_depth_texture, filter_nearest, repeat_disable;
-uniform vec4 absorption = vec4(0.78, 0.18, 0.045, 0.085);
-uniform vec4 scattering = vec4(0.10, 0.58, 0.76, 0.24);
-uniform float whitewater = 1.0;
-uniform vec3 base_color = vec3(0.06, 0.44, 0.68);
-uniform float surface_opacity : hint_range(0, 1) = 0.04;
-uniform float water_specular : hint_range(0, 1) = 0.92;
-uniform float surface_roughness : hint_range(0, 1) = 0.022;
-uniform float refraction_strength : hint_range(0.0, 0.2) = 0.055;
-uniform int max_steps : hint_range(8, 512) = 320;
+
+// Unreal Single Layer Water parameters (Absorption/Scattering in RGB * A cm^-1 -> * 100.0 m^-1).
+uniform vec4 absorption = vec4(0.60, 0.05, 0.02, 0.056);
+uniform vec4 scattering = vec4(1.0, 1.0, 1.0, 0.0001);
+uniform float phase_g : hint_range(-0.95, 0.95) = 0.0;
+uniform vec3 color_scale_behind_water = vec3(1.0, 1.0, 1.0);
+uniform float whitewater = 0.0;
+uniform vec3 base_color = vec3(0.381193, 0.697917, 0.649109);
+uniform float surface_opacity : hint_range(0.0, 1.0) = 0.0;
+uniform float water_specular : hint_range(0.0, 1.0) = 0.255;
+uniform float surface_metallic : hint_range(0.0, 1.0) = 0.0;
+uniform float surface_roughness : hint_range(0.0, 1.0) = 0.02;
+uniform float refraction_strength : hint_range(0.0, 0.2) = 0.0;
+uniform float sdf_tolerance : hint_range(0.0001, 0.2) = 0.005;
+uniform int max_steps : hint_range(8, 512) = 300;
+uniform bool slw_use_scene_depth = true;
 
 varying vec3 back_uvw;
 varying flat vec3 eye_uvw;
 varying flat vec3 domain_m;
 varying flat vec3 ortho_ray;
+varying flat vec3 active_u_min;
+varying flat vec3 active_u_max;
+varying flat mat4 box_to_view;
+varying flat mat3 box_rot_view;
 
 void vertex() {
 	mat4 world_to_box = inverse(MODEL_MATRIX);
 	eye_uvw = (world_to_box * vec4(CAMERA_POSITION_WORLD, 1.0)).xyz + 0.5;
 	domain_m = vec3(length(MODEL_MATRIX[0].xyz), length(MODEL_MATRIX[1].xyz), length(MODEL_MATRIX[2].xyz));
 	ortho_ray = (world_to_box * vec4(-INV_VIEW_MATRIX[2].xyz, 0.0)).xyz;
-	back_uvw = VERTEX + 0.5;
+	box_to_view = VIEW_MATRIX * MODEL_MATRIX;
+	box_rot_view = mat3(
+		normalize((VIEW_MATRIX * vec4(MODEL_MATRIX[0].xyz, 0.0)).xyz),
+		normalize((VIEW_MATRIX * vec4(MODEL_MATRIX[1].xyz, 0.0)).xyz),
+		normalize((VIEW_MATRIX * vec4(MODEL_MATRIX[2].xyz, 0.0)).xyz)
+	);
+	active_u_min = vec3(0.0);
+	active_u_max = vec3(1.0);
+	vec3 v_local = VERTEX;
+	if (has_coarse_sdf && textureSize(surface_sdf_coarse, 0).x >= 4) {
+		vec2 m0 = texelFetch(surface_sdf_coarse, ivec3(0, 0, 0), 0).ba;
+		if (m0.x < 0.5) {
+			v_local = vec3(0.0);
+		} else {
+			vec2 m1 = texelFetch(surface_sdf_coarse, ivec3(1, 0, 0), 0).ba;
+			vec2 m2 = texelFetch(surface_sdf_coarse, ivec3(2, 0, 0), 0).ba;
+			vec2 m3 = texelFetch(surface_sdf_coarse, ivec3(3, 0, 0), 0).ba;
+			if (m3.y > 0.5) {
+				vec3 umin = clamp(vec3(m0.y, m1.x, m1.y), vec3(0.0), vec3(1.0));
+				vec3 umax = clamp(vec3(m2.x, m2.y, m3.x), umin + vec3(1.0e-3), vec3(1.0));
+				active_u_min = umin;
+				active_u_max = umax;
+				v_local = mix(umin, umax, VERTEX + 0.5) - 0.5;
+			}
+		}
+	} else if (has_coarse_sdf && texelFetch(surface_sdf_coarse, ivec3(0), 0).b < 0.5) {
+		v_local = vec3(0.0);
+	}
+	VERTEX = v_local;
+	back_uvw = v_local + 0.5;
 }
 
 float sample_metres(vec3 uvw) {
@@ -69,37 +111,85 @@ void fragment() {
 	ivec3 texture_dims = textureSize(surface_sdf, 0);
 	if (any(lessThan(texture_dims, ivec3(2)))) { discard; }
 	bool orthographic = PROJECTION_MATRIX[3][3] > 0.5;
-	vec3 ray = orthographic ? ortho_ray : (back_uvw - eye_uvw) / max(length((back_uvw - eye_uvw) * domain_m), 0.00001);
-	vec3 origin = orthographic ? back_uvw - ray * length(domain_m) : eye_uvw;
-	vec3 safe_dir = mix(vec3(1.0e-9), ray, greaterThan(abs(ray), vec3(1.0e-9)));
-	vec3 t0 = -origin / safe_dir;
-	vec3 t1 = (1.0 - origin) / safe_dir;
-	vec3 entry = min(t0, t1);
-	vec3 exit_t = max(t0, t1);
-	float t = max(0.0, max(entry.x, max(entry.y, entry.z)));
+	vec3 ray_raw = orthographic ? ortho_ray : (back_uvw - eye_uvw);
+	float ray_world_len = max(length(ray_raw * domain_m), 1.0e-6);
+	vec3 ray = ray_raw / ray_world_len;
+	float diag_m = length(domain_m);
+	vec3 origin = orthographic ? (back_uvw - ray * (diag_m * 2.0)) : eye_uvw;
+
+	vec3 box_lo = clamp(active_u_min, vec3(0.0), vec3(1.0));
+	vec3 box_hi = clamp(active_u_max, box_lo + vec3(1.0e-4), vec3(1.0));
+	bvec3 ray_nz0 = greaterThan(abs(ray), vec3(1.0e-8));
+	if ((!ray_nz0.x && (origin.x < box_lo.x || origin.x > box_hi.x)) ||
+		(!ray_nz0.y && (origin.y < box_lo.y || origin.y > box_hi.y)) ||
+		(!ray_nz0.z && (origin.z < box_lo.z || origin.z > box_hi.z))) {
+		discard;
+	}
+	vec3 safe_dir = mix(vec3(1.0), ray, ray_nz0);
+	vec3 t0 = (box_lo - origin) / safe_dir;
+	vec3 t1 = (box_hi - origin) / safe_dir;
+	vec3 entry = mix(vec3(-1.0e8), min(t0, t1), ray_nz0);
+	vec3 exit_t = mix(vec3(1.0e8), max(t0, t1), ray_nz0);
+	float near_t = max(0.0, max(entry.x, max(entry.y, entry.z)));
 	float far_t = min(exit_t.x, min(exit_t.y, exit_t.z));
+	if (near_t > far_t) { discard; }
 
 	vec3 dims = vec3(texture_dims);
 	vec3 spacing = domain_m / dims;
 	float voxel = min(spacing.x, min(spacing.y, spacing.z));
-	float tolerance = max(voxel * 0.005, 0.00001);
+	float max_voxel = max(spacing.x, max(spacing.y, spacing.z));
+	float tolerance = max(voxel * sdf_tolerance, 0.00001);
+	float coarse_skip_thr = tolerance * 2.0 + max_voxel * 1.25;
+
+	float raw_depth = textureLod(scene_depth, SCREEN_UV, 0.0).r;
+	vec4 bg_clip = INV_PROJECTION_MATRIX * vec4(SCREEN_UV * 2.0 - 1.0, raw_depth, 1.0);
+	vec3 bg_view = bg_clip.xyz / max(bg_clip.w, 1.0e-7);
+	float t_scene_persp = (raw_depth > 1.0e-6) ? length(bg_view) : 1.0e6;
+	float march_end = orthographic ? far_t : min(far_t, t_scene_persp + voxel);
+	if (near_t > march_end) { discard; }
+
+	float t = near_t;
 	vec3 uvw = origin + ray * t;
-	float sign_at_entry = sample_metres(uvw) < 0.0 ? -1.0 : 1.0;
+	float d_start = sample_metres(uvw);
+	float sign_at_entry = d_start < 0.0 ? -1.0 : 1.0;
+	ivec3 coarse_dims = textureSize(surface_sdf_coarse, 0);
+	bool has_coarse_grid = has_coarse_sdf && all(greaterThanEqual(coarse_dims, ivec3(2)));
+	bool use_coarse = (sign_at_entry > 0.0) && has_coarse_grid;
+	vec3 cdims_f = vec3(max(coarse_dims, ivec3(1)));
+	vec3 inv_cdims = 1.0 / cdims_f;
+	bvec3 ray_pos_mask = greaterThan(ray, vec3(0.0));
+	bvec3 ray_nonzero_mask = greaterThan(abs(ray), vec3(1.0e-8));
 	bool hit = false;
 	float prev_t = t;
-	for (int i = 0; i < max_steps && t <= far_t; ++i) {
+	for (int i = 0; i < max_steps && t <= march_end; ++i) {
 		uvw = origin + ray * t;
+		if (use_coarse) {
+			ivec3 cc = clamp(ivec3(floor(uvw * cdims_f)), ivec3(0), coarse_dims - 1);
+			float c_dist = 0.01 * texelFetch(surface_sdf_coarse, cc, 0).r;
+			if (c_dist > coarse_skip_thr) {
+				vec3 c_min = vec3(cc) * inv_cdims;
+				vec3 c_max = c_min + inv_cdims;
+				vec3 t_pl = mix(c_min, c_max, ray_pos_mask);
+				vec3 t_ex = mix(vec3(1.0e8), (t_pl - origin) / safe_dir, ray_nonzero_mask);
+				float t_jump = min(t_ex.x, min(t_ex.y, t_ex.z));
+				if (t_jump > march_end) {
+					break;
+				}
+				prev_t = max(prev_t, t_jump);
+				t = max(t + voxel * 0.5, t_jump + 1.0e-4);
+				continue;
+			}
+		}
 		float dist = sign_at_entry * sample_metres(uvw);
 		if (dist <= tolerance) {
 			hit = true;
 			break;
 		}
 		prev_t = t;
-		t += max(tolerance, dist * 0.9);
+		t += max(tolerance, dist * 0.98);
 	}
 	if (!hit) { discard; }
 
-	// Binary refinement for sub-voxel iso-surface precision.
 	float lo_t = prev_t;
 	float hi_t = t;
 	for (int b = 0; b < 3; ++b) {
@@ -114,93 +204,243 @@ void fragment() {
 	t = hi_t;
 	uvw = origin + ray * t;
 
-	// Smooth finite-difference normal over ~1.35 cells to eliminate voxel faceting on flat pools.
-	vec3 ndelta = 1.35 / dims;
+	vec3 hit_view = (box_to_view * vec4(uvw - 0.5, 1.0)).xyz;
+	float behind = hit_view.z - bg_view.z;
+	if (raw_depth > 1.0e-6 && behind < 0.0) { discard; }
+
+	// Metric surface gradient in box-aligned metres so anisotropic grids keep true normals.
+	vec3 ndelta = 1.0 / dims;
 	float s_xp = sample_metres(uvw + vec3(ndelta.x, 0.0, 0.0));
 	float s_xm = sample_metres(uvw - vec3(ndelta.x, 0.0, 0.0));
 	float s_yp = sample_metres(uvw + vec3(0.0, ndelta.y, 0.0));
 	float s_ym = sample_metres(uvw - vec3(0.0, ndelta.y, 0.0));
 	float s_zp = sample_metres(uvw + vec3(0.0, 0.0, ndelta.z));
 	float s_zm = sample_metres(uvw - vec3(0.0, 0.0, ndelta.z));
-	vec3 grad = vec3(s_xp - s_xm, s_yp - s_ym, s_zp - s_zm);
-	vec3 local_normal = length(grad) > 1.0e-7 ? normalize(grad * dims) : normalize(-ray * domain_m * domain_m);
-	NORMAL = normalize(mat3(VIEW_MATRIX) * MODEL_NORMAL_MATRIX * local_normal) * sign_at_entry;
+	vec3 grad_m = vec3(s_xp - s_xm, s_yp - s_ym, s_zp - s_zm) / max(2.0 * spacing, vec3(1.0e-7));
+	vec3 surf_n_view = length(grad_m) > 1.0e-6
+		? normalize(box_rot_view * grad_m) * sign_at_entry
+		: vec3(0.0, 0.0, 1.0);
 
-	vec3 hit_view = (VIEW_MATRIX * MODEL_MATRIX * vec4(uvw - 0.5, 1.0)).xyz;
 	vec3 hit_world = (INV_VIEW_MATRIX * vec4(hit_view, 1.0)).xyz;
 	LIGHT_VERTEX = hit_view;
 	vec4 projected = PROJECTION_MATRIX * vec4(hit_view, 1.0);
 	DEPTH = projected.z / projected.w;
 
-	float depth = textureLod(scene_depth, SCREEN_UV, 0.0).r;
-	vec4 background_view = INV_PROJECTION_MATRIX * vec4(SCREEN_UV * 2.0 - 1.0, depth, 1.0);
-	float behind = hit_view.z - background_view.z / max(background_view.w, 0.0000001);
-	if (depth > 0.0 && behind < 0.0) { discard; }
-
-	float base_thick = (depth > 0.00001) ? (max(behind, 0.0) / (orthographic ? 1.0 : max(abs(normalize(hit_view).z), 0.12))) : 6.0;
-
-	// Screen-space refraction with foreground occlusion leak guard.
-	vec2 refr_off = -NORMAL.xy * refraction_strength * clamp(base_thick * 1.15, 0.12, 1.25) / max(-hit_view.z, 0.65);
-	vec2 refr_uv = clamp(SCREEN_UV + refr_off, vec2(0.002), vec2(0.998));
-	float d_refr = textureLod(scene_depth, refr_uv, 0.0).r;
-	vec4 view_refr = INV_PROJECTION_MATRIX * vec4(refr_uv * 2.0 - 1.0, d_refr, 1.0);
-	float behind_refr = hit_view.z - view_refr.z / max(view_refr.w, 0.0000001);
-	if (d_refr > 0.0 && behind_refr < 0.0) {
-		refr_off = vec2(0.0);
-		refr_uv = SCREEN_UV;
-		behind_refr = behind;
+	// Optical path length: UE SingleLayerWaterShading (WaterVolumeDepth + vertical light attenuation)
+	// or physical SDF chord integration when slw_use_scene_depth is disabled.
+	float opt_thickness = 0.0;
+	float light_vertical_depth = 0.0;
+	if (slw_use_scene_depth) {
+		if (sign_at_entry < 0.0) {
+			opt_thickness = max(-hit_view.z, 0.0);
+		} else if (raw_depth > 1.0e-6) {
+			opt_thickness = max(behind, 0.0);
+			vec3 bg_world = (INV_VIEW_MATRIX * vec4(bg_view, 1.0)).xyz;
+			// Match UE M_WaterSDF (Niagara_Liquid_Generate_WPO places perspective vertices at 15 cm near plane,
+			// and ApplyPixelDepthOffsetToMaterialParameters updates AbsoluteWorldPosition / ScreenPosition.w
+			// without updating WorldPosition_CamRelative read by SingleLayerWaterShading.ush).
+			vec3 slw_top_world = orthographic
+				? hit_world
+				: (INV_VIEW_MATRIX * vec4(normalize(hit_view) * 0.15, 1.0)).xyz;
+			light_vertical_depth = max(slw_top_world.y - bg_world.y, 0.0);
+		} else {
+			opt_thickness = 100.0;
+			light_vertical_depth = 100.0;
+		}
+	} else {
+		float dist_to_opaque = (raw_depth > 1.0e-6)
+			? (orthographic ? max(behind, 0.0) : max(t_scene_persp - length(hit_view), 0.0))
+			: 1.0e6;
+		float t_opaque_limit = min(far_t, t + dist_to_opaque);
+		if (sign_at_entry < 0.0) {
+			opt_thickness = max(t - near_t, 0.0);
+		} else {
+			float seg_start = t;
+			bool in_water = true;
+			float prev_probe = t;
+			float t_cur = t + min(voxel * 0.35, max(t_opaque_limit - t, 0.0));
+			for (int k = 0; k < 64 && t_cur < t_opaque_limit; ++k) {
+				vec3 p_uvw = origin + ray * t_cur;
+				if (has_coarse_grid) {
+					ivec3 cc = clamp(ivec3(floor(p_uvw * cdims_f)), ivec3(0), coarse_dims - 1);
+					vec2 c_minmax = 0.01 * texelFetch(surface_sdf_coarse, cc, 0).rg;
+					if (in_water && c_minmax.g < -coarse_skip_thr) {
+						vec3 c_min = vec3(cc) * inv_cdims;
+						vec3 c_max = c_min + inv_cdims;
+						vec3 t_pl = mix(c_min, c_max, ray_pos_mask);
+						vec3 t_ex = mix(vec3(1.0e8), (t_pl - origin) / safe_dir, ray_nonzero_mask);
+						float t_jump = min(t_ex.x, min(t_ex.y, t_ex.z));
+						if (t_jump >= t_opaque_limit) {
+							t_cur = t_opaque_limit;
+							break;
+						}
+						prev_probe = max(prev_probe, t_jump);
+						t_cur = max(t_cur + voxel * 0.65, t_jump + 1.0e-4);
+						continue;
+					} else if (!in_water && c_minmax.r > coarse_skip_thr) {
+						vec3 c_min = vec3(cc) * inv_cdims;
+						vec3 c_max = c_min + inv_cdims;
+						vec3 t_pl = mix(c_min, c_max, ray_pos_mask);
+						vec3 t_ex = mix(vec3(1.0e8), (t_pl - origin) / safe_dir, ray_nonzero_mask);
+						float t_jump = min(t_ex.x, min(t_ex.y, t_ex.z));
+						if (t_jump >= t_opaque_limit) {
+							t_cur = t_opaque_limit;
+							break;
+						}
+						prev_probe = max(prev_probe, t_jump);
+						t_cur = max(t_cur + voxel * 0.75, t_jump + 1.0e-4);
+						continue;
+					}
+				}
+				float sd = sample_metres(p_uvw);
+				if (in_water) {
+					if (sd >= 0.0) {
+						float lo = prev_probe;
+						float hi = t_cur;
+						for (int b = 0; b < 2; ++b) {
+							float mid = 0.5 * (lo + hi);
+							if (sample_metres(origin + ray * mid) >= 0.0) {
+								hi = mid;
+							} else {
+								lo = mid;
+							}
+						}
+						opt_thickness += max(hi - seg_start, 0.0);
+						in_water = false;
+						prev_probe = hi;
+						t_cur = hi + max(sd * 0.98, voxel * 0.75);
+					} else {
+						prev_probe = t_cur;
+						float step_in = max(-sd * 0.95, voxel * 0.65);
+						if (t_cur + step_in >= t_opaque_limit) {
+							t_cur = t_opaque_limit;
+							break;
+						}
+						t_cur += step_in;
+					}
+				} else {
+					if (sd <= tolerance) {
+						float lo = prev_probe;
+						float hi = t_cur;
+						for (int b = 0; b < 2; ++b) {
+							float mid = 0.5 * (lo + hi);
+							if (sample_metres(origin + ray * mid) <= tolerance) {
+								hi = mid;
+							} else {
+								lo = mid;
+							}
+						}
+						seg_start = hi;
+						in_water = true;
+						prev_probe = hi;
+						t_cur = hi + voxel * 0.5;
+					} else {
+						prev_probe = t_cur;
+						t_cur += max(sd * 0.98, voxel * 0.75);
+					}
+				}
+			}
+			if (in_water) {
+				opt_thickness += max(t_opaque_limit - seg_start, 0.0);
+			}
+		}
 	}
 
-	float opt_thickness = (d_refr > 0.00001) ? min(12.0, max(behind_refr, 0.0) / (orthographic ? 1.0 : max(abs(normalize(hit_view).z), 0.12))) : 6.0;
-
-	// Subtle chromatic dispersion across refracted RGB channels.
-	vec2 uv_r = clamp(SCREEN_UV + refr_off * 0.94, vec2(0.002), vec2(0.998));
-	vec2 uv_g = refr_uv;
-	vec2 uv_b = clamp(SCREEN_UV + refr_off * 1.06, vec2(0.002), vec2(0.998));
-	vec3 behind_color = vec3(
-		textureLod(scene_color, uv_r, 0.0).r,
-		textureLod(scene_color, uv_g, 0.0).g,
-		textureLod(scene_color, uv_b, 0.0).b
-	);
-
-	// Beer-Lambert optical attenuation + turquoise subsurface scattering.
-	vec3 sigma_a = max(absorption.rgb * absorption.a * 14.0, vec3(0.0));
-	vec3 transmit = exp(-opt_thickness * sigma_a);
-	vec3 scatter_col = scattering.rgb * scattering.a * (1.0 - transmit);
-
-	// Schlick Fresnel & sky/horizon reflection.
-	vec3 n_world = normalize((INV_VIEW_MATRIX * vec4(NORMAL, 0.0)).xyz);
-	vec3 v_world = normalize(CAMERA_POSITION_WORLD - hit_world);
-	float ndotv = clamp(dot(n_world, v_world), 0.0, 1.0);
-	float fresnel = 0.02 + 0.98 * pow(1.0 - ndotv, 5.0);
-	vec3 r_world = reflect(-v_world, n_world);
-	float sky_t = clamp(r_world.y * 0.5 + 0.5, 0.0, 1.0);
-	vec3 sky_refl = mix(vec3(0.56, 0.73, 0.88), vec3(0.16, 0.42, 0.78), pow(sky_t, 0.75));
-	vec3 sun_dir = normalize(vec3(0.45, 0.72, 0.52));
-	float sun_glint = pow(max(dot(r_world, sun_dir), 0.0), 180.0) * 1.65;
-
-	// Dynamic whitewater foam on fast flows, splashes, and high-curvature wave crests.
-	float s_c = sample_metres(uvw);
-	float lap = ((s_xp + s_xm + s_yp + s_ym + s_zp + s_zm) - 6.0 * s_c) / max(voxel, 0.005);
-	float speed = 0.0;
-	vec3 flow_v = vec3(0.0);
-	if (all(greaterThanEqual(textureSize(velocity_field, 0), ivec3(2)))) {
-		vec4 vf = textureLod(velocity_field, uvw, 0.0);
-		flow_v = vf.gba;
-		speed = length(flow_v);
+	vec2 refr_uv = SCREEN_UV;
+	if (refraction_strength > 1.0e-5) {
+		vec2 refr_off = -surf_n_view.xy * refraction_strength * clamp(opt_thickness, 0.02, 1.0) / max(-hit_view.z, 0.5);
+		vec2 cand_uv = clamp(SCREEN_UV + refr_off, vec2(0.002), vec2(0.998));
+		float d_refr = textureLod(scene_depth, cand_uv, 0.0).r;
+		vec4 view_refr = INV_PROJECTION_MATRIX * vec4(cand_uv * 2.0 - 1.0, d_refr, 1.0);
+		float behind_refr = hit_view.z - view_refr.z / max(view_refr.w, 1.0e-7);
+		if (d_refr <= 1.0e-6 || behind_refr >= 0.0) {
+			refr_uv = cand_uv;
+		}
 	}
-	float foam_signal = smoothstep(4.2, 8.5, speed) * 0.32 + smoothstep(0.14, 0.42, lap) * smoothstep(1.2, 3.8, speed) * 0.55;
-	float fbm = foam_fbm(hit_world * 5.5 - flow_v * 0.08);
-	float foam = clamp(whitewater * foam_signal * (0.30 + 0.70 * fbm), 0.0, 0.52);
+	vec3 behind_color = textureLod(scene_color, refr_uv, 0.0).rgb * color_scale_behind_water;
 
-	vec3 water_body = behind_color * transmit + scatter_col * 0.58;
+	// Beer-Lambert optical attenuation + single-scattering albedo (UE cm^-1 -> * 100 m^-1).
+	// In UE M_WaterSDF, ScatteringCoefficients is scaled by Whitewater (0 in M_WaterSDF_Inst).
+	vec3 sigma_a = max(absorption.rgb * absorption.a * 100.0, vec3(0.0));
+	vec3 sigma_s = max(scattering.rgb * scattering.a * 100.0 * whitewater, vec3(0.0));
+	vec3 sigma_t = sigma_a + sigma_s;
+	vec3 transmit = exp(-opt_thickness * sigma_t);
+	vec3 light_transmit = exp(-light_vertical_depth * sigma_t);
+
+	float foam = 0.0;
+	if (whitewater > 1.0e-4) {
+		float s_c = sample_metres(uvw);
+		float lap = ((s_xp + s_xm + s_yp + s_ym + s_zp + s_zm) - 6.0 * s_c) / max(voxel, 0.005);
+		float speed = 0.0;
+		vec3 flow_v = vec3(0.0);
+		if (all(greaterThanEqual(textureSize(velocity_field, 0), ivec3(2)))) {
+			flow_v = textureLod(velocity_field, uvw, 0.0).gba;
+			speed = length(flow_v);
+		}
+		float foam_signal = smoothstep(4.2, 8.5, speed) * 0.32 + smoothstep(0.14, 0.42, lap) * smoothstep(1.2, 3.8, speed) * 0.55;
+		float fbm = foam_fbm(hit_world * 5.5 - flow_v * 0.08);
+		foam = clamp(whitewater * foam_signal * (0.30 + 0.70 * fbm), 0.0, 0.65);
+	}
+
+	float eff_spec = mix(water_specular, 0.25, foam);
+	float f0 = 0.08 * eff_spec;
+	float ndotv = clamp(dot(surf_n_view, VIEW), 0.0, 1.0);
+	float fresnel_view = f0 + (1.0 - f0) * pow(1.0 - ndotv, 5.0);
+
 	vec3 foam_rgb = vec3(0.92, 0.97, 1.0);
-	vec3 combined_trans = mix(water_body, sky_refl, fresnel * 0.72) + vec3(1.0, 0.97, 0.90) * sun_glint;
+	vec3 scatter_albedo = (sigma_s / max(sigma_t, vec3(1.0e-5))) * (vec3(1.0) - transmit) * (1.0 - surface_opacity) * (1.0 - foam);
 
-	ALBEDO = mix(surface_opacity * base_color, foam_rgb * 0.45, foam);
-	EMISSION = (1.0 - surface_opacity) * (1.0 - foam * 0.75) * combined_trans + foam_rgb * (foam * 0.22);
-	ROUGHNESS = mix(surface_roughness, 0.45, foam);
-	SPECULAR = mix(water_specular, 0.25, foam);
-	METALLIC = 0.0;
+	NORMAL = surf_n_view;
+	ALBEDO = mix(surface_opacity * base_color, foam_rgb * 0.65, foam);
+	float bg_fresnel = slw_use_scene_depth ? ((sign_at_entry < 0.0) ? (1.0 - fresnel_view) : 1.0) : (1.0 - fresnel_view);
+	EMISSION = (1.0 - surface_opacity) * (1.0 - foam) * bg_fresnel * behind_color * light_transmit * transmit;
+	BACKLIGHT = scatter_albedo;
+	ROUGHNESS = max(mix(surface_roughness, 0.45, foam), 0.015);
+	// Map UE Specular (f0 = 0.08 * s) to Godot SPECULAR (f0 = 0.16 * SPECULAR^2).
+	SPECULAR = sqrt(clamp(0.5 * eff_spec, 0.0, 1.0));
+	METALLIC = surface_metallic * (1.0 - foam);
 	ALPHA = 1.0;
+}
+
+void light() {
+	vec3 L = normalize(LIGHT);
+	vec3 V = normalize(VIEW);
+	vec3 N = normalize(NORMAL);
+	vec3 H = normalize(V + L);
+
+	float NdotL = max(dot(N, L), 0.0);
+	float NdotV = max(dot(N, V), 1.0e-4);
+	float NdotH = max(dot(N, H), 0.0);
+	float VdotH = max(dot(V, H), 0.0);
+
+	vec3 radiance = LIGHT_COLOR * ATTENUATION / PI;
+
+	// Diffuse contribution for non-zero surface Opacity or whitewater foam.
+	DIFFUSE_LIGHT += NdotL * radiance;
+
+	// Exact Schlick-GGX specular reflection driven strictly by active scene lights (clamped to UE MinRoughness + solar disk).
+	if (NdotL > 0.0) {
+		float eff_r = max(ROUGHNESS, 0.065);
+		float alpha = max(eff_r * eff_r, 1.0e-4);
+		float a2 = alpha * alpha;
+		float denom = NdotH * NdotH * (a2 - 1.0) + 1.0;
+		float d_over_a = denom / alpha;
+		float D = 1.0 / max(PI * d_over_a * d_over_a, 1.0e-12);
+		float gv = NdotL * sqrt(NdotV * NdotV * (1.0 - a2) + a2);
+		float gl = NdotV * sqrt(NdotL * NdotL * (1.0 - a2) + a2);
+		float Vis = 0.5 / max(gv + gl, 1.0e-6);
+		float f0 = 0.08 * water_specular;
+		float F = f0 + (1.0 - f0) * pow(1.0 - VdotH, 5.0);
+		SPECULAR_LIGHT += (D * Vis * F) * NdotL * radiance;
+	}
+
+	// Single Layer Water Henyey-Greenstein volumetric in-scattering.
+	if (any(greaterThan(BACKLIGHT, vec3(1.0e-6)))) {
+		float g = clamp(phase_g, -0.95, 0.95);
+		float cos_theta = dot(-L, V);
+		float hg_denom = max(1.0 + g * g - 2.0 * g * cos_theta, 1.0e-4);
+		float hg = (1.0 - g * g) / (4.0 * PI * hg_denom * sqrt(hg_denom));
+		float wrap_nl = max(dot(N, L) * 0.5 + 0.5, 0.0);
+		SPECULAR_LIGHT += BACKLIGHT * (hg * 4.0 * PI) * wrap_nl * radiance;
+	}
 }

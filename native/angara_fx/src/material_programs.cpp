@@ -9,8 +9,8 @@
 namespace godot {
 namespace {
 using namespace nbmaterial;
-constexpr const char *program_meta = "niagara_bridge_material_program",
-                     *system_meta = "niagara_bridge_system_program";
+constexpr const char *program_meta = "angara_fx_material_program",
+                     *system_meta = "angara_fx_system_program";
 PackedStringArray fields(const Ref<Resource> &graph) {
     PackedStringArray names = String("schema_version,source_material,root_material,source_manifest,source_hashes,material_"
                   "properties,nodes,outputs,functions,parameters,graph_dependencies,texture_dependencies,"

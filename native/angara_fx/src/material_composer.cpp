@@ -135,7 +135,7 @@ Dictionary NBNativeMaterialComposer::build(const TypedArray<Dictionary> &context
             errors.append(context_label(index) + "invalid material parameter validity mask.");
             continue;
         }
-        Dictionary program = material->get_meta("niagara_bridge_material_program"),
+        Dictionary program = material->get_meta("angara_fx_material_program"),
                    values = NBNativeMaterialPrograms::current_values(material);
         Ref<Resource> graph = program["graph"];
         String prefix = "nb_m" + String::num_int64(index) + "_";
@@ -466,16 +466,16 @@ Dictionary NBNativeMaterialComposer::build(const TypedArray<Dictionary> &context
     Array keys = uniforms.keys();
     for (int64_t i = 0; i < keys.size(); ++i)
         material->set_shader_parameter(keys[i], uniforms[keys[i]]);
-    material->set_meta("niagara_bridge_system_material", dict({{"schema_version", 1},
+    material->set_meta("angara_fx_system_material", dict({{"schema_version", 1},
                                                                {"protocol_version", 1},
                                                                {"contexts", contexts.size()},
                                                                {"requirements", requirements},
                                                                {"mixed_lighting", mixed_lighting},
                                                                {"visual_parity", "unverified"}}));
-    material->set_meta("niagara_bridge_system_program",
+    material->set_meta("angara_fx_system_program",
                        NBNativeMaterialPrograms::seal_system(shader_code, contexts, aliases, uniforms));
     if (gpu_quad_mode)
-        material->set_meta("niagara_bridge_gpu_quad_mode", true);
+        material->set_meta("angara_fx_gpu_quad_mode", true);
     result["material"] = material;
     result["supported"] = true;
     result["requirements"] = requirements;

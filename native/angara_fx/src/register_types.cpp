@@ -174,6 +174,7 @@ void clear_gas3d_spirv_cache();
 static void uninitialize_native_bridge(ModuleInitializationLevel level) {
     if (level == MODULE_INITIALIZATION_LEVEL_SCENE) {
         godot::clear_composite_material_cache();
+        godot::nbflip::clear_flip_pipeline_cache();
         godot::clear_gpu_backend_spirv_cache();
         godot::clear_gpu_persistent_spirv_cache();
         godot::nbgrid::clear_gas3d_spirv_cache();

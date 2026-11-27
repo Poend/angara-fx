@@ -177,20 +177,22 @@ PackedStringArray NBNativeGPUBackend::builtin_kernel_sources() {
     PackedStringArray sources = nbgrid::gas_kernel_sources();
     sources.append_array(persistent_kernel_sources());
     sources.append_array(nbflip::flip_kernel_sources());
+    sources.append_array(nbgrid2d::grid2d_kernel_sources());
     return sources;
 }
 void initialize_packaged_kernels() {
     std::lock_guard<std::mutex> lock(packaged_mutex);
     if (loaded_pack) return;
     loaded_pack = true;
-    if (RenderingServer::get_singleton()->get_current_rendering_driver_name() != "vulkan") return;
+    if (!RenderingServer::get_singleton() || RenderingServer::get_singleton()->get_current_rendering_driver_name() != "vulkan") return;
     const String path = "res://addons/angara_fx/native/builtin_compute.res";
     auto *loader = ResourceLoader::get_singleton();
-    if (!loader->exists(path)) return;
+    if (!loader || !loader->exists(path)) return;
     Ref<Resource> library = loader->load(path);
     if (library.is_valid()) packaged_spirv = new Dictionary(library->get_meta("spirv", Dictionary()));
 }
 Ref<RDShaderSPIRV> packaged_kernel(const String &source, const Dictionary &effect_library) {
+    initialize_packaged_kernels();
     std::lock_guard<std::mutex> lock(packaged_mutex);
     if (RenderingServer::get_singleton()->get_current_rendering_driver_name() != "vulkan") return {};
     const String digest = source.sha256_text();

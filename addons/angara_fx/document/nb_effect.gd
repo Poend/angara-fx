@@ -1,5 +1,5 @@
 @tool
-extends Resource
+extends "res://addons/angara_fx/document/source_backed_resource.gd"
 ## Persistent authored data only. Playback state belongs to EffectPlayer.
 @export var schema_version: int = 1
 @export var stable_id: String = ""
@@ -15,13 +15,21 @@ extends Resource
 @export var stages: Array[Resource] = []
 @export var emitters: Array[Resource] = []
 @export var diagnostics: Array[Dictionary] = []
-@export var source_snapshot: Dictionary = {}
+@export var source_snapshot: Dictionary:
+	get: return _source_field(&"source_snapshot")
+	set(value): _set_source_field(&"source_snapshot", value)
 ## Verified source-owned component/renderer ordering, separate from material priority.
-@export var source_renderer_order: Dictionary = {}
+@export var source_renderer_order: Dictionary:
+	get: return _source_field(&"source_renderer_order")
+	set(value): _set_source_field(&"source_renderer_order", value)
 ## Source execution provenance activates strict compiled-program playback automatically.
-@export var source_execution: Dictionary = {}
+@export var source_execution: Dictionary:
+	get: return _source_field(&"source_execution")
+	set(value): _set_source_field(&"source_execution", value)
 ## Last accepted import's immutable authored-value snapshot for three-way reimport.
-@export var source_baseline: Dictionary = {}
+@export var source_baseline: Dictionary:
+	get: return _source_field(&"source_baseline")
+	set(value): _set_source_field(&"source_baseline", value)
 @export var unknown_source: Array[Dictionary] = []
 
 func get_stage(key: String) -> Resource:

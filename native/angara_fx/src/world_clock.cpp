@@ -50,7 +50,7 @@ void NBNativeWorldClock::read_times(Node *host, float &out_time, float &out_real
         return;
     }
     Window *root = host->get_tree()->get_root();
-    static const StringName key("_niagara_bridge_world_clock");
+    static const StringName key("_angara_fx_world_clock");
     if (root->has_meta(key)) {
         auto *clock = Object::cast_to<NBNativeWorldClock>(root->get_meta(key));
         if (clock) {
@@ -72,7 +72,7 @@ Dictionary NBNativeWorldClock::values(Node *host) {
         return fallback;
     }
     Window *root = host->get_tree()->get_root();
-    const StringName key("_niagara_bridge_world_clock");
+    const StringName key("_angara_fx_world_clock");
     if (root->has_meta(key)) {
         auto *clock = Object::cast_to<NBNativeWorldClock>(root->get_meta(key));
         if (clock)

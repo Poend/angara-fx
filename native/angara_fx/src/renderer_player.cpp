@@ -364,7 +364,7 @@ void NBNativeRendererGeometry::synchronize_player(Node3D *host, const Ref<Script
         revision->has_synced_state = true;
         return;
     }
-    const bool profile=bool(host->get_meta("niagara_bridge_profile_renderer",false));
+    const bool profile=bool(host->get_meta("angara_fx_profile_renderer",false));
     Dictionary phases;
     auto phase_start=profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
     auto mark=[&](const char *name) {
@@ -996,7 +996,7 @@ void NBNativeRendererGeometry::synchronize_player(Node3D *host, const Ref<Script
         revision->last_synced_visible = visible_in_tree;
         revision->has_synced_state = true;
     }
-    if(profile) host->set_meta("niagara_bridge_renderer_timings_usec",phases);
+    if(profile) host->set_meta("angara_fx_renderer_timings_usec",phases);
 }
 
 namespace {
@@ -1145,7 +1145,7 @@ bool NBNativeRendererGeometry::prepare_player_composite_pod(Node3D *host, Camera
     if (comp_script.is_valid() && comp_script->has_script_method("update"))
         return false;
     Ref<ShaderMaterial> comp_mat = native_comp->get_material();
-    if (comp_mat.is_valid() && comp_mat->has_meta("niagara_bridge_gpu_quad_mode"))
+    if (comp_mat.is_valid() && comp_mat->has_meta("angara_fx_gpu_quad_mode"))
         return false;
 
     Engine *eng = Engine::get_singleton();
@@ -1847,7 +1847,7 @@ void NBNativeRendererGeometry::commit_player_composite_pod(NBPlayerCompositeJob 
     Node3D *host = job.host;
     Ref<NBNativeEffectRevision> revision = job.revision;
     NBNativeEffectRevision::RevisionScope saved_graph_scope(revision.ptr());
-    const bool profile = bool(host->get_meta("niagara_bridge_profile_renderer", false));
+    const bool profile = bool(host->get_meta("angara_fx_profile_renderer", false));
     Dictionary phases;
     auto phase_start = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
     auto mark = [&](const char *name) {
@@ -2632,6 +2632,6 @@ void NBNativeRendererGeometry::commit_player_composite_pod(NBPlayerCompositeJob 
     revision->last_synced_visible = job.visible_in_tree;
     revision->has_synced_state = true;
     if (profile)
-        host->set_meta("niagara_bridge_renderer_timings_usec", phases);
+        host->set_meta("angara_fx_renderer_timings_usec", phases);
 }
 } // namespace godot

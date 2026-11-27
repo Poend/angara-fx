@@ -73,7 +73,7 @@ Ref<Material> NBNativeRendererGeometry::volume_material(const Ref<Material> &sou
     Ref<ShaderMaterial> material = source;
     if (material.is_null() || volumes.is_empty())
         return source;
-    Dictionary program = material->get_meta("niagara_bridge_material_program", Dictionary());
+    Dictionary program = material->get_meta("angara_fx_material_program", Dictionary());
     Array bindings = program.get("bindings", Array());
     bool bound_any = false;
     for (int b = 0; b < bindings.size(); ++b) {
@@ -212,7 +212,7 @@ void NBNativeRendererGeometry::bind_renderer_material_parameters(Dictionary rend
                 Ref<ShaderMaterial> mat = materials[m];
                 if (mat.is_null())
                     continue;
-                Dictionary program = mat->get_meta("niagara_bridge_material_program", Dictionary());
+                Dictionary program = mat->get_meta("angara_fx_material_program", Dictionary());
                 Array bindings = program.get("bindings", Array());
                 for (int b = 0; b < bindings.size(); ++b) {
                     Dictionary binding = bindings[b];

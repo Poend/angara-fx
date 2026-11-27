@@ -13,7 +13,7 @@ void NBNativeSourceClock::_bind_methods() {
                                 D_METHOD("configuration", "effect", "native_comparison"),
                                 &NBNativeSourceClock::configuration, DEFVAL(false));
     ClassDB::bind_method(D_METHOD("configure", "settings"), &NBNativeSourceClock::configure);
-    ClassDB::bind_method(D_METHOD("take_steps", "engine_delta"), &NBNativeSourceClock::take_steps);
+    ClassDB::bind_method(D_METHOD("take_steps", "engine_delta", "realtime_cap"), &NBNativeSourceClock::take_steps, DEFVAL(0));
     ClassDB::bind_method(D_METHOD("finish_step"), &NBNativeSourceClock::finish_step);
 #define NB_CLOCK_PROPERTY(TYPE, NAME)                                                                        \
     ClassDB::bind_method(D_METHOD("get_" #NAME), &NBNativeSourceClock::get_##NAME);                          \
@@ -103,7 +103,7 @@ void NBNativeSourceClock::configure(const Dictionary &settings) {
     simulation_age = 0;
     dropped_substeps = 0;
 }
-int64_t NBNativeSourceClock::take_steps(double engine_delta) {
+int64_t NBNativeSourceClock::take_steps(double engine_delta, int64_t realtime_cap) {
     if (!std::isfinite(delta) || delta <= 0 || max_substeps < 1 || !std::isfinite(engine_delta)) {
         UtilityFunctions::push_error(
             "Native source clock requires a finite positive fixed step and tick budget.");
@@ -115,7 +115,7 @@ int64_t NBNativeSourceClock::take_steps(double engine_delta) {
         UtilityFunctions::push_error("Native source clock tick budget exceeds supported integer storage.");
         return 0;
     }
-    int64_t rt_cap = (engine_delta > 0.032) ? 1 : 2;
+    int64_t rt_cap = realtime_cap > 0 ? realtime_cap : ((engine_delta > 0.032) ? 1 : 2);
     int64_t effective_max = (engine_delta <= 0.25) ? std::min<int64_t>(max_substeps, rt_cap) : max_substeps;
     int64_t requested = quotient > 0 ? int64_t(quotient) : 0, count = std::min(requested, effective_max);
     dropped_substeps += requested - count;

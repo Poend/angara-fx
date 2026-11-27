@@ -44,7 +44,7 @@ Ref<Material> NBNativeMaterialAuthoring::bind(const Ref<Material> &material, con
     Ref<ShaderMaterial> shader_material = material;
     if (shader_material.is_null() || shader_material->get_shader().is_null())
         return material;
-    Variant raw = material->get_meta("niagara_bridge_conversion", Dictionary());
+    Variant raw = material->get_meta("angara_fx_conversion", Dictionary());
     if (raw.get_type() != Variant::DICTIONARY || Dictionary(raw).is_empty())
         return material;
     Dictionary conversion = raw;
@@ -104,7 +104,7 @@ Ref<Material> NBNativeMaterialAuthoring::bind(const Ref<Material> &material, con
                                  {"location", location},
                                  {"blocks_execution", false}}));
     bool object_center = uniforms.has("nb_object_world_center");
-    Variant prog_raw = shader_material->get_meta("niagara_bridge_material_program", Dictionary());
+    Variant prog_raw = shader_material->get_meta("angara_fx_material_program", Dictionary());
     if (prog_raw.get_type() == Variant::DICTIONARY) {
         Ref<Resource> prog_graph = Dictionary(prog_raw).get("graph", Variant());
         if (prog_graph.is_valid()) {
@@ -131,7 +131,7 @@ Ref<Material> NBNativeMaterialAuthoring::bind(const Ref<Material> &material, con
          {"mesh_source", mesh.is_valid() ? mesh->get_meta("source_path", mesh->get_path()) : Variant("")}});
     if (component_bounds.get_type() == Variant::AABB)
         context["bounds_scope"] = "scene_component";
-    authored->set_meta("niagara_bridge_context", context);
+    authored->set_meta("angara_fx_context", context);
     return authored;
 }
 void NBNativeMaterialAuthoring::apply(const Ref<Resource> &effect, TypedArray<Dictionary> diagnostics) {
@@ -227,8 +227,8 @@ Dictionary NBNativeMaterialAuthoring::build(const String &manifest, const String
     Array keys = uniforms.keys();
     for (int64_t i = 0; i < keys.size(); ++i)
         material->set_shader_parameter(keys[i], uniforms[keys[i]]);
-    material->set_meta("niagara_bridge_conversion", report(result));
-    material->set_meta("niagara_bridge_material_program", NBNativeMaterialPrograms::seal(result));
+    material->set_meta("angara_fx_conversion", report(result));
+    material->set_meta("angara_fx_material_program", NBNativeMaterialPrograms::seal(result));
     result["material"] = material;
     return result;
 }

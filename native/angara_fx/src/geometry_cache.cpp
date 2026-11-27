@@ -43,12 +43,12 @@ Dictionary NBNativeGeometryCache::build(const Ref<Mesh> &mesh, int64_t surface) 
     return result;
 }
 Dictionary NBNativeGeometryCache::packet(const Ref<Mesh> &mesh, int64_t surface) {
-    if (mesh.is_null() || !bool(mesh->get_meta("niagara_bridge_immutable_geometry", false)))
+    if (mesh.is_null() || !bool(mesh->get_meta("angara_fx_immutable_geometry", false)))
         return build(mesh, surface);
     return instance()->cached_packet(mesh, surface, false);
 }
 Dictionary NBNativeGeometryCache::raster_packet(const Ref<Mesh> &mesh, int64_t surface) {
-    if (mesh.is_null() || !bool(mesh->get_meta("niagara_bridge_immutable_geometry", false)))
+    if (mesh.is_null() || !bool(mesh->get_meta("angara_fx_immutable_geometry", false)))
         return build(mesh, surface);
     return instance()->cached_packet(mesh, surface, true);
 }

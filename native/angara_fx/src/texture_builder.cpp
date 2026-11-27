@@ -263,7 +263,7 @@ Ref<ImageTexture> NBNativeTextureBuilder::snapshot(const Ref<Texture2D> &texture
     Ref<ImageTexture> frozen = ImageTexture::create_from_image(image);
     frozen->set_name(source.get_file().get_slice(".", 0));
     frozen->set_meta(
-        "niagara_bridge_imported_texture",
+        "angara_fx_imported_texture",
         dict({{"schema_version", 1},
               {"source_path", source},
               {"source_file", file},
@@ -282,9 +282,9 @@ Ref<ImageTexture> NBNativeTextureBuilder::snapshot(const Ref<Texture2D> &texture
 }
 bool NBNativeTextureBuilder::matches_descriptor(const Ref<Texture2D> &texture, const Dictionary &descriptor,
                                                 const String &source) {
-    if (texture.is_null() || !texture->has_meta("niagara_bridge_native_texture"))
+    if (texture.is_null() || !texture->has_meta("angara_fx_native_texture"))
         return false;
-    Variant value = texture->get_meta("niagara_bridge_native_texture");
+    Variant value = texture->get_meta("angara_fx_native_texture");
     if (value.get_type() != Variant::DICTIONARY)
         return false;
     Dictionary p = value;

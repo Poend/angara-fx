@@ -1,6 +1,6 @@
 @tool
 extends RefCounted
-## Manages NBNativeGrid2D GPU solvers for translated Grid2D fluid templates (Gas 2D, ShallowWater 2D, FLIP 2D).
+## Manages NBNativeGrid2D GPU solvers for translated Grid2D fluid systems (Gas 2D, ShallowWater 2D, FLIP 2D).
 
 static func _bind_tex(emitter: Dictionary, tex: Texture2D) -> void:
 	if tex == null:
@@ -8,21 +8,38 @@ static func _bind_tex(emitter: Dictionary, tex: Texture2D) -> void:
 	for renderer: Dictionary in emitter.get("renderers", []):
 		for mat in renderer.get("materials", []):
 			if mat is ShaderMaterial:
-				(mat as ShaderMaterial).set_shader_parameter("sim_tex", tex)
+				var sm := mat as ShaderMaterial
+				if sm.get_shader_parameter("sim_tex") != tex:
+					sm.set_shader_parameter("sim_tex", tex)
 
-static func _init_droplets() -> Array[Dictionary]:
-	var drops: Array[Dictionary] = []
-	for i in range(6):
-		var a := float(i) * (TAU / 6.0) + 0.35
-		var rad := 0.18 + 0.08 * float(i % 2)
-		drops.append({
-			"uv": Vector2(0.5 + cos(a) * rad, 0.5 + sin(a) * rad),
-			"y": 0.45 + 0.35 * float(i),
-			"vy": -0.8 - 0.3 * float(i % 3),
-			"vx": cos(a + 1.2) * 0.08,
-			"vz": sin(a + 1.2) * 0.08,
-		})
-	return drops
+static func _create_osc_sphere(emitter: Dictionary, osc: Dictionary) -> MeshInstance3D:
+	if not bool(osc.get("enabled", false)):
+		return null
+	var host: Node = null
+	for renderer: Dictionary in emitter.get("renderers", []):
+		var inst: Variant = renderer.get("instance")
+		if inst is Node and is_instance_valid(inst) and (inst as Node).get_parent() != null:
+			host = (inst as Node).get_parent()
+			break
+	if host == null:
+		return null
+	var rad := maxf(0.05, float(osc.get("radius_m", 1.0)))
+	var sm := SphereMesh.new()
+	sm.radius = rad
+	sm.height = rad * 2.0
+	var mat := StandardMaterial3D.new()
+	mat.albedo_color = Color(0.95, 0.12, 0.08, 1.0)
+	mat.roughness = 0.32
+	sm.material = mat
+	var mi := MeshInstance3D.new()
+	mi.name = "SWCollisionSphere"
+	mi.mesh = sm
+	var scale_m := float(osc.get("scale_cm", 800.0)) * 0.01
+	var bias_m := float(osc.get("bias_cm", 0.0)) * 0.01
+	# UE +X maps to Godot -Z (or UV.y along PlaneMesh Z).
+	mi.position = Vector3(0.0, rad * 0.35, -(bias_m + scale_m))
+	host.add_child(mi)
+	return mi
 
 static func setup(emitters: Array, existing: Array) -> Array:
 	dispose(existing)
@@ -31,29 +48,14 @@ static func setup(emitters: Array, existing: Array) -> Array:
 		var src: Resource = emitter.get("plan", {}).get("source")
 		if src == null or not src.has_meta("grid2d_fluid_config"):
 			continue
-		var cfg: Dictionary = src.get_meta("grid2d_fluid_config")
+		var cfg: Dictionary = (src.get_meta("grid2d_fluid_config") as Dictionary).duplicate(true)
 		var grid := NBNativeGrid2D.new()
 		var err: String = grid.initialize(cfg, false)
 		if not err.is_empty():
 			push_warning("Grid2D Fluid init failed: %s" % err)
 			continue
 		var mode := str(cfg.get("mode", "gas"))
-		if mode == "shallow_water" and not bool(cfg.get("has_particle_collisions", false)):
-			# Inject smooth circular wave disturbance inside CFL stability limits.
-			grid.step(0.016, {
-				"position_uv": cfg.get("drop_uv", Vector2(0.5, 0.5)),
-				"radius_uv": float(cfg.get("drop_radius_uv", 0.095)),
-				"height": 8.5,
-				"velocity": Vector2.ZERO,
-			})
-		elif mode == "flip" and not bool(cfg.get("is_hose", false)):
-			# Nudge the settled 2D pool surface slightly so water waves visibly catch light.
-			grid.step(0.008, {
-				"collider_uv": Vector2(0.32, 0.44),
-				"collider_radius_uv": 0.075,
-				"collider_vel": Vector2(2.8, -0.5),
-			})
-		elif mode == "gas":
+		if mode == "gas":
 			grid.step(0.008, {
 				"position_uv": Vector2(0.5, 0.12),
 				"radius_uv": 0.075,
@@ -62,104 +64,131 @@ static func setup(emitters: Array, existing: Array) -> Array:
 				"velocity": Vector2(0.0, 6.5),
 			})
 		_bind_tex(emitter, grid.get_texture())
+		var osc: Dictionary = cfg.get("oscillating_collider", {"enabled": false})
 		out.append({
 			"emitter": emitter,
 			"grid": grid,
 			"cfg": cfg,
 			"age": 0.0,
-			"droplets": _init_droplets(),
-			"secondary_drop": false,
+			"rate_carry": 0.0,
+			"osc_mesh": _create_osc_sphere(emitter, osc),
 		})
 	return out
 
-static func step_all(solvers: Array, delta: float, frame_colliders: Array) -> void:
-	if solvers.is_empty() or delta <= 0.0:
+static func step_all(solvers: Array, delta: float, frame_colliders: Array, substeps: int = -1, fixed_dt: float = 1.0 / 60.0, spawn_scale: float = 1.0) -> void:
+	if solvers.is_empty():
 		return
-	var dt := minf(delta, 0.033333)
+	var steps_to_run := substeps
+	var step_dt := fixed_dt
+	if steps_to_run < 0:
+		if delta <= 0.0:
+			return
+		steps_to_run = maxi(1, int(round(delta / maxf(fixed_dt, 0.001))))
+		step_dt = delta / float(steps_to_run)
+	if steps_to_run <= 0 or step_dt <= 0.0:
+		return
+
 	for entry: Dictionary in solvers:
 		var grid: NBNativeGrid2D = entry.get("grid")
 		if grid == null:
 			continue
 		var cfg: Dictionary = entry.get("cfg", {})
-		var age: float = float(entry.get("age", 0.0)) + dt
-		entry["age"] = age
 		var mode := str(cfg.get("mode", "gas"))
-		var impulse := {}
 
-		if mode == "gas":
-			var use_fire := bool(cfg.get("use_fire", false))
-			var sway := sin(age * 4.2) * 0.06
-			var vx := cos(age * 5.8) * 2.2
-			impulse = {
-				"position_uv": Vector2(0.5 + sway, 0.12),
-				"radius_uv": 0.068,
-				"density": 2.4 if not use_fire else 1.8,
-				"temperature": 4.2 if use_fire else 1.4,
-				"velocity": Vector2(vx, 6.8),
-			}
-		elif mode == "shallow_water":
-			if bool(cfg.get("has_particle_collisions", false)):
-				var drops: Array = entry.get("droplets", [])
+		for _s in range(steps_to_run):
+			var age: float = float(entry.get("age", 0.0)) + step_dt
+			entry["age"] = age
+			var impulse := {}
+
+			if mode == "gas":
+				var use_fire := bool(cfg.get("use_fire", false))
+				var sway := sin(age * 4.2) * 0.06
+				var vx := cos(age * 5.8) * 2.2
+				impulse = {
+					"position_uv": Vector2(0.5 + sway, 0.12),
+					"radius_uv": 0.068,
+					"density": 2.4 if not use_fire else 1.8,
+					"temperature": 4.2 if use_fire else 1.4,
+					"velocity": Vector2(vx, 6.8),
+				}
+			elif mode == "shallow_water":
 				var imps: Array = []
-				for d: Dictionary in drops:
-					d["vy"] = float(d["vy"]) - 5.5 * dt
-					d["y"] = float(d["y"]) + float(d["vy"]) * dt
-					var uvp: Vector2 = d["uv"] + Vector2(float(d["vx"]), float(d["vz"])) * dt
-					if uvp.x < 0.12 or uvp.x > 0.88:
-						d["vx"] = -float(d["vx"])
-						uvp.x = clampf(uvp.x, 0.12, 0.88)
-					if uvp.y < 0.12 or uvp.y > 0.88:
-						d["vz"] = -float(d["vz"])
-						uvp.y = clampf(uvp.y, 0.12, 0.88)
-					d["uv"] = uvp
-					if float(d["y"]) <= 0.0:
-						d["y"] = 0.0
-						d["vy"] = randf_range(1.6, 2.8)
-						imps.append({
-							"position_uv": uvp,
-							"radius_uv": 0.075,
-							"height": -7.5,
-							"velocity": Vector2(float(d["vx"]) * 1.6, float(d["vz"]) * 1.6),
-						})
+				var osc: Dictionary = cfg.get("oscillating_collider", {"enabled": false})
+				var wsz: Vector2 = cfg.get("world_size_m", Vector2(10.0, 10.0))
+				if bool(osc.get("enabled", false)):
+					var period := maxf(0.1, float(osc.get("period", 8.0)))
+					var omega := TAU / period
+					var amp_m := float(osc.get("scale_cm", 800.0)) * 0.01
+					var bias_m := float(osc.get("bias_cm", 0.0)) * 0.01
+					var rad_m := maxf(0.05, float(osc.get("radius_m", 1.0)))
+					# Cosine(NormalizedAngle = Emitter.Age, Period = 8.0, Scale = 800.0) along UE +X (-> Godot -Z / UV.y).
+					var x_ue_m := bias_m + amp_m * cos(omega * age)
+					var vx_ue_m := -amp_m * omega * sin(omega * age)
+					var z_godot := -x_ue_m
+					var vz_godot := -vx_ue_m
+					var osc_mi: Variant = entry.get("osc_mesh")
+					if is_instance_valid(osc_mi):
+						(osc_mi as Node3D).position = Vector3(0.0, rad_m * 0.35, z_godot)
+					var uv_pos := Vector2(0.5, clampf(0.5 + z_godot / maxf(wsz.y, 0.01), 0.02, 0.98))
+					imps.append({
+						"position_uv": uv_pos,
+						"radius_uv": rad_m / maxf(maxf(wsz.x, wsz.y), 0.01),
+						"height": -clampf(absf(vz_godot) * 0.32, 0.05, 1.8) * step_dt * 12.0,
+						"velocity": Vector2(0.0, vz_godot * 0.85),
+					})
+				for c_var in frame_colliders:
+					if c_var is Dictionary:
+						var cd := c_var as Dictionary
+						var p_ue: Vector3 = cd.get("position", Vector3.ZERO)
+						var v_ue: Vector3 = cd.get("velocity", Vector3.ZERO)
+						var p_g := Vector3(p_ue.y, p_ue.z, -p_ue.x) * 0.01
+						var v_g := Vector3(v_ue.y, v_ue.z, -v_ue.x) * 0.01
+						var rad_m := maxf(0.05, float(cd.get("radius", 50.0)) * 0.01)
+						if absf(p_g.y) <= rad_m + 0.6:
+							imps.append({
+								"position_uv": Vector2(clampf(0.5 + p_g.x / maxf(wsz.x, 0.01), 0.02, 0.98), clampf(0.5 + p_g.z / maxf(wsz.y, 0.01), 0.02, 0.98)),
+								"radius_uv": rad_m / maxf(maxf(wsz.x, wsz.y), 0.01),
+								"height": -0.35 * step_dt * 12.0,
+								"velocity": Vector2(v_g.x, v_g.z),
+							})
 				if not imps.is_empty():
 					impulse["impulses"] = imps
-			elif not bool(entry.get("secondary_drop", false)) and age >= 0.35:
-				entry["secondary_drop"] = true
-				impulse = {
-					"position_uv": Vector2(0.36, 0.58),
-					"radius_uv": 0.075,
-					"height": -3.2,
-					"velocity": Vector2.ZERO,
-				}
-		else:
-			# flip 2D
-			if bool(cfg.get("is_hose", false)):
-				impulse = {
-					"emit_count": 190,
-					"emit_uv": cfg.get("emit_uv", Vector2(0.14, 0.72)),
-					"emit_radius_uv": float(cfg.get("emit_radius_uv", 0.05)),
-					"emit_vel": cfg.get("emit_vel", Vector2(5.5, 0.2)),
-				}
 			else:
-				var sweep_x := 0.5 + 0.28 * sin(age * 2.6)
-				var vx := 0.28 * 2.6 * cos(age * 2.6) * 4.2
-				impulse = {
-					"collider_uv": Vector2(sweep_x, 0.42),
-					"collider_radius_uv": 0.065,
-					"collider_vel": Vector2(vx, -0.35),
-				}
-		if not frame_colliders.is_empty():
-			var c0: Variant = frame_colliders[0]
-			if c0 is Dictionary and mode == "flip":
-				var pos3: Vector3 = c0.get("position", Vector3.ZERO)
-				impulse["collider_uv"] = Vector2(clampf(0.5 + pos3.y * 0.001, 0.1, 0.9), clampf(0.5 + pos3.z * 0.001, 0.1, 0.9))
-				impulse["collider_radius_uv"] = clampf(float(c0.get("radius", 40.0)) * 0.0012, 0.04, 0.16)
+				# 2D FLIP: exact per-second rate carry + scene colliders only (no fake sine collider in Pool!)
+				var erate := float(cfg.get("emit_rate", 0.0)) * maxf(0.0, spawn_scale)
+				if erate > 0.0:
+					var rc := float(entry.get("rate_carry", 0.0)) + erate * step_dt
+					var n_emit := clampi(int(floor(rc + 1e-6)), 0, 16384)
+					entry["rate_carry"] = maxf(0.0, rc - float(n_emit))
+					if n_emit > 0:
+						impulse["emit_count"] = n_emit
+						impulse["emit_pos_m"] = cfg.get("emit_pos_m", Vector2(5.12, 2.0))
+						impulse["emit_radius_m"] = float(cfg.get("emit_radius_m", 0.5))
+						impulse["emit_vel"] = cfg.get("emit_vel", Vector2(5.0, 0.0))
+				if not frame_colliders.is_empty() and frame_colliders[0] is Dictionary:
+					var c0 := frame_colliders[0] as Dictionary
+					var ww := maxf(0.1, float(cfg.get("world_w", 10.24)))
+					var wh := maxf(0.1, float(cfg.get("world_h", 5.12)))
+					var p3: Vector3 = c0.get("position", Vector3.ZERO)
+					var v3: Vector3 = c0.get("velocity", Vector3.ZERO)
+					var pg := Vector3(p3.y, p3.z, -p3.x) * 0.01
+					var vg := Vector3(v3.y, v3.z, -v3.x) * 0.01
+					impulse["collider_uv"] = Vector2(clampf(0.5 + pg.x / ww, 0.02, 0.98), clampf(pg.y / wh, 0.02, 0.98))
+					impulse["collider_radius_uv"] = clampf((float(c0.get("radius", 50.0)) * 0.01) / maxf(ww, wh), 0.02, 0.25)
+					impulse["collider_vel"] = Vector2(vg.x, vg.y)
 
-		grid.step(dt, impulse)
+			grid.step(step_dt, impulse)
+
 		_bind_tex(entry.get("emitter", {}), grid.get_texture())
 
 static func dispose(solvers: Array) -> void:
 	for entry: Dictionary in solvers:
+		var omi: Variant = entry.get("osc_mesh")
+		if is_instance_valid(omi):
+			var node := omi as Node
+			if node.get_parent() != null:
+				node.get_parent().remove_child(node)
+			node.queue_free()
 		var grid: NBNativeGrid2D = entry.get("grid")
 		if grid != null:
 			grid.dispose()

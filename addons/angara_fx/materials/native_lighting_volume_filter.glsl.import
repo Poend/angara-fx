@@ -3,12 +3,12 @@
 importer="glsl"
 type="RDShaderFile"
 uid="uid://dy11ec6e5c85q"
-path="res://.godot/imported/native_lighting_volume_filter.glsl-629811924dfdb7b57753fca74f9bba6c.res"
+path="res://.godot/imported/native_lighting_volume_filter.glsl-0e64dac132345e87919ce87460cddf30.res"
 
 [deps]
 
 source_file="res://addons/angara_fx/materials/native_lighting_volume_filter.glsl"
-dest_files=["res://.godot/imported/native_lighting_volume_filter.glsl-629811924dfdb7b57753fca74f9bba6c.res"]
+dest_files=["res://.godot/imported/native_lighting_volume_filter.glsl-0e64dac132345e87919ce87460cddf30.res"]
 
 [params]
 

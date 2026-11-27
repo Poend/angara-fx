@@ -152,7 +152,7 @@ void synchronize_ribbon_impl(Node3D *host, Dictionary emitter, Dictionary render
     }
     if (mesh.is_null()) {
         mesh.instantiate();
-        mesh->set_meta("niagara_bridge_immutable_geometry", true);
+        mesh->set_meta("angara_fx_immutable_geometry", true);
         renderer["ribbon_mesh"] = mesh;
     } else {
         mesh->clear_surfaces();

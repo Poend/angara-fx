@@ -16,7 +16,8 @@ class NBNativeSourceClock : public RefCounted {
     static double f32(double value);
     static Dictionary configuration(const Ref<Resource> &effect, bool native_comparison = false);
     void configure(const Dictionary &settings);
-    int64_t take_steps(double engine_delta);
+    // realtime_cap > 0 replaces the default per-frame cap (1 or 2 ticks) for fluid players.
+    int64_t take_steps(double engine_delta, int64_t realtime_cap = 0);
     void finish_step();
     double get_delta() const {
         return delta;

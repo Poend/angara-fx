@@ -1,5 +1,5 @@
 @tool
-extends Resource
+extends "res://addons/angara_fx/document/source_backed_resource.gd"
 @export var stable_id: String = ""
 @export var display_name: String = "Emitter"
 @export var enabled: bool = true
@@ -10,7 +10,9 @@ extends Resource
 ## Export provenance for a flattened selected child. Never an inheritance blocker.
 @export var source_lineage: Dictionary = {}
 ## Readable compiled-call provenance; source-owned, never particle replay data.
-@export var source_rng_contracts: Dictionary = {}
+@export var source_rng_contracts: Dictionary:
+	get: return _source_field(&"source_rng_contracts")
+	set(value): _set_source_field(&"source_rng_contracts", value)
 @export var settings: Array[Resource] = []
 @export var stages: Array[Resource] = []
 @export var renderers: Array[Resource] = []

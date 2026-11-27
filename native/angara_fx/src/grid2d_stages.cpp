@@ -1,4 +1,6 @@
 #include "grid2d_stages.h"
+#include "builtin_compute.h"
+#include "gpu_backend.h"
 #include <godot_cpp/classes/rd_sampler_state.hpp>
 #include <godot_cpp/classes/rd_shader_source.hpp>
 #include <godot_cpp/classes/rd_shader_spirv.hpp>
@@ -34,7 +36,8 @@ RID create_image_2d(RenderingDevice *rd, Vector2i sz, RenderingDevice::DataForma
     tf->set_usage_bits(RenderingDevice::TEXTURE_USAGE_STORAGE_BIT |
                        RenderingDevice::TEXTURE_USAGE_SAMPLING_BIT |
                        RenderingDevice::TEXTURE_USAGE_CAN_COPY_FROM_BIT |
-                       RenderingDevice::TEXTURE_USAGE_CAN_COPY_TO_BIT);
+                       RenderingDevice::TEXTURE_USAGE_CAN_COPY_TO_BIT |
+                       RenderingDevice::TEXTURE_USAGE_CAN_UPDATE_BIT);
     Ref<RDTextureView> view;
     view.instantiate();
     RID tex = rd->texture_create(tf, view);
@@ -673,11 +676,26 @@ void main() {
 
 } // namespace
 
+PackedStringArray grid2d_kernel_sources() {
+    PackedStringArray out;
+    for (auto *code : {kGasInjectGLSL, kGasCurlVortGLSL, kGasAdvectVelGLSL, kGasDivergenceGLSL,
+                       kGasPressureGLSL, kGasProjectGLSL, kGasAdvectScalarGLSL,
+                       kShallowWaterStepGLSL, kSwImpulseGLSL,
+                       kFlip2DP2GGLSL, kFlip2DNormGLSL, kFlip2DDivGLSL, kFlip2DPressGLSL,
+                       kFlip2DProjGLSL, kFlip2DG2PGLSL, kFlip2DSplatGLSL, kFlip2DPublishGLSL}) {
+        out.append(code);
+    }
+    return out;
+}
+
 String Execution::build_pass(RenderingDevice *rd, Pass &pass, const String &glsl) {
-    Ref<RDShaderSource> src;
-    src.instantiate();
-    src->set_stage_source(RenderingDevice::SHADER_STAGE_COMPUTE, glsl);
-    Ref<RDShaderSPIRV> spirv = rd->shader_compile_spirv_from_source(src);
+    Ref<RDShaderSPIRV> spirv = packaged_kernel(glsl);
+    if (spirv.is_null()) {
+        Ref<RDShaderSource> src;
+        src.instantiate();
+        src->set_stage_source(RenderingDevice::SHADER_STAGE_COMPUTE, glsl);
+        spirv = rd->shader_compile_spirv_from_source(src);
+    }
     if (spirv.is_null())
         return "Grid2D compute shader SPIR-V compilation failed.";
     String err = spirv->get_stage_compile_error(RenderingDevice::SHADER_STAGE_COMPUTE);
@@ -781,6 +799,63 @@ String Execution::initialize(RenderingDevice *rd, const Dictionary &config) {
             ui.append(img_uniform(0, scalar_img[s]));
             p_sw_impulse.sets[s] = rd->uniform_set_create(ui, p_sw_impulse.shader, 0);
         }
+        float init_drop_h = float(double(config.has("initial_drop_height_m")
+            ? config["initial_drop_height_m"]
+            : config.get("initial_drop_height", 0.0)));
+        float init_drop_r = float(double(config.get("initial_drop_radius_uv", 0.0)));
+        if (std::abs(init_drop_h) > 1e-4f && init_drop_r > 1e-4f) {
+            Vector2 duv = config.get("initial_drop_uv", Vector2(0.5f, 0.5f));
+            PackedByteArray sw_bytes, rt_bytes;
+            int64_t total_px = int64_t(size.x) * int64_t(size.y);
+            sw_bytes.resize(total_px * 8);
+            rt_bytes.resize(total_px * 8);
+            uint16_t *sw_dst = reinterpret_cast<uint16_t *>(sw_bytes.ptrw());
+            uint16_t *rt_dst = reinterpret_cast<uint16_t *>(rt_bytes.ptrw());
+            auto to_h = [](float v) -> uint16_t {
+                uint32_t bits = 0;
+                std::memcpy(&bits, &v, 4);
+                return uint16_t(NBNativeVectorFieldGPU::float32_to_half(int64_t(bits)));
+            };
+            std::vector<float> hgrid(size_t(total_px), sw_rest_height);
+            for (int y = 0; y < size.y; ++y) {
+                for (int x = 0; x < size.x; ++x) {
+                    Vector2 uv((float(x) + 0.5f) / float(size.x), (float(y) + 0.5f) / float(size.y));
+                    float d = (uv - duv).length();
+                    float h = sw_rest_height;
+                    if (d < init_drop_r) {
+                        float u = d / init_drop_r;
+                        float bell = std::exp(-3.5f * u * u) * (1.0f - u * u);
+                        h = std::max(0.02f, sw_rest_height + init_drop_h * bell);
+                    }
+                    hgrid[size_t(x + size.x * y)] = h;
+                }
+            }
+            uint16_t zero_h = to_h(0.0f);
+            for (int y = 0; y < size.y; ++y) {
+                for (int x = 0; x < size.x; ++x) {
+                    int idx = x + size.x * y;
+                    float h = hgrid[size_t(idx)];
+                    float hx = (hgrid[size_t(std::min(x + 1, size.x - 1) + size.x * y)] -
+                                hgrid[size_t(std::max(x - 1, 0) + size.x * y)]) / (2.0f * dx);
+                    float hy = (hgrid[size_t(x + size.x * std::min(y + 1, size.y - 1))] -
+                                hgrid[size_t(x + size.x * std::max(y - 1, 0))]) / (2.0f * dx);
+                    Vector3 nrm = Vector3(-hx, -hy, 1.0f).normalized();
+                    sw_dst[idx * 4 + 0] = to_h(h);
+                    sw_dst[idx * 4 + 1] = zero_h;
+                    sw_dst[idx * 4 + 2] = zero_h;
+                    sw_dst[idx * 4 + 3] = zero_h;
+                    rt_dst[idx * 4 + 0] = to_h(nrm.x * 0.5f + 0.5f);
+                    rt_dst[idx * 4 + 1] = to_h(nrm.y * 0.5f + 0.5f);
+                    rt_dst[idx * 4 + 2] = to_h(h - sw_rest_height);
+                    rt_dst[idx * 4 + 3] = zero_h;
+                }
+            }
+            if (rd->texture_update(scalar_img[0], 0, sw_bytes) != OK ||
+                rd->texture_update(scalar_img[1], 0, sw_bytes) != OK ||
+                rd->texture_update(rt_img, 0, rt_bytes) != OK) {
+                return "Failed to upload initial Shallow Water heightfield to GPU textures.";
+            }
+        }
         return "";
     }
     if (mode == MODE_FLIP_2D) {
@@ -791,12 +866,44 @@ String Execution::initialize(RenderingDevice *rd, const Dictionary &config) {
         flip_max_particles = std::clamp<int>(int(config.get("max_particles", 65536)), 64, 500000);
         flip_open_faces = int(config.get("open_faces", 0));
         float water_h_uv = std::clamp(float(double(config.get("water_height_uv", 0.0))), 0.0f, 0.95f);
+        int init_burst = std::clamp<int>(int(config.get("init_burst_count", 0)), 0, flip_max_particles);
 
         PackedFloat32Array pinit;
         pinit.resize(flip_max_particles * 4);
         pinit.fill(0.0f);
+        float *pptr = pinit.ptrw();
         flip_particle_count = 0;
-        if (water_h_uv > 0.005f) {
+        if (init_burst > 0) {
+            Vector2 bmin_m = config.get("init_box_min_m", Vector2(2.62f, 0.22f));
+            Vector2 bmax_m = config.get("init_box_max_m", Vector2(7.62f, 2.78f));
+            Vector2 init_vel = config.get("init_vel", Vector2());
+            float cell_x = flip_world_w / float(size.x);
+            float cell_y = flip_world_h / float(size.y);
+            bmin_m.x = std::clamp(bmin_m.x, cell_x * 1.15f, flip_world_w - cell_x * 1.15f);
+            bmax_m.x = std::clamp(bmax_m.x, bmin_m.x + 0.01f, flip_world_w - cell_x * 1.15f);
+            bmin_m.y = std::clamp(bmin_m.y, cell_y * 1.15f, flip_world_h - cell_y * 1.15f);
+            bmax_m.y = std::clamp(bmax_m.y, bmin_m.y + 0.01f, flip_world_h - cell_y * 1.15f);
+            float aspect = std::max(0.1f, (bmax_m.x - bmin_m.x) / std::max(bmax_m.y - bmin_m.y, 1e-3f));
+            int nx_b = std::max(1, int(std::round(std::sqrt(float(init_burst) * aspect))));
+            int ny_b = std::max(1, (init_burst + nx_b - 1) / nx_b);
+            uint32_t rng = 1337u;
+            auto next_u = [&]() {
+                rng = rng * 1664525u + 1013904223u;
+                return float(rng & 0x00ffffffu) / float(0x01000000u);
+            };
+            for (int i = 0; i < init_burst && flip_particle_count < flip_max_particles; ++i) {
+                int ix = i % nx_b;
+                int iy = i / nx_b;
+                float ux = (float(ix) + 0.15f + 0.7f * next_u()) / float(nx_b);
+                float uy = (float(iy) + 0.15f + 0.7f * next_u()) / float(ny_b);
+                int o = flip_particle_count * 4;
+                pptr[o + 0] = bmin_m.x + ux * (bmax_m.x - bmin_m.x);
+                pptr[o + 1] = bmin_m.y + uy * (bmax_m.y - bmin_m.y);
+                pptr[o + 2] = init_vel.x;
+                pptr[o + 3] = init_vel.y;
+                ++flip_particle_count;
+            }
+        } else if (water_h_uv > 0.005f) {
             float cell_m_x = flip_world_w / float(size.x);
             float cell_m_y = flip_world_h / float(size.y);
             float max_y = water_h_uv * flip_world_h;
@@ -1016,12 +1123,21 @@ String Execution::step(RenderingDevice *rd, float dt, const Dictionary &impulse,
 
     if (mode == MODE_FLIP_2D) {
         rd->compute_list_end();
-        int emit_cnt = std::clamp<int>(int(impulse.get("emit_count", 0)), 0, 2048);
+        int emit_cnt = std::clamp<int>(int(impulse.get("emit_count", 0)), 0, 16384);
         if (emit_cnt > 0 && flip_particle_buf.is_valid() && flip_max_particles > 0) {
-            Vector2 euv = impulse.get("emit_uv", Vector2(0.15f, 0.65f));
-            float erad = std::max(0.005f, float(double(impulse.get("emit_radius_uv", 0.04))));
-            Vector2 evel = impulse.get("emit_vel", Vector2(4.0f, 0.0f));
-            PackedFloat32Array pnew; pnew.resize(emit_cnt * 4);
+            Vector2 euv = impulse.get("emit_uv", Vector2(0.5f, 0.39f));
+            Vector2 center_m = impulse.has("emit_pos_m")
+                                   ? Vector2(impulse["emit_pos_m"])
+                                   : Vector2(euv.x * flip_world_w, euv.y * flip_world_h);
+            float rad_m = impulse.has("emit_radius_m")
+                              ? std::max(0.01f, float(double(impulse["emit_radius_m"])))
+                              : std::max(0.01f, float(double(impulse.get("emit_radius_uv", 0.04))) * flip_world_w);
+            Vector2 evel = impulse.get("emit_vel", Vector2(5.0f, 0.0f));
+            float cell_x = flip_world_w / float(size.x);
+            float cell_y = flip_world_h / float(size.y);
+            PackedFloat32Array pnew;
+            pnew.resize(emit_cnt * 4);
+            float *np = pnew.ptrw();
             uint32_t seed = uint32_t(flip_write_cursor * 747796405u + 2891336453u);
             auto next_u = [&]() {
                 seed = seed * 1664525u + 1013904223u;
@@ -1029,20 +1145,20 @@ String Execution::step(RenderingDevice *rd, float dt, const Dictionary &impulse,
             };
             for (int k = 0; k < emit_cnt; ++k) {
                 float a = next_u() * 6.2831853f;
-                float r = std::sqrt(next_u()) * erad;
-                Vector2 uvp = euv + Vector2(std::cos(a), std::sin(a)) * r;
-                pnew.set(k * 4 + 0, std::clamp(uvp.x, 0.02f, 0.98f) * flip_world_w);
-                pnew.set(k * 4 + 1, std::clamp(uvp.y, 0.02f, 0.98f) * flip_world_h);
-                pnew.set(k * 4 + 2, evel.x + (next_u() - 0.5f) * 0.4f);
-                pnew.set(k * 4 + 3, evel.y + (next_u() - 0.5f) * 0.4f);
+                float r = std::sqrt(next_u()) * rad_m;
+                Vector2 pm = center_m + Vector2(std::cos(a), std::sin(a)) * r + evel * (next_u() * dt);
+                np[k * 4 + 0] = std::clamp(pm.x, cell_x * 1.15f, flip_world_w - cell_x * 1.15f);
+                np[k * 4 + 1] = std::clamp(pm.y, cell_y * 1.15f, flip_world_h - cell_y * 1.15f);
+                np[k * 4 + 2] = evel.x;
+                np[k * 4 + 3] = evel.y;
             }
             PackedByteArray pb = pnew.to_byte_array();
             int first = std::min(emit_cnt, flip_max_particles - flip_write_cursor);
             if (first > 0)
-                rd->buffer_update(flip_particle_buf, flip_write_cursor * 16, first * 16, pb.slice(0, first * 16));
+                rd->buffer_update(flip_particle_buf, uint32_t(flip_write_cursor * 16), uint32_t(first * 16), pb.slice(0, first * 16));
             int second = emit_cnt - first;
             if (second > 0)
-                rd->buffer_update(flip_particle_buf, 0, second * 16, pb.slice(first * 16, emit_cnt * 16));
+                rd->buffer_update(flip_particle_buf, 0, uint32_t(second * 16), pb.slice(first * 16, emit_cnt * 16));
             flip_write_cursor = (flip_write_cursor + emit_cnt) % flip_max_particles;
             flip_particle_count = std::min(flip_max_particles, flip_particle_count + emit_cnt);
         }

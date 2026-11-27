@@ -12,7 +12,7 @@ bool NBNativeMaterialCompiler::verified_unbiased_full_chain(const Dictionary &de
     Dictionary build = descriptor.get("native_texture_build", Dictionary()),
                observed = build.get("verified_residency", Dictionary()),
                evidence = descriptor.get("native_texture_evidence", Dictionary()),
-               native = texture->get_meta("niagara_bridge_native_texture", Dictionary());
+               native = texture->get_meta("angara_fx_native_texture", Dictionary());
     if (evidence.is_empty() ||
         native.get("package_sha256", Variant()) != evidence.get("package_sha256", Variant()) ||
         !bool(native.get("native_bytes_preserved", false)))
@@ -278,7 +278,7 @@ Dictionary Context::texture(const Dictionary &n, const Dictionary &scope, const 
         Dictionary formats = options.get("native_texture_formats", Dictionary());
         format = text(formats, key);
     } else if (native.is_valid()) {
-        Dictionary provenance = native->get_meta("niagara_bridge_native_texture", Dictionary());
+        Dictionary provenance = native->get_meta("angara_fx_native_texture", Dictionary());
         format = text(provenance, "native_format");
     }
     bool uses_native = !format.is_empty();
@@ -343,7 +343,7 @@ Dictionary Context::texture(const Dictionary &n, const Dictionary &scope, const 
         }
         Dictionary hashes = property("source_hashes");
         if (!embedded && native.is_valid()) {
-            Dictionary provenance = native->get_meta("niagara_bridge_native_texture", Dictionary());
+            Dictionary provenance = native->get_meta("angara_fx_native_texture", Dictionary());
             hashes[text(provenance, "manifest")] = text(provenance, "manifest_sha256");
             hashes[text(provenance, "payload")] = text(provenance, "payload_sha256");
             Array evidence = provenance.get("capture_evidence", Array());
@@ -373,7 +373,7 @@ Dictionary Context::texture(const Dictionary &n, const Dictionary &scope, const 
             hashes[file] = descriptor["sha256"];
     }
     Ref<Texture2D> bound = uniforms.get(uniform, Variant());
-    Dictionary mip_info = bound.is_valid() ? Dictionary(bound->get_meta("niagara_bridge_native_texture", Dictionary())) : Dictionary();
+    Dictionary mip_info = bound.is_valid() ? Dictionary(bound->get_meta("angara_fx_native_texture", Dictionary())) : Dictionary();
     Dictionary resource = mip_info.get("source_resource_mips", Dictionary());
     bool resource_range = !resource.is_empty() && int64_t(descriptor.get("lod_bias",0))>0 &&
                           nbdocument::equal(mip_info.get("first_source_mip",-1),resource.get("asset_lod_bias",-2)) &&

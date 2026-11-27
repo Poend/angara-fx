@@ -99,6 +99,12 @@ if(WIN32 AND godot_arch STREQUAL "x86_64" AND GODOTCPP_PRECISION STREQUAL "singl
     PATTERN "*.gdshader" PATTERN "*.gdshaderinc" PATTERN "*.glsl" PATTERN "*.import"
     PATTERN "plugin.cfg" PATTERN "THIRD_PARTY_NOTICES.txt" PATTERN "bin" EXCLUDE)
   install(FILES "${repo_root}/LICENSE" DESTINATION addons/angara_fx)
+  # The SPIR-V kernel cache is a .res file, which the pattern list above does not cover.
+  install(FILES "${repo_root}/addons/angara_fx/native/builtin_compute.res" DESTINATION addons/angara_fx/native)
+  # Source payload contract: the old payload script address that 35 existing documents still reference.
+  install(FILES "${repo_root}/addons/niagara_bridge/document/source_payload.gd"
+                "${repo_root}/addons/niagara_bridge/document/source_payload.gd.uid"
+          DESTINATION addons/niagara_bridge/document)
   set(CPACK_GENERATOR ZIP)
   set(CPACK_INCLUDE_TOPLEVEL_DIRECTORY OFF)
   set(CPACK_PACKAGE_FILE_NAME "angara-fx-${PROJECT_VERSION}-windows-x86_64")

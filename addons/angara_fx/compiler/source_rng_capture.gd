@@ -5,7 +5,8 @@ extends RefCounted
 const Execution=preload("source_execution_contracts.gd")
 const Program=preload("source_rng_program.gd")
 const DocumentCopy=preload("../document/document_copy.gd")
-const Reimport=preload("../import/effect_reimport.gd")
+## The three-way import baseline belongs to the optional importer add-on; the core works without it.
+const REIMPORT_PATH="res://addons/niagara_importer/import/effect_reimport.gd"
 const SourceClock=preload("../runtime/source_clock.gd")
 const CaptureInput=preload("../document/nb_input.gd")
 
@@ -31,7 +32,11 @@ static func build(effect: Resource, capture_directory: String, emitter_filter: P
 		result.errors.append("Capture has no verified unchanged source package revision.")
 	if not _hash_matches(effect.source_path,effect.source_hash):
 		result.errors.append("Imported source DFS is missing or differs from the document source hash.")
-	var baseline: Dictionary=Reimport.capture_baseline(effect)
+	var reimport: Script=load(REIMPORT_PATH) if ResourceLoader.exists(REIMPORT_PATH) else null
+	if reimport==null:
+		result.errors.append("Source comparison needs the importer add-on (effect_reimport.gd) for the accepted import baseline.")
+		return result
+	var baseline: Dictionary=reimport.capture_baseline(effect)
 	if effect.source_baseline.is_empty() or baseline!=effect.source_baseline:
 		result.errors.append("Authored effect differs from its accepted import baseline; source comparison requires an unchanged import.")
 	var source_system: String=str(manifest.get("source_system",""))

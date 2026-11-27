@@ -18,10 +18,52 @@
 #include <chrono>
 #include <vector>
 namespace godot {
+namespace {
+// Water solvers (3D FLIP, 2D FLIP, shallow water) may run up to this many fixed ticks per real frame.
+constexpr int64_t kFluidRealtimeSubsteps = 16;
+int64_t fluid_realtime_cap(Object *player) {
+    Variant flip = player->get("_flip3d_solvers");
+    if (flip.get_type() == Variant::ARRAY && !Array(flip).is_empty())
+        return kFluidRealtimeSubsteps;
+    Variant grids = player->get("_grid2d_fluid_solvers");
+    if (grids.get_type() == Variant::ARRAY) {
+        Array list = grids;
+        for (int64_t n = 0; n < list.size(); ++n) {
+            Variant entry = list[n];
+            if (entry.get_type() != Variant::DICTIONARY)
+                continue;
+            Variant cfg = Dictionary(entry).get("cfg", Dictionary());
+            if (cfg.get_type() != Variant::DICTIONARY)
+                continue;
+            String mode = Dictionary(cfg).get("mode", "gas");
+            if (mode == "flip" || mode == "shallow_water")
+                return kFluidRealtimeSubsteps;
+        }
+    }
+    return 0;
+}
+// One real-time accumulator per player. Whole ticks beyond the per-frame budget are dropped and
+// counted in _dropped_substeps; the fractional remainder is kept and nothing is queued.
+int64_t take_accumulator_steps(Object *player, double seconds, double step_delta) {
+    double accumulator = double(player->get("_accumulator")) + seconds;
+    player->set("_accumulator", accumulator);
+    double pending = std::floor((accumulator + 1e-8) / step_delta);
+    int64_t fluid_cap = fluid_realtime_cap(player);
+    int64_t cap = (seconds <= 0.25) ? (fluid_cap > 0 ? fluid_cap : ((seconds > 0.032) ? 1 : 2)) : 3600;
+    if (pending <= double(cap))
+        return int64_t(pending);
+    if (seconds <= 0.25) {
+        player->set("_dropped_substeps", int64_t(player->get("_dropped_substeps")) + (int64_t(pending) - cap));
+        double fraction = std::max(0.0, accumulator - pending * step_delta);
+        player->set("_accumulator", double(cap) * step_delta + fraction);
+    }
+    return cap;
+}
+} // namespace
 void NBNativeEffectController::advance(Node3D *player, double seconds, const Ref<Script> &compiler) {
     if (!player || seconds <= 0. || !std::isfinite(seconds))
         return;
-    const bool profile=bool(player->get_meta("niagara_bridge_profile_renderer",false));
+    const bool profile=bool(player->get_meta("angara_fx_profile_renderer",false));
     Dictionary phases;
     auto phase_start=profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
     auto mark=[&](const char *name) {
@@ -58,19 +100,11 @@ void NBNativeEffectController::advance(Node3D *player, double seconds, const Ref
     Object *clock = player->get("_source_clock");
     int64_t steps;
     if (clock)
-        steps = clock->call("take_steps", seconds);
+        steps = clock->call("take_steps", seconds, fluid_realtime_cap(player));
     else if (variable)
         steps = 1;
     else {
-        double accumulator = double(player->get("_accumulator")) + seconds;
-        player->set("_accumulator", accumulator);
-        double pending = std::floor((accumulator + 1e-8) / step_delta);
-        int64_t cap = (seconds <= 0.25) ? ((seconds > 0.032) ? 1 : 2) : 3600;
-        steps = pending >= double(cap) ? cap : int64_t(pending);
-        if (seconds <= 0.25 && pending > double(cap)) {
-            double keep = std::min(accumulator, double(cap) * step_delta + step_delta * 0.5);
-            player->set("_accumulator", keep);
-        }
+        steps = take_accumulator_steps(player, seconds, step_delta);
     }
     mark("preparation");
     Transform3D target = player->is_inside_tree() ? player->get_global_transform() : player->get_transform(),
@@ -122,7 +156,7 @@ void NBNativeEffectController::advance(Node3D *player, double seconds, const Ref
     if (!pstate_adv || !pstate_adv->skip_render_sync)
         player->call("_sync_renderers");
     mark("renderers");
-    if(profile) player->set_meta("niagara_bridge_advance_timings_usec",phases);
+    if(profile) player->set_meta("angara_fx_advance_timings_usec",phases);
 }
 void NBNativeEffectController::seek(Node *player, double time) {
     if (!player || !std::isfinite(time))
@@ -340,7 +374,7 @@ bool NBNativeEffectController::process_frame_batch(Node3D *trigger_player, doubl
                 budget_stride[ranked[r].second] = 4u;
         }
     }
-    const bool profile_batch = bool(trigger_player->get_meta("niagara_bridge_profile_renderer", false));
+    const bool profile_batch = bool(trigger_player->get_meta("angara_fx_profile_renderer", false));
     Dictionary batch_phases;
     auto b_start = profile_batch ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
     auto bmark = [&](const char *name) {
@@ -437,19 +471,11 @@ bool NBNativeEffectController::process_frame_batch(Node3D *trigger_player, doubl
             item.step_delta = variable ? double(float(eff_delta)) : double(p->get("_run_step"));
             Object *clock = p->get("_source_clock");
             if (clock)
-                item.steps = int64_t(clock->call("take_steps", eff_delta));
+                item.steps = int64_t(clock->call("take_steps", eff_delta, fluid_realtime_cap(p)));
             else if (variable)
                 item.steps = 1;
             else {
-                double accumulator = double(p->get("_accumulator")) + eff_delta;
-                p->set("_accumulator", accumulator);
-                double pending = std::floor((accumulator + 1e-8) / item.step_delta);
-                int64_t cap = (eff_delta <= 0.25) ? ((eff_delta > 0.032) ? 1 : 2) : 3600;
-                item.steps = pending >= double(cap) ? cap : int64_t(pending);
-                if (eff_delta <= 0.25 && pending > double(cap)) {
-                    double keep = std::min(accumulator, double(cap) * item.step_delta + item.step_delta * 0.5);
-                    p->set("_accumulator", keep);
-                }
+                item.steps = take_accumulator_steps(p, eff_delta, item.step_delta);
             }
             item.target = p->get_global_transform();
             item.source = p->get("_source_transform");
@@ -701,7 +727,7 @@ bool NBNativeEffectController::process_frame_batch(Node3D *trigger_player, doubl
     }
     bmark("p4c_comp_commit");
     if (profile_batch)
-        trigger_player->set_meta("niagara_bridge_batch_timings_usec", batch_phases);
+        trigger_player->set_meta("angara_fx_batch_timings_usec", batch_phases);
     if (g_frame_budget_ms > 0.0) {
         const double elapsed_ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - batch_wall_t0).count();

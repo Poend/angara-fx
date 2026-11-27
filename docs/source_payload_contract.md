@@ -35,7 +35,7 @@ Properties/methods: `source_payload: Resource`, `source_changes: Dictionary`, `a
 
 - Sidecar file name: `source_payloads/<logical_id>.res`, where `logical_id = sha256_hex(var_to_bytes(fields))` with `fields` built in canonical order above (keys `StringName`). Saved with compression.
 - `logical_id` ≠ SHA-256 of the physical `.res` file; the physical hash is used for integrity and rollback.
-- External is used only when the total encoded bytes (sum of PackedByteArray.size() over all fields of one document/emitter) **strictly exceed 16 384** (	otal > 16384; exactly 16 384 stays inline); small, empty or other-typed values stay inline.
+- External is used only when the total encoded bytes (sum of PackedByteArray.size() over all fields of one document/emitter) **strictly exceed 16 384** (`total > 16384`; exactly 16 384 stays inline); small, empty or other-typed values stay inline.
 - N creates new payloads with the **canonical** script. A legacy sidecar (35 existing `.res`, legacy script) may be reused unchanged on reimport.
 
 ## 5. Control examples
@@ -57,8 +57,7 @@ Canonical-order `fields` (each value is `var_to_bytes` of the dictionary shown):
 
 ### 5.0 Threshold boundary (size-only fixture)
 
-One field source_snapshot = N filler bytes (
-eeds_external in the examples script): N=16383 ? inline; **N=16384 ? inline**; N=16385 ? external sidecar.
+One field `source_snapshot` = N filler bytes (`needs_external` in the examples script): N=16383 → inline; **N=16384 → inline**; N=16385 → external sidecar.
 
 ### 5.1 Inline (legacy documents, no payload)
 
@@ -86,3 +85,14 @@ Same as legacy, but the script is `res://addons/angara_fx/document/source_payloa
 ## 6. Verification A performs (before handing the ZIP to N)
 
 35 files: list of paths, physical SHA-256, field names and decoded values recorded on the old setup; opened in a clean project with one ZIP in a new process and compared; `.tres` API checks for effect/emitter, mixed record, cleared dictionary, in-place edit after save/restart; sidecar-disappearance error on an isolated fixture. Mass conversion of `.res` is out of scope.
+
+
+## 7. Diagnostics API (contract v1.1, additive; the format is unchanged)
+
+Documents derived from `source_backed_resource.gd` expose:
+
+- `source_problems() -> PackedStringArray`: empty when healthy. Reports a missing sidecar file (also when the payload failed to load and `source_payload == null`, found through the document's dependency list), a resource of the wrong type, a field that is not a non-empty `PackedByteArray`, and bytes that do not decode to a `Dictionary`.
+- `validate_source() -> bool`: `push_error` for every problem (document path and field name), returns `true` when healthy. Importers should call it before a reimport or save proceeds.
+- Reading an unreadable field never returns `null`: it logs one `push_error` (document path, field, reason), returns `{}`, and the field is never written back as a change.
+
+Revision history: v1 (`bdd9fa1`); v1.1 repairs two garbled sentences in sections 4 and 5.0 (threshold wording unchanged) and adds this section.

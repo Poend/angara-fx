@@ -470,7 +470,7 @@ Dictionary NBNativeRendererGeometry::create_renderer(Node3D *host, const Ref<Res
         mesh = quad;
         materials.append(material_copy(renderer->get("material")));
     }
-    mesh->set_meta("niagara_bridge_immutable_geometry", true);
+    mesh->set_meta("angara_fx_immutable_geometry", true);
     Ref<MultiMesh> multimesh;
     multimesh.instantiate();
     multimesh->set_transform_format(MultiMesh::TRANSFORM_3D);

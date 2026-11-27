@@ -1645,7 +1645,7 @@ bool NBNativeEffectController::try_prepare_vm_pod(Node *player, Dictionary emitt
                                                     int64_t(player->get("_tick")), out_step);
 }
 void NBNativeEffectController::run_gpu(Node *player, Dictionary emitter, double delta, double time) {
-    const bool profile=bool(player->get_meta("niagara_bridge_profile_renderer",false));
+    const bool profile=bool(player->get_meta("angara_fx_profile_renderer",false));
     Dictionary phases;
     auto phase_start=profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
     auto mark=[&](const char *name) {

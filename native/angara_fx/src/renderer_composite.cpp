@@ -376,7 +376,7 @@ String NBNativeRendererGeometry::material_pass(const Ref<Material> &material, co
     Ref<ShaderMaterial> shader = material;
     if (shader.is_null() || !Array(program->call("validate", shader)).is_empty())
         return "unsealed";
-    Dictionary metadata = shader->get_meta("niagara_bridge_material_program");
+    Dictionary metadata = shader->get_meta("angara_fx_material_program");
     Ref<Resource> graph = metadata["graph"];
     String blend =
         UtilityFunctions::str(Dictionary(graph->get("material_properties")).get("BlendMode", "BLEND_Opaque"));
@@ -873,7 +873,7 @@ void NBNativeRendererGeometry::prepare_composite(Node3D *host, const Ref<Script>
                         h_cand.get_type() == Variant::OBJECT ? Ref<ShaderMaterial>(h_cand) : Ref<ShaderMaterial>();
                     if (bool(h_comp_res.get("supported", false)) &&
                         equal(h_comp_res.get("protocol_version", Variant()), 1) && h_mat.is_valid() &&
-                        h_mat->has_meta("niagara_bridge_gpu_quad_mode")) {
+                        h_mat->has_meta("angara_fx_gpu_quad_mode")) {
                         HybridGpuItem item;
                         item.state = state;
                         item.context = h_ctx;
@@ -1323,7 +1323,7 @@ void NBNativeRendererGeometry::synchronize_composite(Node3D *host, Camera3D *cam
     if (native_composite.is_valid() && !script_update && stock_view && stock_visible && stock_ctx_frame &&
         bounds_verified) {
         Ref<ShaderMaterial> comp_mat = native_composite->get_material();
-        if (comp_mat.is_valid() && comp_mat->has_meta("niagara_bridge_gpu_quad_mode") &&
+        if (comp_mat.is_valid() && comp_mat->has_meta("angara_fx_gpu_quad_mode") &&
             !has_camera_raster_pass(host, camera, comp_mat)) {
             std::vector<int> gpu_indices;
             bool ok = true;

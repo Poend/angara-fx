@@ -14,7 +14,8 @@ RESOURCE_PATH = re.compile(re.escape(OLD) + r"""([^"'\s\])]+)""")
 META = re.compile(r"\bniagara_bridge_(advance_timings_usec|context|conversion|geometry_timings_usec|"
                   r"immutable_geometry|imported_texture|material_program|native_texture|pipeline|"
                   r"profile_renderer|refraction_timings_usec|renderer_timings_usec|simulation_timings_usec|"
-                  r"system_material|system_program|unsaved_document|world_clock)\b")
+                  r"system_material|system_program|unsaved_document|world_clock|batch_timings_usec|p1_timings_usec|"
+                  r"gpu_quad_mode)\b")
 TEXT = {".gd", ".tscn", ".tres", ".gdshader", ".gdshaderinc"}
 SKIP = {"addons", "build", ".godot", ".git", ".import_backups"}
 
