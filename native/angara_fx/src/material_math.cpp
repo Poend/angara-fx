@@ -13,8 +13,10 @@ Dictionary Context::node_math(const String &op, const Dictionary &n, const Dicti
         require("blackbody_uses_linear_srgb_working_space");
         value = expression("nb_blackbody(" + code(cast(input(n, "Temp", scope, value), 1)) + ")", 3);
     } else if (op == "Add" || op == "Multiply" || op == "Subtract" || op == "Divide") {
-        Dictionary a = input(n, "A", scope, constant(p.get("ConstA", 0.0))),
-                   b = input(n, "B", scope, constant(p.get("ConstB", 1.0))), literal_b = b;
+        double def_a = (op == "Divide") ? 1.0 : 0.0;
+        double def_b = (op == "Divide") ? 2.0 : 1.0;
+        Dictionary a = input(n, "A", scope, constant(p.get("ConstA", def_a))),
+                   b = input(n, "B", scope, constant(p.get("ConstB", def_b))), literal_b = b;
         int channels = common(a, b);
         String symbol = op == "Add" ? "+" : (op == "Multiply" ? "*" : (op == "Subtract" ? "-" : "/"));
         if (op == "Divide" && is_uniform(a) && is_uniform(b)) {

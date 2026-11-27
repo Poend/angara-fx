@@ -593,7 +593,8 @@ void main() {
 
     for (int xx = -hw; xx <= hw; ++xx) {
         for (int yy = -hw; yy <= hw; ++yy) {
-            if (xx == 0 && yy == 0) continue;
+            // Exact UE HLSL:2012 condition: if (xx != 0 && yy != 0)
+            if (xx == 0 || yy == 0) continue;
             ivec2 q = clamp(p + ivec2(xx, yy), ivec2(0), sz - 1);
             float dist = length(vec2(q - p));
             vec4 qs = imageLoad(sw_in, q);
@@ -799,7 +800,7 @@ void main() {
     // Gentle volume-preserving density correction prevents FLIP particle clumping without over-expanding rest state.
     if (cv.z == 0.0) {
         float excess = max(0.0, cv.w - 4.0);
-        div -= min(excess, 6.0) * (0.0016 / max(pc.params.x, 1e-4));
+        div -= min(excess, 6.0) * (0.00145 / max(pc.params.x, 1e-4));
     }
     pout.p[cell] = vec2(div, 0.0);
 }
@@ -899,10 +900,18 @@ void main() {
     vec2 vel = parts.p[idx].zw;
     vec2 ext = max(pc.dom_dt.xy, vec2(1e-4));
     vec2 uv = clamp(pos / ext, vec2(0.0), vec2(0.9999));
-    vec2 gp = uv * vec2(pc.gsize.xy) - 0.5;
+    ivec2 sz = pc.gsize.xy;
+    // Exact UE FlipParticleUpdate + KillParticles: check VelocityGrid.Boundary and interior [2..N-3]
+    ivec2 ci = ivec2(floor(uv * vec2(sz)));
+    bool in_solid = (ci.x < 2 || ci.y < 2 || ci.x > sz.x - 3 || ci.y > sz.y - 3) ||
+                    (vnew.v[clamp(ci.x, 0, sz.x - 1) + sz.x * clamp(ci.y, 0, sz.y - 1)].z == 1.0);
+    if (in_solid) {
+        parts.p[idx] = vec4(-1000.0, -1000.0, 0.0, 0.0);
+        return;
+    }
+    vec2 gp = uv * vec2(sz) - 0.5;
     ivec2 base = ivec2(floor(gp));
     vec2 f = gp - vec2(base);
-    ivec2 sz = pc.gsize.xy;
     vec2 pic_v = vec2(0.0), pic_c = vec2(0.0), old_c = vec2(0.0);
     float wsum = 0.0, cwsum = 0.0;
     for (int dy = 0; dy <= 1; ++dy) {
@@ -956,15 +965,16 @@ void main() {
         }
     }
     vec2 cell_sz = ext / vec2(sz);
-    // Exact UE 2-cell closed boundary: kill particles penetrating deep into solid, free-slip at index 2.
-    vec2 kill_lo = cell_sz * 1.43;
-    vec2 kill_hi = ext - cell_sz * 1.43;
+    // Particles penetrating past solid cell boundary (< 1.75*dx) are left for next-step KillParticles;
+    // gentle free-slip at first free cell center (~2.25*dx) matches UE y=429 bottom edge.
+    vec2 kill_lo = cell_sz * 1.82;
+    vec2 kill_hi = ext - cell_sz * 1.82;
     if (pos.x < kill_lo.x || pos.x > kill_hi.x || pos.y < kill_lo.y || pos.y > kill_hi.y) {
         parts.p[idx] = vec4(-1000.0, -1000.0, 0.0, 0.0);
         return;
     }
-    vec2 lo = cell_sz * 2.0;
-    vec2 hi = ext - cell_sz * 2.0;
+    vec2 lo = cell_sz * 2.25;
+    vec2 hi = ext - cell_sz * 2.25;
     if (pos.x < lo.x) {
         pos.x = lo.x;
         if (vel.x < 0.0) vel.x = 0.0;
