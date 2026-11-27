@@ -259,6 +259,7 @@ static func playback(effect: Resource, overrides: Dictionary = {}) -> Resource:
 
 		# Inspect secondary particle collision emitter (e.g. ShallowWaterCollisionParticles) from authored graph.
 		var osc_collider := {"enabled": false}
+		var osc_emitter: Resource = null
 		var part_rad_cm := 100.0
 		for item in all_ops:
 			var op: Resource = item["op"]
@@ -269,10 +270,23 @@ static func playback(effect: Resource, overrides: Dictionary = {}) -> Resource:
 				var cspec := _find_cosine_spec(_get_ci(op, ["value", "Value"]), params)
 				if bool(cspec.get("enabled", false)):
 					osc_collider = cspec
+					osc_emitter = item["emitter"]
 		if bool(osc_collider.get("enabled", false)):
 			osc_collider["radius_m"] = maxf(0.05, part_rad_cm * 0.01)
 			osc_collider["world_size_m"] = size_m
 			osc_collider["rest_height_m"] = rest_h_m
+			if osc_emitter != null:
+				for r in osc_emitter.renderers:
+					if r != null and str(r.renderer_type) == "MeshRenderer" and not r.mesh_entries.is_empty():
+						var me: Resource = r.mesh_entries[0]
+						if me != null and me.mesh != null:
+							osc_collider["mesh"] = me.mesh
+							osc_collider["mesh_scale"] = me.scale if me.get("scale") is Vector3 else Vector3.ONE
+							osc_collider["mesh_rotation"] = me.rotation if me.get("rotation") is Vector3 else Vector3.ZERO
+							osc_collider["surface_materials"] = r.surface_materials.duplicate()
+							if r.material != null:
+								osc_collider["override_material"] = r.material
+							break
 
 		mat.set_shader_parameter("fluid_mode", 1)
 		mat.set_shader_parameter("use_fire", false)
@@ -293,7 +307,10 @@ static func playback(effect: Resource, overrides: Dictionary = {}) -> Resource:
 			"world_size_m": size_m,
 			"dx": dx_m,
 			"gravity": grav_m,
-			"damping": 0.30,
+			"damping": 0.0,
+			"friction": 0.001,
+			"velocity_dissipation": 0.0,
+			"max_velocity": 50.0,
 			"rest_height": rest_h_m,
 			"foam_decay": 1.2,
 			"initial_drop_uv": drop_uv,
@@ -361,7 +378,7 @@ static func playback(effect: Resource, overrides: Dictionary = {}) -> Resource:
 		var nx := clampi(int(round(world_w / max_wh * float(max_axis))), 16, 512)
 		var ny := clampi(int(round(world_h / max_wh * float(max_axis))), 16, 512)
 		p_iters = clampi(p_iters, 4, 128)
-		flip_ratio = maxf(flip_ratio, 0.96)
+		flip_ratio = clampf(flip_ratio, 0.0, 1.0)
 
 		# UE 2D FLIP lies in X (horizontal, +X points screen-left from +Y camera) x Z (vertical, bottom at 0).
 		var init_box_min := Vector2.ZERO
@@ -375,7 +392,7 @@ static func playback(effect: Resource, overrides: Dictionary = {}) -> Resource:
 			init_box_max = Vector2(clampf(cx + hx, 0.02, world_w - 0.02), clampf(cy + hy, 0.02, world_h - 0.02))
 
 		var emit_pos_m := Vector2(clampf(world_w * 0.5 - sphere_off_ue.x * 0.01, 0.05, world_w - 0.05), clampf(sphere_off_ue.z * 0.01, 0.05, world_h - 0.05))
-		var emit_rad_m := maxf(0.02, sphere_rad_cm * 0.01 * 0.62)
+		var emit_rad_m := maxf(0.02, sphere_rad_cm * 0.01)
 		var emit_vel_2d := Vector2(-emit_vel_ue.x * 0.01, emit_vel_ue.z * 0.01)
 		var max_parts := clampi(maxi(65536, burst_count + int(ceil(emit_rate * 8.0))), 65536, 262144)
 

@@ -29,9 +29,13 @@ class Execution {
     float velocity_dissipation = 0.1f;
     // Shallow Water parameters
     float sw_gravity = 9.81f;
-    float sw_damping = 0.15f;
-    float sw_rest_height = 1.0f;
+    float sw_damping = 0.0f;
+    float sw_rest_height = 0.5f;
     float sw_foam_decay = 0.8f;
+    float sw_friction = 0.001f;
+    float sw_vel_dissipation = 0.0f;
+    float sw_max_velocity = 50.0f;
+    Vector2 sw_world_size = Vector2(10.0f, 10.0f);
 
     // Ping-pong RGBA16F 2D images:
     // Gas mode:
@@ -69,6 +73,12 @@ class Execution {
     Pass p_sw_step;
     Pass p_sw_impulse;
     Pass p_sw_publish;
+    Pass p_sw_collide;
+    Pass p_sw_dist_overlap;
+    Pass p_sw_advect;
+    Pass p_sw_update_vel;
+    Pass p_sw_update_depth;
+    Pass p_sw_normals;
 
     // 2D FLIP Liquid buffers & passes
     int flip_max_particles = 0;
@@ -89,7 +99,7 @@ class Execution {
     Ref<Texture2DRD> flip_pos_texture;
     int flip_vel_idx = 0;
     int flip_press_idx = 0;
-    Pass p_flip_p2g, p_flip_norm, p_flip_div, p_flip_press, p_flip_proj, p_flip_g2p, p_flip_splat, p_flip_publish, p_flip_pack;
+    Pass p_flip_p2g, p_flip_norm, p_flip_extrap, p_flip_div, p_flip_press, p_flip_proj, p_flip_g2p, p_flip_splat, p_flip_publish, p_flip_pack;
 
     String build_pass(RenderingDevice *rd, Pass &pass, const String &glsl);
     void free_pass(RenderingDevice *rd, Pass &pass);

@@ -3,8 +3,8 @@ render_mode blend_mix, depth_draw_never, cull_disabled, unshaded;
 
 uniform sampler2D pos_tex : filter_nearest, repeat_disable;
 uniform vec2 world_wh = vec2(10.24, 5.12);
-uniform vec3 sprite_color = vec3(0.02, 0.33, 0.98);
-uniform float sprite_opacity : hint_range(0.01, 1.0) = 0.28;
+uniform vec3 sprite_color = vec3(0.015, 0.33, 1.0);
+uniform float sprite_opacity : hint_range(0.01, 1.0) = 0.34;
 uniform int active_count = 0;
 
 void vertex() {

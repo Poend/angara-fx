@@ -26,22 +26,36 @@ static func _create_osc_sphere(emitter: Dictionary, osc: Dictionary) -> MeshInst
 	if host == null:
 		return null
 	var rad := maxf(0.05, float(osc.get("radius_m", 1.0)))
-	var sm := SphereMesh.new()
-	sm.radius = rad
-	sm.height = rad * 2.0
-	var mat := StandardMaterial3D.new()
-	mat.albedo_color = Color(0.46, 0.44, 0.40, 1.0)
-	mat.roughness = 0.68
-	mat.metallic = 0.0
-	sm.material = mat
 	var mi := MeshInstance3D.new()
 	mi.name = "SWCollisionSphere"
-	mi.mesh = sm
+	var authored_mesh: Variant = osc.get("mesh")
+	if authored_mesh is Mesh:
+		var am := authored_mesh as Mesh
+		mi.mesh = am
+		var aabb := am.get_aabb()
+		var max_dim := maxf(aabb.size.x, maxf(aabb.size.y, aabb.size.z))
+		var s := (rad * 2.0) / maxf(max_dim, 1e-4)
+		mi.scale = Vector3(s, s, s)
+		var surf_mats: Variant = osc.get("surface_materials")
+		if surf_mats is Array:
+			var sm_arr := surf_mats as Array
+			for si in range(mini(sm_arr.size(), am.get_surface_count())):
+				if sm_arr[si] is Material:
+					mi.set_surface_override_material(si, sm_arr[si] as Material)
+	else:
+		var sm := SphereMesh.new()
+		sm.radius = rad
+		sm.height = rad * 2.0
+		var mat := StandardMaterial3D.new()
+		mat.albedo_color = Color(0.46, 0.44, 0.40, 1.0)
+		mat.roughness = 0.68
+		mat.metallic = 0.0
+		sm.material = mat
+		mi.mesh = sm
 	var scale_m := float(osc.get("scale_cm", 800.0)) * 0.01
 	var bias_m := float(osc.get("bias_cm", 0.0)) * 0.01
-	# Resting water surface sits at y = 0.0 (matching UE Plane Z = 0).
-	var waterline_y := -rad * 0.08
-	mi.position = Vector3(0.0, waterline_y, -(bias_m + scale_m))
+	# Resting water surface and sphere center sit at y = 0.0 (matching UE Plane Z = 0).
+	mi.position = Vector3(0.0, 0.0, -(bias_m + scale_m))
 	host.add_child(mi)
 	return mi
 
@@ -70,7 +84,7 @@ static func _create_flip2d_sprites(emitter: Dictionary, grid: NBNativeGrid2D, cf
 
 	var qm := QuadMesh.new()
 	# Match UE 2DFlipMaterial_Inst 4x4 cm translucent sprite quads.
-	qm.size = Vector2(0.048, 0.048)
+	qm.size = Vector2(0.040, 0.040)
 	qm.material = mat
 
 	var mm := MultiMesh.new()
@@ -166,9 +180,7 @@ static func step_all(solvers: Array, delta: float, frame_colliders: Array, subst
 					"velocity": Vector2(vx, 6.8),
 				}
 			elif mode == "shallow_water":
-				var imps: Array = []
 				var osc: Dictionary = cfg.get("oscillating_collider", {"enabled": false})
-				var wsz: Vector2 = cfg.get("world_size_m", Vector2(10.0, 10.0))
 				if bool(osc.get("enabled", false)):
 					var period := maxf(0.1, float(osc.get("period", 8.0)))
 					var omega := TAU / period
@@ -180,21 +192,16 @@ static func step_all(solvers: Array, delta: float, frame_colliders: Array, subst
 					var vx_ue_m := -amp_m * omega * sin(omega * age)
 					var z_godot := -x_ue_m
 					var vz_godot := -vx_ue_m
-					var waterline_y := -rad_m * 0.08
 					var osc_mi: Variant = entry.get("osc_mesh")
 					if is_instance_valid(osc_mi):
-						(osc_mi as Node3D).position = Vector3(0.0, waterline_y, z_godot)
-					var uv_y := 0.5 + z_godot / maxf(wsz.y, 0.01)
-					if uv_y >= -0.05 and uv_y <= 1.05:
-						var uv_pos := Vector2(0.5, clampf(uv_y, 0.02, 0.98))
-						imps.append({
-							"position_uv": uv_pos,
-							"radius_uv": (rad_m * 1.10) / maxf(maxf(wsz.x, wsz.y), 0.01),
-							"height": clampf(absf(vz_godot) * 0.45, 0.22, 2.8),
-							"velocity": Vector2(0.0, vz_godot * 2.2),
-						})
+						(osc_mi as Node3D).position = Vector3(0.0, 0.0, z_godot)
+					impulse["collider"] = {
+						"pos_m": Vector3(0.0, z_godot, 0.0),
+						"vel_m": Vector2(0.0, vz_godot),
+						"radius_m": rad_m,
+					}
 				for c_var in frame_colliders:
-					if c_var is Dictionary:
+					if c_var is Dictionary and not impulse.has("collider"):
 						var cd := c_var as Dictionary
 						var p_ue: Vector3 = cd.get("position", Vector3.ZERO)
 						var v_ue: Vector3 = cd.get("velocity", Vector3.ZERO)
@@ -202,14 +209,11 @@ static func step_all(solvers: Array, delta: float, frame_colliders: Array, subst
 						var v_g := Vector3(v_ue.y, v_ue.z, -v_ue.x) * 0.01
 						var rad_m := maxf(0.05, float(cd.get("radius", 50.0)) * 0.01)
 						if absf(p_g.y) <= rad_m + 0.6:
-							imps.append({
-								"position_uv": Vector2(clampf(0.5 + p_g.x / maxf(wsz.x, 0.01), 0.02, 0.98), clampf(0.5 + p_g.z / maxf(wsz.y, 0.01), 0.02, 0.98)),
-								"radius_uv": rad_m / maxf(maxf(wsz.x, wsz.y), 0.01),
-								"height": -1.8,
-								"velocity": Vector2(v_g.x, v_g.z),
-							})
-				if not imps.is_empty():
-					impulse["impulses"] = imps
+							impulse["collider"] = {
+								"pos_m": Vector3(p_g.x, p_g.z, p_g.y),
+								"vel_m": Vector2(v_g.x, v_g.z),
+								"radius_m": rad_m,
+							}
 			else:
 				# 2D FLIP: exact per-second rate carry + scene colliders only (no fake sine collider in Pool!)
 				var erate := float(cfg.get("emit_rate", 0.0)) * maxf(0.0, spawn_scale)

@@ -73,11 +73,10 @@ void fragment() {
 		ALPHA = alpha;
 	} else if (fluid_mode == 1) {
 		vec4 sw = textureLod(sim_tex, UV, 0.0);
-		vec2 nxy = sw.rg * 2.0 - 1.0;
-
-		// Crisp bounded normal slope matches UE dark-blue wave ridges without black crest arcs.
-		vec2 slope = clamp(nxy * 2.2, vec2(-0.88), vec2(0.88));
-		vec3 n_world = normalize((MODEL_MATRIX * vec4(normalize(vec3(slope.x, 1.0, slope.y)), 0.0)).xyz);
+		vec2 nxy = clamp(sw.rg * 2.0 - 1.0, vec2(-0.92), vec2(0.92));
+		float nz = sqrt(max(0.06, 1.0 - dot(nxy, nxy)));
+		vec2 slope = nxy / max(nz, 0.25);
+		vec3 n_world = normalize((MODEL_MATRIX * vec4(normalize(vec3(nxy.x, nz, nxy.y)), 0.0)).xyz);
 		vec3 n_view = normalize((VIEW_MATRIX * vec4(n_world, 0.0)).xyz);
 		float ndotv_raw = dot(n_view, VIEW);
 		if (ndotv_raw < 0.10) {
@@ -92,7 +91,7 @@ void fragment() {
 		vec3 hit_view = VERTEX;
 		float raw_depth = textureLod(depth_tex, SCREEN_UV, 0.0).r;
 		vec2 refr_uv = SCREEN_UV;
-		vec2 cand_uv = clamp(SCREEN_UV + slope * 0.009, vec2(0.002), vec2(0.998));
+		vec2 cand_uv = clamp(SCREEN_UV + nxy * 0.010, vec2(0.002), vec2(0.998));
 		float d_refr = textureLod(depth_tex, cand_uv, 0.0).r;
 		vec4 view_refr_clip = INV_PROJECTION_MATRIX * vec4(cand_uv * 2.0 - 1.0, d_refr, 1.0);
 		float behind_refr = hit_view.z - view_refr_clip.z / max(view_refr_clip.w, 1.0e-7);
@@ -113,13 +112,13 @@ void fragment() {
 		vec3 sigma_a = max(sw_absorption, vec3(0.0));
 		vec3 sigma_s = max(sw_scattering, vec3(0.0));
 		vec3 sigma_t = sigma_a + sigma_s;
-		float shallow_tint = smoothstep(0.0, 0.08, opt_thickness) * (1.0 - smoothstep(0.45, 1.25, opt_thickness));
-		float eff_depth = opt_thickness + 0.60 * shallow_tint;
+		float shallow_tint = smoothstep(0.0, 0.06, opt_thickness) * (1.0 - smoothstep(0.45, 1.25, opt_thickness));
+		float eff_depth = opt_thickness + 0.16 * shallow_tint;
 		vec3 transmit = exp(-eff_depth * sigma_t);
-		float slope_shade = 1.0 - clamp(length(slope) * 0.36, 0.0, 0.45);
+		float slope_shade = 1.0 - clamp(length(nxy) * 0.18, 0.0, 0.25);
 		vec3 water_body = bg * transmit * slope_shade;
 		// Surface/body in-scattering matches UE Water Color * Opacity over dark & light tiles + submerged sphere.
-		vec3 body_scatter = vec3(0.009, 0.044, 0.105) * (1.0 - exp(-eff_depth * 1.7));
+		vec3 body_scatter = vec3(0.009, 0.048, 0.102) * (1.0 - exp(-eff_depth * 1.7));
 
 		ALBEDO = sw_base_color * (sw_opacity * 0.45);
 		EMISSION = (1.0 - sw_opacity * 0.45) * ((1.0 - fresnel * 0.35) * water_body + body_scatter * slope_shade);
