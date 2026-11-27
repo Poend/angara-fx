@@ -6,10 +6,11 @@ extends SceneTree
 
 const FlipRuntime = preload("res://addons/angara_fx/runtime/flip3d_runtime.gd")
 
-const MANIFEST_PATH := "C:/Users/maxte/Documents/gaara/.godot/redefinefx_iter1/shot_manifest.json"
-const UE_ROOT := "C:/Users/maxte/Documents/gaara/.godot/redefinefx_iter1"
-const OUT_ROOT := "C:/Users/maxte/Documents/gaara/.godot/redefinefx_iter1/godot"
-const EFFECT_PATH := "res://imported/redefinefx_iter1/NS_RedefineFX_Water/effect.tres"
+var _manifest_path := "C:/Users/maxte/Documents/gaara/.godot/redefinefx_iter1/shot_manifest.json"
+var _ue_root := "C:/Users/maxte/Documents/gaara/.godot/redefinefx_iter1"
+var _out_root := "C:/Users/maxte/Documents/gaara/.godot/redefinefx_iter1/godot"
+var _effect_path := "res://imported/redefinefx_iter1/NS_RedefineFX_Water/effect.tres"
+var _keyframes_only := false
 
 var _manifest: Dictionary = {}
 var _effect: Resource = null
@@ -318,7 +319,22 @@ func _set_pass_mode(mode: String) -> void:
 		FlipRuntime.set_secondary_visibility(solvers, 0.0, 0.0, 0.0)
 
 func _ue_frame_set(shot_name: String) -> Dictionary:
-	var dpath := UE_ROOT + "/" + ("shot_%s_seed101_beauty" % shot_name if shot_name in ["A", "B", "C", "D", "E"] else "shot_%s_beauty" % shot_name)
+	if _keyframes_only:
+		var kf_map := {
+			"A": [0, 44, 97, 126],
+			"B": [127, 161, 216],
+			"C": [217, 279, 301],
+			"D": [302, 324, 350, 383],
+			"E": [384, 410, 435, 468],
+			"StaticTest": [0, 15, 30],
+			"StopTest": [15, 29, 36, 45, 60],
+			"UnderwaterTest": [10],
+		}
+		var out_k := {}
+		for v in kf_map.get(shot_name, []):
+			out_k[int(v)] = true
+		return out_k
+	var dpath := _ue_root + "/" + ("shot_%s_seed101_beauty" % shot_name if shot_name in ["A", "B", "C", "D", "E"] else "shot_%s_beauty" % shot_name)
 	var out := {}
 	var da := DirAccess.open(dpath)
 	if da == null:
@@ -331,6 +347,36 @@ func _ue_frame_set(shot_name: String) -> Dictionary:
 			out[num] = true
 		fn = da.get_next()
 	return out
+
+func _count_secondary_states() -> Dictionary:
+	var solvers: Array = _player.get("_flip3d_solvers") if (_player != null and _player.get("_flip3d_solvers") is Array) else []
+	if solvers.is_empty():
+		return {"airborne": 0, "surface": 0, "spray": 0, "foam": 0}
+	var flip: NBNativeFLIPFluid = solvers[0]["flip"]
+	var sec_tex: Texture2D = flip.get_secondary_texture()
+	if sec_tex == null:
+		return {"airborne": 0, "surface": 0, "spray": 0, "foam": 0}
+	RenderingServer.force_sync()
+	var rd := RenderingServer.get_rendering_device()
+	var floats: PackedFloat32Array = rd.texture_get_data(sec_tex.get_texture_rd_rid(), 0).to_float32_array()
+	var tw: int = flip.get_secondary_tex_width()
+	var max_p: int = flip.get_secondary_max_count()
+	var airborne := 0
+	var surface := 0
+	var spray := 0
+	var foam := 0
+	for idx in range(max_p):
+		var px := idx % tw
+		var py := (idx / tw) * 2
+		var o0 := (py * tw + px) * 4
+		var o1 := ((py + 1) * tw + px) * 4
+		if floats[o0 + 3] > 0.0 and floats[o1 + 3] < 1.0:
+			var st := int(floor(floats[o0 + 3] * 0.1)) - 1
+			if st == 0: spray += 1
+			else: foam += 1
+			if floats[o0 + 1] > 0.60: airborne += 1
+			else: surface += 1
+	return {"airborne": airborne, "surface": surface, "spray": spray, "foam": foam}
 
 func _save_capture(dir_path: String, vframe: int) -> void:
 	DirAccess.make_dir_recursive_absolute(dir_path)
@@ -403,7 +449,10 @@ func _run_shot(shot_cfg: Dictionary, seed_val: int, passes: Array, refraction_st
 				_set_pass_mode(pmode)
 				await process_frame
 				var dir_name := ("shot_%s_seed%d_%s" % [sname, seed_val, pmode]) if sname in ["A", "B", "C", "D", "E"] else ("shot_%s_%s%s" % [sname, pmode, tag_suffix])
-				await _save_capture(OUT_ROOT + "/" + dir_name, vf)
+				await _save_capture(_out_root + "/" + dir_name, vf)
+			if sname == "StopTest":
+				var st_cnt := _count_secondary_states()
+				print("STOP_TEST f=", vf, " airborne=", st_cnt["airborne"], " surface=", st_cnt["surface"], " spray=", st_cnt["spray"], " foam=", st_cnt["foam"])
 			captured += 1
 	print("SHOT_DONE ", sname, " seed=", seed_val, " passes=", passes, " frames=", captured, " max_cols=", max_cols)
 	return {"shot": sname, "seed": seed_val, "captured_frames": captured, "max_colliders": max_cols, "collider_ids": col_ids}
@@ -457,10 +506,23 @@ func _run_fps_benchmark(shot_a: Dictionary) -> Dictionary:
 	return {"resolution": "1280x720", "vsync": false, "runs": runs, "median_fps": fps_arr[1], "median_p95_ms": p95_arr[1], "grid": grid_info}
 
 func _run() -> void:
-	_manifest = JSON.parse_string(FileAccess.get_file_as_string(MANIFEST_PATH))
-	_effect = ResourceLoader.load(EFFECT_PATH, "", ResourceLoader.CACHE_MODE_IGNORE_DEEP)
+	var uargs := OS.get_cmdline_user_args()
+	var skip_fps := false
+	for i in range(uargs.size()):
+		if uargs[i] == "--iter-dir" and i + 1 < uargs.size():
+			_ue_root = uargs[i + 1]
+			_manifest_path = _ue_root + "/shot_manifest.json"
+			_out_root = _ue_root + "/godot"
+		elif uargs[i] == "--effect" and i + 1 < uargs.size():
+			_effect_path = uargs[i + 1]
+		elif uargs[i] == "--keyframes-only":
+			_keyframes_only = true
+		elif uargs[i] == "--skip-fps":
+			skip_fps = true
+	_manifest = JSON.parse_string(FileAccess.get_file_as_string(_manifest_path))
+	_effect = ResourceLoader.load(_effect_path, "", ResourceLoader.CACHE_MODE_IGNORE_DEEP)
 	if _effect == null:
-		push_error("Failed to load " + EFFECT_PATH)
+		push_error("Failed to load " + _effect_path)
 		quit(1)
 		return
 	DisplayServer.window_set_size(Vector2i(960, 540))
@@ -478,15 +540,20 @@ func _run() -> void:
 		report["shots"].append(await _run_shot(sc, 202, ["beauty"]))
 		report["shots"].append(await _run_shot(sc, 303, ["beauty"]))
 
-	report["shots"].append(await _run_shot(shots_by_name["StaticTest"], 101, ["beauty"]))
-	report["shots"].append(await _run_shot(shots_by_name["UnderwaterTest"], 101, ["beauty", "background"], 0.0, ""))
-	report["shots"].append(await _run_shot(shots_by_name["UnderwaterTest"], 101, ["beauty"], 0.04, "_refraction_on"))
+	if shots_by_name.has("StaticTest"):
+		report["shots"].append(await _run_shot(shots_by_name["StaticTest"], 101, ["beauty"]))
+	if shots_by_name.has("StopTest"):
+		report["shots"].append(await _run_shot(shots_by_name["StopTest"], 101, ["beauty"]))
+	if shots_by_name.has("UnderwaterTest"):
+		report["shots"].append(await _run_shot(shots_by_name["UnderwaterTest"], 101, ["beauty", "background"], 0.0, ""))
+		report["shots"].append(await _run_shot(shots_by_name["UnderwaterTest"], 101, ["beauty"], 0.04, "_refraction_on"))
 
-	report["fps_benchmark_1280x720"] = await _run_fps_benchmark(shots_by_name["A"])
+	if not skip_fps:
+		report["fps_benchmark_1280x720"] = await _run_fps_benchmark(shots_by_name["A"])
 
-	DirAccess.make_dir_recursive_absolute(OUT_ROOT)
-	var f := FileAccess.open(OUT_ROOT + "/godot_iter1_summary.json", FileAccess.WRITE)
+	DirAccess.make_dir_recursive_absolute(_out_root)
+	var f := FileAccess.open(_out_root + "/godot_iter_summary.json", FileAccess.WRITE)
 	f.store_string(JSON.stringify(report, "\t"))
 	f.close()
-	print("REDEFINEFX_ITER1_GODOT_DONE -> ", OUT_ROOT + "/godot_iter1_summary.json")
+	print("REDEFINEFX_GODOT_DONE -> ", _out_root + "/godot_iter_summary.json")
 	quit(0)

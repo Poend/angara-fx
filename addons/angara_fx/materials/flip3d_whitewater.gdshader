@@ -78,8 +78,8 @@ void vertex() {
 				if (vp_len > 0.15) {
 					vec3 axis_u = v_proj / vp_len;
 					vec3 axis_r = normalize(cross(axis_u, cam_fwd));
-					float stretch = clamp(1.0 + spd * 0.22, 1.0, 2.8);
-					VERTEX = pos_local + axis_r * (q.x * r * 0.72) + axis_u * (q.y * r * stretch);
+					float stretch = clamp(1.0 + spd * 0.08, 1.0, 1.45);
+					VERTEX = pos_local + axis_r * (q.x * r * 0.88) + axis_u * (q.y * r * stretch);
 				} else {
 					VERTEX = pos_local + (cam_right * q.x + cam_up * q.y) * r;
 				}
