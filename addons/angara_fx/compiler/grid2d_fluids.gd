@@ -155,7 +155,8 @@ static func _detect_kind(effect: Resource) -> Dictionary:
 				if not op.enabled:
 					continue
 				var mn := str(op.module_name)
-				info.modules[mn] = op
+				if not info.modules.has(mn):
+					info.modules[mn] = op
 				info.ops.append({"emitter": em, "stage": st, "op": op})
 				if mn.contains("Grid2D_SW_Init") or mn.contains("Grid2D_SW_UpdateSimAttributes"):
 					info["kind"] = "shallow_water"
@@ -231,7 +232,9 @@ static func playback(effect: Resource, overrides: Dictionary = {}) -> Resource:
 
 		var grid_cm := _vec2(params.get("User.WorldGridSize", params.get("User.World Grid Extents", [1000.0, 1000.0])), Vector2(1000.0, 1000.0))
 		if set_res != null:
-			grid_cm = _vec2(_resolve(_get_ci(set_res, ["WorldGridExtents"]), params, grid_cm), grid_cm)
+			var sr_cm := _vec2(_resolve(_get_ci(set_res, ["WorldGridExtents"]), params, grid_cm), grid_cm)
+			if sr_cm.x >= 10.0 and sr_cm.y >= 10.0:
+				grid_cm = sr_cm
 		var size_m := Vector2(maxf(1.0, grid_cm.x * 0.01), maxf(1.0, grid_cm.y * 0.01))
 
 		var max_axis := int(round(_num(params.get("User.ResolutionMaxAxis", params.get("User.NumCellsMaxAxis", 64.0)), 64.0)))
@@ -269,10 +272,12 @@ static func playback(effect: Resource, overrides: Dictionary = {}) -> Resource:
 		if bool(osc_collider.get("enabled", false)):
 			osc_collider["radius_m"] = maxf(0.05, part_rad_cm * 0.01)
 			osc_collider["world_size_m"] = size_m
+			osc_collider["rest_height_m"] = rest_h_m
 
 		mat.set_shader_parameter("fluid_mode", 1)
 		mat.set_shader_parameter("use_fire", false)
 		mat.set_shader_parameter("height_scale", 1.0)
+		mat.set_shader_parameter("sw_rest_depth", rest_h_m)
 		var pm := PlaneMesh.new()
 		pm.size = size_m
 		pm.subdivide_width = clampi(nx - 1, 16, 192)
@@ -287,7 +292,7 @@ static func playback(effect: Resource, overrides: Dictionary = {}) -> Resource:
 			"world_size_m": size_m,
 			"dx": dx_m,
 			"gravity": grav_m,
-			"damping": 0.18,
+			"damping": 0.005,
 			"rest_height": rest_h_m,
 			"foam_decay": 1.2,
 			"initial_drop_uv": drop_uv,

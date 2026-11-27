@@ -28,16 +28,18 @@ static func _create_osc_sphere(emitter: Dictionary, osc: Dictionary) -> MeshInst
 	sm.radius = rad
 	sm.height = rad * 2.0
 	var mat := StandardMaterial3D.new()
-	mat.albedo_color = Color(0.95, 0.12, 0.08, 1.0)
-	mat.roughness = 0.32
+	mat.albedo_color = Color(0.56, 0.54, 0.50, 1.0)
+	mat.roughness = 0.65
+	mat.metallic = 0.0
 	sm.material = mat
 	var mi := MeshInstance3D.new()
 	mi.name = "SWCollisionSphere"
 	mi.mesh = sm
 	var scale_m := float(osc.get("scale_cm", 800.0)) * 0.01
 	var bias_m := float(osc.get("bias_cm", 0.0)) * 0.01
-	# UE +X maps to Godot -Z (or UV.y along PlaneMesh Z).
-	mi.position = Vector3(0.0, rad * 0.35, -(bias_m + scale_m))
+	var waterline_y := float(osc.get("rest_height_m", 0.5)) * 0.5
+	# UE +X maps to Godot -Z (or UV.y along PlaneMesh Z); equator sits at waterline for half-submerged SLW tint.
+	mi.position = Vector3(0.0, waterline_y, -(bias_m + scale_m))
 	host.add_child(mi)
 	return mi
 
@@ -126,16 +128,19 @@ static func step_all(solvers: Array, delta: float, frame_colliders: Array, subst
 					var vx_ue_m := -amp_m * omega * sin(omega * age)
 					var z_godot := -x_ue_m
 					var vz_godot := -vx_ue_m
+					var waterline_y := float(osc.get("rest_height_m", float(cfg.get("rest_height", 0.5)))) * 0.5
 					var osc_mi: Variant = entry.get("osc_mesh")
 					if is_instance_valid(osc_mi):
-						(osc_mi as Node3D).position = Vector3(0.0, rad_m * 0.35, z_godot)
-					var uv_pos := Vector2(0.5, clampf(0.5 + z_godot / maxf(wsz.y, 0.01), 0.02, 0.98))
-					imps.append({
-						"position_uv": uv_pos,
-						"radius_uv": rad_m / maxf(maxf(wsz.x, wsz.y), 0.01),
-						"height": -clampf(absf(vz_godot) * 0.32, 0.05, 1.8) * step_dt * 12.0,
-						"velocity": Vector2(0.0, vz_godot * 0.85),
-					})
+						(osc_mi as Node3D).position = Vector3(0.0, waterline_y, z_godot)
+					var uv_y := 0.5 + z_godot / maxf(wsz.y, 0.01)
+					if uv_y >= -0.05 and uv_y <= 1.05:
+						var uv_pos := Vector2(0.5, clampf(uv_y, 0.02, 0.98))
+						imps.append({
+							"position_uv": uv_pos,
+							"radius_uv": rad_m / maxf(maxf(wsz.x, wsz.y), 0.01),
+							"height": -clampf(absf(vz_godot) * 0.65, 0.25, 4.0),
+							"velocity": Vector2(0.0, vz_godot * 2.8),
+						})
 				for c_var in frame_colliders:
 					if c_var is Dictionary:
 						var cd := c_var as Dictionary
@@ -148,7 +153,7 @@ static func step_all(solvers: Array, delta: float, frame_colliders: Array, subst
 							imps.append({
 								"position_uv": Vector2(clampf(0.5 + p_g.x / maxf(wsz.x, 0.01), 0.02, 0.98), clampf(0.5 + p_g.z / maxf(wsz.y, 0.01), 0.02, 0.98)),
 								"radius_uv": rad_m / maxf(maxf(wsz.x, wsz.y), 0.01),
-								"height": -0.35 * step_dt * 12.0,
+								"height": -1.8,
 								"velocity": Vector2(v_g.x, v_g.z),
 							})
 				if not imps.is_empty():

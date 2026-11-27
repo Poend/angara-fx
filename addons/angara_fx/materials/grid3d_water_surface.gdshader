@@ -244,8 +244,37 @@ void fragment() {
 				: (INV_VIEW_MATRIX * vec4(normalize(hit_view) * 0.15, 1.0)).xyz;
 			light_vertical_depth = max(slw_top_world.y - bg_world.y, 0.0);
 		} else {
-			opt_thickness = 100.0;
-			light_vertical_depth = 100.0;
+			// Sky/void behind water: compute physical SDF chord thickness through the fluid volume
+			// instead of hard 100m absorption that turns airborne jets and wave crests pitch black.
+			float seg_start = t;
+			bool in_water = true;
+			float t_cur = t + min(voxel * 0.5, max(far_t - t, 0.0));
+			float chord = 0.0;
+			for (int k = 0; k < 24 && t_cur < far_t; ++k) {
+				float sd = sample_metres(origin + ray * t_cur);
+				if (in_water) {
+					if (sd >= 0.0) {
+						chord += max(t_cur - seg_start, 0.0);
+						in_water = false;
+						t_cur += max(sd * 0.95, voxel * 0.75);
+					} else {
+						t_cur += max(-sd * 0.95, voxel * 0.75);
+					}
+				} else {
+					if (sd <= tolerance) {
+						seg_start = t_cur;
+						in_water = true;
+						t_cur += voxel * 0.5;
+					} else {
+						t_cur += max(sd * 0.95, voxel * 0.75);
+					}
+				}
+			}
+			if (in_water) {
+				chord += max(far_t - seg_start, 0.0);
+			}
+			opt_thickness = clamp(chord, voxel, 4.0);
+			light_vertical_depth = min(opt_thickness * 0.35, 0.8);
 		}
 	} else {
 		float dist_to_opaque = (raw_depth > 1.0e-6)

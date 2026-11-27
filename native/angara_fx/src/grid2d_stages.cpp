@@ -302,16 +302,19 @@ void main() {
 
     float h_avg = (s10.x + s01.x + s21.x + s12.x) * 0.15 + (s00.x + s20.x + s02.x + s22.x) * 0.10;
     vec2 v_avg = (s10.yz + s01.yz + s21.yz + s12.yz) * 0.15 + (s00.yz + s20.yz + s02.yz + s22.yz) * 0.10;
-    float h = max(0.01, mix(adv.x, h_avg, 0.085));
-    vec2 vel = mix(adv.yz, v_avg, 0.065);
+    float h = max(0.01, mix(adv.x, h_avg, 0.02));
+    vec2 vel = mix(adv.yz, v_avg, 0.015);
     float foam = adv.w;
 
-    // Isotropic 3x3 Sobel height gradient drives velocity (momentum equation)
+    // Blended central + isotropic Sobel height gradient reduces numerical dispersion on curved fronts
+    float inv2dx = 0.5 / dx;
     float inv8dx = 1.0 / (8.0 * dx);
-    vec2 grad_h = vec2(
+    vec2 grad_c = vec2(s21.x - s01.x, s12.x - s10.x) * inv2dx;
+    vec2 grad_s = vec2(
         (s20.x + 2.0 * s21.x + s22.x) - (s00.x + 2.0 * s01.x + s02.x),
         (s02.x + 2.0 * s12.x + s22.x) - (s00.x + 2.0 * s10.x + s20.x)
     ) * inv8dx;
+    vec2 grad_h = mix(grad_s, grad_c, 0.70);
     vel -= g * grad_h * dt;
 
     // Smooth Gaussian bell impulse so drops excite zero grid-scale ringing
@@ -321,10 +324,12 @@ void main() {
     h += pc.impulse.x * falloff * dt;
     vel += pc.impulse.yz * falloff * dt;
 
-    // Isotropic 3x3 Sobel velocity divergence drives height (continuity equation)
+    // Blended central + Sobel velocity divergence drives height (continuity equation)
+    float div_c = ((s21.y - s01.y) + (s12.z - s10.z)) * inv2dx;
     float dvx_dx = (s20.y + 2.0 * s21.y + s22.y) - (s00.y + 2.0 * s01.y + s02.y);
     float dvy_dy = (s02.z + 2.0 * s12.z + s22.z) - (s00.z + 2.0 * s10.z + s20.z);
-    float div_v = (dvx_dx + dvy_dy) * inv8dx;
+    float div_s = (dvx_dx + dvy_dy) * inv8dx;
+    float div_v = mix(div_s, div_c, 0.70);
     h = max(0.01, h - h * div_v * dt);
 
     // Damping toward rest height & foam accumulation from wave steepness
@@ -824,7 +829,7 @@ String Execution::initialize(RenderingDevice *rd, const Dictionary &config) {
                     float h = sw_rest_height;
                     if (d < init_drop_r) {
                         float u = d / init_drop_r;
-                        float bell = std::exp(-3.5f * u * u) * (1.0f - u * u);
+                        float bell = 0.5f * (1.0f + std::cos(3.14159265f * u));
                         h = std::max(0.02f, sw_rest_height + init_drop_h * bell);
                     }
                     hgrid[size_t(x + size.x * y)] = h;
@@ -1101,18 +1106,22 @@ String Execution::step(RenderingDevice *rd, float dt, const Dictionary &impulse,
         float rad = float(double(impulse.get("radius_uv", 0.08)));
         float dh = float(double(impulse.get("height", 0.0)));
         Vector2 iv = impulse.get("velocity", Vector2(0.0f, 0.0f));
-        PackedFloat32Array pc;
-        pc.resize(12);
-        pc.set(0, pos.x); pc.set(1, pos.y); pc.set(2, rad); pc.set(3, dt);
-        pc.set(4, sw_gravity); pc.set(5, dx); pc.set(6, sw_damping); pc.set(7, sw_rest_height);
-        pc.set(8, dh); pc.set(9, iv.x); pc.set(10, iv.y); pc.set(11, sw_foam_decay);
-        PackedByteArray bytes = pc.to_byte_array();
-        rd->compute_list_bind_compute_pipeline(list, p_sw_step.pipeline);
-        rd->compute_list_bind_uniform_set(list, p_sw_step.sets[scalar_idx], 0);
-        rd->compute_list_set_push_constant(list, bytes, bytes.size());
-        rd->compute_list_dispatch(list, gx, gy, 1);
-        rd->compute_list_add_barrier(list);
-        scalar_idx = 1 - scalar_idx;
+        const int sw_substeps = 2;
+        const float sub_dt = dt / float(sw_substeps);
+        for (int ss = 0; ss < sw_substeps; ++ss) {
+            PackedFloat32Array pc;
+            pc.resize(12);
+            pc.set(0, pos.x); pc.set(1, pos.y); pc.set(2, rad); pc.set(3, sub_dt);
+            pc.set(4, sw_gravity); pc.set(5, dx); pc.set(6, sw_damping); pc.set(7, sw_rest_height);
+            pc.set(8, ss == 0 ? dh : 0.0f); pc.set(9, ss == 0 ? iv.x : 0.0f); pc.set(10, ss == 0 ? iv.y : 0.0f); pc.set(11, sw_foam_decay);
+            PackedByteArray bytes = pc.to_byte_array();
+            rd->compute_list_bind_compute_pipeline(list, p_sw_step.pipeline);
+            rd->compute_list_bind_uniform_set(list, p_sw_step.sets[scalar_idx], 0);
+            rd->compute_list_set_push_constant(list, bytes, bytes.size());
+            rd->compute_list_dispatch(list, gx, gy, 1);
+            rd->compute_list_add_barrier(list);
+            scalar_idx = 1 - scalar_idx;
+        }
         rd->compute_list_end();
         if (local) {
             rd->submit();

@@ -3,6 +3,7 @@ render_mode cull_disabled, depth_draw_opaque, blend_mix, specular_schlick_ggx;
 
 uniform sampler2D sim_tex : filter_linear, repeat_disable;
 uniform sampler2D screen_tex : hint_screen_texture, filter_linear_mipmap, repeat_disable;
+uniform sampler2D depth_tex : hint_depth_texture, filter_nearest, repeat_disable;
 uniform int fluid_mode = 0; // 0 = Gas2D, 1 = ShallowWater2D, 2 = FLIP2D
 uniform bool use_fire = false;
 uniform float height_scale = 1.0;
@@ -13,6 +14,12 @@ uniform float fire_gain = 1.85;
 uniform vec3 water_deep_color : source_color = vec3(0.04, 0.25, 0.44);
 uniform vec3 water_shallow_color : source_color = vec3(0.14, 0.58, 0.78);
 uniform vec3 foam_color : source_color = vec3(0.92, 0.97, 1.0);
+// Single Layer Water parameters for Shallow Water (fluid_mode == 1), in m^-1.
+uniform vec3 sw_absorption = vec3(1.5625, 0.7071, 0.1139);
+uniform vec3 sw_scattering = vec3(0.0, 0.0, 0.0);
+uniform vec3 sw_base_color : source_color = vec3(0.099126, 0.407956, 0.697917);
+uniform float sw_opacity : hint_range(0.0, 1.0) = 0.15;
+uniform float sw_rest_depth = 0.5;
 
 vec3 blackbody_2d(float t) {
 	float x = clamp(t, 0.0, 2.5);
@@ -69,25 +76,53 @@ void fragment() {
 		vec2 n_xm = textureLod(sim_tex, UV - vec2(texel.x * 2.0, 0.0), 0.0).rg * 2.0 - 1.0;
 		vec2 n_yp = textureLod(sim_tex, UV + vec2(0.0, texel.y * 2.0), 0.0).rg * 2.0 - 1.0;
 		vec2 n_ym = textureLod(sim_tex, UV - vec2(0.0, texel.y * 2.0), 0.0).rg * 2.0 - 1.0;
-		float curv = clamp(-((n_xp.x - n_xm.x) + (n_yp.y - n_ym.y)) * 1.2, 0.0, 0.4);
+		float curv = clamp(-((n_xp.x - n_xm.x) + (n_yp.y - n_ym.y)) * 0.85, 0.0, 0.35);
 
-		vec3 n_world = normalize((MODEL_MATRIX * vec4(normalize(vec3(nxy.x * 6.0, 1.0, nxy.y * 6.0)), 0.0)).xyz);
-		NORMAL = normalize((VIEW_MATRIX * vec4(n_world, 0.0)).xyz);
-		float ndotv = clamp(dot(NORMAL, VIEW), 0.0, 1.0);
-		float fresnel = 0.02 + 0.98 * pow(1.0 - ndotv, 5.0);
+		// Bounded normal slope prevents back-facing grazing normals that caused black crest arcs.
+		vec2 slope = clamp(nxy * 1.65, vec2(-0.85), vec2(0.85));
+		vec3 n_world = normalize((MODEL_MATRIX * vec4(normalize(vec3(slope.x, 1.0, slope.y)), 0.0)).xyz);
+		vec3 n_view = normalize((VIEW_MATRIX * vec4(n_world, 0.0)).xyz);
+		float ndotv_raw = dot(n_view, VIEW);
+		if (ndotv_raw < 0.08) {
+			n_view = normalize(mix(n_view, VIEW, clamp((0.08 - ndotv_raw) * 2.0, 0.0, 0.85)));
+		}
+		NORMAL = n_view;
+		float ndotv = clamp(dot(NORMAL, VIEW), 0.12, 1.0);
+		float fresnel = 0.02 + 0.58 * pow(1.0 - ndotv, 5.0);
 
-		vec2 refr_uv = clamp(SCREEN_UV + nxy * 0.045, vec2(0.002), vec2(0.998));
+		// Depth-safe screen refraction so objects above the water surface are never smeared onto the water.
+		vec3 hit_view = VERTEX;
+		vec2 refr_uv = SCREEN_UV;
+		vec2 cand_uv = clamp(SCREEN_UV + slope * 0.018, vec2(0.002), vec2(0.998));
+		float d_refr = textureLod(depth_tex, cand_uv, 0.0).r;
+		vec4 view_refr_clip = INV_PROJECTION_MATRIX * vec4(cand_uv * 2.0 - 1.0, d_refr, 1.0);
+		float behind_refr = hit_view.z - view_refr_clip.z / max(view_refr_clip.w, 1.0e-7);
+		if (d_refr <= 1.0e-6 || behind_refr >= 0.0) {
+			refr_uv = cand_uv;
+		}
 		vec3 bg = textureLod(screen_tex, refr_uv, 0.0).rgb;
-		float h_delta = sw.b;
-		float shallow_mix = clamp(h_delta * 4.0 + 0.45, 0.0, 1.0);
-		vec3 tint = mix(water_deep_color, water_shallow_color, shallow_mix);
-		vec3 beer = mix(bg * vec3(0.42, 0.80, 0.94), tint, 0.24) + vec3(0.32, 0.58, 0.74) * curv;
-		float foam = smoothstep(0.24, 0.85, sw.a) * 0.55;
 
-		ALBEDO = mix(vec3(0.0), foam_color * 0.65, foam);
-		EMISSION = (1.0 - foam) * (1.0 - fresnel) * beer;
-		ROUGHNESS = mix(0.02, 0.42, foam);
-		SPECULAR = mix(0.36, 0.25, foam);
+		// Single Layer Water depth absorption from scene depth buffer (underwater tinting + floor depth).
+		float raw_depth = textureLod(depth_tex, SCREEN_UV, 0.0).r;
+		float opt_thickness = max(sw_rest_depth * 2.0, 1.0);
+		if (raw_depth > 1.0e-6) {
+			vec4 bg_clip = INV_PROJECTION_MATRIX * vec4(SCREEN_UV * 2.0 - 1.0, raw_depth, 1.0);
+			vec3 bg_view = bg_clip.xyz / max(bg_clip.w, 1.0e-7);
+			opt_thickness = clamp(max(hit_view.z - bg_view.z, 0.0), 0.0, 8.0);
+		}
+		vec3 sigma_a = max(sw_absorption, vec3(0.0));
+		vec3 sigma_s = max(sw_scattering, vec3(0.0));
+		vec3 sigma_t = sigma_a + sigma_s;
+		vec3 transmit = exp(-opt_thickness * sigma_t);
+		vec3 water_body = bg * transmit;
+		vec3 scatter_tint = sw_base_color * (vec3(1.0) - transmit) * 0.12;
+		vec3 sky_refl = vec3(0.10, 0.24, 0.42) * fresnel * 0.22;
+		float foam = smoothstep(0.28, 0.88, sw.a) * 0.45;
+
+		ALBEDO = mix(sw_base_color * sw_opacity, foam_color * 0.65, foam);
+		EMISSION = (1.0 - foam) * (1.0 - sw_opacity * 0.5) * ((1.0 - fresnel * 0.35) * water_body + scatter_tint + sky_refl + vec3(0.08, 0.18, 0.28) * curv);
+		ROUGHNESS = mix(0.04, 0.42, foam);
+		SPECULAR = mix(0.32, 0.22, foam);
 		METALLIC = 0.0;
 		ALPHA = 1.0;
 	} else {
