@@ -228,7 +228,9 @@ static func playback(effect: Resource, overrides: Dictionary = {}) -> Resource:
 	elif kind == "shallow_water":
 		var sw_init: Resource = mods.get("/NiagaraFluids/Modules/Grid2D/ShallowWater/Grid2D_SW_Init")
 		var sw_upd: Resource = mods.get("/NiagaraFluids/Modules/Grid2D/ShallowWater/Grid2D_SW_UpdateSimAttributes")
+		var sw_col: Resource = mods.get("/NiagaraFluids/Modules/Grid2D/ShallowWater/Grid2D_SW_UpdateCollisions")
 		var set_res: Resource = mods.get("/NiagaraFluids/Modules/Grid2D/Grid2D_SetResolution")
+		var use_wh_col := _bool_val(_resolve(_get_ci(sw_col, ["UseWaterHeightForCollision"], false), params, false), false)
 
 		var grid_cm := _vec2(params.get("User.WorldGridSize", params.get("User.World Grid Extents", [1000.0, 1000.0])), Vector2(1000.0, 1000.0))
 		if set_res != null:
@@ -311,6 +313,7 @@ static func playback(effect: Resource, overrides: Dictionary = {}) -> Resource:
 			"friction": 0.001,
 			"velocity_dissipation": 0.0,
 			"max_velocity": 50.0,
+			"use_water_height_for_collision": use_wh_col,
 			"rest_height": rest_h_m,
 			"foam_decay": 1.2,
 			"initial_drop_uv": drop_uv,

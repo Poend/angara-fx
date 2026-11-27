@@ -35,6 +35,7 @@ class Execution {
     float sw_friction = 0.001f;
     float sw_vel_dissipation = 0.0f;
     float sw_max_velocity = 50.0f;
+    bool sw_use_water_height_for_collision = false;
     Vector2 sw_world_size = Vector2(10.0f, 10.0f);
 
     // Ping-pong RGBA16F 2D images:
@@ -78,6 +79,7 @@ class Execution {
     Pass p_sw_advect;
     Pass p_sw_update_vel;
     Pass p_sw_update_depth;
+    Pass p_sw_extrap_render;
     Pass p_sw_normals;
 
     // 2D FLIP Liquid buffers & passes

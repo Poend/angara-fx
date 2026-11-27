@@ -294,7 +294,8 @@ void main() {
         float dx = pc.sph_vel_dx.z;
         float half_dx = 0.5 * dx;
         vec2 cell_xy = ((vec2(p) + 0.5) / vec2(sz) - 0.5) * pc.world_sz.xy;
-        vec3 cell_pos = vec3(cell_xy, height);
+        float col_z = (pc.world_sz.w > 0.5) ? height : 0.0;
+        vec3 cell_pos = vec3(cell_xy, col_z);
         vec3 sph_pos = pc.sph_pos_rad.xyz;
         float dist = length(cell_pos - sph_pos);
         float cell_ov = smoothstep(R + half_dx, R * pc.sph_vel_dx.w, dist);
@@ -559,27 +560,95 @@ void main() {
 }
 )GLSL";
 
-const char *kSwNormalsGLSL = R"GLSL(
+const char *kSwExtrapRenderHeightGLSL = R"GLSL(
 #version 450
 layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
 layout(set=0,binding=0,rgba16f) uniform readonly image2D sw_in;
-layout(set=0,binding=1,rgba16f) uniform writeonly image2D rt_out;
+layout(set=0,binding=1,rgba16f) uniform readonly image2D col_in;
+layout(set=0,binding=2,rgba16f) uniform writeonly image2D ren_out;
 layout(push_constant,std430) uniform Push {
-    vec4 params; // x=dx, y=0, z=0, w=0
+    vec4 params; // x=half_width(2), y=cutoff_m(0.50), z=border_width(2), w=smoothing_method(1)
 } pc;
 void main() {
     ivec2 sz = imageSize(sw_in);
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(p, sz))) return;
     vec4 cur = imageLoad(sw_in, p);
-    vec4 right = imageLoad(sw_in, clamp(p + ivec2(1, 0), ivec2(0), sz - 1));
-    vec4 up = imageLoad(sw_in, clamp(p + ivec2(0, 1), ivec2(0), sz - 1));
+    float in_depth = cur.r;
+    float in_height = cur.a + cur.r;
+    float is_col = imageLoad(col_in, p).r;
+    int hw = int(pc.params.x);
+    float cutoff = pc.params.y;
+    int bw = int(pc.params.z);
+    int method = int(pc.params.w);
+
+    bool is_border = (p.x < bw || p.y < bw || p.x > sz.x - 1 - bw || p.y > sz.y - 1 - bw);
+    bool is_extrap = !is_border && (is_col > 1.0 - 1e-5 || in_depth < 1e-5);
+
+    float out_h = is_extrap ? 0.0 : in_height;
+    float out_d = is_extrap ? 0.0 : in_depth;
+    float tw_h = is_extrap ? 0.0 : 1.0;
+    float tw_d = is_extrap ? 0.0 : 1.0;
+    int hw_d = max(hw - 2, 1);
+
+    for (int xx = -hw; xx <= hw; ++xx) {
+        for (int yy = -hw; yy <= hw; ++yy) {
+            if (xx == 0 && yy == 0) continue;
+            ivec2 q = clamp(p + ivec2(xx, yy), ivec2(0), sz - 1);
+            float dist = length(vec2(q - p));
+            vec4 qs = imageLoad(sw_in, q);
+            float q_col = imageLoad(col_in, q).r;
+            if (q_col < 1.0 - 1e-5 && qs.r > 1e-5) {
+                float q_h = qs.a + qs.r;
+                float w = 0.0;
+                if (is_extrap) {
+                    w = dist;
+                } else if (method != 0) {
+                    w = 1.0 - smoothstep(0.0, float(hw), dist);
+                    if (method == 1) {
+                        w *= 1.0 - smoothstep(0.0, max(cutoff, 1e-5), abs(q_h - in_height));
+                    }
+                }
+                out_h += q_h * w;
+                tw_h += w;
+                if (abs(xx) <= hw_d && abs(yy) <= hw_d) {
+                    out_d += qs.r * w;
+                    tw_d += w;
+                }
+            }
+        }
+    }
+    if (tw_h > 1e-8) out_h /= tw_h;
+    else if (is_extrap) out_h = in_height;
+    if (tw_d > 1e-8) out_d /= tw_d;
+    else if (is_extrap) out_d = in_depth;
+    if (is_border) out_d = 0.0;
+
+    imageStore(ren_out, p, vec4(out_d, out_h, 0.0, 0.0));
+}
+)GLSL";
+
+const char *kSwNormalsGLSL = R"GLSL(
+#version 450
+layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
+layout(set=0,binding=0,rgba16f) uniform readonly image2D ren_in;
+layout(set=0,binding=1,rgba16f) uniform writeonly image2D rt_out;
+layout(push_constant,std430) uniform Push {
+    vec4 params; // x=dx, y=0, z=0, w=0
+} pc;
+void main() {
+    ivec2 sz = imageSize(ren_in);
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, sz))) return;
+    vec4 cur = imageLoad(ren_in, p);
+    vec4 right = imageLoad(ren_in, clamp(p + ivec2(1, 0), ivec2(0), sz - 1));
+    vec4 up = imageLoad(ren_in, clamp(p + ivec2(0, 1), ivec2(0), sz - 1));
     float dx = max(pc.params.x, 1e-5);
-    float h = cur.a + cur.r;
+    float h = cur.g;
     vec3 nrm = vec3(0.0, 0.0, 1.0);
     if (cur.r > 1e-5) {
-        float hr = right.a + right.r;
-        float hu = up.a + up.r;
+        float hr = right.g;
+        float hu = up.g;
         vec3 cr = cross(vec3(dx, 0.0, hr - h), vec3(0.0, dx, hu - h));
         float len = length(cr);
         if (len > 1e-6) nrm = cr / len;
@@ -602,6 +671,7 @@ void main() {
     uint idx = gl_GlobalInvocationID.x;
     if (idx >= uint(pc.dom_cnt.z)) return;
     vec2 pos = parts.p[idx].xy;
+    if (pos.x < 0.0) return;
     vec2 vel = parts.p[idx].zw;
     vec2 uv = clamp(pos / max(pc.dom_cnt.xy, vec2(1e-4)), vec2(0.0), vec2(0.9999));
     vec2 gp = uv * vec2(pc.gsize.xy) - 0.5;
@@ -645,8 +715,9 @@ void main() {
     int b = cell * 4;
     float w = float(accum.a[b + 2]) / 4096.0;
     int oflags = int(pc.params.z);
-    bool wall = (p.x == 0 && (oflags & 1) == 0) || (p.x == sz.x - 1 && (oflags & 2) == 0) ||
-                (p.y == 0 && (oflags & 4) == 0) || (p.y == sz.y - 1 && (oflags & 8) == 0);
+    // Exact UE 2-cell closed boundary (first free fluid cell is index 2 .. sz-3).
+    bool wall = (p.x <= 1 && (oflags & 1) == 0) || (p.x >= sz.x - 2 && (oflags & 2) == 0) ||
+                (p.y <= 1 && (oflags & 4) == 0) || (p.y >= sz.y - 2 && (oflags & 8) == 0);
     if (!wall && pc.params.w > 0.001) {
         vec2 uv = (vec2(p) + 0.5) / vec2(sz);
         if (length(uv - pc.dom_col.zw) <= pc.params.w) wall = true;
@@ -728,7 +799,7 @@ void main() {
     // Gentle volume-preserving density correction prevents FLIP particle clumping without over-expanding rest state.
     if (cv.z == 0.0) {
         float excess = max(0.0, cv.w - 4.0);
-        div -= min(excess, 6.0) * (0.0014 / max(pc.params.x, 1e-4));
+        div -= min(excess, 6.0) * (0.0016 / max(pc.params.x, 1e-4));
     }
     pout.p[cell] = vec2(div, 0.0);
 }
@@ -824,6 +895,7 @@ void main() {
     uint idx = gl_GlobalInvocationID.x;
     if (idx >= uint(pc.dom_dt.w)) return;
     vec2 pos = parts.p[idx].xy;
+    if (pos.x < 0.0) return;
     vec2 vel = parts.p[idx].zw;
     vec2 ext = max(pc.dom_dt.xy, vec2(1e-4));
     vec2 uv = clamp(pos / ext, vec2(0.0), vec2(0.9999));
@@ -831,8 +903,8 @@ void main() {
     ivec2 base = ivec2(floor(gp));
     vec2 f = gp - vec2(base);
     ivec2 sz = pc.gsize.xy;
-    vec2 pic_v = vec2(0.0), old_v = vec2(0.0);
-    float wsum = 0.0, owsum = 0.0;
+    vec2 pic_v = vec2(0.0), pic_c = vec2(0.0), old_c = vec2(0.0);
+    float wsum = 0.0, cwsum = 0.0;
     for (int dy = 0; dy <= 1; ++dy) {
         int iy = clamp(base.y + dy, 0, sz.y - 1);
         float wy = dy == 0 ? (1.0 - f.y) : f.y;
@@ -843,29 +915,34 @@ void main() {
             int cell = ix + sz.x * iy;
             vec4 vn = vnew.v[cell];
             vec4 vo = vold.v[cell];
-            // Only sample valid fluid/extrapolated cells so empty air cells never damp thin fronts or splashes.
             if (vn.z != 1.0 && vn.w > 0.05) {
                 pic_v += vn.xy * w;
                 wsum += w;
-            }
-            if (vo.z != 1.0 && vo.w > 0.05) {
-                old_v += vo.xy * w;
-                owsum += w;
+                // Evaluate FLIP difference (new - old) on the exact same valid cell set & weights.
+                if (vo.z != 1.0 && vo.w > 0.05) {
+                    pic_c += vn.xy * w;
+                    old_c += vo.xy * w;
+                    cwsum += w;
+                }
             }
         }
     }
+    vec2 adv_v = vel;
     if (wsum > 1e-5) {
         pic_v /= wsum;
-        if (owsum > 1e-5) {
-            old_v /= owsum;
-            vel = mix(pic_v, vel + (pic_v - old_v), clamp(pc.col_cfg.x, 0.0, 1.0));
+        adv_v = pic_v;
+        if (cwsum > 1e-5) {
+            vec2 dv = (pic_c - old_c) / cwsum;
+            vel = mix(pic_v, vel + dv, clamp(pc.col_cfg.x, 0.0, 1.0));
         } else {
             vel = pic_v;
         }
     } else {
         vel.y -= 9.8 * pc.dom_dt.z;
+        adv_v = vel;
     }
-    pos += vel * pc.dom_dt.z;
+    // UE FlipParticleUpdate advects position with PIC grid velocity, then updates velocity with FLIP.
+    pos += adv_v * pc.dom_dt.z;
     if (pc.col_cfg.y > 0.001) {
         vec2 cpos = pc.col_cfg.zw * ext;
         float r_m = pc.col_cfg.y * max(ext.x, ext.y);
@@ -879,9 +956,15 @@ void main() {
         }
     }
     vec2 cell_sz = ext / vec2(sz);
-    vec2 lo = cell_sz * 1.1;
-    vec2 hi = ext - cell_sz * 1.1;
-    // Free-slip solid walls: zero inward normal velocity while preserving tangential velocity.
+    // Exact UE 2-cell closed boundary: kill particles penetrating deep into solid, free-slip at index 2.
+    vec2 kill_lo = cell_sz * 1.43;
+    vec2 kill_hi = ext - cell_sz * 1.43;
+    if (pos.x < kill_lo.x || pos.x > kill_hi.x || pos.y < kill_lo.y || pos.y > kill_hi.y) {
+        parts.p[idx] = vec4(-1000.0, -1000.0, 0.0, 0.0);
+        return;
+    }
+    vec2 lo = cell_sz * 2.0;
+    vec2 hi = ext - cell_sz * 2.0;
     if (pos.x < lo.x) {
         pos.x = lo.x;
         if (vel.x < 0.0) vel.x = 0.0;
@@ -915,6 +998,7 @@ void main() {
     uint idx = gl_GlobalInvocationID.x;
     if (idx >= uint(pc.dom_cnt.z)) return;
     vec2 pos = parts.p[idx].xy;
+    if (pos.x < 0.0) return;
     vec2 uv = clamp(pos / max(pc.dom_cnt.xy, vec2(1e-4)), vec2(0.0), vec2(0.9999));
     vec2 gp = uv * vec2(pc.gsize.xy) - 0.5;
     ivec2 c = ivec2(round(gp));
@@ -996,7 +1080,7 @@ PackedStringArray grid2d_kernel_sources() {
     PackedStringArray out;
     for (auto *code : {kGasInjectGLSL, kGasCurlVortGLSL, kGasAdvectVelGLSL, kGasDivergenceGLSL,
                        kGasPressureGLSL, kGasProjectGLSL, kGasAdvectScalarGLSL,
-                       kSwCollideGLSL, kSwDistOverlapGLSL, kSwAdvectGLSL, kSwUpdateVelGLSL, kSwUpdateDepthGLSL, kSwNormalsGLSL,
+                       kSwCollideGLSL, kSwDistOverlapGLSL, kSwAdvectGLSL, kSwUpdateVelGLSL, kSwUpdateDepthGLSL, kSwExtrapRenderHeightGLSL, kSwNormalsGLSL,
                        kFlip2DP2GGLSL, kFlip2DNormGLSL, kFlip2DExtrapGLSL, kFlip2DDivGLSL, kFlip2DPressGLSL,
                        kFlip2DProjGLSL, kFlip2DG2PGLSL, kFlip2DSplatGLSL, kFlip2DPublishGLSL,
                        kFlip2DPackPosGLSL}) {
@@ -1071,6 +1155,7 @@ String Execution::initialize(RenderingDevice *rd, const Dictionary &config) {
     sw_friction = float(double(config.get("friction", 0.001)));
     sw_vel_dissipation = float(double(config.get("velocity_dissipation", 0.0)));
     sw_max_velocity = float(double(config.get("max_velocity", 50.0)));
+    sw_use_water_height_for_collision = bool(config.get("use_water_height_for_collision", false));
     sw_world_size = config.get("world_size_m", Vector2(10.0f, 10.0f));
 
     Ref<RDSamplerState> st;
@@ -1094,10 +1179,10 @@ String Execution::initialize(RenderingDevice *rd, const Dictionary &config) {
             aux_img[i] = create_image_2d(rd, size, RenderingDevice::DATA_FORMAT_R16G16B16A16_SFLOAT, Color(0, 0, 0, 0));
             if (!vel_img[i].is_valid() || !aux_img[i].is_valid())
                 return "Could not allocate Grid2D gas textures.";
-        } else if (mode == MODE_SHALLOW_WATER && i == 0) {
-            aux_img[0] = create_image_2d(rd, size, RenderingDevice::DATA_FORMAT_R16G16B16A16_SFLOAT, Color(0, 0, 0, 0));
-            if (!aux_img[0].is_valid())
-                return "Could not allocate Grid2D shallow water collider texture.";
+        } else if (mode == MODE_SHALLOW_WATER) {
+            aux_img[i] = create_image_2d(rd, size, RenderingDevice::DATA_FORMAT_R16G16B16A16_SFLOAT, Color(0, 0, 0, 0));
+            if (!aux_img[i].is_valid())
+                return "Could not allocate Grid2D shallow water aux textures.";
         }
     }
     rt_img = create_image_2d(rd, size, RenderingDevice::DATA_FORMAT_R16G16B16A16_SFLOAT, Color(0.5f, 0.5f, 0.0f, 0.0f));
@@ -1115,6 +1200,7 @@ String Execution::initialize(RenderingDevice *rd, const Dictionary &config) {
         if (!(err = build_pass(rd, p_sw_advect, kSwAdvectGLSL)).is_empty()) return err;
         if (!(err = build_pass(rd, p_sw_update_vel, kSwUpdateVelGLSL)).is_empty()) return err;
         if (!(err = build_pass(rd, p_sw_update_depth, kSwUpdateDepthGLSL)).is_empty()) return err;
+        if (!(err = build_pass(rd, p_sw_extrap_render, kSwExtrapRenderHeightGLSL)).is_empty()) return err;
         if (!(err = build_pass(rd, p_sw_normals, kSwNormalsGLSL)).is_empty()) return err;
         for (int s = 0; s < 2; ++s) {
             TypedArray<RDUniform> uc;
@@ -1136,10 +1222,17 @@ String Execution::initialize(RenderingDevice *rd, const Dictionary &config) {
             p_sw_update_vel.sets[s] = rd->uniform_set_create(ud, p_sw_update_vel.shader, 0);
             p_sw_update_depth.sets[s] = rd->uniform_set_create(ud, p_sw_update_depth.shader, 0);
 
+            TypedArray<RDUniform> ue;
+            ue.append(img_uniform(0, scalar_img[s]));
+            ue.append(img_uniform(1, aux_img[0]));
+            ue.append(img_uniform(2, aux_img[1]));
+            p_sw_extrap_render.sets[s] = rd->uniform_set_create(ue, p_sw_extrap_render.shader, 0);
+        }
+        {
             TypedArray<RDUniform> un;
-            un.append(img_uniform(0, scalar_img[s]));
+            un.append(img_uniform(0, aux_img[1]));
             un.append(img_uniform(1, rt_img));
-            p_sw_normals.sets[s] = rd->uniform_set_create(un, p_sw_normals.shader, 0);
+            p_sw_normals.sets[0] = rd->uniform_set_create(un, p_sw_normals.shader, 0);
         }
         float init_drop_h = float(double(config.has("initial_drop_height_m")
             ? config["initial_drop_height_m"]
@@ -1222,10 +1315,10 @@ String Execution::initialize(RenderingDevice *rd, const Dictionary &config) {
             Vector2 init_vel = config.get("init_vel", Vector2());
             float cell_x = flip_world_w / float(size.x);
             float cell_y = flip_world_h / float(size.y);
-            bmin_m.x = std::clamp(bmin_m.x, cell_x * 1.15f, flip_world_w - cell_x * 1.15f);
-            bmax_m.x = std::clamp(bmax_m.x, bmin_m.x + 0.01f, flip_world_w - cell_x * 1.15f);
-            bmin_m.y = std::clamp(bmin_m.y, cell_y * 1.15f, flip_world_h - cell_y * 1.15f);
-            bmax_m.y = std::clamp(bmax_m.y, bmin_m.y + 0.01f, flip_world_h - cell_y * 1.15f);
+            bmin_m.x = std::clamp(bmin_m.x, cell_x * 2.05f, flip_world_w - cell_x * 2.05f);
+            bmax_m.x = std::clamp(bmax_m.x, bmin_m.x + 0.01f, flip_world_w - cell_x * 2.05f);
+            bmin_m.y = std::clamp(bmin_m.y, cell_y * 2.05f, flip_world_h - cell_y * 2.05f);
+            bmax_m.y = std::clamp(bmax_m.y, bmin_m.y + 0.01f, flip_world_h - cell_y * 2.05f);
             // Exact UE RandomPointInBox: independent uniform (ux, uy) per particle (no grid rows / banding).
             uint32_t rng = 1337u;
             auto next_u = [&]() {
@@ -1454,7 +1547,7 @@ String Execution::step(RenderingDevice *rd, float dt, const Dictionary &impulse,
             PackedFloat32Array pc; pc.resize(12);
             pc.set(0, sph_pos.x); pc.set(1, sph_pos.y); pc.set(2, sph_pos.z); pc.set(3, sph_rad);
             pc.set(4, sph_vel.x); pc.set(5, sph_vel.y); pc.set(6, dx); pc.set(7, 0.8f);
-            pc.set(8, sw_world_size.x); pc.set(9, sw_world_size.y); pc.set(10, 2.0f); pc.set(11, 0.0f);
+            pc.set(8, sw_world_size.x); pc.set(9, sw_world_size.y); pc.set(10, 2.0f); pc.set(11, sw_use_water_height_for_collision ? 1.0f : 0.0f);
             PackedByteArray bytes = pc.to_byte_array();
             rd->compute_list_bind_compute_pipeline(list, p_sw_collide.pipeline);
             rd->compute_list_bind_uniform_set(list, p_sw_collide.sets[scalar_idx], 0);
@@ -1512,13 +1605,24 @@ String Execution::step(RenderingDevice *rd, float dt, const Dictionary &impulse,
             rd->compute_list_add_barrier(list);
             scalar_idx = 1 - scalar_idx;
         }
-        // 5. ComputeNormals on final depth field -> rt_img
+        // 4b. ExtrapolateRenderHeight into separate render buffer aux_img[1] (UE HalfWidth=2, Cutoff=0.5m, Method=1)
+        {
+            PackedFloat32Array pc; pc.resize(4);
+            pc.set(0, 2.0f); pc.set(1, 0.50f); pc.set(2, 2.0f); pc.set(3, 1.0f);
+            PackedByteArray bytes = pc.to_byte_array();
+            rd->compute_list_bind_compute_pipeline(list, p_sw_extrap_render.pipeline);
+            rd->compute_list_bind_uniform_set(list, p_sw_extrap_render.sets[scalar_idx], 0);
+            rd->compute_list_set_push_constant(list, bytes, bytes.size());
+            rd->compute_list_dispatch(list, gx, gy, 1);
+            rd->compute_list_add_barrier(list);
+        }
+        // 5. ComputeNormals on extrapolated render heightfield -> rt_img
         {
             PackedFloat32Array pc; pc.resize(4);
             pc.set(0, dx); pc.set(1, 0.0f); pc.set(2, 0.0f); pc.set(3, 0.0f);
             PackedByteArray bytes = pc.to_byte_array();
             rd->compute_list_bind_compute_pipeline(list, p_sw_normals.pipeline);
-            rd->compute_list_bind_uniform_set(list, p_sw_normals.sets[scalar_idx], 0);
+            rd->compute_list_bind_uniform_set(list, p_sw_normals.sets[0], 0);
             rd->compute_list_set_push_constant(list, bytes, bytes.size());
             rd->compute_list_dispatch(list, gx, gy, 1);
             rd->compute_list_add_barrier(list);
@@ -1560,8 +1664,8 @@ String Execution::step(RenderingDevice *rd, float dt, const Dictionary &impulse,
                 float sin_t = std::sqrt(std::max(0.0f, 1.0f - cos_t * cos_t));
                 float r = std::cbrt(next_u()) * rad_m;
                 Vector2 pm = center_m + Vector2(std::cos(phi) * sin_t * r, cos_t * r);
-                np[k * 4 + 0] = std::clamp(pm.x, cell_x * 1.15f, flip_world_w - cell_x * 1.15f);
-                np[k * 4 + 1] = std::clamp(pm.y, cell_y * 1.15f, flip_world_h - cell_y * 1.15f);
+                np[k * 4 + 0] = std::clamp(pm.x, cell_x * 2.05f, flip_world_w - cell_x * 2.05f);
+                np[k * 4 + 1] = std::clamp(pm.y, cell_y * 2.05f, flip_world_h - cell_y * 2.05f);
                 np[k * 4 + 2] = evel.x;
                 np[k * 4 + 3] = evel.y;
             }
@@ -1885,6 +1989,7 @@ void Execution::clear(RenderingDevice *rd) {
     free_pass(rd, p_sw_advect);
     free_pass(rd, p_sw_update_vel);
     free_pass(rd, p_sw_update_depth);
+    free_pass(rd, p_sw_extrap_render);
     free_pass(rd, p_sw_normals);
     for (Pass *p : {&p_flip_p2g, &p_flip_norm, &p_flip_extrap, &p_flip_div, &p_flip_press, &p_flip_proj, &p_flip_g2p, &p_flip_splat, &p_flip_publish, &p_flip_pack})
         free_pass(rd, *p);

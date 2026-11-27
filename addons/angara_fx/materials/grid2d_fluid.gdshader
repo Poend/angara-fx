@@ -91,7 +91,9 @@ void fragment() {
 		vec3 hit_view = VERTEX;
 		float raw_depth = textureLod(depth_tex, SCREEN_UV, 0.0).r;
 		vec2 refr_uv = SCREEN_UV;
-		vec2 cand_uv = clamp(SCREEN_UV + nxy * 0.010, vec2(0.002), vec2(0.998));
+		float nlen = length(nxy);
+		float refr_w = smoothstep(0.075, 0.20, nlen);
+		vec2 cand_uv = clamp(SCREEN_UV + nxy * (0.007 * refr_w), vec2(0.002), vec2(0.998));
 		float d_refr = textureLod(depth_tex, cand_uv, 0.0).r;
 		vec4 view_refr_clip = INV_PROJECTION_MATRIX * vec4(cand_uv * 2.0 - 1.0, d_refr, 1.0);
 		float behind_refr = hit_view.z - view_refr_clip.z / max(view_refr_clip.w, 1.0e-7);
@@ -115,7 +117,7 @@ void fragment() {
 		float shallow_tint = smoothstep(0.0, 0.06, opt_thickness) * (1.0 - smoothstep(0.45, 1.25, opt_thickness));
 		float eff_depth = opt_thickness + 0.16 * shallow_tint;
 		vec3 transmit = exp(-eff_depth * sigma_t);
-		float slope_shade = 1.0 - clamp(length(nxy) * 0.18, 0.0, 0.25);
+		float slope_shade = 1.0 - clamp(max(nlen - 0.035, 0.0) * 0.165, 0.0, 0.22);
 		vec3 water_body = bg * transmit * slope_shade;
 		// Surface/body in-scattering matches UE Water Color * Opacity over dark & light tiles + submerged sphere.
 		vec3 body_scatter = vec3(0.009, 0.048, 0.102) * (1.0 - exp(-eff_depth * 1.7));

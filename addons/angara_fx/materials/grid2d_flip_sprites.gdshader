@@ -13,8 +13,12 @@ void vertex() {
 	} else {
 		ivec2 tc = ivec2(INSTANCE_ID & 511, INSTANCE_ID >> 9);
 		vec4 p = texelFetch(pos_tex, tc, 0);
-		vec3 center = vec3(p.x - world_wh.x * 0.5, p.y, 0.0);
-		VERTEX += center;
+		if (p.x < 0.0) {
+			VERTEX = vec3(0.0);
+		} else {
+			vec3 center = vec3(p.x - world_wh.x * 0.5, p.y, 0.0);
+			VERTEX += center;
+		}
 	}
 }
 
