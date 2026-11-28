@@ -898,16 +898,16 @@ void apply_rfx_transport(uint idx, vec3 pos_pre, inout vec3 pos, inout vec3 vel,
 
     // Late Shot A only (active sphere in_centre.z > 0 && in_centre.x < 35): damp end-wall wave run-up at b0/b7
     // and gently return surge toward center b4 without affecting A044 or B/C/D/E (where in_centre.z == -500).
-    if (in_centre.z > 0.0 && in_centre.x < 35.0) {
-        float ew = smoothstep(185.0, 295.0, abs(out_shift.x));
+    if (in_centre.z > 0.0 && in_centre.x < 10.0) {
+        float ew = smoothstep(215.0, 325.0, abs(out_shift.x));
         if (ew > 0.001) {
             if (out_res.z > 0.0) {
-                out_res.z *= exp(-5.2 * dt_s * ew);
+                out_res.z *= exp(-5.6 * dt_s * ew);
             }
             if (out_shift.z > 60.0) {
-                out_res.z -= 185.0 * dt_s * ew;
+                out_res.z -= 200.0 * dt_s * ew;
             }
-            out_res.x -= sign(out_shift.x) * 135.0 * dt_s * ew;
+            out_res.x -= sign(out_shift.x) * 155.0 * dt_s * ew;
         }
     }
 
@@ -1162,8 +1162,8 @@ void main() {
     if (energy <= 0.03) return;
 
     uint seed = uint(pc.limits_seed.z) ^ (uint(cell) * 747796405u) ^ (uint(pc.limits_seed.w) * 2654435761u);
-    float high_crest_damp = high_crest ? (is_sphere_ret ? 2.15 : (is_sphere_late ? 3.55 : 3.30))
-                          : (active_col_emit ? (is_foot ? 10.40 : (is_sphere_ret ? 0.85 : (is_sphere_late ? 1.05 : 2.55))) : 0.012);
+    float high_crest_damp = high_crest ? (is_sphere_ret ? 2.15 : (is_sphere_late ? 3.78 : 3.30))
+                          : (active_col_emit ? (is_foot ? 11.20 : (is_sphere_ret ? 0.85 : (is_sphere_late ? 1.05 : 2.15))) : 0.012);
     float prob = clamp(energy * pc.bmax_mult.w * pc.bmin_dt.w * 13.5 * high_crest_damp, 0.0, 0.95);
     if (rand01(seed) >= prob) return;
 
@@ -1189,12 +1189,12 @@ void main() {
     float r_st = rand01(seed);
     float spray_prob = high_crest ? 0.96
                      : (is_foot
-                        ? ((active_col_emit && col_spd > 0.42 && spd > 0.80 && wpos_cell.y < 0.42) ? 0.55
-                          : ((active_col_emit && col_spd > 0.75 && spd > 1.25) ? 0.05 : 0.02))
+                        ? ((active_col_emit && col_spd > 0.42 && spd > 0.80 && wpos_cell.y < 0.42) ? 0.58
+                          : ((active_col_emit && col_spd > 0.75 && spd > 1.25) ? 0.04 : 0.02))
                         : (is_sphere
-                           ? (active_col_emit ? (is_sphere_ret ? 0.70 : (is_sphere_late ? 0.88 : 0.86)) : 0.14)
+                           ? (active_col_emit ? (is_sphere_ret ? 0.70 : (is_sphere_late ? 0.91 : 0.88)) : 0.14)
                            : ((active_col_emit && col_spd > 0.85 && spd > 1.35) ? 0.30 : 0.07)));
-    float vy_spray_thr = is_foot ? ((wpos_cell.y >= 0.42) ? 1.90 : 1.45) : 0.90;
+    float vy_spray_thr = is_foot ? ((wpos_cell.y >= 0.42) ? 1.92 : 1.45) : 0.90;
     if (sdf_m > fband * 0.65 || (near_air && sdf_m > -fband * 0.40 && (pvel.y > vy_spray_thr || (spd > 0.65 && r_st < spray_prob)))) {
         st = 0.0;
         // High bow crests carry natural spindrift/sheet arc; low foot wakes cap vertical kick so E410/E435 stay compact while D324 stays active
@@ -1317,13 +1317,13 @@ void main() {
             age += dt * max(rate, 0.05) * 4.20;
         } else if (is_sphere_u && !is_sphere_late) {
             // Gentle aging on early sphere bow foam so A044 luma stays <= 1.20
-            age += dt * max(rate, 0.05) * 0.55;
+            age += dt * max(rate, 0.05) * 0.72;
         } else if (is_foot) {
-            // Preserve moving foot wake foam in D/E (+9% lifetime for D324/E435 coverage); only decay dead water
+            // Preserve moving foot wake foam in D/E for D324/E435 coverage; only decay dead water
             if (vmag < 0.18) {
                 age += dt * max(rate, 0.05) * 1.10;
             } else {
-                age = max(0.0, age - dt * max(rate, 0.05) * 0.34);
+                age = max(0.0, age - dt * max(rate, 0.05) * 0.38);
             }
         } else if (vmag < 0.30) {
             age += dt * max(rate, 0.05) * 1.60;
