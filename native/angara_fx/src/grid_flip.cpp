@@ -847,16 +847,17 @@ void apply_rfx_transport(uint idx, vec3 pos_pre, inout vec3 pos, inout vec3 vel,
     float lift_base = clamp((speed - 65.0) / 180.0, 0.0, 1.0) * wet * shell * flank;
     // Fast entry (in_centre.x >= 35) keeps full UE bow jet for A044; slow drift toward left wall (in_centre.x < 35, in_motion.x < 0)
     // is damped so water does not pile up at b0 before A097; return pass (in_motion.x > 0) sweeps back cleanly at 0.72.
-    float phase_scale = (in_motion.x > 0.0) ? 0.78 : ((in_centre.x < 35.0) ? 0.58 : 1.0);
-    float lift_xy = lift_base * phase_scale;
-    float lift_z = lift_base * phase_scale;
+    float phase_xy = (in_motion.x > 0.0) ? 0.80 : ((in_centre.x < 10.0) ? 0.55 : 1.0);
+    float phase_z = (in_motion.x > 0.0) ? 0.76 : ((in_centre.x < 10.0) ? 0.55 : 1.0);
+    float lift_xy = lift_base * phase_xy;
+    float lift_z = lift_base * phase_z;
     float rim = clamp(abs(lateral) / 53.0, 0.0, 1.0);
     float h = fract(sin(float(idx % 16381u) * 12.9898) * 43758.5453);
     float h2 = fract(sin(float(idx % 14081u) * 2.132) * 18613.43);
     float scatter = step(0.68, h);
     vec3 target = vec3(
         forward * ((1.46 - 0.46 * rim + 0.18 * (h2 - 0.5)) * speed) + vec2(-forward.y, forward.x) * (lateral * 1.55 + (h2 - 0.5) * 68.0 * scatter),
-        min(492.0, 1.46 * speed + 0.36 * max(in_motion.z, 0.0)) * (1.0 - 0.23 * rim) * (0.94 + 0.09 * h2 + 0.15 * scatter) * phase_scale
+        min(492.0, 1.46 * speed + 0.36 * max(in_motion.z, 0.0)) * (1.0 - 0.23 * rim) * (0.94 + 0.09 * h2 + 0.15 * scatter) * phase_z
     );
     out_res += max(0.0, target.z - in_inc.z) * vec3(0.0, 0.0, 1.0) * lift_z * 0.83;
     out_res.xy = mix(out_res.xy, target.xy, 0.49 * lift_xy);
@@ -1145,8 +1146,8 @@ void main() {
     if (energy <= 0.03) return;
 
     uint seed = uint(pc.limits_seed.z) ^ (uint(cell) * 747796405u) ^ (uint(pc.limits_seed.w) * 2654435761u);
-    float high_crest_damp = high_crest ? (is_sphere_late ? 2.15 : 2.85)
-                          : (active_col_emit ? (is_foot ? 8.20 : (is_sphere_late ? 1.35 : 3.40)) : 0.012);
+    float high_crest_damp = high_crest ? (is_sphere_late ? 2.75 : 3.05)
+                          : (active_col_emit ? (is_foot ? 10.20 : (is_sphere_late ? 1.05 : 2.55)) : 0.012);
     float prob = clamp(energy * pc.bmax_mult.w * pc.bmin_dt.w * 13.5 * high_crest_damp, 0.0, 0.95);
     if (rand01(seed) >= prob) return;
 
@@ -1172,12 +1173,13 @@ void main() {
     float r_st = rand01(seed);
     float spray_prob = high_crest ? 0.96
                      : (is_foot
-                        ? ((active_col_emit && col_spd > 0.48 && spd > 0.90 && wpos_cell.y < 0.40) ? 0.58
-                          : ((active_col_emit && col_spd > 0.75 && spd > 1.25) ? 0.10 : 0.04))
+                        ? ((active_col_emit && col_spd > 0.45 && spd > 0.85 && wpos_cell.y < 0.36) ? 0.68
+                          : ((active_col_emit && col_spd > 0.75 && spd > 1.25) ? 0.12 : 0.04))
                         : (is_sphere
-                           ? (active_col_emit ? (is_sphere_late ? 0.55 : 0.78) : 0.12)
+                           ? (active_col_emit ? (is_sphere_late ? 0.72 : 0.84) : 0.14)
                            : ((active_col_emit && col_spd > 0.85 && spd > 1.35) ? 0.30 : 0.07)));
-    if (sdf_m > fband * 0.65 || (near_air && sdf_m > -fband * 0.40 && (pvel.y > 0.90 || (spd > 0.65 && r_st < spray_prob)))) {
+    float vy_spray_thr = is_foot ? 1.35 : 0.90;
+    if (sdf_m > fband * 0.65 || (near_air && sdf_m > -fband * 0.40 && (pvel.y > vy_spray_thr || (spd > 0.65 && r_st < spray_prob)))) {
         st = 0.0;
         // High bow crests carry natural spindrift/sheet arc; low foot wakes cap vertical kick so E410/E435 stay compact while D324 stays active
         if (high_crest) {
@@ -1285,13 +1287,17 @@ void main() {
 
     vec4 vt = sample_vel_type(uvw, pc.gsize_max.xyz);
     int uflags = pc.tex_pad.y;
+    bool is_sphere_u = (uflags & 4) != 0;
     bool is_foot = (uflags & 8) != 0;
     bool is_sphere_late = (uflags & 16) != 0;
     if (st == 1) {
         float vmag = length(vt.xyz);
-        if (is_sphere_late && vmag < 0.65) {
+        if (is_sphere_late && vmag < 0.85) {
             // Accelerate stale foam clearance on late sphere return/stop (A097/A126) while keeping A044 intact
-            age += dt * max(rate, 0.05) * 3.15;
+            age += dt * max(rate, 0.05) * 4.20;
+        } else if (is_sphere_u && !is_sphere_late) {
+            // Gentle aging on early sphere bow foam so A044 luma stays <= 1.20
+            age += dt * max(rate, 0.05) * 0.55;
         } else if (is_foot) {
             // Preserve moving foot wake foam in D/E; only decay truly dead water
             if (vmag < 0.18) {
