@@ -101,18 +101,14 @@ void main() {
     float max_y = pc.bmin_maxy.w;
     float alive = 1.0;
     if (pos.y > max_y) {
-        if (x0.y < max_y - 1e-4) {
-            pos.y = mix(x0.y + 0.02 * pc.cell_sz_pad.y, max_y - 1e-4, rand01(s));
-        } else {
-            alive = 0.0;
-        }
+        alive = 0.0;
     }
     float vel_mask = 1.0;
     if (pc.init_vel_flag.w > 0.5) {
         // Exact UE RFX_TankInitialProfile reservoir profile (UE +X = Godot -Z, UE +Y = Godot +X, UE +Z = Godot +Y)
         float u = 1.0 - (float(iz) + 0.5) / float(max(pc.gsize_pad.z, 1));
         float v = (float(ix) + 0.5) / float(max(pc.gsize_pad.x, 1));
-        float wz = (float(max(iy - 2, 0)) + 0.5) / float(max(pc.gsize_pad.y - 2, 1));
+        float wz = (float(iy) + 0.5) / float(max(pc.gsize_pad.y, 1));
         float start = 0.763 + 0.046 * cos(6.28318 * v);
         float crest = smoothstep(start, start + 0.132, u);
         float high = 0.605 + 0.078 * sin(6.28318 * v) + 0.025 * cos(18.85 * v);
@@ -403,7 +399,7 @@ bool eval_colliders(vec3 wpos, int ncol, out vec3 out_vwall) {
             best_sd = sd;
             hit = true;
             vec3 rot_v = vec3(dot(c.grad_r0.xyz, rel), dot(c.grad_r1.xyz, rel), dot(c.grad_r2.xyz, rel));
-            float vm = (c.vel_mult.w > 1.2) ? ((ctype == 2 || ctype == 3) ? 0.52 : 0.90) : c.vel_mult.w;
+            float vm = (c.vel_mult.w > 1.2) ? ((ctype == 2 || ctype == 3) ? 0.42 : 0.48) : c.vel_mult.w;
             out_vwall = (c.vel_mult.xyz + rot_v) * vm;
         }
     }
@@ -812,7 +808,7 @@ bool collide_analytical(vec3 wpos, int ncol, float margin, out vec3 pushed_pos, 
             vec3 new_rel = pushed_pos - c.pos_rad.xyz;
             vec3 rot_v = vec3(dot(c.grad_r0.xyz, new_rel), dot(c.grad_r1.xyz, new_rel), dot(c.grad_r2.xyz, new_rel));
             out_nrm = n_world;
-            float vm = min(c.vel_mult.w, 1.0) * (((ctype == 2 || ctype == 3) && c.vel_mult.w > 1.2) ? 0.52 : 1.0);
+            float vm = min(c.vel_mult.w, 1.0) * (((ctype == 2 || ctype == 3) && c.vel_mult.w > 1.2) ? 0.42 : ((c.vel_mult.w > 1.2) ? 0.48 : 1.0));
             out_vwall = (c.vel_mult.xyz + rot_v) * vm;
             hit = true;
         }
@@ -838,25 +834,25 @@ void apply_rfx_transport(uint idx, vec3 pos_pre, inout vec3 pos, inout vec3 vel,
     float lateral = dot(offset.xy, vec2(-forward.y, forward.x));
     float radial = length(offset);
     float wet = smoothstep(-8.0, 20.0, in_liq.z) * (1.0 - smoothstep(75.0, 110.0, in_liq.z));
-    float shell = 1.0 - smoothstep(7.0, 34.0, abs(radial - 49.0));
-    float flank = smoothstep(-10.0, 28.0, axial) * (1.0 - smoothstep(36.0, 63.0, abs(lateral)));
+    float shell = 1.0 - smoothstep(6.0, 25.0, abs(radial - 49.0));
+    float flank = smoothstep(-6.0, 26.0, axial) * (1.0 - smoothstep(28.0, 48.0, abs(lateral)));
     float lift = clamp((speed - 65.0) / 180.0, 0.0, 1.0) * wet * shell * flank;
-    float rim = clamp(abs(lateral) / 53.0, 0.0, 1.0);
+    float rim = clamp(abs(lateral) / 48.0, 0.0, 1.0);
     float h = fract(sin(float(idx % 16381u) * 12.9898) * 43758.5453);
     float h2 = fract(sin(float(idx % 14081u) * 2.132) * 18613.43);
     float scatter = step(0.68, h);
     vec3 target = vec3(
-        forward * ((1.46 - 0.46 * rim + 0.18 * (h2 - 0.5)) * speed) + vec2(-forward.y, forward.x) * (lateral * 1.55 + (h2 - 0.5) * 68.0 * scatter),
-        min(492.0, 1.46 * speed + 0.36 * max(in_motion.z, 0.0)) * (1.0 - 0.23 * rim) * (0.94 + 0.09 * h2 + 0.15 * scatter)
+        forward * ((1.44 - 0.44 * rim + 0.17 * (h2 - 0.5)) * speed) + vec2(-forward.y, forward.x) * (lateral * 1.15 + (h2 - 0.5) * 56.0 * scatter),
+        min(435.0, 1.34 * speed + 0.32 * max(in_motion.z, 0.0)) * (1.0 - 0.24 * rim) * (0.92 + 0.10 * h2 + 0.15 * scatter)
     );
-    out_res += max(0.0, target.z - in_inc.z) * vec3(0.0, 0.0, 1.0) * lift * 0.83;
-    out_res.xy = mix(out_res.xy, target.xy, 0.49 * lift);
+    out_res += max(0.0, target.z - in_inc.z) * vec3(0.0, 0.0, 1.0) * lift * 0.14;
+    out_res.xy = mix(out_res.xy, target.xy, 0.12 * lift);
 
     float age = rfx_f.f[idx].flight_age.w;
     vec3 flight = rfx_f.f[idx].flight_age.xyz;
     vec3 start = rfx_f.f[idx].site_pad.xyz;
-    if (age <= 0.0 && lift > 0.48 && in_centre.z > 28.0 && in_liq.z > 39.0 && in_liq.z < 56.0 && h2 > 0.18 &&
-        (scatter > 0.5 || (h2 > 0.34 && abs(in_liq.z - 47.0 - 3.0 * sin(0.15 * lateral)) < 5.4 && abs(radial - 49.0) < 14.0)) && speed > 115.0) {
+    if (age <= 0.0 && lift > 0.56 && in_centre.z > 28.0 && in_liq.z > 39.0 && in_liq.z < 56.0 && h2 > 0.52 &&
+        (scatter > 0.5 || (h2 > 0.65 && abs(in_liq.z - 47.0 - 3.0 * sin(0.15 * lateral)) < 5.0 && abs(radial - 49.0) < 12.0)) && speed > 125.0) {
         start = in_adv;
         flight = target;
         age = 0.001;
@@ -954,8 +950,14 @@ void main() {
             }
             ivec3 next = clamp(ivec3(floor((candidate - pc.bmin_cnt.xyz) / ext * vec3(sz))), ivec3(0), sz - 1);
             int next_idx = next.x + sz.x * (next.y + sz.y * next.z);
+            bool in_wall_border = (next.x < 2 || next.x >= sz.x - 2 || next.y < 2 || next.z < 2 || next.z >= sz.z - 2);
             if (vnew.v[next_idx].w != 1.0 || any(lessThan(candidate, pc.bmin_cnt.xyz)) || any(greaterThan(candidate, pc.bmax_dt.xyz))) {
                 pos = candidate;
+            } else if (rfx.flags_pad.x > 0.5 && !in_wall_border) {
+                // Match UE KillParticles(Output.Grid3D_FLIP_ParticleUpdate.IsInsideBoundary) inside interior colliders only
+                parts.p[idx].pos_m = vec4(pos, 0.0);
+                parts.p[idx].vel_p = vec4(0.0);
+                return;
             } else {
                 vec3 vsolid = vnew.v[next_idx].xyz;
                 if (ncol > 0 && dot(vsolid, vsolid) > 1e-6) {
@@ -1075,8 +1077,8 @@ void main() {
     float energy = 0.0;
     int flags = pc.gsize_flags.w;
     if ((flags & 1) != 0 && pc.vort_vel.z > 0.0) {
-        float vmin = near_air ? (pc.vort_vel.x * 0.55) : pc.vort_vel.x;
-        float denom = max(pc.vort_vel.y - vmin, 0.5);
+        float vmin = near_air ? (pc.vort_vel.x * 0.28) : (pc.vort_vel.x * 0.70);
+        float denom = max(pc.vort_vel.y * 0.65 - vmin, 0.5);
         energy += clamp((vort - vmin) / denom, 0.0, 1.0) * pc.vort_vel.z;
     }
     if ((flags & 2) != 0 && pc.vort_vel.w > 0.0) {
@@ -1084,13 +1086,15 @@ void main() {
         energy += clamp((spd - pc.vthr_sdf.x) / denom, 0.0, 1.0) * pc.vort_vel.w;
     }
     if (near_air) {
-        energy += clamp((spd - 0.55) / 2.2, 0.0, 0.55);
-        energy *= 1.45;
+        energy += clamp((spd - 0.25) / 1.45, 0.0, 0.75);
+        energy *= 1.65;
     }
     if (energy <= 0.01) return;
 
     uint seed = uint(pc.limits_seed.z) ^ (uint(cell) * 747796405u) ^ (uint(pc.limits_seed.w) * 2654435761u);
-    float prob = clamp(energy * pc.bmax_mult.w * pc.bmin_dt.w * 4.2, 0.0, 0.90);
+    vec3 wpos_cell = pc.bmin_dt.xyz + uvw * ext;
+    float high_crest_damp = (wpos_cell.y > 0.78) ? 0.78 : 1.24;
+    float prob = clamp(energy * pc.bmax_mult.w * pc.bmin_dt.w * 7.5 * high_crest_damp, 0.0, 0.92);
     if (rand01(seed) >= prob) return;
 
     uint spawned = atomicAdd(cnt.c[0], 1u);
@@ -1113,14 +1117,14 @@ void main() {
     // Classify initial state: 0=spray (air/crest with upward/fast motion), 1=foam (surface), 2=bubble (submerged)
     float st = 1.0;
     float r_st = rand01(seed);
-    if (sdf_m > fband * 0.30 || (near_air && sdf_m > -fband * 0.45 && (pvel.y > 0.30 || (spd > 0.95 && r_st < 0.28)))) {
+    if (sdf_m > fband * 0.58 || (near_air && sdf_m > -fband * 0.30 && (pvel.y > 0.85 || (spd > 1.05 && r_st < 0.08)))) {
         st = 0.0;
         // High bow sheets already have elevation; low foot wakes need a ballistic vertical kick
         if (wpos.y > 0.78) {
-            pvel.y = clamp(pvel.y * 0.45, -0.5, 1.4);
+            pvel.y = clamp(pvel.y * 0.42, -0.5, 1.35);
         } else {
-            pvel.y = clamp(max(pvel.y, 1.15 + 1.85 * rand01(seed)), 0.8, 3.6);
-            wpos.y += cell_sz.y * 0.55;
+            pvel.y = clamp(max(pvel.y, 1.85 + 2.35 * rand01(seed)), 1.35, 4.4);
+            wpos.y += cell_sz.y * 0.65;
         }
     } else if (sdf_m < -fband) {
         st = 2.0;

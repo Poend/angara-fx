@@ -128,8 +128,8 @@ func _build_mannequin_instance(mat: Material) -> Node3D:
 		var scn: PackedScene = ResourceLoader.load(manny_path)
 		if scn != null:
 			var inst := scn.instantiate() as Node3D
-			# UE FBX mannequin imports facing +Z in Godot; rotate -90 deg around Y so local +X/+Z matches UE Yaw=0 -> +X_ue (-Z_godot)
-			inst.rotation_degrees = Vector3(0.0, 180.0, 0.0)
+			# Match UE mannequin facing direction (Yaw=0 -> +X_ue = -Z_godot)
+			inst.rotation_degrees = Vector3.ZERO
 			holder.add_child(inst)
 			var mi := _find_first(inst, "MeshInstance3D") as MeshInstance3D
 			var sk := _find_first(inst, "Skeleton3D") as Skeleton3D
@@ -227,7 +227,7 @@ func build_scene() -> void:
 	var od := ue_vec_to_godot([-0.52, 0.26, -0.80]).normalized()
 	overhead_light.look_at_from_position(op, op + od, Vector3.UP)
 	overhead_light.light_color = Color(1.0, 0.95, 0.85)
-	overhead_light.light_energy = 8.5
+	overhead_light.light_energy = 4.2
 	overhead_light.spot_range = 14.0
 	overhead_light.spot_angle = 65.0
 	overhead_light.spot_attenuation = 1.5
@@ -264,7 +264,7 @@ func build_scene() -> void:
 	var pbox := BoxMesh.new()
 	pbox.size = ue_size_to_godot([865.0, 222.0, 14.0])
 	plinth_mesh.mesh = pbox
-	plinth_mesh.material_override = mat_backdrop
+	plinth_mesh.material_override = _make_studio_mat(Color(0.022, 0.024, 0.028), 0.55, 0.20)
 	plinth_mesh.position = ue_pos_to_godot([0.0, 0.0, -20.0])
 	add_child(plinth_mesh)
 
@@ -404,7 +404,8 @@ func build_flip_colliders(step_cols: Array) -> Array:
 		}
 		if c.has("angular_velocity_rad_s"):
 			var av: Array = c["angular_velocity_rad_s"]
-			row["angular_velocity"] = Vector3(float(av[1]), float(av[2]), -float(av[0]))
+			# UE->Godot axis map M has det(M) = -1 (reflection), so pseudovector omega maps via -M*omega
+			row["angular_velocity"] = Vector3(-float(av[1]), -float(av[2]), float(av[0]))
 		out.append(row)
 	return out
 
@@ -458,10 +459,9 @@ func apply_step_visuals(shot_name: String, step_data: Dictionary) -> void:
 			var ap := mannequin_aps[i]
 			if ap != null and ap.has_animation(&"rfx/walk"):
 				var anim := ap.get_animation(&"rfx/walk")
-				var g_t := float(fg.get("gait_time_sec", 0.0))
-				var phase := float(fg.get("phase", 0.0))
-				var cyc := float(fg.get("gait_cycle", 0.96))
-				var t_anim := fposmod((g_t / maxf(cyc, 0.01) + phase) * anim.length, anim.length)
+				# UE exports gait_cycle as normalized phase frac(gait_time_sec * 1.05 + phase) in [0, 1)
+				var norm_phase := float(fg["gait_cycle"]) if fg.has("gait_cycle") else (float(fg.get("gait_time_sec", 0.0)) * 1.05 + float(fg.get("phase", 0.0)))
+				var t_anim := fposmod(norm_phase, 1.0) * anim.length
 				ap.assigned_animation = &"rfx/walk"
 				ap.seek(t_anim, true)
 		else:
@@ -516,9 +516,9 @@ func _start_f6_shot(shot_name: String) -> void:
 		return
 	recreate_player(seed_value, steps[0], 0.0)
 	var warmup := int(_f6_track.get("warmup_steps", 0))
-	for i in range(mini(warmup, steps.size())):
-		step_sim(steps[i], 1.0 / 60.0)
 	_f6_step_idx = mini(warmup, steps.size() - 1)
+	for i in range(_f6_step_idx + 1):
+		step_sim(steps[i], 1.0 / 60.0)
 	apply_step_visuals(shot_name, steps[_f6_step_idx])
 	set_pass_mode("beauty")
 

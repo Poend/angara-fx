@@ -192,7 +192,11 @@ func _run() -> void:
 			skip_fps = true
 
 	DisplayServer.window_set_size(Vector2i(960, 540))
-	_scene = SceneCtrl.new()
+	var packed: PackedScene = ResourceLoader.load("res://redefinefx_water.tscn") as PackedScene
+	if packed != null:
+		_scene = packed.instantiate() as Node3D
+	else:
+		_scene = SceneCtrl.new()
 	_scene.set("auto_run_f6", false)
 	_scene.set("effect_path", _effect_path)
 	root.add_child(_scene)

@@ -211,11 +211,11 @@ static func _extract_secondary_config(emitter: Resource, params: Dictionary) -> 
 		"max_speed_m": 10.0,
 		"foam_thickness": 1.0,
 		"spray_aging_rate": 1.0,
-		"foam_aging_rate": 0.65,
-		"bubble_aging_rate": 0.85,
+		"foam_aging_rate": 0.95,
+		"bubble_aging_rate": 0.95,
 		"bubble_buoyancy": Vector3(0.0, 3.2, 0.0),
-		"life_min": 1.4,
-		"life_max": 2.4,
+		"life_min": 1.15,
+		"life_max": 2.0,
 		"sprite_size_m": 0.032,
 		"one_way_state_change": false,
 		"max_per_frame": 512,
@@ -427,7 +427,9 @@ static func _extract_water_material_params(source: Resource, effect: Resource) -
 			if rname.contains("debug") or rpath.contains("debug") or src_mat_str.contains("debug"):
 				continue
 			var score := 10 if is_mesh else 1
-			if rname.contains("watersdf") or rpath.contains("watersdf") or src_mat_str.contains("watersdf"):
+			if rname.contains("watersurface") or rpath.contains("watersurface") or src_mat_str.contains("watersurface") or rname.contains("redefinefx_water") or src_mat_str.contains("redefinefx_water"):
+				score += 120
+			elif rname.contains("watersdf") or rpath.contains("watersdf") or src_mat_str.contains("watersdf"):
 				score += 100
 			elif rname.contains("watermesh") or rpath.contains("watermesh") or src_mat_str.contains("watermesh"):
 				score += 50
@@ -454,9 +456,18 @@ static func _extract_water_material_params(source: Resource, effect: Resource) -
 
 	# 1. Load exact Single Layer Water parameters from the sibling .graph.tres if available.
 	var mpath := chosen_mat.resource_path
+	var gpath := ""
 	if mpath.ends_with(".tres"):
-		var gpath := mpath.trim_suffix(".tres") + ".graph.tres"
-		if ResourceLoader.exists(gpath):
+		gpath = mpath.trim_suffix(".tres") + ".graph.tres"
+	elif effect != null and not effect.resource_path.is_empty():
+		var mat_name := chosen_mat.resource_name
+		if mat_name.is_empty() and meta is Dictionary:
+			mat_name = str((meta as Dictionary).get("source_material", "")).get_file().get_basename()
+		if not mat_name.is_empty():
+			var cand_g := effect.resource_path.get_base_dir().path_join("materials/" + mat_name + ".graph.tres")
+			if ResourceLoader.exists(cand_g):
+				gpath = cand_g
+	if not gpath.is_empty() and ResourceLoader.exists(gpath):
 			var gres := ResourceLoader.load(gpath)
 			var gparams: Variant = gres.get("parameters") if gres != null else null
 			if gparams is Dictionary:
@@ -470,6 +481,9 @@ static func _extract_water_material_params(source: Resource, effect: Resource) -
 					if sd.has("Roughness"): mp["surface_roughness"] = clampf(_num(sd["Roughness"], 0.02), 0.0, 1.0)
 					if sd.has("Phase"): mp["phase_g"] = clampf(_num(sd["Phase"], 0.0), -0.95, 0.95)
 					if sd.has("Whitewater"): mp["whitewater"] = maxf(0.0, _num(sd["Whitewater"], 0.0))
+					if sd.has("Capillary strength"): mp["capillary_strength"] = clampf(_num(sd["Capillary strength"], 0.0), 0.0, 2.0)
+					if sd.has("Capillary frequency"): mp["capillary_frequency"] = clampf(_num(sd["Capillary frequency"], 0.018), 0.001, 1.0)
+					if sd.has("Glint radiance"): mp["glint_radiance"] = clampf(_num(sd["Glint radiance"], 1.0), 0.0, 5.0)
 					if sd.has("Tolerance"): mp["sdf_tolerance"] = clampf(_num(sd["Tolerance"], 0.005), 0.0001, 0.2)
 					if sd.has("NumSteps"): mp["max_steps"] = clampi(int(round(_num(sd["NumSteps"], 300.0))), 16, 512)
 					if sd.has("RefractionStrength"):
@@ -482,6 +496,7 @@ static func _extract_water_material_params(source: Resource, effect: Resource) -
 					if vd.has("Base Color"): mp["base_color"] = _vec3(vd["Base Color"], mp["base_color"])
 					if vd.has("Absorption"): mp["absorption"] = _vec4(vd["Absorption"], mp["absorption"])
 					if vd.has("Scattering"): mp["scattering"] = _vec4(vd["Scattering"], mp["scattering"])
+					if vd.has("Sky scatter radiance"): mp["sky_scatter_radiance"] = _vec3(vd["Sky scatter radiance"], mp["sky_scatter_radiance"])
 					if vd.has("ColorScaleBehindWater"): mp["color_scale_behind_water"] = _vec3(vd["ColorScaleBehindWater"], Vector3.ONE)
 
 	# 2. Apply any live uniform overrides stored directly on the ShaderMaterial.

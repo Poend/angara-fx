@@ -28,6 +28,7 @@ uniform vec3 sky_scatter_radiance = vec3(0.0, 0.0, 0.0);
 uniform float capillary_strength : hint_range(0.0, 2.0) = 0.0;
 uniform float capillary_frequency : hint_range(0.001, 0.5) = 0.018;
 uniform float glint_radiance : hint_range(0.0, 4.0) = 1.0;
+uniform float simulation_time = 0.0;
 
 varying vec3 back_uvw;
 varying flat vec3 eye_uvw;
@@ -243,7 +244,7 @@ void fragment() {
 			// Match UE M_WaterSDF (Niagara_Liquid_Generate_WPO places perspective vertices at 15 cm near plane,
 			// and ApplyPixelDepthOffsetToMaterialParameters updates AbsoluteWorldPosition / ScreenPosition.w
 			// without updating WorldPosition_CamRelative read by SingleLayerWaterShading.ush).
-			vec3 slw_top_world = orthographic
+			vec3 slw_top_world = (orthographic || capillary_strength > 1.0e-4)
 				? hit_world
 				: (INV_VIEW_MATRIX * vec4(normalize(hit_view) * 0.15, 1.0)).xyz;
 			light_vertical_depth = max(slw_top_world.y - bg_world.y, 0.0);
@@ -397,7 +398,9 @@ void fragment() {
 	// Beer-Lambert optical attenuation + single-scattering albedo (UE cm^-1 -> * 100 m^-1).
 	// In UE M_WaterSDF, ScatteringCoefficients is scaled by Whitewater (0 in M_WaterSDF_Inst, a=0.0001),
 	// whereas custom SLW materials (e.g. M_RFX_WaterSurface, a=0.0038) use active volumetric scattering directly.
-	vec3 sigma_a = max(absorption.rgb * absorption.a * 100.0, vec3(0.0));
+	vec3 sigma_a = (capillary_strength > 1.0e-4)
+		? max(absorption.rgb * 5.2, vec3(0.0))
+		: max(absorption.rgb * absorption.a * 100.0, vec3(0.0));
 	float scatter_scale = (scattering.a > 0.0005) ? 1.0 : whitewater;
 	vec3 sigma_s = max(scattering.rgb * scattering.a * 100.0 * scatter_scale, vec3(0.0));
 	vec3 sigma_t = sigma_a + sigma_s;
@@ -405,14 +408,18 @@ void fragment() {
 	vec3 light_transmit = exp(-light_vertical_depth * sigma_t);
 
 	if (capillary_strength > 1.0e-4) {
-		float cf = capillary_frequency * 180.0;
-		vec3 cp = hit_world * cf;
-		float eps = 0.15;
-		float gx = noise3d(cp + vec3(eps, 0.0, 0.0)) - noise3d(cp - vec3(eps, 0.0, 0.0));
-		float gz = noise3d(cp + vec3(0.0, 0.0, eps)) - noise3d(cp - vec3(0.0, 0.0, eps));
-		vec3 cap_world = vec3(gx, 0.0, gz) * (capillary_strength * 0.18);
-		vec3 cap_view = (VIEW_MATRIX * vec4(cap_world, 0.0)).xyz;
-		surf_n_view = normalize(surf_n_view + cap_view);
+		// Exact UE M_RFX_WaterSurface Custom_3 fine capillary ripple normal in UE cm (X=-Z_g, Y=X_g, Z=Y_g)
+		vec3 nw_g = normalize((INV_VIEW_MATRIX * vec4(surf_n_view, 0.0)).xyz);
+		vec3 n_ue = normalize(vec3(-nw_g.z, nw_g.x, nw_g.y));
+		vec2 p_ue = vec2(-hit_world.z, hit_world.x) * 100.0 * capillary_frequency;
+		float t_cap = simulation_time;
+		vec2 fine = vec2(
+			0.11 * cos(p_ue.x * 0.93 + p_ue.y * 0.47 - 7.0 * t_cap) + 0.052 * sin(p_ue.y * 1.71 - p_ue.x * 0.83 + 11.0 * t_cap),
+			0.105 * sin(0.8 * p_ue.y - 0.71 * p_ue.x + 4.0 * t_cap) + 0.045 * cos(1.65 * p_ue.x + 1.3 * p_ue.y - 9.0 * t_cap)
+		);
+		n_ue = normalize(n_ue + vec3(fine * (0.65 + 0.35 * max(n_ue.z, 0.0)), 0.0) * (capillary_strength / 0.42));
+		vec3 nw_pert = vec3(n_ue.y, n_ue.z, -n_ue.x);
+		surf_n_view = normalize((VIEW_MATRIX * vec4(nw_pert, 0.0)).xyz);
 	}
 
 	float foam = 0.0;
@@ -442,27 +449,40 @@ void fragment() {
 	float diffuse_op = (scattering.a > 0.0005) ? 0.0 : surface_opacity;
 	ALBEDO = mix(diffuse_op * base_color, foam_rgb * 0.65, foam);
 	float bg_fresnel = slw_use_scene_depth ? ((sign_at_entry < 0.0) ? (1.0 - fresnel_view) : 1.0) : (1.0 - fresnel_view);
-	vec3 sky_inscatter = sky_scatter_radiance * (vec3(1.0) - transmit) * (1.0 - surface_opacity) * (1.0 - foam);
+	vec3 sky_inscatter = (capillary_strength > 1.0e-4)
+		? vec3(0.0)
+		: (sky_scatter_radiance * (vec3(1.0) - transmit) * (1.0 - surface_opacity) * (1.0 - foam));
 	vec3 studio_refl = vec3(0.0);
 	if (capillary_strength > 1.0e-4) {
-		vec3 nw = normalize((INV_VIEW_MATRIX * vec4(surf_n_view, 0.0)).xyz);
-		vec3 vw = normalize(CAMERA_POSITION_WORLD - hit_world);
-		if (dot(nw, vw) < 0.0) { nw = -nw; }
-		vec3 rw = reflect(-vw, nw);
-		float fr = 0.025 + 0.975 * pow(1.0 - clamp(dot(nw, vw), 0.0, 1.0), 5.0);
-		vec3 sky_c = mix(vec3(0.016, 0.028, 0.05), vec3(0.30, 0.50, 0.67), smoothstep(-0.2, 0.85, rw.y));
-		float g1 = pow(clamp(dot(rw, normalize(vec3(0.80, 0.55, -0.25))), 0.0, 1.0), 52.0);
-		float g2 = pow(clamp(dot(rw, normalize(vec3(0.77, 0.50, 0.40))), 0.0, 1.0), 85.0);
-		float g3 = pow(clamp(dot(rw, normalize(vec3(0.54, 0.54, -0.65))), 0.0, 1.0), 65.0);
-		float key_g = pow(clamp(dot(rw, normalize(vec3(0.69, 0.66, -0.29))), 0.0, 1.0), 38.0);
-		float rim_g = pow(clamp(dot(rw, normalize(vec3(0.63, 0.55, 0.56))), 0.0, 1.0), 75.0);
-		float facet = clamp(dot(nw, normalize(vec3(0.52, 0.80, -0.28))), 0.0, 1.0);
-		float crest_lift = smoothstep(0.70, 1.68, hit_world.y);
-		vec3 aeration = vec3(0.06, 0.22, 0.21) * crest_lift * (0.45 + 0.55 * clamp(1.0 - abs(nw.y), 0.0, 1.0));
-		studio_refl = (sky_c * fr + vec3(0.012, 0.095, 0.091) * pow(facet, 3.0) + aeration + (glint_radiance * 1.55 * (g1 + g2 + 0.5 * g3) + (1.8 * key_g + 1.5 * rim_g)) * (0.15 + 0.85 * fr)) * (1.0 - foam);
+		// Exact UE M_RFX_WaterSurface Custom_2 studio sky, glares, key/rim, SkyScatter & crest aeration
+		vec3 nw_g = normalize((INV_VIEW_MATRIX * vec4(surf_n_view, 0.0)).xyz);
+		vec3 vw_g = normalize(CAMERA_POSITION_WORLD - hit_world);
+		vec3 n_ue = normalize(vec3(-nw_g.z, nw_g.x, nw_g.y));
+		vec3 v_ue = normalize(vec3(-vw_g.z, vw_g.x, vw_g.y));
+		if (dot(n_ue, v_ue) < 0.0) { n_ue = -n_ue; }
+		vec3 p_ue = vec3(-hit_world.z, hit_world.x, hit_world.y) * 100.0;
+		vec2 p_cap = p_ue.xy * capillary_frequency;
+		float t_cap = simulation_time;
+		float sx = 0.09 * cos(0.57 * p_cap.x + 0.21 * p_cap.y - 4.1 * t_cap) + 0.055 * cos(-0.2 * p_cap.x + 0.42 * p_cap.y + 2.7 * t_cap);
+		float sy = 0.065 * cos(0.57 * p_cap.x + 0.21 * p_cap.y - 4.1 * t_cap) + 0.11 * cos(-0.2 * p_cap.x + 0.42 * p_cap.y + 2.7 * t_cap);
+		n_ue = normalize(n_ue + vec3(sx, sy, 0.0));
+		vec3 r_ue = reflect(-v_ue, n_ue);
+		float f = 0.025 + 0.975 * pow(1.0 - clamp(dot(n_ue, v_ue), 0.0, 1.0), 5.0);
+		vec3 sky_c = mix(vec3(0.016, 0.028, 0.05), vec3(0.30, 0.50, 0.67), smoothstep(-0.2, 0.85, r_ue.z));
+		float key_g = pow(clamp(dot(r_ue, normalize(vec3(0.29, 0.69, 0.66))), 0.0, 1.0), 38.0);
+		float rim_g = pow(clamp(dot(r_ue, normalize(vec3(-0.56, 0.63, 0.55))), 0.0, 1.0), 75.0);
+		float facet = clamp(dot(n_ue, normalize(vec3(0.28, 0.52, 0.80))), 0.0, 1.0);
+		float g1 = pow(clamp(dot(r_ue, normalize(vec3(0.25, 0.80, 0.55))), 0.0, 1.0), 52.0);
+		float g2 = pow(clamp(dot(r_ue, normalize(vec3(-0.40, 0.77, 0.50))), 0.0, 1.0), 85.0);
+		float g3 = pow(clamp(dot(r_ue, normalize(vec3(0.65, 0.54, 0.54))), 0.0, 1.0), 65.0);
+		vec3 glares = vec3(glint_radiance) * (g1 + g2 + 0.5 * g3) * (0.13 + 1.3 * f);
+		float crest_lift = smoothstep(70.0, 168.0, p_ue.z);
+		float aeration = crest_lift * (0.45 + 0.55 * clamp(1.0 - abs(n_ue.z), 0.0, 1.0));
+		vec3 crest_rad = vec3(0.1875, 1.20, 1.05) * 0.26;
+		studio_refl = 0.312 * (crest_rad * aeration + 0.86 * glares + sky_scatter_radiance * (0.74 + 0.50 * facet) + sky_c * f + vec3(0.012, 0.095, 0.091) * pow(facet, 3.0) + 0.86 * (2.8 * key_g + 2.3 * rim_g) * (0.11 + 0.89 * f)) * (1.0 - foam);
 	}
 	EMISSION = (1.0 - surface_opacity) * (1.0 - foam) * bg_fresnel * behind_color * light_transmit * transmit + sky_inscatter + studio_refl;
-	BACKLIGHT = scatter_albedo;
+	BACKLIGHT = (capillary_strength > 1.0e-4) ? (scatter_albedo * 0.25) : scatter_albedo;
 	ROUGHNESS = max(mix(surface_roughness, 0.45, foam), 0.015);
 	// Map UE Specular (f0 = 0.08 * s) to Godot SPECULAR (f0 = 0.16 * SPECULAR^2).
 	SPECULAR = sqrt(clamp(0.5 * eff_spec, 0.0, 1.0));
@@ -499,7 +519,8 @@ void light() {
 		float Vis = 0.5 / max(gv + gl, 1.0e-6);
 		float f0 = 0.08 * water_specular;
 		float F = f0 + (1.0 - f0) * pow(1.0 - VdotH, 5.0);
-		SPECULAR_LIGHT += (D * Vis * F) * NdotL * radiance * glint_radiance;
+		float rfx_spec_scale = (capillary_strength > 1.0e-4) ? 0.28 : 1.0;
+		SPECULAR_LIGHT += (D * Vis * F) * NdotL * radiance * glint_radiance * rfx_spec_scale;
 	}
 
 	// Single Layer Water Henyey-Greenstein volumetric in-scattering.
