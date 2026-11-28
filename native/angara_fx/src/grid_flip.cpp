@@ -741,10 +741,11 @@ layout(push_constant,std430) uniform Push {
     vec4 flip_pad;    // x=flip_ratio, yzw=acceleration (g*dt)
     ivec4 gsize;      // xyz=grid_size, w=packed (bit0=neighbor_mode, bits 1..6=open_faces)
 } pc;
-bool collide_analytical(vec3 wpos, int ncol, float margin, out vec3 pushed_pos, out vec3 out_nrm, out vec3 out_vwall) {
+bool collide_analytical(vec3 wpos, int ncol, float margin, out vec3 pushed_pos, out vec3 out_nrm, out vec3 out_vwall, out bool deep_sphere_kill) {
     pushed_pos = wpos;
     out_nrm = vec3(0.0, 1.0, 0.0);
     out_vwall = vec3(0.0);
+    deep_sphere_kill = false;
     bool hit = false;
     for (int ci = 0; ci < ncol; ++ci) {
         ColliderGPU c = cols.items[ci];
@@ -811,6 +812,8 @@ bool collide_analytical(vec3 wpos, int ncol, float margin, out vec3 pushed_pos, 
             out_nrm = n_world;
             float vm = min(c.vel_mult.w, 1.0) * (((ctype == 2 || ctype == 3) && c.vel_mult.w > 1.2) ? 0.42 : ((c.vel_mult.w > 1.2) ? 0.48 : 1.0));
             if (rfx.flags_pad.x > 0.5 && ctype == 0) {
+                // Match UE KillParticles(IsInsideBoundary) for particles buried deep inside the moving sphere
+                if (sd < -0.075) deep_sphere_kill = true;
                 // Avoid double-counting sphere momentum already applied by grid pressure projection + apply_rfx_transport
                 vm *= 0.12;
             }
@@ -842,7 +845,7 @@ void apply_rfx_transport(uint idx, vec3 pos_pre, inout vec3 pos, inout vec3 vel,
     float shell = 1.0 - smoothstep(7.0, 34.0, abs(radial - 49.0));
     float flank = smoothstep(-10.0, 28.0, axial) * (1.0 - smoothstep(36.0, 63.0, abs(lateral)));
     float lift = clamp((speed - 65.0) / 180.0, 0.0, 1.0) * wet * shell * flank;
-    float return_scale = (in_motion.x > 0.0) ? 0.72 : 1.0;
+    float return_scale = (in_motion.x > 0.0) ? 0.45 : 1.0;
     lift *= return_scale;
     float rim = clamp(abs(lateral) / 53.0, 0.0, 1.0);
     float h = fract(sin(float(idx % 16381u) * 12.9898) * 43758.5453);
@@ -953,9 +956,15 @@ void main() {
             pos += vel * pc.bmax_dt.w;
         } else {
             bool hit_col = false;
+            bool deep_kill = false;
             if (ncol > 0) {
                 vec3 pushed, cnrm, cvwall;
-                if (collide_analytical(candidate, ncol, col_margin, pushed, cnrm, cvwall)) {
+                if (collide_analytical(candidate, ncol, col_margin, pushed, cnrm, cvwall, deep_kill)) {
+                    if (deep_kill) {
+                        parts.p[idx].pos_m = vec4(pos, 0.0);
+                        parts.p[idx].vel_p = vec4(0.0);
+                        return;
+                    }
                     hit_col = true;
                     candidate = pushed;
                     float vn = dot(vel - cvwall, cnrm);
@@ -992,7 +1001,8 @@ void main() {
     pos += vel * pc.bmax_dt.w;
     if (ncol > 0) {
         vec3 pushed, cnrm, cvwall;
-        if (collide_analytical(pos, ncol, col_margin, pushed, cnrm, cvwall)) {
+        bool dk_unused = false;
+        if (collide_analytical(pos, ncol, col_margin, pushed, cnrm, cvwall, dk_unused)) {
             pos = pushed;
             float vn = dot(vel - cvwall, cnrm);
             if (vn < 0.0) vel -= cnrm * vn;
@@ -1094,18 +1104,23 @@ void main() {
                    || (vgrid.v[cell - 1].w > 0.5 && vgrid.v[cell - 1].w < 1.5)
                    || (vgrid.v[cell + sxy].w > 0.5 && vgrid.v[cell + sxy].w < 1.5)
                    || (vgrid.v[cell - sxy].w > 0.5 && vgrid.v[cell - sxy].w < 1.5);
+    float col_spd = 0.0;
+    if (vgrid.v[cell + 1].w > 0.5 && vgrid.v[cell + 1].w < 1.5) col_spd = max(col_spd, length(vgrid.v[cell + 1].xyz));
+    if (vgrid.v[cell - 1].w > 0.5 && vgrid.v[cell - 1].w < 1.5) col_spd = max(col_spd, length(vgrid.v[cell - 1].xyz));
+    if (vgrid.v[cell + sxy].w > 0.5 && vgrid.v[cell + sxy].w < 1.5) col_spd = max(col_spd, length(vgrid.v[cell + sxy].xyz));
+    if (vgrid.v[cell - sxy].w > 0.5 && vgrid.v[cell - sxy].w < 1.5) col_spd = max(col_spd, length(vgrid.v[cell - sxy].xyz));
     bool interior = (p.x > 2 && p.x < sz.x - 3 && p.y > 2 && p.z > 2 && p.z < sz.z - 3);
     bool near_collider = near_solid && interior;
     float energy = 0.0;
     int flags = pc.gsize_flags.w;
     vec3 wpos_cell = pc.bmin_dt.xyz + uvw * ext;
     bool high_crest = (wpos_cell.y > 0.78);
+    // Require actual collider motion (col_spd > 0.25) so stopped sphere on A097 emits no wake foam while moving feet in D/E emit strongly
+    bool active_col_emit = near_collider && col_spd > 0.25 && spd > 0.45;
     if ((flags & 1) != 0 && pc.vort_vel.z > 0.0) {
-        // Strict vorticity threshold suppresses low-wave residual sloshing (A92/A97) and stopped sphere while firing at moving colliders (D/E) and high bow crests (A44)
-        bool active_col = near_collider && spd > 1.05;
-        float vmin = active_col ? (pc.vort_vel.x * 0.35)
+        float vmin = active_col_emit ? (pc.vort_vel.x * 0.30)
                    : (high_crest ? (pc.vort_vel.x * 0.80)
-                   : (near_air ? (pc.vort_vel.x * 4.20) : (pc.vort_vel.x * 4.40)));
+                   : (near_air ? (pc.vort_vel.x * 4.50) : (pc.vort_vel.x * 4.70)));
         float denom = max(pc.vort_vel.y * 0.80 - vmin, 0.5);
         energy += clamp((vort - vmin) / denom, 0.0, 1.0) * pc.vort_vel.z;
     }
@@ -1113,17 +1128,16 @@ void main() {
         float denom = max(pc.vthr_sdf.y - pc.vthr_sdf.x, 0.5);
         energy += clamp((spd - pc.vthr_sdf.x) / denom, 0.0, 1.0) * pc.vort_vel.w;
     }
-    bool active_col_emit = near_collider && spd > 1.05;
     if (active_col_emit) {
-        energy += clamp((spd - 0.95) / 1.05, 0.0, 1.0);
-        energy *= 2.40;
+        energy += clamp((spd - 0.45) / 1.15, 0.0, 1.0);
+        energy *= 2.55;
     } else if (near_air) {
-        energy *= high_crest ? 1.65 : 0.06;
+        energy *= high_crest ? 1.65 : 0.04;
     }
     if (energy <= 0.03) return;
 
     uint seed = uint(pc.limits_seed.z) ^ (uint(cell) * 747796405u) ^ (uint(pc.limits_seed.w) * 2654435761u);
-    float high_crest_damp = high_crest ? 2.40 : (active_col_emit ? 2.55 : 0.02);
+    float high_crest_damp = high_crest ? 2.40 : (active_col_emit ? 2.85 : 0.015);
     float prob = clamp(energy * pc.bmax_mult.w * pc.bmin_dt.w * 13.5 * high_crest_damp, 0.0, 0.95);
     if (rand01(seed) >= prob) return;
 
@@ -1147,15 +1161,15 @@ void main() {
     // Classify initial state: 0=spray (air/crest with upward/fast motion), 1=foam (surface), 2=bubble (submerged)
     float st = 1.0;
     float r_st = rand01(seed);
-    float spray_prob = high_crest ? 0.92 : ((active_col_emit && spd > 1.60) ? 0.78 : 0.10);
-    if (sdf_m > fband * 0.55 || (near_air && sdf_m > -fband * 0.40 && (pvel.y > 0.75 || (spd > 0.65 && r_st < spray_prob)))) {
+    float spray_prob = high_crest ? 0.92 : ((active_col_emit && col_spd > 0.85 && spd > 1.30) ? 0.52 : 0.08);
+    if (sdf_m > fband * 0.65 || (near_air && sdf_m > -fband * 0.40 && (pvel.y > 0.90 || (spd > 0.65 && r_st < spray_prob)))) {
         st = 0.0;
-        // High bow crests carry natural spindrift/sheet arc; low foot wakes scale with fluid speed so D (~35 cm) and E (~8 cm) match UE
+        // High bow crests carry natural spindrift/sheet arc; low foot wakes cap vertical kick so E410/E435 stay compact while D324 stays active
         if (high_crest) {
             pvel.y = clamp(pvel.y * 0.80 + 0.55 * rand01(seed), -0.1, 2.55);
         } else {
-            float up_boost = clamp((spd - 1.30) * 1.45, 0.0, 2.15) * (0.45 + 0.55 * rand01(seed));
-            pvel.y = clamp(max(pvel.y, 0.24 + up_boost), 0.16, 2.85);
+            float up_boost = clamp((spd - 1.25) * 0.95, 0.0, 1.45) * (0.45 + 0.55 * rand01(seed));
+            pvel.y = clamp(max(pvel.y, 0.22 + up_boost), 0.15, 2.35);
             wpos.y += cell_sz.y * 0.35;
         }
     } else if (sdf_m < -fband) {
@@ -1255,9 +1269,9 @@ void main() {
     }
 
     vec4 vt = sample_vel_type(uvw, pc.gsize_max.xyz);
-    if (st == 1 && length(vt.xyz) < 0.42) {
-        // Accelerate foam dissipation in calm/slow sloshing water (A097, StopTest) without shortening active wakes (A044/D/E)
-        age += dt * max(rate, 0.05) * 2.05;
+    if (st == 1 && length(vt.xyz) < 0.22) {
+        // Gentle extra foam decay only in nearly still water (< 0.22 m/s) so active D/E wakes retain foam
+        age += dt * max(rate, 0.05) * 0.90;
         if (age >= life) {
             sec.p[idx].state_size_seed_alive.w = 0.0;
             imageStore(pack_img, tc0, vec4(0.0));
