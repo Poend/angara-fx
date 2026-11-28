@@ -1,12 +1,10 @@
 extends Node3D
-## Геймплейный тест — большая водная арена (12x12 м), интерактивная сфера и контроллер Manny от 3-го лица сверху под углом.
+## Геймплейный тест — водная арена RedefineFX (10x10 м), интерактивная сфера, контроллер Manny и 3 режима волн.
+## Все узлы сцены расположены напрямую в gameplay_test.tscn (без процедурного спавна в _ready).
 
 const ARENA_SIZE := 10.0
 const ARENA_HALF := ARENA_SIZE * 0.5
-const WALL_HEIGHT := 1.15
-const WALL_THICKNESS := 0.40
 const WATER_DEPTH := 0.48
-const WATER_DOMAIN_HEIGHT := 2.4
 const SPHERE_RADIUS := 0.52
 
 const PLAYER_SPEED := 5.2
@@ -17,16 +15,25 @@ const PLAYER_JUMP_VEL := 6.4
 const PLAYER_GRAVITY := 17.5
 const PLAYER_PUSH_IMPULSE := 6.5
 
-@export var effect_path: String = "res://redefinefx_imported/RedefineFXWater/NS_RedefineFX_Water/effect.tres"
-@export var assets_dir: String = "res://redefinefx_assets/scene_assets"
-@export var anims_dir: String = "res://redefinefx_assets/gameplay_anims"
+const WAVE_NAMES := ["Штиль", "Слабые волны", "Сильные волны"]
 
-var _water_player: Node3D = null
-var _effect: Resource = null
-var _player_body: CharacterBody3D = null
-var _player_visual: Node3D = null
+@export_enum("Calm", "Light", "Strong") var wave_mode: int = 0:
+	set(value):
+		wave_mode = clampi(value, 0, 2)
+		_refresh_wave_buttons()
+
+@onready var _water_player: Node3D = get_node_or_null("ArenaWaterPlayer")
+@onready var _sphere_body: RigidBody3D = get_node_or_null("InteractiveSphere") as RigidBody3D
+@onready var _player_body: CharacterBody3D = get_node_or_null("PlayerManny") as CharacterBody3D
+@onready var _player_visual: Node3D = get_node_or_null("PlayerManny/VisualRoot") as Node3D
+@onready var _player_ap: AnimationPlayer = get_node_or_null("PlayerManny/VisualRoot/MannyAnimPlayer") as AnimationPlayer
+@onready var _cam: Camera3D = get_node_or_null("TopDownAngledCamera") as Camera3D
+@onready var _hud_label: Label = get_node_or_null("HUD/Panel/VBox/HudLabel") as Label
+@onready var _btn_calm: Button = get_node_or_null("HUD/Panel/VBox/WaveRow/BtnCalm") as Button
+@onready var _btn_light: Button = get_node_or_null("HUD/Panel/VBox/WaveRow/BtnLight") as Button
+@onready var _btn_strong: Button = get_node_or_null("HUD/Panel/VBox/WaveRow/BtnStrong") as Button
+
 var _player_skel: Skeleton3D = null
-var _player_ap: AnimationPlayer = null
 var _bone_foot_l: int = -1
 var _bone_foot_r: int = -1
 var _prev_foot_l := Vector3.ZERO
@@ -41,16 +48,15 @@ var _has_land_anim := false
 var _was_on_floor := true
 var _land_timer := 0.0
 
-var _sphere_body: RigidBody3D = null
-var _cam: Camera3D = null
 var _cam_pivot := Vector3.ZERO
 var _cam_zoom := 1.0
 var _cam_yaw := 0.0
-var _hud_label: Label = null
 var _sim_time := 0.0
 var _fps_smooth := 60.0
 
 static func _find_first(root: Node, cls_name: String) -> Node:
+	if root == null:
+		return null
 	if root.is_class(cls_name):
 		return root
 	for ch in root.get_children():
@@ -59,420 +65,79 @@ static func _find_first(root: Node, cls_name: String) -> Node:
 			return hit
 	return null
 
-static func _make_mat(col: Color, rough: float, metal: float = 0.0) -> StandardMaterial3D:
-	var m := StandardMaterial3D.new()
-	m.albedo_color = col
-	m.roughness = rough
-	m.metallic = metal
-	return m
-
 func _ready() -> void:
-	DisplayServer.window_set_title("Геймплейный тест — Angara FX")
-	_build_environment_and_lights()
-	_build_arena()
-	_build_water()
-	_build_sphere()
-	_build_player()
-	_build_camera()
-	_build_hud()
-	_cam_pivot = _player_body.global_position
+	DisplayServer.window_set_title("Геймплейный тест — Angara FX (RedefineFX)")
+
+	if _water_player != null:
+		_water_player.call("restart")
+		_water_player.set_process(false)
+		_water_player.set_physics_process(false)
+
+	if _player_visual != null:
+		_player_skel = _find_first(_player_visual, "Skeleton3D") as Skeleton3D
+		if _player_skel != null:
+			_bone_foot_l = _player_skel.find_bone("foot_l")
+			if _bone_foot_l < 0:
+				_bone_foot_l = _player_skel.find_bone("calf_l")
+			_bone_foot_r = _player_skel.find_bone("foot_r")
+			if _bone_foot_r < 0:
+				_bone_foot_r = _player_skel.find_bone("calf_r")
+		if _player_ap == null:
+			_player_ap = _find_first(_player_visual, "AnimationPlayer") as AnimationPlayer
+		if _player_ap != null:
+			_has_idle_anim = _player_ap.has_animation(&"gp/idle")
+			_has_run_anim = _player_ap.has_animation(&"gp/run")
+			_has_jump_anim = _player_ap.has_animation(&"gp/jump")
+			_has_fall_anim = _player_ap.has_animation(&"gp/fall")
+			_has_land_anim = _player_ap.has_animation(&"gp/land")
+			if _has_idle_anim:
+				_set_anim_state("idle")
+			elif _has_run_anim:
+				_player_ap.assigned_animation = &"gp/run"
+				_player_ap.seek(0.0, true)
+				_player_ap.pause()
+
+	if _btn_calm != null:
+		_btn_calm.pressed.connect(func(): set_wave_mode(0))
+	if _btn_light != null:
+		_btn_light.pressed.connect(func(): set_wave_mode(1))
+	if _btn_strong != null:
+		_btn_strong.pressed.connect(func(): set_wave_mode(2))
+	_refresh_wave_buttons()
+
+	if _player_body != null:
+		_cam_pivot = _player_body.global_position
 	_update_camera(1.0)
 
-func _build_environment_and_lights() -> void:
-	# Match RedefineFX studio lighting (examples/redefinefx_water_scene.gd):
-	# DaylightAmbientCubemap.hdr + linear tonemap + Key/Fill + OverheadCard + FarStrip rim glints.
-	var env_node := WorldEnvironment.new()
-	env_node.name = "WorldEnvironment"
-	var env := Environment.new()
-	var hdr_path := assets_dir.path_join("DaylightAmbientCubemap.hdr")
-	if ResourceLoader.exists(hdr_path):
-		var sky := Sky.new()
-		var smat := PanoramaSkyMaterial.new()
-		smat.panorama = ResourceLoader.load(hdr_path)
-		sky.sky_material = smat
-		env.background_mode = Environment.BG_SKY
-		env.sky = sky
-		env.background_energy_multiplier = 0.28
-		env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
-		env.ambient_light_sky_contribution = 1.0
-		env.ambient_light_energy = 0.46
-		env.reflected_light_source = Environment.REFLECTION_SOURCE_SKY
-	else:
-		env.background_mode = Environment.BG_COLOR
-		env.background_color = Color(0.06, 0.08, 0.11)
-		env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
-		env.ambient_light_color = Color(0.45, 0.52, 0.60)
-		env.ambient_light_energy = 0.46
-	env.tonemap_mode = Environment.TONE_MAPPER_LINEAR
-	env.tonemap_exposure = 1.05
-	env.glow_enabled = false
-	env_node.environment = env
-	add_child(env_node)
+func set_wave_mode(mode: int) -> void:
+	wave_mode = clampi(mode, 0, 2)
 
-	# KeyDirectionalLight (RedefineFX studio key)
-	var key := DirectionalLight3D.new()
-	key.name = "KeyDirectionalLight"
-	key.look_at_from_position(Vector3.ZERO, Vector3(0.65, -0.78, -0.35).normalized(), Vector3.UP)
-	key.light_color = Color(1.0, 0.98, 0.95)
-	key.light_energy = 2.15
-	key.shadow_enabled = true
-	key.directional_shadow_max_distance = 32.0
-	add_child(key)
-
-	# FillDirectionalLight (RedefineFX cool studio fill)
-	var fill := DirectionalLight3D.new()
-	fill.name = "FillDirectionalLight"
-	fill.look_at_from_position(Vector3.ZERO, Vector3(-0.60, -0.50, 0.40).normalized(), Vector3.UP)
-	fill.light_color = Color(0.80, 0.88, 0.96)
-	fill.light_energy = 0.62
-	fill.shadow_enabled = false
-	add_child(fill)
-
-	# OverheadCard softbox (creates signature RedefineFX bright overhead specular glints on ripples)
-	var overhead := SpotLight3D.new()
-	overhead.name = "OverheadCard"
-	overhead.look_at_from_position(Vector3(-2.5, 6.2, -3.5), Vector3(0.5, 0.4, 0.5), Vector3.UP)
-	overhead.light_color = Color(1.0, 0.96, 0.88)
-	overhead.light_energy = 5.4
-	overhead.spot_range = 24.0
-	overhead.spot_angle = 72.0
-	overhead.spot_attenuation = 1.2
-	overhead.shadow_enabled = false
-	add_child(overhead)
-
-	# FarStrip rim/glint light (RedefineFX rear studio strip reflection)
-	var far_strip := SpotLight3D.new()
-	far_strip.name = "FarStrip"
-	far_strip.look_at_from_position(Vector3(3.8, 3.6, -4.8), Vector3(-0.6, 0.3, 1.2), Vector3.UP)
-	far_strip.light_color = Color(0.89, 0.96, 1.0)
-	far_strip.light_energy = 4.2
-	far_strip.spot_range = 22.0
-	far_strip.spot_angle = 74.0
-	far_strip.spot_attenuation = 1.2
-	far_strip.shadow_enabled = false
-	add_child(far_strip)
-
-func _build_arena() -> void:
-	var arena := StaticBody3D.new()
-	arena.name = "WaterArena"
-	add_child(arena)
-
-	# Bright studio floor so RedefineFX turquoise transmission, depth shadows & glints pop cleanly
-	var mat_floor := _make_mat(Color(0.24, 0.27, 0.30), 0.34, 0.16)
-	var mat_tile := _make_mat(Color(0.32, 0.36, 0.40), 0.30, 0.20)
-	var mat_wall := _make_mat(Color(0.16, 0.19, 0.23), 0.45, 0.15)
-	var mat_rim := _make_mat(Color(0.30, 0.34, 0.39), 0.28, 0.32)
-
-	# Arena floor (top surface at y = 0.0)
-	var floor_thickness := 0.4
-	var floor_mesh := MeshInstance3D.new()
-	floor_mesh.name = "ArenaFloor"
-	var fbox := BoxMesh.new()
-	fbox.size = Vector3(ARENA_SIZE + WALL_THICKNESS * 2.0, floor_thickness, ARENA_SIZE + WALL_THICKNESS * 2.0)
-	floor_mesh.mesh = fbox
-	floor_mesh.material_override = mat_floor
-	floor_mesh.position = Vector3(0.0, -floor_thickness * 0.5, 0.0)
-	arena.add_child(floor_mesh)
-
-	var floor_col := CollisionShape3D.new()
-	var fshape := BoxShape3D.new()
-	fshape.size = fbox.size
-	floor_col.shape = fshape
-	floor_col.position = floor_mesh.position
-	arena.add_child(floor_col)
-
-	# Subtle underwater reference strips so refraction & waves read clearly
-	for ix in [-3.0, 0.0, 3.0]:
-		var strip := MeshInstance3D.new()
-		var sbox := BoxMesh.new()
-		sbox.size = Vector3(0.12, 0.006, ARENA_SIZE - 0.6)
-		strip.mesh = sbox
-		strip.material_override = mat_tile
-		strip.position = Vector3(ix, 0.003, 0.0)
-		arena.add_child(strip)
-	for iz in [-3.0, 0.0, 3.0]:
-		var strip_z := MeshInstance3D.new()
-		var sbox_z := BoxMesh.new()
-		sbox_z.size = Vector3(ARENA_SIZE - 0.6, 0.006, 0.12)
-		strip_z.mesh = sbox_z
-		strip_z.material_override = mat_tile
-		strip_z.position = Vector3(0.0, 0.003, iz)
-		arena.add_child(strip_z)
-
-	# 4 enclosing basin walls
-	var wall_defs := [
-		{"name": "WallNorth", "pos": Vector3(0.0, WALL_HEIGHT * 0.5, -ARENA_HALF - WALL_THICKNESS * 0.5), "size": Vector3(ARENA_SIZE + WALL_THICKNESS * 2.0, WALL_HEIGHT, WALL_THICKNESS)},
-		{"name": "WallSouth", "pos": Vector3(0.0, WALL_HEIGHT * 0.5, ARENA_HALF + WALL_THICKNESS * 0.5), "size": Vector3(ARENA_SIZE + WALL_THICKNESS * 2.0, WALL_HEIGHT, WALL_THICKNESS)},
-		{"name": "WallWest", "pos": Vector3(-ARENA_HALF - WALL_THICKNESS * 0.5, WALL_HEIGHT * 0.5, 0.0), "size": Vector3(WALL_THICKNESS, WALL_HEIGHT, ARENA_SIZE)},
-		{"name": "WallEast", "pos": Vector3(ARENA_HALF + WALL_THICKNESS * 0.5, WALL_HEIGHT * 0.5, 0.0), "size": Vector3(WALL_THICKNESS, WALL_HEIGHT, ARENA_SIZE)},
-	]
-	for wd in wall_defs:
-		var wm := MeshInstance3D.new()
-		wm.name = wd["name"]
-		var wb := BoxMesh.new()
-		wb.size = wd["size"]
-		wm.mesh = wb
-		wm.material_override = mat_wall
-		wm.position = wd["pos"]
-		arena.add_child(wm)
-
-		var rim := MeshInstance3D.new()
-		var rb := BoxMesh.new()
-		var sz: Vector3 = wd["size"]
-		rb.size = Vector3(sz.x + 0.04, 0.08, sz.z + 0.04)
-		rim.mesh = rb
-		rim.material_override = mat_rim
-		rim.position = Vector3(wd["pos"].x, WALL_HEIGHT + 0.04, wd["pos"].z)
-		arena.add_child(rim)
-
-		var wc := CollisionShape3D.new()
-		var ws := BoxShape3D.new()
-		ws.size = Vector3(sz.x, WALL_HEIGHT + 2.5, sz.z)
-		wc.shape = ws
-		wc.position = Vector3(wd["pos"].x, (WALL_HEIGHT + 2.5) * 0.5, wd["pos"].z)
-		arena.add_child(wc)
-
-	# Outer dark studio apron
-	var apron := MeshInstance3D.new()
-	apron.name = "OuterApron"
-	var abox := BoxMesh.new()
-	abox.size = Vector3(48.0, 0.1, 48.0)
-	apron.mesh = abox
-	apron.material_override = _make_mat(Color(0.035, 0.040, 0.048), 0.70, 0.05)
-	apron.position = Vector3(0.0, -0.45, 0.0)
-	arena.add_child(apron)
-
-func _build_water() -> void:
-	if not ResourceLoader.exists(effect_path):
-		push_warning("GameplayTest: water effect not found at %s" % effect_path)
-		return
-	_effect = ResourceLoader.load(effect_path, "", ResourceLoader.CACHE_MODE_IGNORE_DEEP)
-	if _effect == null:
-		return
-	var player_cls: GDScript = load("res://addons/angara_fx/runtime/effect_player.gd")
-	_water_player = player_cls.new()
-	_water_player.name = "ArenaWaterPlayer"
-	_water_player.set("effect", _effect)
-	_water_player.set("autoplay", false)
-	_water_player.set("simulation_clock", 1)
-	_water_player.position = Vector3.ZERO
-
-	# 10x10 m high-res RedefineFX studio water domain (7.8 cm cells, 256x56x256 SDF, exact RedefineFX optics)
-	var up := {
-		"quality_profile": "source",
-		"rng_seed": 2026,
-		"refraction_strength": 0.0,
-		"User.World Grid Extents": [ARENA_SIZE * 100.0, ARENA_SIZE * 100.0, WATER_DOMAIN_HEIGHT * 100.0],
-		"User.Num Cells Max Axis": 128,
-		"User.Pressure Iterations": 48,
-		"User.Particles Per Cell": 8,
-		"User.Water Height": WATER_DEPTH * 100.0,
-		"User.RFX Initial Flow": [0.0, 0.0, 0.0],
-		"User.RFX Bow Centre": Vector3(0.0, 0.0, -500.0),
-		"User.RFX Bow Motion": Vector3.ZERO,
-		"User.RFX Release Flow": Vector3.ZERO,
-	}
-	_water_player.set("user_parameters", up)
-	add_child(_water_player)
-	_water_player.call("restart")
-	_water_player.set_process(false)
-	_water_player.set_physics_process(false)
-
-func _build_sphere() -> void:
-	_sphere_body = RigidBody3D.new()
-	_sphere_body.name = "InteractiveSphere"
-	_sphere_body.mass = 12.0
-	_sphere_body.can_sleep = false
-	_sphere_body.linear_damp = 0.85
-	_sphere_body.angular_damp = 0.75
-	_sphere_body.position = Vector3(2.6, SPHERE_RADIUS + 0.05, -1.4)
-
-	var sm := MeshInstance3D.new()
-	var sph := SphereMesh.new()
-	sph.radius = SPHERE_RADIUS
-	sph.height = SPHERE_RADIUS * 2.0
-	sph.radial_segments = 48
-	sph.rings = 24
-	sm.mesh = sph
-	sm.material_override = _make_mat(Color(0.46, 0.50, 0.55), 0.24, 0.30)
-	_sphere_body.add_child(sm)
-
-	var sc := CollisionShape3D.new()
-	var cs := SphereShape3D.new()
-	cs.radius = SPHERE_RADIUS
-	sc.shape = cs
-	_sphere_body.add_child(sc)
-
-	var pmat := PhysicsMaterial.new()
-	pmat.bounce = 0.32
-	pmat.friction = 0.45
-	_sphere_body.physics_material_override = pmat
-	add_child(_sphere_body)
-
-func _load_animation_from_fbx(path: String, loop_anim: bool) -> Animation:
-	if not ResourceLoader.exists(path):
-		return null
-	var scn: PackedScene = ResourceLoader.load(path)
-	if scn == null:
-		return null
-	var inst := scn.instantiate()
-	var ap := _find_first(inst, "AnimationPlayer") as AnimationPlayer
-	var out: Animation = null
-	if ap != null:
-		var names := ap.get_animation_list()
-		if not names.is_empty():
-			var src := ap.get_animation(names[0])
-			if src != null:
-				out = src.duplicate(true)
-				out.loop_mode = Animation.LOOP_LINEAR if loop_anim else Animation.LOOP_NONE
-				for ti in range(out.get_track_count() - 1, -1, -1):
-					var np := String(out.track_get_path(ti))
-					if (np.ends_with(":root") or np.ends_with(":Root")) and out.track_get_type(ti) == Animation.TYPE_POSITION_3D:
-						out.remove_track(ti)
-						continue
-					if np.begins_with("Skeleton3D:"):
-						out.track_set_path(ti, NodePath("SKM_Manny_Simple/Skeleton3D:" + np.substr(11)))
-	inst.free()
-	return out
-
-func _find_anim_file(candidates: Array[String]) -> String:
-	var dirs: Array[String] = [anims_dir, assets_dir]
-	for dir_path: String in dirs:
-		for fname: String in candidates:
-			var full: String = dir_path.path_join(fname)
-			if ResourceLoader.exists(full):
-				return full
-	return ""
-
-func _build_player() -> void:
-	_player_body = CharacterBody3D.new()
-	_player_body.name = "PlayerManny"
-	_player_body.position = Vector3(-1.8, 0.02, 1.8)
-	_player_body.floor_max_angle = deg_to_rad(46.0)
-	add_child(_player_body)
-
-	var col := CollisionShape3D.new()
-	var cap := CapsuleShape3D.new()
-	cap.radius = 0.30
-	cap.height = 1.76
-	col.shape = cap
-	col.position = Vector3(0.0, 0.88, 0.0)
-	_player_body.add_child(col)
-
-	_player_visual = Node3D.new()
-	_player_visual.name = "VisualRoot"
-	_player_body.add_child(_player_visual)
-
-	var manny_path := assets_dir.path_join("SKM_Manny_Simple.fbx")
-	var mat_manny := _make_mat(Color(0.06, 0.07, 0.09), 0.22, 0.82)
-	if ResourceLoader.exists(manny_path):
-		var scn: PackedScene = ResourceLoader.load(manny_path)
-		if scn != null:
-			var inst := scn.instantiate() as Node3D
-			# SKM_Manny_Simple.fbx faces +Z natively, matching atan2(hv.x, hv.z)
-			inst.basis = Basis.IDENTITY
-			_player_visual.add_child(inst)
-			var mi := _find_first(inst, "MeshInstance3D") as MeshInstance3D
-			if mi != null:
-				mi.material_override = mat_manny
-			_player_skel = _find_first(inst, "Skeleton3D") as Skeleton3D
-			_player_ap = _find_first(inst, "AnimationPlayer") as AnimationPlayer
-			if _player_skel != null:
-				_bone_foot_l = _player_skel.find_bone("foot_l")
-				if _bone_foot_l < 0:
-					_bone_foot_l = _player_skel.find_bone("calf_l")
-				_bone_foot_r = _player_skel.find_bone("foot_r")
-				if _bone_foot_r < 0:
-					_bone_foot_r = _player_skel.find_bone("calf_r")
-			if _player_ap != null:
-				var lib := AnimationLibrary.new()
-				var idle_path := _find_anim_file(["MM_Idle.fbx", "Manny_Idle.fbx", "Idle.fbx", "MF_Idle.fbx"])
-				var run_path := _find_anim_file(["MM_Run_Fwd.fbx", "Manny_Run.fbx", "Run.fbx", "MF_Run_Fwd.fbx", "MM_Walk_Fwd.fbx"])
-				var jump_path := _find_anim_file(["MM_Jump.fbx", "Manny_Jump.fbx", "Jump.fbx", "MF_Jump.fbx"])
-				var fall_path := _find_anim_file(["MM_Fall_Loop.fbx", "Fall_Loop.fbx"])
-				var land_path := _find_anim_file(["MM_Land.fbx", "Land.fbx"])
-				var idle_anim := _load_animation_from_fbx(idle_path, true) if not idle_path.is_empty() else null
-				var run_anim := _load_animation_from_fbx(run_path, true) if not run_path.is_empty() else null
-				var jump_anim := _load_animation_from_fbx(jump_path, false) if not jump_path.is_empty() else null
-				var fall_anim := _load_animation_from_fbx(fall_path, true) if not fall_path.is_empty() else null
-				var land_anim := _load_animation_from_fbx(land_path, false) if not land_path.is_empty() else null
-				if idle_anim != null:
-					lib.add_animation(&"idle", idle_anim)
-					_has_idle_anim = true
-				if run_anim != null:
-					lib.add_animation(&"run", run_anim)
-					_has_run_anim = true
-				if jump_anim != null:
-					lib.add_animation(&"jump", jump_anim)
-					_has_jump_anim = true
-				if fall_anim != null:
-					lib.add_animation(&"fall", fall_anim)
-					_has_fall_anim = true
-				if land_anim != null:
-					lib.add_animation(&"land", land_anim)
-					_has_land_anim = true
-				if _player_ap.has_animation_library(&"gp"):
-					_player_ap.remove_animation_library(&"gp")
-				_player_ap.add_animation_library(&"gp", lib)
-				if _has_idle_anim:
-					_set_anim_state("idle")
-				elif _has_run_anim:
-					_player_ap.assigned_animation = &"gp/run"
-					_player_ap.seek(0.0, true)
-					_player_ap.pause()
-	else:
-		var fb := MeshInstance3D.new()
-		var cm := CapsuleMesh.new()
-		cm.radius = 0.26; cm.height = 1.76
-		fb.mesh = cm; fb.position = Vector3(0.0, 0.88, 0.0)
-		fb.material_override = mat_manny
-		_player_visual.add_child(fb)
-
-func _build_camera() -> void:
-	_cam = Camera3D.new()
-	_cam.name = "TopDownAngledCamera"
-	_cam.fov = 52.0
-	_cam.near = 0.1
-	_cam.far = 120.0
-	_cam.current = true
-	add_child(_cam)
-
-func _build_hud() -> void:
-	var layer := CanvasLayer.new()
-	layer.name = "HUD"
-	add_child(layer)
-
-	var panel := PanelContainer.new()
-	panel.position = Vector2(14, 14)
-	var style := StyleBoxFlat.new()
-	style.bg_color = Color(0.04, 0.06, 0.09, 0.72)
-	style.corner_radius_top_left = 8
-	style.corner_radius_top_right = 8
-	style.corner_radius_bottom_left = 8
-	style.corner_radius_bottom_right = 8
-	style.content_margin_left = 12
-	style.content_margin_right = 12
-	style.content_margin_top = 8
-	style.content_margin_bottom = 8
-	panel.add_theme_stylebox_override("panel", style)
-	layer.add_child(panel)
-
-	_hud_label = Label.new()
-	_hud_label.add_theme_color_override("font_color", Color(0.92, 0.96, 1.0))
-	_hud_label.add_theme_font_size_override("font_size", 14)
-	panel.add_child(_hud_label)
+func _refresh_wave_buttons() -> void:
+	var btns: Array[Button] = [_btn_calm, _btn_light, _btn_strong]
+	for i in range(btns.size()):
+		var b := btns[i]
+		if b != null:
+			b.button_pressed = (i == wave_mode)
+			b.modulate = Color(0.55, 0.94, 1.0) if (i == wave_mode) else Color(0.85, 0.88, 0.92)
 
 func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventMouseButton:
 		var mb := event as InputEventMouseButton
 		if mb.pressed and mb.button_index == MOUSE_BUTTON_WHEEL_UP:
-			_cam_zoom = clampf(_cam_zoom - 0.08, 0.65, 1.60)
+			_cam_zoom = clampf(_cam_zoom - 0.08, 0.25, 1.60)
 		elif mb.pressed and mb.button_index == MOUSE_BUTTON_WHEEL_DOWN:
-			_cam_zoom = clampf(_cam_zoom + 0.08, 0.65, 1.60)
+			_cam_zoom = clampf(_cam_zoom + 0.08, 0.25, 1.60)
 	elif event is InputEventKey:
 		var ke := event as InputEventKey
-		if ke.pressed and not ke.echo and ke.keycode == KEY_R:
-			_reset_sphere()
+		if ke.pressed and not ke.echo:
+			if ke.keycode == KEY_R:
+				_reset_sphere()
+			elif ke.keycode == KEY_1:
+				set_wave_mode(0)
+			elif ke.keycode == KEY_2:
+				set_wave_mode(1)
+			elif ke.keycode == KEY_3:
+				set_wave_mode(2)
 
 func _reset_sphere() -> void:
 	if _sphere_body == null:
@@ -529,6 +194,8 @@ func _get_move_input() -> Vector2:
 	return v
 
 func _step_player(delta: float) -> void:
+	if _player_body == null:
+		return
 	if Input.is_key_pressed(KEY_Q):
 		_cam_yaw -= 1.4 * delta
 	if Input.is_key_pressed(KEY_E):
@@ -567,7 +234,7 @@ func _step_player(delta: float) -> void:
 				_sphere_body.apply_central_impulse(push_dir.normalized() * PLAYER_PUSH_IMPULSE * (0.6 + hv.length() * 0.25))
 
 	# Smoothly face movement direction
-	if hv.length() > 0.15:
+	if _player_visual != null and hv.length() > 0.15:
 		var target_yaw := atan2(hv.x, hv.z)
 		_player_visual.rotation.y = lerp_angle(_player_visual.rotation.y, target_yaw, clampf(12.0 * delta, 0.0, 1.0))
 
@@ -594,10 +261,18 @@ func _step_sphere_buoyancy(delta: float) -> void:
 	if _sphere_body == null:
 		return
 	var p := _sphere_body.global_position
-	var sub := clampf((WATER_DEPTH - (p.y - SPHERE_RADIUS)) / (SPHERE_RADIUS * 2.0), 0.0, 1.0)
+	var wave_lift := 0.0
+	var wave_push := Vector3.ZERO
+	if wave_mode == 1:
+		wave_lift = 0.03 * sin(_sim_time * 2.4 + p.x * 0.8)
+		wave_push = Vector3(cos(_sim_time * 2.4 + p.x * 0.6) * 1.4, 0.0, sin(_sim_time * 1.9 + p.z * 0.6) * 0.9)
+	elif wave_mode == 2:
+		wave_lift = 0.09 * sin(_sim_time * 3.1 + p.x * 0.9)
+		wave_push = Vector3(cos(_sim_time * 3.1 + p.x * 0.7) * 5.2, 0.0, sin(_sim_time * 2.5 + p.z * 0.7) * 3.6)
+
+	var sub := clampf(((WATER_DEPTH + wave_lift) - (p.y - SPHERE_RADIUS)) / (SPHERE_RADIUS * 2.0), 0.0, 1.0)
 	if sub > 0.0:
-		# Buoyant lift + gentle water damping so the sphere floats and bobs naturally
-		var buoy := Vector3(0.0, _sphere_body.mass * 12.2 * sub, 0.0)
+		var buoy := Vector3(0.0, _sphere_body.mass * 12.2 * sub, 0.0) + wave_push * sub
 		_sphere_body.apply_central_force(buoy)
 		_sphere_body.linear_velocity *= exp(-0.9 * sub * delta)
 		_sphere_body.angular_velocity *= exp(-0.7 * sub * delta)
@@ -606,6 +281,62 @@ func _bone_world_pos(bone_idx: int, fallback: Vector3) -> Vector3:
 	if _player_skel == null or bone_idx < 0:
 		return fallback
 	return _player_skel.global_transform * _player_skel.get_bone_global_pose(bone_idx).origin
+
+func _append_wave_maker_colliders(cols: Array) -> void:
+	if wave_mode == 0:
+		return
+	if wave_mode == 1:
+		# Light waves: gentle submerged wavemaker paddles along East & South edges
+		var t1 := _sim_time * 2.4
+		var dx1 := 0.16 * sin(t1)
+		var vx1 := 0.16 * 2.4 * cos(t1) * 2.4
+		cols.append({
+			"godot_meters": true,
+			"id": "wave_paddle_east",
+			"type": "box",
+			"position": Vector3(ARENA_HALF - 0.16 + dx1, 0.28, 0.0),
+			"velocity": Vector3(vx1, 0.0, 0.0),
+			"extents": Vector3(0.14, 0.28, ARENA_HALF - 0.25),
+			"inv_basis": Basis.IDENTITY,
+		})
+		var t2 := _sim_time * 1.9 + 1.1
+		var dz2 := 0.10 * sin(t2)
+		var vz2 := 0.10 * 1.9 * cos(t2) * 2.0
+		cols.append({
+			"godot_meters": true,
+			"id": "wave_paddle_south",
+			"type": "box",
+			"position": Vector3(0.0, 0.26, ARENA_HALF - 0.14 + dz2),
+			"velocity": Vector3(0.0, 0.0, vz2),
+			"extents": Vector3(ARENA_HALF - 0.25, 0.26, 0.12),
+			"inv_basis": Basis.IDENTITY,
+		})
+	else:
+		# Strong waves: energetic submerged wavemaker paddles driving rolling arena swells
+		var t1 := _sim_time * 3.1
+		var dx1 := 0.36 * sin(t1)
+		var vx1 := 0.36 * 3.1 * cos(t1) * 3.2
+		cols.append({
+			"godot_meters": true,
+			"id": "wave_paddle_east",
+			"type": "box",
+			"position": Vector3(ARENA_HALF - 0.36 + dx1, 0.32, 0.0),
+			"velocity": Vector3(vx1, 0.0, 0.0),
+			"extents": Vector3(0.22, 0.34, ARENA_HALF - 0.25),
+			"inv_basis": Basis.IDENTITY,
+		})
+		var t2 := _sim_time * 2.5 + 1.4
+		var dz2 := 0.24 * sin(t2)
+		var vz2 := 0.24 * 2.5 * cos(t2) * 2.8
+		cols.append({
+			"godot_meters": true,
+			"id": "wave_paddle_south",
+			"type": "box",
+			"position": Vector3(0.0, 0.30, ARENA_HALF - 0.26 + dz2),
+			"velocity": Vector3(0.0, 0.0, vz2),
+			"extents": Vector3(ARENA_HALF - 0.25, 0.32, 0.18),
+			"inv_basis": Basis.IDENTITY,
+		})
 
 func _step_water_simulation(delta: float) -> void:
 	if _water_player == null:
@@ -626,50 +357,60 @@ func _step_water_simulation(delta: float) -> void:
 			"inv_basis": _sphere_body.global_transform.basis.inverse(),
 		})
 
-	# 2. Player Manny colliders: body cylinder + left/right foot/shin cylinders (ctype == 3)
-	var ppos := _player_body.global_position - _water_player.global_position
-	var pvel := _player_body.velocity
-	cols.append({
-		"godot_meters": true,
-		"id": "player_torso",
-		"type": "cylinder",
-		"position": ppos + Vector3(0.0, 0.65, 0.0),
-		"velocity": pvel * 1.15,
-		"radius": 0.26,
-		"extents": Vector3(0.26, 0.52, 0.26),
-		"inv_basis": Basis.IDENTITY,
-	})
+	# 2. Player Manny colliders:
+	# - Torso sits above standing water (bottom at y=0.82m) so it never carves a gap between legs
+	# - Foot/shin colliders match Manny's anatomical shin radius when standing (0.055m -> zero air gap)
+	#   and expand slightly during running/jumping for responsive splashes and wakes.
+	if _player_body != null:
+		var ppos := _player_body.global_position - _water_player.global_position
+		var pvel := _player_body.velocity
+		cols.append({
+			"godot_meters": true,
+			"id": "player_torso",
+			"type": "cylinder",
+			"position": ppos + Vector3(0.0, 1.24, 0.0),
+			"velocity": pvel * 1.15,
+			"radius": 0.20,
+			"extents": Vector3(0.20, 0.42, 0.20),
+			"inv_basis": Basis.IDENTITY,
+		})
 
-	var fl_pos := _bone_world_pos(_bone_foot_l, _player_body.global_position + Vector3(-0.15, 0.18, 0.0)) - _water_player.global_position
-	var fr_pos := _bone_world_pos(_bone_foot_r, _player_body.global_position + Vector3(0.15, 0.18, 0.0)) - _water_player.global_position
-	var fl_vel := (fl_pos - _prev_foot_l) / maxf(delta, 0.004) if _prev_feet_valid else pvel
-	var fr_vel := (fr_pos - _prev_foot_r) / maxf(delta, 0.004) if _prev_feet_valid else pvel
-	fl_vel = (fl_vel * 1.25).limit_length(14.0)
-	fr_vel = (fr_vel * 1.25).limit_length(14.0)
-	_prev_foot_l = fl_pos
-	_prev_foot_r = fr_pos
-	_prev_feet_valid = true
+		var fl_pos := _bone_world_pos(_bone_foot_l, _player_body.global_position + Vector3(-0.14, 0.10, 0.0)) - _water_player.global_position
+		var fr_pos := _bone_world_pos(_bone_foot_r, _player_body.global_position + Vector3(0.14, 0.10, 0.0)) - _water_player.global_position
+		var fl_vel := (fl_pos - _prev_foot_l) / maxf(delta, 0.004) if _prev_feet_valid else pvel
+		var fr_vel := (fr_pos - _prev_foot_r) / maxf(delta, 0.004) if _prev_feet_valid else pvel
+		fl_vel = (fl_vel * 1.45).limit_length(15.0)
+		fr_vel = (fr_vel * 1.45).limit_length(15.0)
+		_prev_foot_l = fl_pos
+		_prev_foot_r = fr_pos
+		_prev_feet_valid = true
 
-	cols.append({
-		"godot_meters": true,
-		"id": "player_foot_l",
-		"type": "cylinder",
-		"position": fl_pos + Vector3(0.0, 0.14, 0.0),
-		"velocity": fl_vel,
-		"radius": 0.16,
-		"extents": Vector3(0.16, 0.26, 0.16),
-		"inv_basis": Basis.IDENTITY,
-	})
-	cols.append({
-		"godot_meters": true,
-		"id": "player_foot_r",
-		"type": "cylinder",
-		"position": fr_pos + Vector3(0.0, 0.14, 0.0),
-		"velocity": fr_vel,
-		"radius": 0.16,
-		"extents": Vector3(0.16, 0.26, 0.16),
-		"inv_basis": Basis.IDENTITY,
-	})
+		var fl_rad := lerpf(0.055, 0.105, clampf(fl_vel.length() / 2.2, 0.0, 1.0))
+		var fr_rad := lerpf(0.055, 0.105, clampf(fr_vel.length() / 2.2, 0.0, 1.0))
+
+		cols.append({
+			"godot_meters": true,
+			"id": "player_foot_l",
+			"type": "cylinder",
+			"position": fl_pos + Vector3(0.0, 0.18, 0.0),
+			"velocity": fl_vel,
+			"radius": fl_rad,
+			"extents": Vector3(fl_rad, 0.24, fl_rad),
+			"inv_basis": Basis.IDENTITY,
+		})
+		cols.append({
+			"godot_meters": true,
+			"id": "player_foot_r",
+			"type": "cylinder",
+			"position": fr_pos + Vector3(0.0, 0.18, 0.0),
+			"velocity": fr_vel,
+			"radius": fr_rad,
+			"extents": Vector3(fr_rad, 0.24, fr_rad),
+			"inv_basis": Basis.IDENTITY,
+		})
+
+	# 3. Optional physical wave-maker paddles (Light / Strong wave modes)
+	_append_wave_maker_colliders(cols)
 
 	_water_player.call("set_fluid_colliders", cols)
 	_water_player.call("advance", minf(delta, 1.0 / 30.0))
@@ -679,7 +420,6 @@ func _update_camera(delta: float) -> void:
 		return
 	var target := _player_body.global_position + Vector3(0.0, 0.9, 0.0)
 	_cam_pivot = _cam_pivot.lerp(target, clampf(7.5 * delta, 0.0, 1.0))
-	# Top-down angled third-person camera (~50 deg pitch)
 	var base_offset := Vector3(0.0, 7.6, 6.4) * _cam_zoom
 	var rotated_offset := base_offset.rotated(Vector3.UP, _cam_yaw)
 	_cam.look_at_from_position(_cam_pivot + rotated_offset, _cam_pivot, Vector3.UP)
@@ -697,7 +437,8 @@ func _process(delta: float) -> void:
 	if _hud_label != null:
 		var anim_tag := _anim_state.to_upper() if not _anim_state.is_empty() else "IDLE"
 		var anim_avail := "%s/%s/%s" % ["I" if _has_idle_anim else "-", "R" if _has_run_anim else "-", "J" if _has_jump_anim else "-"]
+		var wname: String = WAVE_NAMES[clampi(wave_mode, 0, WAVE_NAMES.size() - 1)]
 		_hud_label.text = (
-			"Геймплейный тест  |  %.0f FPS  |  Состояние: %s (%s)\n" % [_fps_smooth, anim_tag, anim_avail]
-			+ "WASD / Стрелки: бег  |  Space: прыжок  |  R: сброс сферы  |  Q/E: поворот  |  Колесо: зум"
+			"Геймплейный тест  |  %.0f FPS  |  Волны: %s  |  Состояние: %s (%s)\n" % [_fps_smooth, wname, anim_tag, anim_avail]
+			+ "WASD: бег  |  Space: прыжок  |  1/2/3: волны  |  R: сфера  |  Q/E: поворот  |  Колесо: зум"
 		)

@@ -919,6 +919,7 @@ void apply_rfx_transport(uint idx, vec3 pos_pre, inout vec3 pos, inout vec3 vel,
     pos = vec3(rel_ue.y, rel_ue.z, -rel_ue.x) * 0.01;
     vel = vec3(out_res.y, out_res.z, -out_res.x) * 0.01;
 }
+)GLSL" R"GLSL(
 void main() {
     uint idx = gl_GlobalInvocationID.x;
     if (idx >= uint(pc.bmin_cnt.w)) return;
@@ -972,9 +973,18 @@ void main() {
     float col_margin = 0.05 * min(cell_sz.x, min(cell_sz.y, cell_sz.z));
 
     if (neighbor_mode) {
+        int bw = max((pc.gsize.w >> 7) & 31, 1);
+        vec3 wall_lo = pc.bmin_cnt.xyz + cell_sz * (float(bw) + 0.05);
+        vec3 wall_hi = pc.bmax_dt.xyz - cell_sz * (float(bw) + 0.05);
         ivec3 here = clamp(ivec3(floor(uvw * vec3(sz))), ivec3(0), sz - 1);
+        float here_w = vnew.v[here.x + sz.x * (here.y + sz.y * here.z)].w;
+        bool here_in_wall = (here.x < bw || here.x >= sz.x - bw || here.y < bw || here.z < bw || here.z >= sz.z - bw);
         vec3 candidate = pos + pic_v * pc.bmax_dt.w;
-        if (vnew.v[here.x + sz.x * (here.y + sz.y * here.z)].w == 2.0) {
+        if (here_w == 2.0) {
+            vel = parts.p[idx].vel_p.xyz + pc.flip_pad.yzw;
+            pos += vel * pc.bmax_dt.w;
+        } else if (here_w == 1.0 && here_in_wall) {
+            // Free-slip recovery for any particle touching a closed domain wall: keep gravity & tangential motion
             vel = parts.p[idx].vel_p.xyz + pc.flip_pad.yzw;
             pos += vel * pc.bmax_dt.w;
         } else {
@@ -998,10 +1008,13 @@ void main() {
             }
             ivec3 next = clamp(ivec3(floor((candidate - pc.bmin_cnt.xyz) / ext * vec3(sz))), ivec3(0), sz - 1);
             int next_idx = next.x + sz.x * (next.y + sz.y * next.z);
-            bool in_wall_border = (next.x < 2 || next.x >= sz.x - 2 || next.y < 2 || next.z < 2 || next.z >= sz.z - 2);
+            bool in_wall_border = (next.x < bw || next.x >= sz.x - bw || next.y < bw || next.z < bw || next.z >= sz.z - bw);
             if (vnew.v[next_idx].w != 1.0 || hit_col || any(lessThan(candidate, pc.bmin_cnt.xyz)) || any(greaterThan(candidate, pc.bmax_dt.xyz))) {
                 pos = candidate;
-            } else if (rfx.flags_pad.x > 0.5 && !in_wall_border) {
+            } else if (in_wall_border) {
+                // Free-slip along domain walls so splashed water slides cleanly down under gravity instead of sticking
+                pos += vel * pc.bmax_dt.w;
+            } else if (rfx.flags_pad.x > 0.5) {
                 // Match UE KillParticles(Output.Grid3D_FLIP_ParticleUpdate.IsInsideBoundary) inside interior colliders only
                 parts.p[idx].pos_m = vec4(pos, 0.0);
                 parts.p[idx].vel_p = vec4(0.0);
@@ -1015,6 +1028,13 @@ void main() {
                 }
             }
         }
+        // Enforce free-slip domain wall bounds on all closed faces (zero normal velocity only, keep tangential & gravity)
+        if ((open_faces & 1) == 0 && pos.x < wall_lo.x) { pos.x = wall_lo.x; if (vel.x < 0.0) vel.x = 0.0; }
+        if ((open_faces & 2) == 0 && pos.x > wall_hi.x) { pos.x = wall_hi.x; if (vel.x > 0.0) vel.x = 0.0; }
+        if ((open_faces & 4) == 0 && pos.y < wall_lo.y) { pos.y = wall_lo.y; if (vel.y < 0.0) vel.y = 0.0; }
+        if ((open_faces & 8) == 0 && pos.y > wall_hi.y) { pos.y = wall_hi.y; if (vel.y > 0.0) vel.y = 0.0; }
+        if ((open_faces & 16) == 0 && pos.z < wall_lo.z) { pos.z = wall_lo.z; if (vel.z < 0.0) vel.z = 0.0; }
+        if ((open_faces & 32) == 0 && pos.z > wall_hi.z) { pos.z = wall_hi.z; if (vel.z > 0.0) vel.z = 0.0; }
         apply_rfx_transport(idx, pos4.xyz, pos, vel, pc.bmax_dt.w);
         parts.p[idx].pos_m.xyz = pos;
         parts.p[idx].vel_p.xyz = vel;
@@ -2181,7 +2201,7 @@ String Execution::step(RenderingDevice *rd, float dt, bool local) {
         pc.encode_float(16, bounds_max.x); pc.encode_float(20, bounds_max.y); pc.encode_float(24, bounds_max.z); pc.encode_float(28, dt);
         Vector3 acceleration = neighbor_transfer ? gravity * dt : Vector3();
         pc.encode_float(32, flip_ratio); pc.encode_float(36, acceleration.x); pc.encode_float(40, acceleration.y); pc.encode_float(44, acceleration.z);
-        int gmode = (neighbor_transfer ? 1 : 0) | ((open_faces & 63) << 1);
+        int gmode = (neighbor_transfer ? 1 : 0) | ((open_faces & 63) << 1) | ((boundary_width & 31) << 7);
         pc.encode_s32(48, grid_size.x); pc.encode_s32(52, grid_size.y); pc.encode_s32(56, grid_size.z); pc.encode_s32(60, gmode);
         rd->compute_list_bind_compute_pipeline(list, p_g2p.pipeline);
         rd->compute_list_bind_uniform_set(list, p_g2p.sets[vel_idx], 0);
