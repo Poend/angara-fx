@@ -348,10 +348,9 @@ func build_scene() -> void:
 
 func load_effect() -> bool:
 	if _effect == null:
-		var p := effect_path
-		if not ResourceLoader.exists(p) and ResourceLoader.exists("res://imported/redefinefx_iter4/NS_RedefineFX_Water/effect.tres"):
-			p = "res://imported/redefinefx_iter4/NS_RedefineFX_Water/effect.tres"
-		_effect = ResourceLoader.load(p, "", ResourceLoader.CACHE_MODE_IGNORE_DEEP)
+		if not ResourceLoader.exists(effect_path):
+			return false
+		_effect = ResourceLoader.load(effect_path, "", ResourceLoader.CACHE_MODE_IGNORE_DEEP)
 	return _effect != null
 
 func _get_shot_poses(shot_name: String) -> Dictionary:

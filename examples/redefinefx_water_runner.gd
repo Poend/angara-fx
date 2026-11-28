@@ -98,6 +98,11 @@ func _run_shot(shot_name: String, seed_val: int, passes: Array, refraction_stren
 		return {"shot": shot_name, "error": "missing per_tick track"}
 	var wanted := _ue_frame_set(shot_name)
 	_scene.call("recreate_player", seed_val, steps[0], refraction_strength)
+	var pl_chk: Node = _scene.get("player")
+	var eff_chk: Resource = pl_chk.get("effect") if pl_chk != null else null
+	if eff_chk == null or eff_chk.resource_path != _effect_path:
+		push_error("Effect path mismatch: got '%s', expected '%s'" % [eff_chk.resource_path if eff_chk != null else "<null>", _effect_path])
+		return {"shot": shot_name, "error": "effect_path_mismatch"}
 	await process_frame
 
 	var dt := 1.0 / 60.0

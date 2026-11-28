@@ -817,10 +817,10 @@ bool collide_analytical(vec3 wpos, int ncol, float margin, out vec3 pushed_pos, 
 }
 void apply_rfx_transport(uint idx, vec3 pos_pre, inout vec3 pos, inout vec3 vel, float dt_s) {
     if (rfx.flags_pad.x <= 0.5) return;
-    // Exact UE RFX_FreeSurfaceTransport (bow sheet lift + ballistic thin sheet + C release flow)
+    // Exact UE 004_ParticleGPUComputeScript.gpu.hlsl RFX_FreeSurfaceTransport (shell 7/34, flank 36/63, 0.83/0.49)
     vec3 orig_ue = rfx.domain_origin_ue.xyz;
-    vec3 in_liq = vec3(-pos_pre.z, pos_pre.x, pos_pre.y) * 100.0 + orig_ue;
-    vec3 in_adv = vec3(-pos.z, pos.x, pos.y) * 100.0 + orig_ue;
+    vec3 in_liq = vec3(-pos.z, pos.x, pos.y) * 100.0 + orig_ue;
+    vec3 in_adv = in_liq;
     vec3 in_inc = vec3(-vel.z, vel.x, vel.y) * 100.0;
     vec3 in_centre = rfx.bow_centre_ue.xyz;
     vec3 in_motion = rfx.bow_motion_ue.xyz;
@@ -834,25 +834,25 @@ void apply_rfx_transport(uint idx, vec3 pos_pre, inout vec3 pos, inout vec3 vel,
     float lateral = dot(offset.xy, vec2(-forward.y, forward.x));
     float radial = length(offset);
     float wet = smoothstep(-8.0, 20.0, in_liq.z) * (1.0 - smoothstep(75.0, 110.0, in_liq.z));
-    float shell = 1.0 - smoothstep(6.0, 25.0, abs(radial - 49.0));
-    float flank = smoothstep(-6.0, 26.0, axial) * (1.0 - smoothstep(28.0, 48.0, abs(lateral)));
+    float shell = 1.0 - smoothstep(7.0, 34.0, abs(radial - 49.0));
+    float flank = smoothstep(-10.0, 28.0, axial) * (1.0 - smoothstep(36.0, 63.0, abs(lateral)));
     float lift = clamp((speed - 65.0) / 180.0, 0.0, 1.0) * wet * shell * flank;
-    float rim = clamp(abs(lateral) / 48.0, 0.0, 1.0);
+    float rim = clamp(abs(lateral) / 53.0, 0.0, 1.0);
     float h = fract(sin(float(idx % 16381u) * 12.9898) * 43758.5453);
     float h2 = fract(sin(float(idx % 14081u) * 2.132) * 18613.43);
     float scatter = step(0.68, h);
     vec3 target = vec3(
-        forward * ((1.44 - 0.44 * rim + 0.17 * (h2 - 0.5)) * speed) + vec2(-forward.y, forward.x) * (lateral * 1.15 + (h2 - 0.5) * 56.0 * scatter),
-        min(435.0, 1.34 * speed + 0.32 * max(in_motion.z, 0.0)) * (1.0 - 0.24 * rim) * (0.92 + 0.10 * h2 + 0.15 * scatter)
+        forward * ((1.46 - 0.46 * rim + 0.18 * (h2 - 0.5)) * speed) + vec2(-forward.y, forward.x) * (lateral * 1.55 + (h2 - 0.5) * 68.0 * scatter),
+        min(492.0, 1.46 * speed + 0.36 * max(in_motion.z, 0.0)) * (1.0 - 0.23 * rim) * (0.94 + 0.09 * h2 + 0.15 * scatter)
     );
-    out_res += max(0.0, target.z - in_inc.z) * vec3(0.0, 0.0, 1.0) * lift * 0.14;
-    out_res.xy = mix(out_res.xy, target.xy, 0.12 * lift);
+    out_res += max(0.0, target.z - in_inc.z) * vec3(0.0, 0.0, 1.0) * lift * 0.15;
+    out_res.xy = mix(out_res.xy, target.xy, 0.13 * lift);
 
     float age = rfx_f.f[idx].flight_age.w;
     vec3 flight = rfx_f.f[idx].flight_age.xyz;
     vec3 start = rfx_f.f[idx].site_pad.xyz;
-    if (age <= 0.0 && lift > 0.56 && in_centre.z > 28.0 && in_liq.z > 39.0 && in_liq.z < 56.0 && h2 > 0.52 &&
-        (scatter > 0.5 || (h2 > 0.65 && abs(in_liq.z - 47.0 - 3.0 * sin(0.15 * lateral)) < 5.0 && abs(radial - 49.0) < 12.0)) && speed > 125.0) {
+    if (age <= 0.0 && lift > 0.50 && in_centre.z > 28.0 && in_liq.z > 39.0 && in_liq.z < 56.0 && h2 > 0.36 &&
+        (scatter > 0.5 || (h2 > 0.48 && abs(in_liq.z - 47.0 - 3.0 * sin(0.15 * lateral)) < 5.4 && abs(radial - 49.0) < 14.0)) && speed > 115.0) {
         start = in_adv;
         flight = target;
         age = 0.001;
@@ -1071,30 +1071,39 @@ void main() {
     float vort = length(curl);
     float spd = length(vc.xyz);
 
-    // Check surface crest / air-adjacency boost (breaking wave crests & thin sheets)
+    // Check surface crest / air-adjacency and solid-collider adjacency (strict vorticity emission matching UE)
     bool near_air = (vgrid.v[cell + sx].w > 1.5) || (vgrid.v[cell + 1].w > 1.5) || (vgrid.v[cell - 1].w > 1.5)
                  || (vgrid.v[cell + sxy].w > 1.5) || (vgrid.v[cell - sxy].w > 1.5);
+    bool near_solid = (vgrid.v[cell + 1].w > 0.5 && vgrid.v[cell + 1].w < 1.5)
+                   || (vgrid.v[cell - 1].w > 0.5 && vgrid.v[cell - 1].w < 1.5)
+                   || (vgrid.v[cell + sxy].w > 0.5 && vgrid.v[cell + sxy].w < 1.5)
+                   || (vgrid.v[cell - sxy].w > 0.5 && vgrid.v[cell - sxy].w < 1.5);
+    bool interior = (p.x > 2 && p.x < sz.x - 3 && p.y > 2 && p.z > 2 && p.z < sz.z - 3);
+    bool near_collider = near_solid && interior;
     float energy = 0.0;
     int flags = pc.gsize_flags.w;
     if ((flags & 1) != 0 && pc.vort_vel.z > 0.0) {
-        float vmin = near_air ? (pc.vort_vel.x * 0.28) : (pc.vort_vel.x * 0.70);
-        float denom = max(pc.vort_vel.y * 0.65 - vmin, 0.5);
+        // Strict vorticity threshold suppresses residual sloshing (A92/A121) while firing sharply at moving feet/sphere
+        float vmin = near_collider ? (pc.vort_vel.x * 0.42) : (near_air ? (pc.vort_vel.x * 0.85) : pc.vort_vel.x);
+        float denom = max(pc.vort_vel.y * 0.75 - vmin, 0.5);
         energy += clamp((vort - vmin) / denom, 0.0, 1.0) * pc.vort_vel.z;
     }
     if ((flags & 2) != 0 && pc.vort_vel.w > 0.0) {
         float denom = max(pc.vthr_sdf.y - pc.vthr_sdf.x, 0.5);
         energy += clamp((spd - pc.vthr_sdf.x) / denom, 0.0, 1.0) * pc.vort_vel.w;
     }
-    if (near_air) {
-        energy += clamp((spd - 0.25) / 1.45, 0.0, 0.75);
-        energy *= 1.65;
+    if (near_collider && spd > 0.45) {
+        energy += clamp((spd - 0.45) / 1.4, 0.0, 0.85);
+        energy *= 1.85;
+    } else if (near_air) {
+        energy *= 1.15;
     }
-    if (energy <= 0.01) return;
+    if (energy <= 0.02) return;
 
     uint seed = uint(pc.limits_seed.z) ^ (uint(cell) * 747796405u) ^ (uint(pc.limits_seed.w) * 2654435761u);
     vec3 wpos_cell = pc.bmin_dt.xyz + uvw * ext;
-    float high_crest_damp = (wpos_cell.y > 0.78) ? 0.78 : 1.24;
-    float prob = clamp(energy * pc.bmax_mult.w * pc.bmin_dt.w * 7.5 * high_crest_damp, 0.0, 0.92);
+    float high_crest_damp = (wpos_cell.y > 0.78) ? 0.88 : (near_collider ? 1.65 : 1.30);
+    float prob = clamp(energy * pc.bmax_mult.w * pc.bmin_dt.w * 10.5 * high_crest_damp, 0.0, 0.94);
     if (rand01(seed) >= prob) return;
 
     uint spawned = atomicAdd(cnt.c[0], 1u);
@@ -1119,11 +1128,11 @@ void main() {
     float r_st = rand01(seed);
     if (sdf_m > fband * 0.58 || (near_air && sdf_m > -fband * 0.30 && (pvel.y > 0.85 || (spd > 1.05 && r_st < 0.08)))) {
         st = 0.0;
-        // High bow sheets already have elevation; low foot wakes need a ballistic vertical kick
+        // High bow sheets already have elevation; low foot wakes need ballistic vertical kick to match D p95 ~115 cm
         if (wpos.y > 0.78) {
             pvel.y = clamp(pvel.y * 0.42, -0.5, 1.35);
         } else {
-            pvel.y = clamp(max(pvel.y, 1.85 + 2.35 * rand01(seed)), 1.35, 4.4);
+            pvel.y = clamp(max(pvel.y, 2.45 + 3.05 * rand01(seed)), 1.9, 5.6);
             wpos.y += cell_sz.y * 0.65;
         }
     } else if (sdf_m < -fband) {
@@ -1248,7 +1257,7 @@ void main() {
         }
     } else if (st == 1) {
         // Surface foam: advected by local 3D FLIP velocity and projected onto local SDF == 0 isosurface
-        vel = mix(vel * exp(-1.8 * dt), vt.xyz, clamp(8.0 * dt, 0.0, 0.85));
+        vel = mix(vel * exp(-0.85 * dt), vt.xyz, clamp(6.5 * dt, 0.0, 0.80));
         pos += vel * dt;
         vec3 uvw2 = clamp((pos - pc.bmin_dt.xyz) / ext, vec3(0.0), vec3(1.0));
         float s0 = sample_sdf_m(uvw2);

@@ -4,7 +4,7 @@
 
 [node name="RedefineFXWaterScene" type="Node3D"]
 script = ExtResource("1")
-effect_path = "res://imported/redefinefx_iter4/NS_RedefineFX_Water/effect.tres"
+effect_path = "res://redefinefx_imported/RedefineFXWater/NS_RedefineFX_Water/effect.tres"
 assets_dir = "res://redefinefx_assets/scene_assets"
 contract_dir = "res://redefinefx_assets/contract"
 auto_run_f6 = true
