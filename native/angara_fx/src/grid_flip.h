@@ -125,6 +125,7 @@ class Execution {
         bool one_way_state_change = false;
     } sec_cfg;
     uint32_t sec_step_counter = 0;
+    int active_collider_mask = 0;
     Pass p_sec_emit, p_sec_update;
     RID sec_buf;         // max_secondary * 48 bytes (pos_age, vel_life, state_size_seed_alive)
     RID sec_counter_buf; // 4 * uint32 (frame_spawned, write_cursor, pad, pad)

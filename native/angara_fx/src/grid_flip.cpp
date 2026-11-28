@@ -844,24 +844,27 @@ void apply_rfx_transport(uint idx, vec3 pos_pre, inout vec3 pos, inout vec3 vel,
     float wet = smoothstep(-8.0, 20.0, in_liq.z) * (1.0 - smoothstep(75.0, 110.0, in_liq.z));
     float shell = 1.0 - smoothstep(7.0, 34.0, abs(radial - 49.0));
     float flank = smoothstep(-10.0, 28.0, axial) * (1.0 - smoothstep(36.0, 63.0, abs(lateral)));
-    float lift = clamp((speed - 65.0) / 180.0, 0.0, 1.0) * wet * shell * flank;
-    float return_scale = (in_motion.x > 0.0) ? 0.72 : 1.0;
-    lift *= return_scale;
+    float lift_base = clamp((speed - 65.0) / 180.0, 0.0, 1.0) * wet * shell * flank;
+    // Fast entry (in_centre.x >= 35) keeps full UE bow jet for A044; slow drift toward left wall (in_centre.x < 35, in_motion.x < 0)
+    // is damped so water does not pile up at b0 before A097; return pass (in_motion.x > 0) sweeps back cleanly at 0.72.
+    float phase_scale = (in_motion.x > 0.0) ? 0.78 : ((in_centre.x < 35.0) ? 0.58 : 1.0);
+    float lift_xy = lift_base * phase_scale;
+    float lift_z = lift_base * phase_scale;
     float rim = clamp(abs(lateral) / 53.0, 0.0, 1.0);
     float h = fract(sin(float(idx % 16381u) * 12.9898) * 43758.5453);
     float h2 = fract(sin(float(idx % 14081u) * 2.132) * 18613.43);
     float scatter = step(0.68, h);
     vec3 target = vec3(
         forward * ((1.46 - 0.46 * rim + 0.18 * (h2 - 0.5)) * speed) + vec2(-forward.y, forward.x) * (lateral * 1.55 + (h2 - 0.5) * 68.0 * scatter),
-        min(492.0, 1.46 * speed + 0.36 * max(in_motion.z, 0.0)) * (1.0 - 0.23 * rim) * (0.94 + 0.09 * h2 + 0.15 * scatter) * return_scale
+        min(492.0, 1.46 * speed + 0.36 * max(in_motion.z, 0.0)) * (1.0 - 0.23 * rim) * (0.94 + 0.09 * h2 + 0.15 * scatter) * phase_scale
     );
-    out_res += max(0.0, target.z - in_inc.z) * vec3(0.0, 0.0, 1.0) * lift * 0.83;
-    out_res.xy = mix(out_res.xy, target.xy, 0.49 * lift);
+    out_res += max(0.0, target.z - in_inc.z) * vec3(0.0, 0.0, 1.0) * lift_z * 0.83;
+    out_res.xy = mix(out_res.xy, target.xy, 0.49 * lift_xy);
 
     float age = rfx_f.f[idx].flight_age.w;
     vec3 flight = rfx_f.f[idx].flight_age.xyz;
     vec3 start = rfx_f.f[idx].site_pad.xyz;
-    if (age <= 0.0 && lift > 0.48 && in_centre.z > 28.0 && in_liq.z > 39.0 && in_liq.z < 56.0 && h2 > 0.18 &&
+    if (age <= 0.0 && lift_z > 0.48 && in_centre.z > 28.0 && in_liq.z > 39.0 && in_liq.z < 56.0 && h2 > 0.18 &&
         (scatter > 0.5 || (h2 > 0.34 && abs(in_liq.z - 47.0 - 3.0 * sin(0.15 * lateral)) < 5.4 && abs(radial - 49.0) < 14.0)) && speed > 115.0) {
         start = in_adv;
         flight = target;
@@ -1113,12 +1116,17 @@ void main() {
     bool near_collider = near_solid && interior;
     float energy = 0.0;
     int flags = pc.gsize_flags.w;
+    bool is_sphere = (flags & 4) != 0;
+    bool is_foot = (flags & 8) != 0;
+    bool is_sphere_late = (flags & 16) != 0;
     vec3 wpos_cell = pc.bmin_dt.xyz + uvw * ext;
     bool high_crest = (wpos_cell.y > 0.78);
-    // Require actual collider motion (col_spd > 0.25) so stopped sphere on A097 emits no wake foam while moving feet in D/E emit strongly
-    bool active_col_emit = near_collider && col_spd > 0.25 && spd > 0.45;
+    // Require actual collider motion so stopped sphere emits no wake foam while moving feet (ctype==3) emit strongly
+    float col_spd_min = is_foot ? 0.18 : 0.25;
+    float spd_min = is_foot ? 0.30 : 0.45;
+    bool active_col_emit = near_collider && col_spd > col_spd_min && spd > spd_min;
     if ((flags & 1) != 0 && pc.vort_vel.z > 0.0) {
-        float vmin = active_col_emit ? (pc.vort_vel.x * 0.30)
+        float vmin = active_col_emit ? (pc.vort_vel.x * (is_foot ? 0.22 : 0.30))
                    : (high_crest ? (pc.vort_vel.x * 0.80)
                    : (near_air ? (pc.vort_vel.x * 4.50) : (pc.vort_vel.x * 4.70)));
         float denom = max(pc.vort_vel.y * 0.80 - vmin, 0.5);
@@ -1129,15 +1137,16 @@ void main() {
         energy += clamp((spd - pc.vthr_sdf.x) / denom, 0.0, 1.0) * pc.vort_vel.w;
     }
     if (active_col_emit) {
-        energy += clamp((spd - 0.45) / 1.10, 0.0, 1.0);
-        energy *= 2.85;
+        energy += clamp((spd - spd_min) / 1.10, 0.0, 1.0);
+        energy *= is_foot ? 3.40 : (is_sphere_late ? 1.55 : 2.85);
     } else if (near_air) {
-        energy *= high_crest ? 1.55 : 0.03;
+        energy *= high_crest ? (is_sphere_late ? 1.15 : 1.65) : 0.03;
     }
     if (energy <= 0.03) return;
 
     uint seed = uint(pc.limits_seed.z) ^ (uint(cell) * 747796405u) ^ (uint(pc.limits_seed.w) * 2654435761u);
-    float high_crest_damp = high_crest ? 2.50 : (active_col_emit ? 4.20 : 0.012);
+    float high_crest_damp = high_crest ? (is_sphere_late ? 2.15 : 2.85)
+                          : (active_col_emit ? (is_foot ? 8.20 : (is_sphere_late ? 1.35 : 3.40)) : 0.012);
     float prob = clamp(energy * pc.bmax_mult.w * pc.bmin_dt.w * 13.5 * high_crest_damp, 0.0, 0.95);
     if (rand01(seed) >= prob) return;
 
@@ -1161,7 +1170,13 @@ void main() {
     // Classify initial state: 0=spray (air/crest with upward/fast motion), 1=foam (surface), 2=bubble (submerged)
     float st = 1.0;
     float r_st = rand01(seed);
-    float spray_prob = high_crest ? 0.95 : ((active_col_emit && col_spd > 0.65 && spd > 1.10 && wpos_cell.y < 0.52) ? 0.62 : ((active_col_emit && col_spd > 0.85 && spd > 1.35) ? 0.30 : 0.07));
+    float spray_prob = high_crest ? 0.96
+                     : (is_foot
+                        ? ((active_col_emit && col_spd > 0.48 && spd > 0.90 && wpos_cell.y < 0.40) ? 0.58
+                          : ((active_col_emit && col_spd > 0.75 && spd > 1.25) ? 0.10 : 0.04))
+                        : (is_sphere
+                           ? (active_col_emit ? (is_sphere_late ? 0.55 : 0.78) : 0.12)
+                           : ((active_col_emit && col_spd > 0.85 && spd > 1.35) ? 0.30 : 0.07)));
     if (sdf_m > fband * 0.65 || (near_air && sdf_m > -fband * 0.40 && (pvel.y > 0.90 || (spd > 0.65 && r_st < spray_prob)))) {
         st = 0.0;
         // High bow crests carry natural spindrift/sheet arc; low foot wakes cap vertical kick so E410/E435 stay compact while D324 stays active
@@ -1269,9 +1284,24 @@ void main() {
     }
 
     vec4 vt = sample_vel_type(uvw, pc.gsize_max.xyz);
-    if (st == 1 && length(vt.xyz) < 0.30) {
-        // Focused calm-water foam decay (< 0.30 m/s) clears stagnant A097/StopTest foam while preserving active D/E wakes
-        age += dt * max(rate, 0.05) * 2.40;
+    int uflags = pc.tex_pad.y;
+    bool is_foot = (uflags & 8) != 0;
+    bool is_sphere_late = (uflags & 16) != 0;
+    if (st == 1) {
+        float vmag = length(vt.xyz);
+        if (is_sphere_late && vmag < 0.65) {
+            // Accelerate stale foam clearance on late sphere return/stop (A097/A126) while keeping A044 intact
+            age += dt * max(rate, 0.05) * 3.15;
+        } else if (is_foot) {
+            // Preserve moving foot wake foam in D/E; only decay truly dead water
+            if (vmag < 0.18) {
+                age += dt * max(rate, 0.05) * 1.10;
+            } else {
+                age = max(0.0, age - dt * max(rate, 0.05) * 0.25);
+            }
+        } else if (vmag < 0.30) {
+            age += dt * max(rate, 0.05) * 1.60;
+        }
         if (age >= life) {
             sec.p[idx].state_size_seed_alive.w = 0.0;
             imageStore(pack_img, tc0, vec4(0.0));
@@ -1894,12 +1924,14 @@ String Execution::step(RenderingDevice *rd, float dt, bool local) {
             cdata.fill(0.0f);
             float *cd = cdata.ptrw();
             int written = 0;
+            active_collider_mask = 0;
             for (int i = 0; i < n; ++i) {
                 if (pending_colliders[i].get_type() != Variant::DICTIONARY) continue;
                 Dictionary c = pending_colliders[i];
                 Vector3 pos = c.get("position", Vector3());
                 String ctype_s = String(c.get("type", "sphere")).to_lower();
                 int ctype = (ctype_s == "box") ? 1 : ((ctype_s == "capsule") ? 2 : ((ctype_s == "cylinder") ? 3 : 0));
+                active_collider_mask |= (1 << ctype);
                 float rad = float(double(c.get("radius", 0.5)));
                 Vector3 ext = c.get("extents", Vector3(0.5f, 0.5f, 0.5f));
                 Vector3 vel = c.get("velocity", Vector3());
@@ -2325,12 +2357,17 @@ void Execution::step_secondary_gpu(RenderingDevice *rd, int64_t list, float dt) 
                         std::max(ext.y / float(std::max(grid_size.y, 1)), ext.z / float(std::max(grid_size.z, 1))));
     float foam_band_m = std::max(0.015f, sec_cfg.foam_thickness_cells * dx);
 
+    bool has_sphere_col = (active_collider_mask & 1) != 0;
+    bool has_foot_col = (active_collider_mask & (4 | 8)) != 0;
+    bool sphere_late = has_sphere_col && rfx_free_surface_transport && (rfx_bow_centre_ue.x < 35.0f);
+    int col_flags = (has_sphere_col ? 4 : 0) | (has_foot_col ? 8 : 0) | (sphere_late ? 16 : 0);
+
     // 1. Emit new secondary particles from local 3D FLIP vorticity / velocity near the free surface
     {
         PackedByteArray pc;
         pc.resize(128);
         pc.fill(0);
-        int flags = (sec_cfg.emit_from_vorticity ? 1 : 0) | (sec_cfg.emit_from_velocity ? 2 : 0);
+        int flags = (sec_cfg.emit_from_vorticity ? 1 : 0) | (sec_cfg.emit_from_velocity ? 2 : 0) | col_flags;
         pc.encode_float(0, bounds_min.x); pc.encode_float(4, bounds_min.y); pc.encode_float(8, bounds_min.z); pc.encode_float(12, dt);
         pc.encode_float(16, bounds_max.x); pc.encode_float(20, bounds_max.y); pc.encode_float(24, bounds_max.z); pc.encode_float(28, sec_cfg.emission_mult);
         pc.encode_s32(32, grid_size.x); pc.encode_s32(36, grid_size.y); pc.encode_s32(40, grid_size.z); pc.encode_s32(44, flags);
@@ -2357,7 +2394,7 @@ void Execution::step_secondary_gpu(RenderingDevice *rd, int64_t list, float dt) 
         pc.encode_float(48, sec_cfg.bubble_buoyancy.x); pc.encode_float(52, sec_cfg.bubble_buoyancy.y); pc.encode_float(56, sec_cfg.bubble_buoyancy.z); pc.encode_float(60, sec_cfg.max_speed_m);
         pc.encode_float(64, sec_cfg.spray_aging_rate); pc.encode_float(68, sec_cfg.foam_aging_rate); pc.encode_float(72, sec_cfg.bubble_aging_rate); pc.encode_float(76, 0.0f);
         pc.encode_s32(80, grid_size.x); pc.encode_s32(84, grid_size.y); pc.encode_s32(88, grid_size.z); pc.encode_s32(92, sec_cfg.max_particles);
-        pc.encode_s32(96, kSecondaryTexWidth); pc.encode_s32(100, 0); pc.encode_s32(104, 0); pc.encode_s32(108, 0);
+        pc.encode_s32(96, kSecondaryTexWidth); pc.encode_s32(100, col_flags); pc.encode_s32(104, 0); pc.encode_s32(108, 0);
         rd->compute_list_bind_compute_pipeline(list, p_sec_update.pipeline);
         rd->compute_list_bind_uniform_set(list, p_sec_update.sets[vel_idx], 0);
         rd->compute_list_set_push_constant(list, pc, pc.size());
