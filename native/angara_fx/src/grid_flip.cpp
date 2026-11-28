@@ -909,7 +909,7 @@ void apply_rfx_transport(uint idx, vec3 pos_pre, inout vec3 pos, inout vec3 vel,
             }
             out_res.x -= sign(out_shift.x) * 155.0 * dt_s * ew;
         }
-        // Gentle mid-tank crest settling during Phase 2 slow drift so A097 matches UE surface height
+        // Gentle mid-tank crest settling during Phase 2 slow drift so A097 & A126 match UE surface height
         if (in_motion.x <= 0.0 && out_shift.z > 64.0 && out_res.z > 0.0) {
             out_res.z *= exp(-2.4 * dt_s);
         }
@@ -1166,8 +1166,8 @@ void main() {
     if (energy <= 0.03) return;
 
     uint seed = uint(pc.limits_seed.z) ^ (uint(cell) * 747796405u) ^ (uint(pc.limits_seed.w) * 2654435761u);
-    float high_crest_damp = high_crest ? (is_sphere_ret ? 2.15 : (is_sphere_late ? 3.78 : 3.55))
-                          : (active_col_emit ? (is_foot ? 13.40 : (is_sphere_ret ? 0.85 : (is_sphere_late ? 0.90 : 2.15))) : 0.012);
+    float high_crest_damp = high_crest ? (is_sphere_ret ? 1.72 : (is_sphere_late ? 4.25 : 3.55))
+                          : (active_col_emit ? (is_foot ? 14.20 : (is_sphere_ret ? 0.90 : (is_sphere_late ? 0.90 : 2.15))) : 0.012);
     float prob = clamp(energy * pc.bmax_mult.w * pc.bmin_dt.w * 13.5 * high_crest_damp, 0.0, 0.95);
     if (rand01(seed) >= prob) return;
 
@@ -1196,7 +1196,7 @@ void main() {
                         ? ((active_col_emit && col_spd > 0.40 && spd > 0.78 && wpos_cell.y < 0.45) ? 0.72
                           : ((active_col_emit && col_spd > 0.75 && spd > 1.25) ? 0.03 : 0.02))
                         : (is_sphere
-                           ? (active_col_emit ? (is_sphere_ret ? 0.70 : (is_sphere_late ? 0.91 : 0.88)) : 0.14)
+                           ? (active_col_emit ? (is_sphere_ret ? 0.62 : (is_sphere_late ? 0.91 : 0.88)) : 0.14)
                            : ((active_col_emit && col_spd > 0.85 && spd > 1.35) ? 0.30 : 0.07)));
     float vy_spray_thr = is_foot ? ((wpos_cell.y >= 0.45) ? 2.00 : 1.38) : 0.90;
     if (sdf_m > fband * 0.65 || (near_air && sdf_m > -fband * 0.40 && (pvel.y > vy_spray_thr || (spd > 0.65 && r_st < spray_prob)))) {
@@ -1315,7 +1315,7 @@ void main() {
         float vmag = length(vt.xyz);
         if (is_sphere_ret) {
             // Phase 3 (A126 return): trim excess return-pass foam cleanly into 0.75-1.25
-            age += dt * max(rate, 0.05) * (vmag < 0.85 ? 2.45 : 1.25);
+            age += dt * max(rate, 0.05) * (vmag < 0.85 ? 2.15 : 1.10);
         } else if (is_sphere_late && vmag < 0.85) {
             // Accelerate stale foam clearance on late sphere drift/stop (A097) while keeping A044 intact
             age += dt * max(rate, 0.05) * 5.40;
