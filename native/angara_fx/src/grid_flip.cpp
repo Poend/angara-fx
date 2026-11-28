@@ -400,7 +400,7 @@ bool eval_colliders(vec3 wpos, int ncol, out vec3 out_vwall) {
             best_sd = sd;
             hit = true;
             vec3 rot_v = vec3(dot(c.grad_r0.xyz, rel), dot(c.grad_r1.xyz, rel), dot(c.grad_r2.xyz, rel));
-            float vm = (c.vel_mult.w > 1.2) ? ((ctype == 2 || ctype == 3) ? 0.42 : 0.18) : c.vel_mult.w;
+            float vm = (c.vel_mult.w > 1.2) ? ((ctype == 2 || ctype == 3) ? 0.42 : 0.12) : c.vel_mult.w;
             out_vwall = (c.vel_mult.xyz + rot_v) * vm;
         }
     }
@@ -812,7 +812,7 @@ bool collide_analytical(vec3 wpos, int ncol, float margin, out vec3 pushed_pos, 
             float vm = min(c.vel_mult.w, 1.0) * (((ctype == 2 || ctype == 3) && c.vel_mult.w > 1.2) ? 0.42 : ((c.vel_mult.w > 1.2) ? 0.48 : 1.0));
             if (rfx.flags_pad.x > 0.5 && ctype == 0) {
                 // Avoid double-counting sphere momentum already applied by grid pressure projection + apply_rfx_transport
-                vm *= 0.20;
+                vm *= 0.12;
             }
             out_vwall = (c.vel_mult.xyz + rot_v) * vm;
             hit = true;
@@ -842,7 +842,7 @@ void apply_rfx_transport(uint idx, vec3 pos_pre, inout vec3 pos, inout vec3 vel,
     float shell = 1.0 - smoothstep(7.0, 34.0, abs(radial - 49.0));
     float flank = smoothstep(-10.0, 28.0, axial) * (1.0 - smoothstep(36.0, 63.0, abs(lateral)));
     float lift = clamp((speed - 65.0) / 180.0, 0.0, 1.0) * wet * shell * flank;
-    float return_scale = (in_motion.x > 0.0) ? 0.58 : 1.0;
+    float return_scale = (in_motion.x > 0.0) ? 0.72 : 1.0;
     lift *= return_scale;
     float rim = clamp(abs(lateral) / 53.0, 0.0, 1.0);
     float h = fract(sin(float(idx % 16381u) * 12.9898) * 43758.5453);
@@ -1123,7 +1123,7 @@ void main() {
     if (energy <= 0.03) return;
 
     uint seed = uint(pc.limits_seed.z) ^ (uint(cell) * 747796405u) ^ (uint(pc.limits_seed.w) * 2654435761u);
-    float high_crest_damp = high_crest ? 2.15 : (active_col_emit ? 2.45 : 0.02);
+    float high_crest_damp = high_crest ? 2.40 : (active_col_emit ? 2.55 : 0.02);
     float prob = clamp(energy * pc.bmax_mult.w * pc.bmin_dt.w * 13.5 * high_crest_damp, 0.0, 0.95);
     if (rand01(seed) >= prob) return;
 
@@ -1147,8 +1147,8 @@ void main() {
     // Classify initial state: 0=spray (air/crest with upward/fast motion), 1=foam (surface), 2=bubble (submerged)
     float st = 1.0;
     float r_st = rand01(seed);
-    float spray_prob = high_crest ? 0.90 : ((active_col_emit && spd > 1.55) ? 0.72 : 0.14);
-    if (sdf_m > fband * 0.35 || (near_air && sdf_m > -fband * 0.40 && (pvel.y > 0.35 || (spd > 0.65 && r_st < spray_prob)))) {
+    float spray_prob = high_crest ? 0.92 : ((active_col_emit && spd > 1.60) ? 0.78 : 0.10);
+    if (sdf_m > fband * 0.55 || (near_air && sdf_m > -fband * 0.40 && (pvel.y > 0.75 || (spd > 0.65 && r_st < spray_prob)))) {
         st = 0.0;
         // High bow crests carry natural spindrift/sheet arc; low foot wakes scale with fluid speed so D (~35 cm) and E (~8 cm) match UE
         if (high_crest) {
@@ -1255,9 +1255,9 @@ void main() {
     }
 
     vec4 vt = sample_vel_type(uvw, pc.gsize_max.xyz);
-    if (st == 1 && length(vt.xyz) < 0.75) {
+    if (st == 1 && length(vt.xyz) < 0.42) {
         // Accelerate foam dissipation in calm/slow sloshing water (A097, StopTest) without shortening active wakes (A044/D/E)
-        age += dt * max(rate, 0.05) * 1.85;
+        age += dt * max(rate, 0.05) * 2.05;
         if (age >= life) {
             sec.p[idx].state_size_seed_alive.w = 0.0;
             imageStore(pack_img, tc0, vec4(0.0));
