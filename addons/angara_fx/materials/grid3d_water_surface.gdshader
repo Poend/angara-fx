@@ -480,7 +480,7 @@ void fragment() {
 		float crest_lift = smoothstep(70.0, 168.0, p_ue.z);
 		float aeration = crest_lift * (0.45 + 0.55 * clamp(1.0 - abs(n_ue.z), 0.0, 1.0));
 		vec3 crest_rad = vec3(0.1875, 1.20, 1.05) * 0.26;
-		studio_refl = 0.285 * (crest_rad * aeration + 0.96 * glares + sky_scatter_radiance * (1.12 + 0.05 * facet) + vec3(0.006, 0.015, 0.032) + sky_c * (0.88 * f) + vec3(0.008, 0.062, 0.060) * pow(facet, 3.0) + 0.78 * (2.2 * key_g + 2.3 * rim_g) * (0.16 + 0.84 * f)) * (1.0 - foam);
+		studio_refl = 0.285 * (crest_rad * aeration + 1.04 * glares + sky_scatter_radiance * (1.12 + 0.05 * facet) + vec3(0.006, 0.015, 0.032) + sky_c * (0.88 * f) + vec3(0.008, 0.062, 0.060) * pow(facet, 3.0) + 0.78 * (2.2 * key_g + 2.3 * rim_g) * (0.16 + 0.84 * f)) * (1.0 - foam);
 	}
 	EMISSION = (1.0 - surface_opacity) * (1.0 - foam) * bg_fresnel * behind_color * light_transmit * transmit + sky_inscatter + studio_refl;
 	BACKLIGHT = (capillary_strength > 1.0e-4) ? (scatter_albedo * 0.25) : scatter_albedo;
@@ -520,7 +520,7 @@ void light() {
 		float Vis = 0.5 / max(gv + gl, 1.0e-6);
 		float f0 = 0.08 * water_specular;
 		float F = f0 + (1.0 - f0) * pow(1.0 - VdotH, 5.0);
-		float rfx_spec_scale = (capillary_strength > 1.0e-4) ? 0.225 : 1.0;
+		float rfx_spec_scale = (capillary_strength > 1.0e-4) ? 0.235 : 1.0;
 		SPECULAR_LIGHT += (D * Vis * F) * NdotL * radiance * glint_radiance * rfx_spec_scale;
 	}
 

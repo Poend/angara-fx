@@ -812,7 +812,7 @@ bool collide_analytical(vec3 wpos, int ncol, float margin, out vec3 pushed_pos, 
             out_nrm = n_world;
             float vm = min(c.vel_mult.w, 1.0) * (((ctype == 2 || ctype == 3) && c.vel_mult.w > 1.2) ? 0.42 : ((c.vel_mult.w > 1.2) ? 0.48 : 1.0));
             if (rfx.flags_pad.x > 0.5 && ctype == 0) {
-                // Match UE KillParticles(IsInsideBoundary) for particles buried deep inside the moving sphere
+                // Match UE KillParticles(IsInsideBoundary) deep inside the moving sphere without draining tank volume
                 if (sd < -0.075) deep_sphere_kill = true;
                 // Avoid double-counting sphere momentum already applied by grid pressure projection + apply_rfx_transport
                 vm *= 0.12;
@@ -845,7 +845,7 @@ void apply_rfx_transport(uint idx, vec3 pos_pre, inout vec3 pos, inout vec3 vel,
     float shell = 1.0 - smoothstep(7.0, 34.0, abs(radial - 49.0));
     float flank = smoothstep(-10.0, 28.0, axial) * (1.0 - smoothstep(36.0, 63.0, abs(lateral)));
     float lift = clamp((speed - 65.0) / 180.0, 0.0, 1.0) * wet * shell * flank;
-    float return_scale = (in_motion.x > 0.0) ? 0.58 : 1.0;
+    float return_scale = (in_motion.x > 0.0) ? 0.72 : 1.0;
     lift *= return_scale;
     float rim = clamp(abs(lateral) / 53.0, 0.0, 1.0);
     float h = fract(sin(float(idx % 16381u) * 12.9898) * 43758.5453);
@@ -891,10 +891,6 @@ void apply_rfx_transport(uint idx, vec3 pos_pre, inout vec3 pos, inout vec3 vel,
         primary_mark = 2.0;
     }
     rfx_f.f[idx].site_pad = vec4(out_shift, primary_mark);
-    if (in_centre.z > 20.0 && speed < 95.0 && abs(out_shift.x) > 260.0) {
-        // Damp excess end-wall sloshing during Shot A sphere dwell (A080-A105) without affecting B/C/D/E
-        out_res *= exp(-1.6 * dt_s);
-    }
 
     vec3 rel_ue = out_shift - orig_ue;
     pos = vec3(rel_ue.y, rel_ue.z, -rel_ue.x) * 0.01;
@@ -1133,15 +1129,15 @@ void main() {
         energy += clamp((spd - pc.vthr_sdf.x) / denom, 0.0, 1.0) * pc.vort_vel.w;
     }
     if (active_col_emit) {
-        energy += clamp((spd - 0.45) / 1.15, 0.0, 1.0);
-        energy *= 2.55;
+        energy += clamp((spd - 0.45) / 1.10, 0.0, 1.0);
+        energy *= 2.85;
     } else if (near_air) {
-        energy *= high_crest ? 1.65 : 0.04;
+        energy *= high_crest ? 1.55 : 0.03;
     }
     if (energy <= 0.03) return;
 
     uint seed = uint(pc.limits_seed.z) ^ (uint(cell) * 747796405u) ^ (uint(pc.limits_seed.w) * 2654435761u);
-    float high_crest_damp = high_crest ? 2.65 : (active_col_emit ? 3.10 : 0.015);
+    float high_crest_damp = high_crest ? 2.50 : (active_col_emit ? 4.20 : 0.012);
     float prob = clamp(energy * pc.bmax_mult.w * pc.bmin_dt.w * 13.5 * high_crest_damp, 0.0, 0.95);
     if (rand01(seed) >= prob) return;
 
@@ -1165,7 +1161,7 @@ void main() {
     // Classify initial state: 0=spray (air/crest with upward/fast motion), 1=foam (surface), 2=bubble (submerged)
     float st = 1.0;
     float r_st = rand01(seed);
-    float spray_prob = high_crest ? 0.94 : ((active_col_emit && col_spd > 0.70 && spd > 1.15 && wpos_cell.y < 0.52) ? 0.65 : ((active_col_emit && col_spd > 0.85 && spd > 1.35) ? 0.38 : 0.08));
+    float spray_prob = high_crest ? 0.95 : ((active_col_emit && col_spd > 0.65 && spd > 1.10 && wpos_cell.y < 0.52) ? 0.62 : ((active_col_emit && col_spd > 0.85 && spd > 1.35) ? 0.30 : 0.07));
     if (sdf_m > fband * 0.65 || (near_air && sdf_m > -fband * 0.40 && (pvel.y > 0.90 || (spd > 0.65 && r_st < spray_prob)))) {
         st = 0.0;
         // High bow crests carry natural spindrift/sheet arc; low foot wakes cap vertical kick so E410/E435 stay compact while D324 stays active
@@ -1273,9 +1269,9 @@ void main() {
     }
 
     vec4 vt = sample_vel_type(uvw, pc.gsize_max.xyz);
-    if (st == 1 && length(vt.xyz) < 0.35) {
-        // Balanced calm-water foam decay (< 0.35 m/s) trims A097/StopTest without starving active D/E wakes
-        age += dt * max(rate, 0.05) * 1.65;
+    if (st == 1 && length(vt.xyz) < 0.30) {
+        // Focused calm-water foam decay (< 0.30 m/s) clears stagnant A097/StopTest foam while preserving active D/E wakes
+        age += dt * max(rate, 0.05) * 2.40;
         if (age >= life) {
             sec.p[idx].state_size_seed_alive.w = 0.0;
             imageStore(pack_img, tc0, vec4(0.0));
