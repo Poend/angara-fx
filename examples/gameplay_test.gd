@@ -1,13 +1,13 @@
 extends Node3D
 ## Геймплейный тест — большая водная арена (12x12 м), интерактивная сфера и контроллер Manny от 3-го лица сверху под углом.
 
-const ARENA_SIZE := 12.0
+const ARENA_SIZE := 10.0
 const ARENA_HALF := ARENA_SIZE * 0.5
-const WALL_HEIGHT := 1.25
-const WALL_THICKNESS := 0.45
-const WATER_DEPTH := 0.45
-const WATER_DOMAIN_HEIGHT := 2.6
-const SPHERE_RADIUS := 0.55
+const WALL_HEIGHT := 1.15
+const WALL_THICKNESS := 0.40
+const WATER_DEPTH := 0.48
+const WATER_DOMAIN_HEIGHT := 2.4
+const SPHERE_RADIUS := 0.52
 
 const PLAYER_SPEED := 5.2
 const PLAYER_WATER_SPEED := 4.5
@@ -79,6 +79,8 @@ func _ready() -> void:
 	_update_camera(1.0)
 
 func _build_environment_and_lights() -> void:
+	# Match RedefineFX studio lighting (examples/redefinefx_water_scene.gd):
+	# DaylightAmbientCubemap.hdr + linear tonemap + Key/Fill + OverheadCard + FarStrip rim glints.
 	var env_node := WorldEnvironment.new()
 	env_node.name = "WorldEnvironment"
 	var env := Environment.new()
@@ -90,49 +92,76 @@ func _build_environment_and_lights() -> void:
 		sky.sky_material = smat
 		env.background_mode = Environment.BG_SKY
 		env.sky = sky
-		env.background_energy_multiplier = 0.30
+		env.background_energy_multiplier = 0.28
 		env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
 		env.ambient_light_sky_contribution = 1.0
-		env.ambient_light_energy = 0.42
+		env.ambient_light_energy = 0.46
 		env.reflected_light_source = Environment.REFLECTION_SOURCE_SKY
 	else:
 		env.background_mode = Environment.BG_COLOR
-		env.background_color = Color(0.07, 0.09, 0.12)
+		env.background_color = Color(0.06, 0.08, 0.11)
 		env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
-		env.ambient_light_color = Color(0.45, 0.50, 0.58)
-		env.ambient_light_energy = 0.45
-	env.tonemap_mode = Environment.TONE_MAPPER_FILMIC
+		env.ambient_light_color = Color(0.45, 0.52, 0.60)
+		env.ambient_light_energy = 0.46
+	env.tonemap_mode = Environment.TONE_MAPPER_LINEAR
 	env.tonemap_exposure = 1.05
 	env.glow_enabled = false
 	env_node.environment = env
 	add_child(env_node)
 
+	# KeyDirectionalLight (RedefineFX studio key)
 	var key := DirectionalLight3D.new()
-	key.name = "KeyLight"
-	key.look_at_from_position(Vector3.ZERO, Vector3(0.55, -0.78, -0.30).normalized(), Vector3.UP)
-	key.light_color = Color(1.0, 0.98, 0.94)
-	key.light_energy = 2.0
+	key.name = "KeyDirectionalLight"
+	key.look_at_from_position(Vector3.ZERO, Vector3(0.65, -0.78, -0.35).normalized(), Vector3.UP)
+	key.light_color = Color(1.0, 0.98, 0.95)
+	key.light_energy = 2.15
 	key.shadow_enabled = true
-	key.directional_shadow_max_distance = 35.0
+	key.directional_shadow_max_distance = 32.0
 	add_child(key)
 
+	# FillDirectionalLight (RedefineFX cool studio fill)
 	var fill := DirectionalLight3D.new()
-	fill.name = "FillLight"
+	fill.name = "FillDirectionalLight"
 	fill.look_at_from_position(Vector3.ZERO, Vector3(-0.60, -0.50, 0.40).normalized(), Vector3.UP)
-	fill.light_color = Color(0.78, 0.88, 0.98)
-	fill.light_energy = 0.60
+	fill.light_color = Color(0.80, 0.88, 0.96)
+	fill.light_energy = 0.62
 	fill.shadow_enabled = false
 	add_child(fill)
+
+	# OverheadCard softbox (creates signature RedefineFX bright overhead specular glints on ripples)
+	var overhead := SpotLight3D.new()
+	overhead.name = "OverheadCard"
+	overhead.look_at_from_position(Vector3(-2.5, 6.2, -3.5), Vector3(0.5, 0.4, 0.5), Vector3.UP)
+	overhead.light_color = Color(1.0, 0.96, 0.88)
+	overhead.light_energy = 5.4
+	overhead.spot_range = 24.0
+	overhead.spot_angle = 72.0
+	overhead.spot_attenuation = 1.2
+	overhead.shadow_enabled = false
+	add_child(overhead)
+
+	# FarStrip rim/glint light (RedefineFX rear studio strip reflection)
+	var far_strip := SpotLight3D.new()
+	far_strip.name = "FarStrip"
+	far_strip.look_at_from_position(Vector3(3.8, 3.6, -4.8), Vector3(-0.6, 0.3, 1.2), Vector3.UP)
+	far_strip.light_color = Color(0.89, 0.96, 1.0)
+	far_strip.light_energy = 4.2
+	far_strip.spot_range = 22.0
+	far_strip.spot_angle = 74.0
+	far_strip.spot_attenuation = 1.2
+	far_strip.shadow_enabled = false
+	add_child(far_strip)
 
 func _build_arena() -> void:
 	var arena := StaticBody3D.new()
 	arena.name = "WaterArena"
 	add_child(arena)
 
-	var mat_floor := _make_mat(Color(0.11, 0.13, 0.16), 0.42, 0.15)
-	var mat_tile := _make_mat(Color(0.16, 0.19, 0.23), 0.38, 0.18)
-	var mat_wall := _make_mat(Color(0.14, 0.16, 0.19), 0.55, 0.12)
-	var mat_rim := _make_mat(Color(0.24, 0.27, 0.31), 0.35, 0.30)
+	# Bright studio floor so RedefineFX turquoise transmission, depth shadows & glints pop cleanly
+	var mat_floor := _make_mat(Color(0.24, 0.27, 0.30), 0.34, 0.16)
+	var mat_tile := _make_mat(Color(0.32, 0.36, 0.40), 0.30, 0.20)
+	var mat_wall := _make_mat(Color(0.16, 0.19, 0.23), 0.45, 0.15)
+	var mat_rim := _make_mat(Color(0.30, 0.34, 0.39), 0.28, 0.32)
 
 	# Arena floor (top surface at y = 0.0)
 	var floor_thickness := 0.4
@@ -228,15 +257,15 @@ func _build_water() -> void:
 	_water_player.set("simulation_clock", 1)
 	_water_player.position = Vector3.ZERO
 
-	# 12x12 m arena water domain (UE cm: [Z_len, X_len, Y_height] -> Godot size_m = (y, z, x)*0.01)
+	# 10x10 m high-res RedefineFX studio water domain (7.8 cm cells, 256x56x256 SDF, exact RedefineFX optics)
 	var up := {
 		"quality_profile": "source",
 		"rng_seed": 2026,
-		"refraction_strength": 0.04,
+		"refraction_strength": 0.0,
 		"User.World Grid Extents": [ARENA_SIZE * 100.0, ARENA_SIZE * 100.0, WATER_DOMAIN_HEIGHT * 100.0],
-		"User.Num Cells Max Axis": 112,
-		"User.Pressure Iterations": 44,
-		"User.Particles Per Cell": 6,
+		"User.Num Cells Max Axis": 128,
+		"User.Pressure Iterations": 48,
+		"User.Particles Per Cell": 8,
 		"User.Water Height": WATER_DEPTH * 100.0,
 		"User.RFX Initial Flow": [0.0, 0.0, 0.0],
 		"User.RFX Bow Centre": Vector3(0.0, 0.0, -500.0),
@@ -590,7 +619,7 @@ func _step_water_simulation(delta: float) -> void:
 			"id": "arena_sphere",
 			"type": "sphere",
 			"position": _sphere_body.global_position - _water_player.global_position,
-			"velocity": _sphere_body.linear_velocity,
+			"velocity": _sphere_body.linear_velocity * 1.20,
 			"angular_velocity": _sphere_body.angular_velocity,
 			"radius": SPHERE_RADIUS,
 			"extents": Vector3(SPHERE_RADIUS, SPHERE_RADIUS, SPHERE_RADIUS),
@@ -605,9 +634,9 @@ func _step_water_simulation(delta: float) -> void:
 		"id": "player_torso",
 		"type": "cylinder",
 		"position": ppos + Vector3(0.0, 0.65, 0.0),
-		"velocity": pvel,
-		"radius": 0.24,
-		"extents": Vector3(0.24, 0.50, 0.24),
+		"velocity": pvel * 1.15,
+		"radius": 0.26,
+		"extents": Vector3(0.26, 0.52, 0.26),
 		"inv_basis": Basis.IDENTITY,
 	})
 
@@ -615,8 +644,8 @@ func _step_water_simulation(delta: float) -> void:
 	var fr_pos := _bone_world_pos(_bone_foot_r, _player_body.global_position + Vector3(0.15, 0.18, 0.0)) - _water_player.global_position
 	var fl_vel := (fl_pos - _prev_foot_l) / maxf(delta, 0.004) if _prev_feet_valid else pvel
 	var fr_vel := (fr_pos - _prev_foot_r) / maxf(delta, 0.004) if _prev_feet_valid else pvel
-	fl_vel = fl_vel.limit_length(12.0)
-	fr_vel = fr_vel.limit_length(12.0)
+	fl_vel = (fl_vel * 1.25).limit_length(14.0)
+	fr_vel = (fr_vel * 1.25).limit_length(14.0)
 	_prev_foot_l = fl_pos
 	_prev_foot_r = fr_pos
 	_prev_feet_valid = true
