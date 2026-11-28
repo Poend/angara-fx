@@ -399,7 +399,7 @@ void fragment() {
 	// In UE M_WaterSDF, ScatteringCoefficients is scaled by Whitewater (0 in M_WaterSDF_Inst, a=0.0001),
 	// whereas custom SLW materials (e.g. M_RFX_WaterSurface, a=0.0038) use active volumetric scattering directly.
 	vec3 sigma_a = (capillary_strength > 1.0e-4)
-		? max(absorption.rgb * 3.85, vec3(0.0))
+		? max(absorption.rgb * 4.35, vec3(0.0))
 		: max(absorption.rgb * absorption.a * 100.0, vec3(0.0));
 	float scatter_scale = (scattering.a > 0.0005) ? 1.0 : whitewater;
 	vec3 sigma_s = max(scattering.rgb * scattering.a * 100.0 * scatter_scale, vec3(0.0));
@@ -469,7 +469,7 @@ void fragment() {
 		n_ue = normalize(n_ue + vec3(sx, sy, 0.0));
 		vec3 r_ue = reflect(-v_ue, n_ue);
 		float f = 0.025 + 0.975 * pow(1.0 - clamp(dot(n_ue, v_ue), 0.0, 1.0), 5.0);
-		vec3 sky_c = mix(vec3(0.048, 0.076, 0.105), vec3(0.30, 0.50, 0.67), smoothstep(-0.2, 0.85, r_ue.z));
+		vec3 sky_c = mix(vec3(0.088, 0.135, 0.195), vec3(0.30, 0.50, 0.67), smoothstep(-0.2, 0.85, r_ue.z));
 		float key_g = pow(clamp(dot(r_ue, normalize(vec3(0.29, 0.69, 0.66))), 0.0, 1.0), 38.0);
 		float rim_g = pow(clamp(dot(r_ue, normalize(vec3(-0.56, 0.63, 0.55))), 0.0, 1.0), 75.0);
 		float facet = clamp(dot(n_ue, normalize(vec3(0.28, 0.52, 0.80))), 0.0, 1.0);
@@ -480,7 +480,7 @@ void fragment() {
 		float crest_lift = smoothstep(70.0, 168.0, p_ue.z);
 		float aeration = crest_lift * (0.45 + 0.55 * clamp(1.0 - abs(n_ue.z), 0.0, 1.0));
 		vec3 crest_rad = vec3(0.1875, 1.20, 1.05) * 0.26;
-		studio_refl = 0.285 * (crest_rad * aeration + 0.90 * glares + sky_scatter_radiance * (0.88 + 0.34 * facet) + sky_c * f + vec3(0.012, 0.095, 0.091) * pow(facet, 3.0) + 0.78 * (2.2 * key_g + 2.3 * rim_g) * (0.16 + 0.84 * f)) * (1.0 - foam);
+		studio_refl = 0.285 * (crest_rad * aeration + 0.90 * glares + sky_scatter_radiance * (1.02 + 0.12 * facet) + sky_c * f + vec3(0.012, 0.095, 0.091) * pow(facet, 3.0) + 0.78 * (2.2 * key_g + 2.3 * rim_g) * (0.16 + 0.84 * f)) * (1.0 - foam);
 	}
 	EMISSION = (1.0 - surface_opacity) * (1.0 - foam) * bg_fresnel * behind_color * light_transmit * transmit + sky_inscatter + studio_refl;
 	BACKLIGHT = (capillary_strength > 1.0e-4) ? (scatter_albedo * 0.25) : scatter_albedo;
@@ -520,7 +520,7 @@ void light() {
 		float Vis = 0.5 / max(gv + gl, 1.0e-6);
 		float f0 = 0.08 * water_specular;
 		float F = f0 + (1.0 - f0) * pow(1.0 - VdotH, 5.0);
-		float rfx_spec_scale = (capillary_strength > 1.0e-4) ? 0.28 : 1.0;
+		float rfx_spec_scale = (capillary_strength > 1.0e-4) ? 0.21 : 1.0;
 		SPECULAR_LIGHT += (D * Vis * F) * NdotL * radiance * glint_radiance * rfx_spec_scale;
 	}
 
