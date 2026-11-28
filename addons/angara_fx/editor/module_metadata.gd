@@ -346,12 +346,110 @@ static func is_numeric_array(value: Variant) -> bool:
 			return false
 	return true
 
+const INTEGER_PARAM_NAMES := {
+	"numcellsmaxaxis": true,
+	"numcells": true,
+	"cellcount": true,
+	"gridresolution": true,
+	"resolutionx": true,
+	"resolutiony": true,
+	"resolutionz": true,
+	"pressureiterations": true,
+	"iterations": true,
+	"substeps": true,
+	"maxsubsteps": true,
+	"solveriterations": true,
+	"relaxationiterations": true,
+	"particlespercell": true,
+	"maxparticles": true,
+	"maxparticlecount": true,
+	"preallocationcount": true,
+	"allocationcount": true,
+	"spawncount": true,
+	"loopcount": true,
+	"burstcount": true,
+	"emittercount": true,
+	"rngseed": true,
+	"randomseed": true,
+	"seed": true,
+	"fixedseed": true,
+	"spawngroup": true,
+	"spawngroupmask": true,
+	"sortorder": true,
+	"sortorderhint": true,
+	"lodindex": true,
+	"materialindex": true,
+	"meshindex": true,
+	"rendererindex": true,
+	"stageindex": true,
+	"parameterindex": true,
+	"subuvcolumns": true,
+	"subuvrows": true,
+	"columns": true,
+	"rows": true,
+	"frame": true,
+	"startframe": true,
+	"endframe": true,
+	"frameindex": true,
+	"tile": true,
+	"tilex": true,
+	"tiley": true,
+	"tiles": true,
+	"sdfsmoothingradius": true,
+	"smoothingradius": true,
+	"smoothingiterations": true,
+	"kernelradius": true,
+	"kernelsize": true,
+	"poolsizex": true,
+	"poolsizey": true,
+	"maxneighbors": true,
+	"neighborcount": true,
+	"executionorder": true,
+	"priority": true,
+	"channel": true,
+	"bitmask": true,
+	"mask": true,
+}
+
+static func _normalize_param_key(input_name: String) -> String:
+	var s := input_name.strip_edges()
+	if s.begins_with("User."):
+		s = s.trim_prefix("User.")
+	return s.to_lower().replace(" ", "").replace("_", "").replace("-", "").replace("/", "").replace(".", "")
+
+static func is_integer_param(module_name: String, input_name: String, target_type: String = "") -> bool:
+	var tt := target_type.strip_edges().to_lower()
+	if tt in ["int", "int32", "int64", "uint", "uint32", "integer"]:
+		return true
+	if not module_name.is_empty():
+		var live_map: Dictionary = Registry.LIVE_INPUTS.get(module_name, {})
+		if live_map.get(input_name, "") == "int":
+			return true
+	var key := _normalize_param_key(input_name)
+	if INTEGER_PARAM_NAMES.has(key):
+		return true
+	# Do not coerce explicit float multipliers/scales/rates
+	if key.ends_with("mult") or key.ends_with("scale") or key.ends_with("ratio") or key.ends_with("factor") or key.ends_with("rate") or key.ends_with("time") or key.ends_with("duration"):
+		return false
+	for suffix: String in ["iterations", "count", "seed", "index", "columns", "rows", "percell", "maxaxis", "substeps", "groupmask", "spawngroup"]:
+		if key.ends_with(suffix):
+			return true
+	return false
+
+static func is_non_negative_int_param(input_name: String) -> bool:
+	var key := _normalize_param_key(input_name)
+	if key.contains("seed") or key.contains("sortorder") or key.contains("offset"):
+		return false
+	return true
+
 static func infer_value_type(module_name: String, input_name: String, value: Variant, target_type: String = "") -> String:
 	if value is bool:
 		return "bool"
 	if value is int:
 		return "int"
 	if value is float:
+		if is_integer_param(module_name, input_name, target_type):
+			return "int"
 		return "float"
 	if value is Color or is_color_array(input_name, value, target_type):
 		return "color"
@@ -422,6 +520,35 @@ static func input_visible_for_module(module: Resource, input_name: String) -> bo
 			return false
 	return true
 
+const CATEGORY_ORDER := [
+	"Simulation & Grid",
+	"Solver & Pressure",
+	"Emission & Spawn",
+	"Forces & Collision",
+	"Bounds & Boundaries",
+	"Whitewater & Secondary",
+	"Rendering & Material",
+	"Lifecycle & Looping",
+	"Position & Mass",
+	"Lifetime",
+	"Color",
+	"Sprite Attributes",
+	"Mesh Attributes",
+	"Ribbon Attributes",
+	"Box Dimensions",
+	"Surface",
+	"Rotation",
+	"Randomness & Masking",
+	"Looping",
+	"Lifecycle",
+	"Parameter Index 0",
+	"General",
+]
+
+static func category_sort_index(category: String) -> int:
+	var idx := CATEGORY_ORDER.find(category)
+	return idx if idx >= 0 else 999
+
 static func input_group_for_module(module_name: String, input_name: String) -> String:
 	if module_name == "V2/InitializeParticle":
 		if input_name.begins_with("Lifetime"):
@@ -450,7 +577,27 @@ static func input_group_for_module(module_name: String, input_name: String) -> S
 	if module_name.begins_with("DynamicMaterialParameters"):
 		if input_name.contains("Index0") or input_name.begins_with("Param") or input_name == "WriteParameterIndex0":
 			return "Parameter Index 0"
-	return ""
+	return parameter_category(module_name, input_name)
+
+static func parameter_category(_context_name: String, input_name: String) -> String:
+	var key := _normalize_param_key(input_name)
+	if key.contains("whitewater") or key.contains("foam") or key.contains("spray") or key.contains("bubble") or key.contains("splash") or key.contains("secondary"):
+		return "Whitewater & Secondary"
+	if key.contains("pressure") or key.contains("picflip") or key.contains("solver") or key.contains("substep") or key.contains("relaxation") or key.contains("viscosity") or key.contains("divergence") or key.contains("rasterizationgridforvelocity"):
+		return "Solver & Pressure"
+	if key.contains("openboundary") or key.contains("showbounds") or key.contains("bounds") or key.contains("waterheight") or key.contains("killshape") or key.contains("boxsize") or key.contains("sphereradius") or key.contains("planenormal") or key.contains("slab") or key.contains("cone"):
+		return "Bounds & Boundaries"
+	if key.contains("collision") or key.contains("collide") or key.contains("gravity") or key.contains("wind") or key.contains("drag") or key.contains("noise") or key.contains("vortex") or key.contains("velocity") or key.contains("flow") or key.contains("bow") or key.contains("force") or key.contains("attract"):
+		return "Forces & Collision"
+	if key.contains("render") or key.contains("sdf") or key.contains("material") or key.contains("subuv") or key.contains("subimage") or key.contains("sprite") or key.contains("mesh") or key.contains("ribbon") or key.contains("color") or key.contains("alpha") or key.contains("facing") or key.contains("alignment") or key.contains("sort") or key.contains("smooth"):
+		return "Rendering & Material"
+	if key.contains("spawn") or key.contains("particlespercell") or key.contains("preallocation") or key.contains("allocation") or key.contains("maxparticles") or key.contains("burst"):
+		return "Emission & Spawn"
+	if key.contains("grid") or key.contains("cells") or key.contains("resolution") or key.contains("simtarget") or key.contains("localspace") or key.contains("poolsize") or key.contains("kernel") or key.contains("extents"):
+		return "Simulation & Grid"
+	if key.contains("lifetime") or key.contains("loop") or key.contains("inactive") or key.contains("age") or key.contains("kill") or key.contains("seed") or key.contains("random") or key.contains("determinis"):
+		return "Lifecycle & Looping"
+	return "General"
 
 static func dynamic_input_presets(pin_type: String, stage_name: String, input_name: String) -> Array[Dictionary]:
 	var presets: Array[Dictionary] = []

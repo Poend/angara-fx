@@ -125,9 +125,9 @@ func _format_num(v: float) -> String:
 	return "%.2f" % v
 
 func _draw() -> void:
-	draw_rect(Rect2(Vector2.ZERO, size), Color("#11141a"))
+	draw_rect(Rect2(Vector2.ZERO, size), Color("#1d2229"))
 	var chart := _chart_rect()
-	draw_rect(chart, Color("#151921"))
+	draw_rect(chart, Color("#21262e"))
 
 	var font := get_theme_default_font()
 	var label_size: int = maxi(10, roundi(get_theme_default_font_size() * 0.82))
@@ -137,27 +137,27 @@ func _draw() -> void:
 		var f: float = float(i) / 4.0
 		var gy: float = chart.position.y + chart.size.y * f
 		var gx: float = chart.position.x + chart.size.x * f
-		draw_line(Vector2(chart.position.x, gy), Vector2(chart.end.x, gy), Color("#232934"), 1.0)
-		draw_line(Vector2(gx, chart.position.y), Vector2(gx, chart.end.y), Color("#20252f"), 1.0)
+		draw_line(Vector2(chart.position.x, gy), Vector2(chart.end.x, gy), Color("#2c323d"), 1.0)
+		draw_line(Vector2(gx, chart.position.y), Vector2(gx, chart.end.y), Color("#292f39"), 1.0)
 		var val_at: float = _range.end.y - f * _range.size.y
-		draw_string(font, Vector2(4.0, gy + 4.0), _format_num(val_at), HORIZONTAL_ALIGNMENT_RIGHT, chart.position.x - 8.0, label_size, Color("#7d8899"))
+		draw_string(font, Vector2(4.0, gy + 4.0), _format_num(val_at), HORIZONTAL_ALIGNMENT_RIGHT, chart.position.x - 8.0, label_size, Color("#8e98a8"))
 		var time_at: float = _range.position.x + f * _range.size.x
 		var tx: float = clampf(gx - 14.0, chart.position.x, chart.end.x - 28.0)
-		draw_string(font, Vector2(tx, size.y - 5.0), _format_num(time_at), HORIZONTAL_ALIGNMENT_LEFT, 36.0, label_size, Color("#7d8899"))
+		draw_string(font, Vector2(tx, size.y - 5.0), _format_num(time_at), HORIZONTAL_ALIGNMENT_LEFT, 36.0, label_size, Color("#8e98a8"))
 
 	# Zero axis line if inside range
 	if _range.position.y < 0.0 and _range.end.y > 0.0:
 		var zero_y := _to_screen(_range.position.x, 0.0).y
-		draw_line(Vector2(chart.position.x, zero_y), Vector2(chart.end.x, zero_y), Color("#3b4454"), 1.0)
+		draw_line(Vector2(chart.position.x, zero_y), Vector2(chart.end.x, zero_y), Color("#4c5566"), 1.0)
 
-	draw_rect(chart, Color("#2b323e"), false, 1.0)
+	draw_rect(chart, Color("#3c434f"), false, 1.0)
 
 	var keys: Array = curve_value.get("keys", [])
 	if keys.is_empty():
-		draw_string(font, chart.position + Vector2(10.0, chart.size.y * 0.5), "Double-click to add keyframe", HORIZONTAL_ALIGNMENT_LEFT, chart.size.x - 20.0, label_size, Color("#687282"))
+		draw_string(font, chart.position + Vector2(10.0, chart.size.y * 0.5), "Double-click to add keyframe", HORIZONTAL_ALIGNMENT_LEFT, chart.size.x - 20.0, label_size, Color("#646e7e"))
 		return
 
-	# Curve polyline + subtle gradient fill
+	# Curve polyline + subtle fill
 	var curve_pts := PackedVector2Array()
 	var base_y := clampf(_to_screen(_range.position.x, 0.0).y, chart.position.y, chart.end.y)
 	for i in keys.size() - 1:
@@ -183,8 +183,8 @@ func _draw() -> void:
 		fill_pts.append(Vector2(curve_pts[0].x, base_y))
 		fill_pts.append_array(curve_pts)
 		fill_pts.append(Vector2(curve_pts[curve_pts.size() - 1].x, base_y))
-		draw_colored_polygon(fill_pts, Color(0.92, 0.65, 0.25, 0.12))
-		draw_polyline(curve_pts, Color("#efaa44"), 2.2, true)
+		draw_colored_polygon(fill_pts, Color(0.28, 0.55, 0.75, 0.14))
+		draw_polyline(curve_pts, Color("#5a9fd4"), 2.0, true)
 
 	# Tangent handles for selected Cubic key
 	if _selected_key >= 0 and _selected_key < keys.size():
@@ -193,12 +193,12 @@ func _draw() -> void:
 			var center := _to_screen(float(sel.get("time", 0.0)), float(sel.get("value", 0.0)))
 			if _selected_key > 0:
 				var arrive_pos := _tangent_handle_pos(sel, false)
-				draw_line(center, arrive_pos, Color("#38c9b0"), 1.3, true)
-				draw_circle(arrive_pos, 4.5 if _hover_handle == "arrive" else 3.5, Color("#60e5ce"))
+				draw_line(center, arrive_pos, Color("#4aa896"), 1.2, true)
+				draw_circle(arrive_pos, 4.2 if _hover_handle == "arrive" else 3.2, Color("#62bfa9"))
 			if _selected_key < keys.size() - 1:
 				var leave_pos := _tangent_handle_pos(sel, true)
-				draw_line(center, leave_pos, Color("#3898ff"), 1.3, true)
-				draw_circle(leave_pos, 4.5 if _hover_handle == "leave" else 3.5, Color("#6bb5ff"))
+				draw_line(center, leave_pos, Color("#5a9fd4"), 1.2, true)
+				draw_circle(leave_pos, 4.2 if _hover_handle == "leave" else 3.2, Color("#7ab5e3"))
 
 	# Keyframe handles
 	for i in range(keys.size()):
@@ -207,13 +207,13 @@ func _draw() -> void:
 		var is_sel := (i == _selected_key)
 		var is_hov := (i == _hover_key)
 		if is_sel:
-			draw_circle(pt, 7.0, Color(0.22, 0.60, 1.0, 0.35))
-			draw_circle(pt, 5.0, Color("#ffffff"))
-			draw_circle(pt, 3.0, Color("#3898ff"))
+			draw_circle(pt, 6.5, Color(0.28, 0.55, 0.75, 0.35))
+			draw_circle(pt, 4.5, Color("#d8dee9"))
+			draw_circle(pt, 2.8, Color("#478cbf"))
 		elif is_hov:
-			draw_circle(pt, 5.5, Color("#ffe3a8"))
+			draw_circle(pt, 5.0, Color("#d8dee9"))
 		else:
-			draw_circle(pt, 4.2, Color("#f2c26b"))
+			draw_circle(pt, 4.0, Color("#8e98a8"))
 
 	# Live hover/drag coordinate pill
 	if (_drag_mode == "key" and _drag_key >= 0 and _drag_key < keys.size()) or (_hovering_chart and chart.has_point(_hover_pos)):

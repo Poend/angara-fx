@@ -7,24 +7,36 @@ const Metadata = preload("res://addons/angara_fx/editor/module_metadata.gd")
 const Registry = preload("res://addons/angara_fx/modules/module_registry.gd")
 const CurvePlot = preload("res://addons/angara_fx/editor/curve_plot.tscn")
 
-static func build_section_header(parent: Node, title: String, expanded: bool, on_toggle: Callable) -> VBoxContainer:
+static func build_section_header(parent: Node, title: String, expanded: bool, on_toggle: Callable, item_count: int = -1) -> VBoxContainer:
 	var wrapper := VBoxContainer.new()
 	wrapper.add_theme_constant_override("separation", 3)
 	parent.add_child(wrapper)
 
 	var header_panel := PanelContainer.new()
-	header_panel.add_theme_stylebox_override("panel", NiagaraTheme.flat_box(NiagaraTheme.BG_HEADER, 3, 1, NiagaraTheme.BORDER_SUBTLE, 6.0, 3.0))
+	header_panel.add_theme_stylebox_override("panel", NiagaraTheme.flat_box(NiagaraTheme.BG_HEADER, 3, 1, NiagaraTheme.BORDER_SUBTLE, 6.0, 4.0))
 	wrapper.add_child(header_panel)
+
+	var header_row := HBoxContainer.new()
+	header_row.add_theme_constant_override("separation", 4)
+	header_panel.add_child(header_row)
 
 	var btn := Button.new()
 	btn.flat = true
+	btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
 	btn.text = title
 	btn.icon = NiagaraTheme.icon("chevron_down" if expanded else "chevron_right", NiagaraTheme.TEXT_SECONDARY, 12)
 	btn.add_theme_color_override("font_color", NiagaraTheme.TEXT_PRIMARY)
 	btn.add_theme_font_size_override("font_size", 11)
 	NiagaraTheme.apply_ghost_button(btn, Color(1, 1, 1, 0.05), 2.0, 1.0)
-	header_panel.add_child(btn)
+	header_row.add_child(btn)
+
+	if item_count >= 0:
+		var cnt := Label.new()
+		cnt.text = str(item_count)
+		cnt.add_theme_color_override("font_color", NiagaraTheme.TEXT_MUTED)
+		cnt.add_theme_font_size_override("font_size", 10)
+		header_row.add_child(cnt)
 
 	var body := VBoxContainer.new()
 	body.visible = expanded
@@ -39,17 +51,18 @@ static func build_section_header(parent: Node, title: String, expanded: bool, on
 	)
 	return body
 
-static func _make_type_pill(pin_type: String) -> ColorRect:
-	var pill := ColorRect.new()
-	pill.custom_minimum_size = Vector2(3, 14)
-	pill.size_flags_vertical = Control.SIZE_SHRINK_CENTER
-	pill.color = NiagaraTheme.pin_color(pin_type)
-	return pill
+static func _make_type_pill(pin_type: String) -> PanelContainer:
+	var dot := PanelContainer.new()
+	dot.custom_minimum_size = Vector2(6, 12)
+	dot.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	dot.tooltip_text = "Type: " + pin_type
+	dot.add_theme_stylebox_override("panel", NiagaraTheme.flat_box(NiagaraTheme.pin_color(pin_type), 2, 0, Color.TRANSPARENT, 0.0, 0.0))
+	return dot
 
 static func _make_label_cell(label_text: String, raw_name: String, pin_type: String) -> HBoxContainer:
 	var box := HBoxContainer.new()
 	box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	box.size_flags_stretch_ratio = 0.44
+	box.size_flags_stretch_ratio = 0.46
 	box.add_theme_constant_override("separation", 5)
 
 	box.add_child(_make_type_pill(pin_type))
@@ -63,6 +76,15 @@ static func _make_label_cell(label_text: String, raw_name: String, pin_type: Str
 	lbl.add_theme_color_override("font_color", NiagaraTheme.TEXT_PRIMARY)
 	lbl.add_theme_font_size_override("font_size", 11)
 	box.add_child(lbl)
+
+	if pin_type == "int":
+		var int_tag := Label.new()
+		int_tag.text = "INT"
+		int_tag.tooltip_text = "Integer parameter (whole numbers only)"
+		int_tag.add_theme_color_override("font_color", NiagaraTheme.pin_color("int"))
+		int_tag.add_theme_font_size_override("font_size", 9)
+		box.add_child(int_tag)
+
 	return box
 
 static func _entry_occurrence(module: Resource, entry: Resource) -> int:
@@ -100,17 +122,61 @@ static func _variant_from_color(original: Variant, c: Color) -> Variant:
 		return [c.r, c.g, c.b, c.a]
 	return c
 
-static func _create_number_spin(val: Variant, is_int: bool, on_change: Callable) -> SpinBox:
+static func _sanitize_int_text(raw: String, allow_negative: bool) -> String:
+	var out := ""
+	for i in range(raw.length()):
+		var ch := raw[i]
+		if ch >= "0" and ch <= "9":
+			out += ch
+		elif ch == "-" and allow_negative and out.is_empty():
+			out += ch
+		elif ch == "." or ch == ",":
+			break
+	return out
+
+static func _create_number_spin(val: Variant, is_int: bool, on_change: Callable, non_negative: bool = false) -> SpinBox:
 	var spin := SpinBox.new()
 	spin.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	spin.min_value = -1000000000.0
 	spin.max_value = 1000000000.0
 	spin.allow_greater = true
-	spin.allow_lesser = true
-	spin.step = 1.0 if is_int else 0.01
-	spin.update_on_text_changed = false
-	spin.set_value_no_signal(float(val))
-	spin.value_changed.connect(func(n: float): on_change.call(int(round(n)) if is_int else n))
+	if is_int:
+		spin.min_value = 0.0 if non_negative else -1000000000.0
+		spin.allow_lesser = not non_negative
+		spin.step = 1.0
+		spin.rounded = true
+		spin.update_on_text_changed = false
+		var init_i: int = int(round(float(val)))
+		if non_negative and init_i < 0:
+			init_i = 0
+		spin.set_value_no_signal(init_i)
+		var le := spin.get_line_edit()
+		if le != null:
+			le.text = str(init_i)
+			le.text_changed.connect(func(new_text: String):
+				var cleaned := _sanitize_int_text(new_text, not non_negative)
+				if cleaned != new_text:
+					var caret := le.caret_column
+					le.text = cleaned
+					le.caret_column = mini(caret, cleaned.length())
+			)
+		spin.value_changed.connect(func(n: float):
+			var snapped_i: int = int(round(n))
+			if non_negative and snapped_i < 0:
+				snapped_i = 0
+			if not is_equal_approx(spin.value, float(snapped_i)):
+				spin.set_value_no_signal(snapped_i)
+			if le != null and le.text != str(snapped_i):
+				le.text = str(snapped_i)
+			on_change.call(snapped_i)
+		)
+	else:
+		spin.min_value = -1000000000.0
+		spin.allow_lesser = true
+		spin.step = 0.01
+		spin.rounded = false
+		spin.update_on_text_changed = false
+		spin.set_value_no_signal(float(val))
+		spin.value_changed.connect(func(n: float): on_change.call(n))
 	return spin
 
 static func _create_vector_strip(
@@ -317,7 +383,7 @@ static func add_value_control(
 	var vtype := Metadata.infer_value_type(mod_name, label, value, entry.target_type if path.is_empty() else "")
 
 	var row_panel := PanelContainer.new()
-	var row_bg := NiagaraTheme.BG_PANEL if depth == 0 else Color("#161a21")
+	var row_bg := NiagaraTheme.BG_PANEL if depth == 0 else NiagaraTheme.BG_RECESSED
 	row_panel.add_theme_stylebox_override("panel", NiagaraTheme.flat_box(row_bg, 3, 1, NiagaraTheme.BORDER_SUBTLE, 7.0, 4.0))
 	parent.add_child(row_panel)
 
@@ -332,12 +398,17 @@ static func add_value_control(
 	top.add_theme_constant_override("separation", 6)
 	vbox.add_child(top)
 
-	var display_name := label if label.begins_with("User.") or label.begins_with("[") else Metadata.human_input_name(label)
-	top.add_child(_make_label_cell(display_name, label, vtype))
+	var display_name := label.trim_prefix("User.") if label.begins_with("User.") else (label if label.begins_with("[") else Metadata.human_input_name(label))
+	var pin_display_type := vtype
+	if vtype == "reference" and value is Dictionary:
+		var ref_nm := str(value.get("name", ""))
+		if Metadata.is_integer_param(mod_name, label, "") or Metadata.is_integer_param(mod_name, ref_nm, ""):
+			pin_display_type = "int"
+	top.add_child(_make_label_cell(display_name, label, pin_display_type))
 
 	var right := HBoxContainer.new()
 	right.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	right.size_flags_stretch_ratio = 0.56
+	right.size_flags_stretch_ratio = 0.54
 	right.add_theme_constant_override("separation", 4)
 	top.add_child(right)
 
@@ -371,7 +442,9 @@ static func add_value_control(
 		right.add_child(cb)
 		row_panel.set_meta("bool_widget", cb)
 	elif vtype in ["int", "float"]:
-		var spin := _create_number_spin(value, vtype == "int", func(v): workspace._edit_value(entry, path, v))
+		var is_int := (vtype == "int")
+		var non_neg := is_int and Metadata.is_non_negative_int_param(label)
+		var spin := _create_number_spin(value, is_int, func(v): workspace._edit_value(entry, path, v), non_neg)
 		spin.name = "Number"
 		right.add_child(spin)
 		row_panel.set_meta("value_widget", spin)
@@ -445,18 +518,17 @@ static func add_value_control(
 			var pill := PanelContainer.new()
 			pill.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 			var is_user := ref_name.begins_with("User.")
-			var pill_col := NiagaraTheme.PIN_COLORS["reference"] if is_user else NiagaraTheme.CAT_SYSTEM
-			pill.add_theme_stylebox_override("panel", NiagaraTheme.badge_style(Color(pill_col.r, pill_col.g, pill_col.b, 0.16), pill_col, 3, 6.0, 2.0))
+			pill.add_theme_stylebox_override("panel", NiagaraTheme.badge_style(NiagaraTheme.BG_ELEVATED, NiagaraTheme.BORDER_NORMAL, 3, 6.0, 2.0))
 			var pill_btn := Button.new()
 			pill_btn.flat = true
 			pill_btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
 			pill_btn.text = ref_name
 			pill_btn.clip_text = true
 			pill_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
-			pill_btn.icon = NiagaraTheme.icon("link", pill_col, 13)
+			pill_btn.icon = NiagaraTheme.icon("link", NiagaraTheme.TEXT_SECONDARY, 13)
 			pill_btn.add_theme_color_override("font_color", NiagaraTheme.TEXT_PRIMARY)
 			pill_btn.add_theme_font_size_override("font_size", 11)
-			NiagaraTheme.apply_ghost_button(pill_btn, Color(1, 1, 1, 0.06), 2.0, 1.0)
+			NiagaraTheme.apply_ghost_button(pill_btn, Color(1, 1, 1, 0.05), 2.0, 1.0)
 			if is_user:
 				pill_btn.tooltip_text = "Bound to %s (click to highlight in User Parameters)" % ref_name
 				pill_btn.pressed.connect(func(): workspace.focus_user_parameter(ref_name))
@@ -466,7 +538,7 @@ static func add_value_control(
 			var open_btn := Button.new()
 			open_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 			open_btn.text = "Edit in Curves"
-			open_btn.icon = NiagaraTheme.icon("curve", NiagaraTheme.PIN_COLORS["curve"], 14)
+			open_btn.icon = NiagaraTheme.icon("curve", NiagaraTheme.TEXT_SECONDARY, 14)
 			open_btn.pressed.connect(func(): workspace._open_curve_in_tab(entry, path, label))
 			right.add_child(open_btn)
 			children_box.visible = true
@@ -488,8 +560,8 @@ static func add_value_control(
 			call_badge.clip_text = true
 			call_badge.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 			call_badge.text = Metadata.human_module_name(call_name)
-			call_badge.icon = NiagaraTheme.icon("dynamic", NiagaraTheme.PIN_COLORS["call"], 14)
-			NiagaraTheme.apply_pill_button(call_badge, Color("#132b36"), Color("#1e5b73"), 6.0, 2.0)
+			call_badge.icon = NiagaraTheme.icon("dynamic", NiagaraTheme.TEXT_SECONDARY, 14)
+			NiagaraTheme.apply_pill_button(call_badge, NiagaraTheme.BG_ELEVATED, NiagaraTheme.BORDER_NORMAL, 6.0, 2.0)
 			right.add_child(call_badge)
 
 			children_box.visible = true
@@ -498,7 +570,7 @@ static func add_value_control(
 			children_box.add_child(indent)
 			var guide := ColorRect.new()
 			guide.custom_minimum_size = Vector2(2, 0)
-			guide.color = Color("#1e5b73")
+			guide.color = NiagaraTheme.BORDER_NORMAL
 			indent.add_child(guide)
 			var arg_col := VBoxContainer.new()
 			arg_col.size_flags_horizontal = Control.SIZE_EXPAND_FILL

@@ -109,7 +109,7 @@ flat = true
 layout_mode = 2
 size_flags_horizontal = 3
 text = "Render"
-theme_override_colors/font_color = Color(0.90, 0.40, 0.40, 1)
+theme_override_colors/font_color = Color(0.847, 0.871, 0.914, 1)
 theme_override_font_sizes/font_size = 11
 
 [node name="AddRendererMenu" type="MenuButton" parent="Content/Body/Inner/RenderSection/RenderHeader/Row"]

@@ -1,70 +1,74 @@
 @tool
 extends RefCounted
-## Visual tokens, SVG icon cache, and UE5-inspired dark Slate theme for Angara FX.
+## Visual tokens, SVG icon cache, and Godot 4 dark graphite theme with minimal Niagara-only color indicators.
 
-const BG_DEEP := Color("#0e1014")
-const BG_CANVAS := Color("#12151a")
-const BG_RECESSED := Color("#161920")
-const BG_PANEL := Color("#1d2129")
-const BG_HEADER := Color("#252a34")
-const BG_ELEVATED := Color("#2c323e")
-const BG_HOVER := Color("#2c3442")
-const BG_PRESSED := Color("#17283d")
-const BG_INPUT := Color("#13161c")
+# Godot 4 native dark graphite/slate palette
+const BG_DEEP := Color("#1a1e24")
+const BG_CANVAS := Color("#1d2229")
+const BG_RECESSED := Color("#21262e")
+const BG_PANEL := Color("#282d36")
+const BG_HEADER := Color("#252a33")
+const BG_ELEVATED := Color("#2e3440")
+const BG_HOVER := Color("#323842")
+const BG_PRESSED := Color("#263a4f")
+const BG_INPUT := Color("#1b2027")
 
-const BORDER_SUBTLE := Color("#2a303b")
-const BORDER_NORMAL := Color("#373f4e")
-const BORDER_STRONG := Color("#475266")
-const BORDER_FOCUS := Color("#2680eb")
+const BORDER_SUBTLE := Color("#323844")
+const BORDER_NORMAL := Color("#3c434f")
+const BORDER_STRONG := Color("#4c5566")
+const BORDER_FOCUS := Color("#478cbf")
 
-const TEXT_PRIMARY := Color("#e4e8ef")
-const TEXT_SECONDARY := Color("#9ca6b6")
-const TEXT_MUTED := Color("#677181")
+const TEXT_PRIMARY := Color("#d8dee9")
+const TEXT_SECONDARY := Color("#8e98a8")
+const TEXT_MUTED := Color("#646e7e")
 
-# Execution category palette (System / Emitter / Particle / Render)
-const CAT_SYSTEM := Color("#01cafc")
-const CAT_SYSTEM_BG := Color("#0e3948")
-const CAT_SYSTEM_BORDER := Color("#1b738f")
+# Muted UE5 Niagara stage section colors (used ONLY on System Overview stage headers)
+const CAT_SYSTEM := Color("#4b9fb8")
+const CAT_SYSTEM_BG := Color("#232d35")
+const CAT_SYSTEM_BORDER := Color("#3b6475")
 
-const CAT_EMITTER := Color("#f16306")
-const CAT_EMITTER_BG := Color("#46230d")
-const CAT_EMITTER_BORDER := Color("#9e4e1a")
+const CAT_EMITTER := Color("#c47842")
+const CAT_EMITTER_BG := Color("#2d2723")
+const CAT_EMITTER_BORDER := Color("#73523b")
 
-const CAT_PARTICLE := Color("#83da09")
-const CAT_PARTICLE_BG := Color("#253714")
-const CAT_PARTICLE_BORDER := Color("#4b7324")
+const CAT_PARTICLE := Color("#78a65a")
+const CAT_PARTICLE_BG := Color("#252d24")
+const CAT_PARTICLE_BORDER := Color("#4e6640")
 
-const CAT_RENDER := Color("#e66666")
-const CAT_RENDER_BG := Color("#431f23")
-const CAT_RENDER_BORDER := Color("#8f3f45")
+const CAT_RENDER := Color("#b8646a")
+const CAT_RENDER_BG := Color("#2e2426")
+const CAT_RENDER_BORDER := Color("#6e4548")
 
-const SELECT_BG := Color("#1b4675")
-const SELECT_BORDER := Color("#3898ff")
-const ISOLATED := Color("#f5c542")
-const STATUS_WARN := Color("#f5a623")
-const STATUS_ERROR := Color("#e5484d")
-const STATUS_OK := Color("#4cc38a")
+# Godot 4 calm selection and semantic colors
+const SELECT_BG := Color("#2a4763")
+const SELECT_BORDER := Color("#478cbf")
+const SELECT_ACCENT := Color("#5a9fd4")
+const ISOLATED := Color("#c4a04e")
+const STATUS_WARN := Color("#c49a45")
+const STATUS_ERROR := Color("#c45c5c")
+const STATUS_OK := Color("#5f9e7a")
 
-const AXIS_X := Color("#e05252")
-const AXIS_Y := Color("#57c46b")
-const AXIS_Z := Color("#4a9eff")
-const AXIS_W := Color("#a0a8b8")
+const AXIS_X := Color("#c46262")
+const AXIS_Y := Color("#6ea862")
+const AXIS_Z := Color("#5a9fd4")
+const AXIS_W := Color("#8e98a8")
 
+# Muted UE5 Niagara parameter type pin colors (used ONLY on parameter type pin markers)
 const PIN_COLORS := {
-	"float": Color("#6bd968"),
-	"int": Color("#38c9b0"),
-	"bool": Color("#e05252"),
-	"vec2": Color("#f5c842"),
-	"vec3": Color("#f5c842"),
-	"vec4": Color("#f5c842"),
-	"position": Color("#f5c842"),
-	"color": Color("#56a8ff"),
-	"enum": Color("#39b8d6"),
-	"curve": Color("#e8923f"),
-	"call": Color("#2ec4e6"),
-	"reference": Color("#a378f5"),
-	"string": Color("#d183c9"),
-	"unknown": Color("#7c8798"),
+	"float": Color("#6ea862"),
+	"int": Color("#4aa896"),
+	"bool": Color("#b85858"),
+	"vec2": Color("#c9a84c"),
+	"vec3": Color("#c9a84c"),
+	"vec4": Color("#c9a84c"),
+	"position": Color("#c9a84c"),
+	"color": Color("#5a9fd4"),
+	"enum": Color("#5c92a8"),
+	"curve": Color("#c48a47"),
+	"call": Color("#5a9fd4"),
+	"reference": Color("#8f7db8"),
+	"string": Color("#8e98a8"),
+	"unknown": Color("#646e7e"),
 }
 
 const SVG_ICONS := {
@@ -171,24 +175,24 @@ static func flat_box(
 
 static func node_card_style(is_system: bool, is_selected: bool, is_isolated: bool, is_disabled: bool) -> StyleBoxFlat:
 	var sb := StyleBoxFlat.new()
-	sb.bg_color = Color("#191e26") if is_selected else (Color("#13161b") if is_disabled else Color("#181c23"))
-	sb.corner_radius_top_left = 5
-	sb.corner_radius_top_right = 5
-	sb.corner_radius_bottom_left = 5
-	sb.corner_radius_bottom_right = 5
-	sb.border_width_left = 2 if is_selected else 1
-	sb.border_width_top = 2 if is_selected else 1
-	sb.border_width_right = 2 if is_selected else 1
-	sb.border_width_bottom = 2 if is_selected else 1
+	sb.bg_color = BG_PANEL if not is_disabled else BG_RECESSED
+	sb.corner_radius_top_left = 4
+	sb.corner_radius_top_right = 4
+	sb.corner_radius_bottom_left = 4
+	sb.corner_radius_bottom_right = 4
+	sb.border_width_left = 1
+	sb.border_width_top = 1
+	sb.border_width_right = 1
+	sb.border_width_bottom = 1
 	if is_isolated:
 		sb.border_color = ISOLATED
 	elif is_selected:
-		sb.border_color = CAT_SYSTEM if is_system else SELECT_BORDER
+		sb.border_color = SELECT_BORDER
 	else:
-		sb.border_color = CAT_SYSTEM_BORDER if is_system else (Color("#303642") if is_disabled else BORDER_NORMAL)
-	sb.shadow_color = Color(0, 0, 0, 0.42)
-	sb.shadow_size = 6 if is_selected else 4
-	sb.shadow_offset = Vector2(0, 2)
+		sb.border_color = BORDER_SUBTLE if is_disabled else BORDER_NORMAL
+	sb.shadow_color = Color(0, 0, 0, 0.28)
+	sb.shadow_size = 4 if is_selected else 2
+	sb.shadow_offset = Vector2(0, 1)
 	sb.content_margin_left = 0.0
 	sb.content_margin_right = 0.0
 	sb.content_margin_top = 0.0
@@ -197,14 +201,14 @@ static func node_card_style(is_system: bool, is_selected: bool, is_isolated: boo
 
 static func node_header_style(is_system: bool, is_selected: bool, is_disabled: bool) -> StyleBoxFlat:
 	var sb := StyleBoxFlat.new()
-	if is_system:
-		sb.bg_color = Color("#124859") if is_selected else CAT_SYSTEM_BG
-	elif is_disabled:
-		sb.bg_color = Color("#24272e")
+	if is_disabled:
+		sb.bg_color = BG_RECESSED
+	elif is_selected:
+		sb.bg_color = BG_ELEVATED
 	else:
-		sb.bg_color = Color("#5a2d10") if is_selected else CAT_EMITTER_BG
-	sb.corner_radius_top_left = 4
-	sb.corner_radius_top_right = 4
+		sb.bg_color = BG_HEADER
+	sb.corner_radius_top_left = 3
+	sb.corner_radius_top_right = 3
 	sb.border_width_bottom = 2
 	sb.border_color = CAT_SYSTEM if is_system else (TEXT_MUTED if is_disabled else CAT_EMITTER)
 	sb.content_margin_left = 6.0
@@ -215,8 +219,8 @@ static func node_header_style(is_system: bool, is_selected: bool, is_disabled: b
 
 static func stage_header_style(accent: Color, selected: bool) -> StyleBoxFlat:
 	var sb := StyleBoxFlat.new()
-	sb.bg_color = Color("#252d3a") if selected else Color("#1e232c")
-	sb.border_width_left = 3
+	sb.bg_color = SELECT_BG if selected else BG_HEADER
+	sb.border_width_left = 2
 	sb.border_color = accent
 	sb.corner_radius_top_left = 2
 	sb.corner_radius_top_right = 2
@@ -228,29 +232,37 @@ static func stage_header_style(accent: Color, selected: bool) -> StyleBoxFlat:
 	sb.content_margin_bottom = 3.0
 	return sb
 
-static func module_row_style(accent: Color, selected: bool, hovered: bool = false) -> StyleBoxFlat:
+static func module_row_style(_accent: Color, selected: bool, hovered: bool = false) -> StyleBoxFlat:
 	var sb := StyleBoxFlat.new()
 	if selected:
-		sb.bg_color = Color("#1c3f68")
+		sb.bg_color = SELECT_BG
 		sb.border_color = SELECT_BORDER
+		sb.border_width_left = 1
+		sb.border_width_right = 1
+		sb.border_width_top = 1
+		sb.border_width_bottom = 1
 	elif hovered:
-		sb.bg_color = Color("#242a35")
-		sb.border_color = accent
+		sb.bg_color = BG_HOVER
+		sb.border_color = BORDER_NORMAL
+		sb.border_width_left = 1
+		sb.border_width_right = 1
+		sb.border_width_top = 1
+		sb.border_width_bottom = 1
 	else:
-		sb.bg_color = Color("#171b22")
-		sb.border_color = Color(accent.r, accent.g, accent.b, 0.55)
-	sb.border_width_left = 3
-	sb.border_width_right = 1 if selected else 0
-	sb.border_width_top = 1 if selected else 0
-	sb.border_width_bottom = 1 if selected else 0
+		sb.bg_color = BG_RECESSED
+		sb.border_color = BORDER_SUBTLE
+		sb.border_width_left = 1
+		sb.border_width_right = 1
+		sb.border_width_top = 1
+		sb.border_width_bottom = 1
 	sb.corner_radius_top_left = 2
 	sb.corner_radius_top_right = 2
 	sb.corner_radius_bottom_left = 2
 	sb.corner_radius_bottom_right = 2
 	sb.content_margin_left = 6.0
 	sb.content_margin_right = 5.0
-	sb.content_margin_top = 3.0
-	sb.content_margin_bottom = 3.0
+	sb.content_margin_top = 2.0
+	sb.content_margin_bottom = 2.0
 	return sb
 
 static func badge_style(bg: Color, border_col: Color = Color.TRANSPARENT, radius: int = 3, pad_x: float = 6.0, pad_y: float = 2.0) -> StyleBoxFlat:
@@ -265,7 +277,7 @@ static func apply_ghost_button(button: Button, hover_bg: Color = BG_HOVER, pad_x
 
 static func apply_pill_button(button: Button, bg: Color, border_col: Color = BORDER_NORMAL, pad_x: float = 7.0, pad_y: float = 3.0) -> void:
 	button.add_theme_stylebox_override("normal", flat_box(bg, 3, 1, border_col, pad_x, pad_y))
-	button.add_theme_stylebox_override("hover", flat_box(bg.lightened(0.1), 3, 1, border_col.lightened(0.15), pad_x, pad_y))
+	button.add_theme_stylebox_override("hover", flat_box(bg.lightened(0.08), 3, 1, border_col.lightened(0.12), pad_x, pad_y))
 	button.add_theme_stylebox_override("pressed", flat_box(SELECT_BG, 3, 1, SELECT_BORDER, pad_x, pad_y))
 	button.add_theme_stylebox_override("disabled", flat_box(BG_RECESSED, 3, 1, BORDER_SUBTLE, pad_x, pad_y))
 	button.add_theme_stylebox_override("focus", flat_box(bg, 3, 1, BORDER_FOCUS, pad_x, pad_y))
@@ -281,11 +293,11 @@ static func build_workspace_theme(editor_scale: float = 1.0) -> Theme:
 	# Buttons
 	t.set_font_size("font_size", "Button", roundi(12.0 * s))
 	t.set_color("font_color", "Button", TEXT_PRIMARY)
-	t.set_color("font_hover_color", "Button", Color.WHITE)
-	t.set_color("font_pressed_color", "Button", Color.WHITE)
+	t.set_color("font_hover_color", "Button", Color("#eef2f8"))
+	t.set_color("font_pressed_color", "Button", Color("#eef2f8"))
 	t.set_color("font_disabled_color", "Button", TEXT_MUTED)
 	t.set_stylebox("normal", "Button", flat_box(BG_ELEVATED, 3, 1, BORDER_NORMAL, 8.0 * s, 4.0 * s))
-	t.set_stylebox("hover", "Button", flat_box(Color("#353c4b"), 3, 1, BORDER_STRONG, 8.0 * s, 4.0 * s))
+	t.set_stylebox("hover", "Button", flat_box(BG_HOVER, 3, 1, BORDER_STRONG, 8.0 * s, 4.0 * s))
 	t.set_stylebox("pressed", "Button", flat_box(SELECT_BG, 3, 1, SELECT_BORDER, 8.0 * s, 4.0 * s))
 	t.set_stylebox("disabled", "Button", flat_box(BG_RECESSED, 3, 1, BORDER_SUBTLE, 8.0 * s, 4.0 * s))
 	t.set_stylebox("focus", "Button", flat_box(BG_ELEVATED, 3, 1, BORDER_FOCUS, 8.0 * s, 4.0 * s))
@@ -299,8 +311,9 @@ static func build_workspace_theme(editor_scale: float = 1.0) -> Theme:
 	t.set_stylebox("focus", "OptionButton", flat_box(BG_INPUT, 3, 1, BORDER_FOCUS, 7.0 * s, 3.0 * s))
 
 	t.set_font_size("font_size", "MenuButton", roundi(12.0 * s))
+	t.set_color("font_color", "MenuButton", TEXT_PRIMARY)
 	t.set_stylebox("normal", "MenuButton", flat_box(BG_ELEVATED, 3, 1, BORDER_NORMAL, 8.0 * s, 4.0 * s))
-	t.set_stylebox("hover", "MenuButton", flat_box(Color("#353c4b"), 3, 1, BORDER_STRONG, 8.0 * s, 4.0 * s))
+	t.set_stylebox("hover", "MenuButton", flat_box(BG_HOVER, 3, 1, BORDER_STRONG, 8.0 * s, 4.0 * s))
 	t.set_stylebox("pressed", "MenuButton", flat_box(SELECT_BG, 3, 1, SELECT_BORDER, 8.0 * s, 4.0 * s))
 
 	# LineEdit
@@ -330,22 +343,22 @@ static func build_workspace_theme(editor_scale: float = 1.0) -> Theme:
 	t.set_stylebox("hover_pressed", "CheckButton", flat_box(BG_HOVER, 3, 1, BORDER_NORMAL, 6.0, 3.0))
 
 	# Panels
-	t.set_stylebox("panel", "PanelContainer", flat_box(BG_PANEL, 4, 1, BORDER_SUBTLE, 0.0, 0.0))
+	t.set_stylebox("panel", "PanelContainer", flat_box(BG_RECESSED, 3, 1, BORDER_SUBTLE, 0.0, 0.0))
 	t.set_stylebox("panel", "Panel", flat_box(BG_RECESSED, 3, 1, BORDER_SUBTLE, 4.0, 4.0))
 
 	# TabContainer & TabBar
 	t.set_font_size("font_size", "TabContainer", roundi(12.0 * s))
-	t.set_color("font_selected_color", "TabContainer", Color.WHITE)
+	t.set_color("font_selected_color", "TabContainer", TEXT_PRIMARY)
 	t.set_color("font_unselected_color", "TabContainer", TEXT_SECONDARY)
 	t.set_color("font_hovered_color", "TabContainer", TEXT_PRIMARY)
 	t.set_stylebox("panel", "TabContainer", flat_box(BG_RECESSED, 0, 1, BORDER_SUBTLE, 6.0 * s, 6.0 * s))
-	t.set_stylebox("tabbar_background", "TabContainer", flat_box(BG_DEEP, 0, 0, Color.TRANSPARENT, 4.0, 0.0))
+	t.set_stylebox("tabbar_background", "TabContainer", flat_box(BG_CANVAS, 0, 0, Color.TRANSPARENT, 4.0, 0.0))
 	var tab_active := flat_box(BG_RECESSED, 3, 0, Color.TRANSPARENT, 10.0 * s, 5.0 * s)
 	tab_active.corner_radius_bottom_left = 0
 	tab_active.corner_radius_bottom_right = 0
 	tab_active.border_width_top = 2
 	tab_active.border_color = SELECT_BORDER
-	var tab_inactive := flat_box(Color("#12151b"), 3, 0, Color.TRANSPARENT, 10.0 * s, 5.0 * s)
+	var tab_inactive := flat_box(BG_DEEP, 3, 0, Color.TRANSPARENT, 10.0 * s, 5.0 * s)
 	tab_inactive.corner_radius_bottom_left = 0
 	tab_inactive.corner_radius_bottom_right = 0
 	var tab_hover := flat_box(BG_PANEL, 3, 0, Color.TRANSPARENT, 10.0 * s, 5.0 * s)
@@ -357,9 +370,9 @@ static func build_workspace_theme(editor_scale: float = 1.0) -> Theme:
 	t.set_stylebox("tab_focus", "TabContainer", tab_active)
 
 	# Scrollbars
-	var sb_track := flat_box(Color(0.06, 0.07, 0.09, 0.7), 0, 0, Color.TRANSPARENT, 2.0, 2.0)
-	var sb_grab := flat_box(Color("#38404f"), 4, 0, Color.TRANSPARENT, 3.0, 3.0)
-	var sb_grab_hl := flat_box(Color("#525e73"), 4, 0, Color.TRANSPARENT, 3.0, 3.0)
+	var sb_track := flat_box(Color("#191d23"), 0, 0, Color.TRANSPARENT, 2.0, 2.0)
+	var sb_grab := flat_box(Color("#3b424f"), 4, 0, Color.TRANSPARENT, 3.0, 3.0)
+	var sb_grab_hl := flat_box(Color("#505a6b"), 4, 0, Color.TRANSPARENT, 3.0, 3.0)
 	for sb_type in ["VScrollBar", "HScrollBar"]:
 		t.set_stylebox("scroll", sb_type, sb_track)
 		t.set_stylebox("grabber", sb_type, sb_grab)
@@ -373,7 +386,7 @@ static func build_workspace_theme(editor_scale: float = 1.0) -> Theme:
 	# PopupMenu
 	t.set_font_size("font_size", "PopupMenu", roundi(12.0 * s))
 	t.set_color("font_color", "PopupMenu", TEXT_PRIMARY)
-	t.set_color("font_hover_color", "PopupMenu", Color.WHITE)
+	t.set_color("font_hover_color", "PopupMenu", Color("#eef2f8"))
 	t.set_color("font_disabled_color", "PopupMenu", TEXT_MUTED)
 	t.set_color("font_separator_color", "PopupMenu", TEXT_SECONDARY)
 	t.set_stylebox("panel", "PopupMenu", flat_box(BG_PANEL, 4, 1, BORDER_NORMAL, 4.0, 4.0))

@@ -101,6 +101,7 @@ layout_mode = 2
 min_value = 0.0
 max_value = 32.0
 step = 1.0
+rounded = true
 allow_greater = true
 
 [node name="Source" type="Label" parent="Fields"]

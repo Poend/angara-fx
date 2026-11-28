@@ -23,9 +23,9 @@ compositor_effects = Array[CompositorEffect]([SubResource("NativeSurfacePass"), 
 
 [sub_resource type="Environment" id="Environment"]
 background_mode = 1
-background_color = Color(0.055, 0.065, 0.085, 1)
+background_color = Color(0.114, 0.133, 0.161, 1)
 ambient_light_source = 2
-ambient_light_color = Color(0.7, 0.77, 0.9, 1)
+ambient_light_color = Color(0.76, 0.80, 0.88, 1)
 ambient_light_energy = 0.65
 tonemap_mode = 2
 
@@ -37,19 +37,19 @@ material = SubResource("GridMaterial")
 size = Vector2(20, 20)
 
 [sub_resource type="StyleBoxFlat" id="Background"]
-bg_color = Color(0.055, 0.063, 0.078, 1)
+bg_color = Color(0.102, 0.118, 0.141, 1)
 
 [sub_resource type="StyleBoxFlat" id="HudBox"]
-bg_color = Color(0.06, 0.075, 0.1, 0.78)
+bg_color = Color(0.114, 0.133, 0.161, 0.84)
 border_width_left = 1
 border_width_top = 1
 border_width_right = 1
 border_width_bottom = 1
-border_color = Color(0.22, 0.26, 0.33, 0.85)
-corner_radius_top_left = 4
-corner_radius_top_right = 4
-corner_radius_bottom_left = 4
-corner_radius_bottom_right = 4
+border_color = Color(0.235, 0.263, 0.310, 0.9)
+corner_radius_top_left = 3
+corner_radius_top_right = 3
+corner_radius_bottom_left = 3
+corner_radius_bottom_right = 3
 content_margin_left = 6.0
 content_margin_top = 3.0
 content_margin_right = 6.0
@@ -94,7 +94,7 @@ stretch_mode = 5
 [node name="Brand" type="Label" parent="Layout/ToolbarBar/ToolbarRow/Toolbar"]
 layout_mode = 2
 text = "ANGARA FX"
-theme_override_colors/font_color = Color(0.0, 0.79, 0.99, 1)
+theme_override_colors/font_color = Color(0.847, 0.871, 0.914, 1)
 theme_override_font_sizes/font_size = 13
 
 [node name="Sep1" type="VSeparator" parent="Layout/ToolbarBar/ToolbarRow/Toolbar"]
@@ -813,9 +813,10 @@ theme_override_constants/separation = 6
 
 [node name="SelectionStripe" type="ColorRect" parent="Layout/MainSplit/Columns/WorkSplit/Right/VBox/SelectionHeaderCard/HeaderRow"]
 unique_name_in_owner = true
+visible = false
 layout_mode = 2
-custom_minimum_size = Vector2(4, 0)
-color = Color(0.0, 0.79, 0.99, 1)
+custom_minimum_size = Vector2(3, 0)
+color = Color(0.278, 0.549, 0.749, 1)
 
 [node name="Titles" type="VBoxContainer" parent="Layout/MainSplit/Columns/WorkSplit/Right/VBox/SelectionHeaderCard/HeaderRow"]
 layout_mode = 2
@@ -828,7 +829,7 @@ layout_mode = 2
 text = "SELECTION"
 clip_text = true
 text_overrun_behavior = 3
-theme_override_colors/font_color = Color(0.61, 0.65, 0.71, 1)
+theme_override_colors/font_color = Color(0.557, 0.596, 0.659, 1)
 theme_override_font_sizes/font_size = 10
 
 [node name="DetailsTitle" type="Label" parent="Layout/MainSplit/Columns/WorkSplit/Right/VBox/SelectionHeaderCard/HeaderRow/Titles"]
@@ -851,11 +852,38 @@ theme_override_constants/margin_right = 6
 theme_override_constants/margin_top = 2
 theme_override_constants/margin_bottom = 2
 
-[node name="DetailsSearch" type="LineEdit" parent="Layout/MainSplit/Columns/WorkSplit/Right/VBox/DetailsSearchWrap"]
+[node name="SearchRow" type="HBoxContainer" parent="Layout/MainSplit/Columns/WorkSplit/Right/VBox/DetailsSearchWrap"]
+layout_mode = 2
+theme_override_constants/separation = 4
+
+[node name="DetailsSearch" type="LineEdit" parent="Layout/MainSplit/Columns/WorkSplit/Right/VBox/DetailsSearchWrap/SearchRow"]
 unique_name_in_owner = true
 layout_mode = 2
+size_flags_horizontal = 3
 placeholder_text = "Filter properties…"
 clear_button_enabled = true
+
+[node name="ToggleAllSections" type="Button" parent="Layout/MainSplit/Columns/WorkSplit/Right/VBox/DetailsSearchWrap/SearchRow"]
+unique_name_in_owner = true
+visible = false
+layout_mode = 2
+text = "▾"
+tooltip_text = "Collapse or expand all parameter categories"
+
+[node name="DetailsCategoryBar" type="MarginContainer" parent="Layout/MainSplit/Columns/WorkSplit/Right/VBox"]
+unique_name_in_owner = true
+visible = false
+layout_mode = 2
+theme_override_constants/margin_left = 6
+theme_override_constants/margin_right = 6
+theme_override_constants/margin_top = 0
+theme_override_constants/margin_bottom = 2
+
+[node name="DetailsCategories" type="HFlowContainer" parent="Layout/MainSplit/Columns/WorkSplit/Right/VBox/DetailsCategoryBar"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_constants/h_separation = 4
+theme_override_constants/v_separation = 4
 
 [node name="DetailsScroll" type="ScrollContainer" parent="Layout/MainSplit/Columns/WorkSplit/Right/VBox"]
 layout_mode = 2

@@ -266,11 +266,11 @@ func _gui_input(event: InputEvent) -> void:
 			accept_event()
 
 func _draw() -> void:
-	draw_rect(Rect2(Vector2.ZERO, size), Color("#111419"))
+	draw_rect(Rect2(Vector2.ZERO, size), Color("#1d2229"))
 	var step: float = MINOR_GRID * zoom
 	if step >= 8.0:
-		var minor_alpha := clampf((step - 8.0) / 14.0, 0.0, 0.42)
-		var minor_col := Color(0.18, 0.21, 0.26, minor_alpha)
+		var minor_alpha := clampf((step - 8.0) / 14.0, 0.0, 0.35)
+		var minor_col := Color(0.24, 0.28, 0.34, minor_alpha)
 		var ox := fposmod(pan.x, step)
 		var oy := fposmod(pan.y, step)
 		var nx := int(size.x / step) + 2
@@ -284,7 +284,7 @@ func _draw() -> void:
 
 	var major_step: float = MINOR_GRID * float(MAJOR_GRID_EVERY) * zoom
 	if major_step >= 12.0:
-		var major_col := Color("#1c212b")
+		var major_col := Color("#272d37")
 		var mox := fposmod(pan.x, major_step)
 		var moy := fposmod(pan.y, major_step)
 		for ix in range(int(size.x / major_step) + 2):
@@ -320,8 +320,8 @@ func _draw() -> void:
 		var selected := bool(card.get_meta("selected", false))
 		var isolated := bool(card.get_meta("isolated", false))
 		var enabled := bool(card.get_meta("enabled", true))
-		var wire_col := Color("#f5c542") if isolated else (Color("#3898ff") if selected else (Color("#3b6d85") if enabled else Color("#2d333d")))
-		var wire_width := 2.4 if (selected or isolated) else 1.7
+		var wire_col := Color("#c4a04e") if isolated else (Color("#478cbf") if selected else (Color("#4c5566") if enabled else Color("#323844")))
+		var wire_width := 2.0 if (selected or isolated) else 1.4
 		var tangent := clampf(absf(dst.x - src.x) * 0.45, 36.0 * zoom, 150.0 * zoom)
 		var p1 := src + Vector2(tangent, 0.0)
 		var p2 := dst - Vector2(tangent, 0.0)
@@ -333,5 +333,5 @@ func _draw() -> void:
 			var pt := (u * u * u) * src + (3.0 * u * u * t) * p1 + (3.0 * u * t * t) * p2 + (t * t * t) * dst
 			pts.append(pt)
 		draw_polyline(pts, wire_col, wire_width, true)
-		draw_circle(src, 3.6 * zoom, Color("#01cafc"))
-		draw_circle(dst, 3.6 * zoom, wire_col)
+		draw_circle(src, 3.0 * zoom, Color("#646e7e"))
+		draw_circle(dst, 3.0 * zoom, wire_col)
