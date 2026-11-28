@@ -845,7 +845,7 @@ void apply_rfx_transport(uint idx, vec3 pos_pre, inout vec3 pos, inout vec3 vel,
     float shell = 1.0 - smoothstep(7.0, 34.0, abs(radial - 49.0));
     float flank = smoothstep(-10.0, 28.0, axial) * (1.0 - smoothstep(36.0, 63.0, abs(lateral)));
     float lift = clamp((speed - 65.0) / 180.0, 0.0, 1.0) * wet * shell * flank;
-    float return_scale = (in_motion.x > 0.0) ? 0.45 : 1.0;
+    float return_scale = (in_motion.x > 0.0) ? 0.58 : 1.0;
     lift *= return_scale;
     float rim = clamp(abs(lateral) / 53.0, 0.0, 1.0);
     float h = fract(sin(float(idx % 16381u) * 12.9898) * 43758.5453);
@@ -891,6 +891,10 @@ void apply_rfx_transport(uint idx, vec3 pos_pre, inout vec3 pos, inout vec3 vel,
         primary_mark = 2.0;
     }
     rfx_f.f[idx].site_pad = vec4(out_shift, primary_mark);
+    if (in_centre.z > 20.0 && speed < 95.0 && abs(out_shift.x) > 260.0) {
+        // Damp excess end-wall sloshing during Shot A sphere dwell (A080-A105) without affecting B/C/D/E
+        out_res *= exp(-1.6 * dt_s);
+    }
 
     vec3 rel_ue = out_shift - orig_ue;
     pos = vec3(rel_ue.y, rel_ue.z, -rel_ue.x) * 0.01;
@@ -1137,7 +1141,7 @@ void main() {
     if (energy <= 0.03) return;
 
     uint seed = uint(pc.limits_seed.z) ^ (uint(cell) * 747796405u) ^ (uint(pc.limits_seed.w) * 2654435761u);
-    float high_crest_damp = high_crest ? 2.40 : (active_col_emit ? 2.85 : 0.015);
+    float high_crest_damp = high_crest ? 2.65 : (active_col_emit ? 3.10 : 0.015);
     float prob = clamp(energy * pc.bmax_mult.w * pc.bmin_dt.w * 13.5 * high_crest_damp, 0.0, 0.95);
     if (rand01(seed) >= prob) return;
 
@@ -1161,7 +1165,7 @@ void main() {
     // Classify initial state: 0=spray (air/crest with upward/fast motion), 1=foam (surface), 2=bubble (submerged)
     float st = 1.0;
     float r_st = rand01(seed);
-    float spray_prob = high_crest ? 0.92 : ((active_col_emit && col_spd > 0.85 && spd > 1.30) ? 0.52 : 0.08);
+    float spray_prob = high_crest ? 0.94 : ((active_col_emit && col_spd > 0.70 && spd > 1.15 && wpos_cell.y < 0.52) ? 0.65 : ((active_col_emit && col_spd > 0.85 && spd > 1.35) ? 0.38 : 0.08));
     if (sdf_m > fband * 0.65 || (near_air && sdf_m > -fband * 0.40 && (pvel.y > 0.90 || (spd > 0.65 && r_st < spray_prob)))) {
         st = 0.0;
         // High bow crests carry natural spindrift/sheet arc; low foot wakes cap vertical kick so E410/E435 stay compact while D324 stays active
@@ -1269,9 +1273,9 @@ void main() {
     }
 
     vec4 vt = sample_vel_type(uvw, pc.gsize_max.xyz);
-    if (st == 1 && length(vt.xyz) < 0.22) {
-        // Gentle extra foam decay only in nearly still water (< 0.22 m/s) so active D/E wakes retain foam
-        age += dt * max(rate, 0.05) * 0.90;
+    if (st == 1 && length(vt.xyz) < 0.35) {
+        // Balanced calm-water foam decay (< 0.35 m/s) trims A097/StopTest without starving active D/E wakes
+        age += dt * max(rate, 0.05) * 1.65;
         if (age >= life) {
             sec.p[idx].state_size_seed_alive.w = 0.0;
             imageStore(pack_img, tc0, vec4(0.0));
