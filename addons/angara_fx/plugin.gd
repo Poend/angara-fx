@@ -22,6 +22,8 @@ func _resource_saved(resource: Resource) -> void:
 func _exit_tree() -> void:
 	resource_saved.disconnect(_resource_saved)
 	if is_instance_valid(workspace):
+		if workspace.has_method("dock_back_to_editor"):
+			workspace.dock_back_to_editor()
 		workspace.preserve_session()
 		workspace.queue_free()
 	workspace = null
@@ -36,8 +38,13 @@ func _get_plugin_icon() -> Texture2D:
 	return EditorInterface.get_editor_theme().get_icon("GPUParticles3D", "EditorIcons")
 
 func _make_visible(visible: bool) -> void:
-	if is_instance_valid(workspace):
-		workspace.visible = visible
+	if not is_instance_valid(workspace):
+		return
+	if workspace.has_method("is_floating_window") and workspace.is_floating_window():
+		if visible and workspace.has_method("focus_floating_window"):
+			workspace.focus_floating_window()
+		return
+	workspace.visible = visible
 
 func _handles(object: Object) -> bool:
 	return object is Resource and object.get_script() == load("res://addons/angara_fx/document/nb_effect.gd")
@@ -51,8 +58,10 @@ func _save_external_data() -> void:
 		workspace.preserve_session()
 
 func _get_unsaved_status(_for_scene: String) -> String:
-	if is_instance_valid(workspace) and workspace.is_dirty():
-		if not workspace.recovery_error.is_empty():
-			return "Angara FX has unsaved changes and draft recovery failed. Save the effect to a writable location before closing: " + workspace.recovery_error
-		return "Angara FX has unsaved effect changes. Save the effect, or restore its text recovery draft on the next plugin activation."
+	if is_instance_valid(workspace):
+		var dirty := workspace.has_any_dirty_tab() if workspace.has_method("has_any_dirty_tab") else workspace.is_dirty()
+		if dirty:
+			if not workspace.recovery_error.is_empty():
+				return "Angara FX has unsaved changes and draft recovery failed. Save the effect to a writable location before closing: " + workspace.recovery_error
+			return "Angara FX has unsaved effect changes. Save the effect, or restore its text recovery draft on the next plugin activation."
 	return ""

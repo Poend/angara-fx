@@ -6,6 +6,7 @@ signal document_state_changed
 const Effect = preload("res://addons/angara_fx/document/nb_effect.gd")
 const SavedEffects = preload("res://addons/angara_fx/runtime/saved_effects.gd")
 const Emitter = preload("res://addons/angara_fx/document/nb_emitter.gd")
+const EmitterAsset = preload("res://addons/angara_fx/document/nb_emitter_asset.gd")
 const Stage = preload("res://addons/angara_fx/document/nb_stage.gd")
 const Renderer = preload("res://addons/angara_fx/document/nb_renderer.gd")
 const InputResource = preload("res://addons/angara_fx/document/nb_input.gd")
@@ -17,6 +18,7 @@ const GraphStage = preload("res://addons/angara_fx/editor/graph_stage.tscn")
 const GraphProperty = preload("res://addons/angara_fx/editor/graph_property_row.tscn")
 const StackRow = preload("res://addons/angara_fx/editor/stack_row.tscn")
 const ModuleClipboard = preload("res://addons/angara_fx/editor/module_clipboard.gd")
+const EmitterClipboard = preload("res://addons/angara_fx/editor/emitter_clipboard.gd")
 const Fingerprint = preload("res://addons/angara_fx/editor/document_fingerprint.gd")
 const TimelineModel = preload("res://addons/angara_fx/editor/timeline_model.gd")
 const PreviewFraming = preload("res://addons/angara_fx/editor/preview_framing.gd")
@@ -103,6 +105,17 @@ var _active_curve_path: Array = []
 var _active_curve_label: String = ""
 var _syncing_curve_toolbar: bool = false
 var _pending_bind_target: Resource = null
+var _emitter_to_save: Resource = null
+
+# Multi-system tabs (zero-overhead: only the active tab uses the shared SubViewport & EffectPlayer)
+var _tabs: Array[Dictionary] = []
+var _active_tab_index: int = -1
+var _next_tab_id: int = 1
+
+# Separate OS window undocking state
+var _floating_window: Window = null
+var _dock_parent: Node = null
+var _dock_index: int = -1
 
 func _ready() -> void:
 	_apply_niagara_theme()
@@ -114,13 +127,15 @@ func _ready() -> void:
 	_refresh_all()
 
 func _connect_signals() -> void:
-	%NewEffect.pressed.connect(_request_action.bind(_new_effect))
+	%NewEffect.pressed.connect(_new_effect)
 	%OpenEffect.pressed.connect(func(): %OpenDialog.popup_centered_ratio(0.8))
 	%SaveEffect.pressed.connect(save_document)
 	%SaveAsEffect.pressed.connect(_show_save_dialog)
 	%SavePlayerScene.pressed.connect(_show_player_scene_dialog)
 	%PlayerSceneDialog.file_selected.connect(_save_player_scene)
+	%UndockWindow.pressed.connect(toggle_separate_window)
 	%FocusWorkspace.pressed.connect(_toggle_workspace_focus)
+	%NewTabBtn.pressed.connect(_new_effect)
 	%UndoEdit.pressed.connect(func(): history.undo(); _refresh_all())
 	%RedoEdit.pressed.connect(func(): history.redo(); _refresh_all())
 	%CompileBadge.pressed.connect(func(): %BottomSplit.current_tab = 2)
@@ -137,9 +152,12 @@ func _connect_signals() -> void:
 	%Overview.navigation_changed.connect(func(_value): _cache_session_layout())
 	%Overview.canvas_context_menu_requested.connect(_show_canvas_context_menu)
 	%Overview.canvas_background_clicked.connect(func(): _select_emitter(null))
+	%Overview.emitter_file_dropped.connect(func(path: String): load_emitter_from_file(path))
 
-	%OpenDialog.file_selected.connect(func(path): _request_action(_open_file.bind(path)))
+	%OpenDialog.file_selected.connect(func(path): _open_file(path))
 	%SaveDialog.file_selected.connect(_save_to)
+	%SaveEmitterDialog.file_selected.connect(_on_save_emitter_selected)
+	%LoadEmitterDialog.file_selected.connect(func(path: String): load_emitter_from_file(path))
 	%DiscardDialog.confirmed.connect(func(): if preserve_session() and pending_action.is_valid(): pending_action.call())
 
 	%PlayPause.pressed.connect(_toggle_play)
@@ -229,6 +247,7 @@ func _apply_niagara_theme() -> void:
 	theme = NiagaraTheme.build_workspace_theme(_editor_scale)
 	add_theme_stylebox_override("panel", NiagaraTheme.flat_box(NiagaraTheme.BG_DEEP, 0, 0, Color.TRANSPARENT, 4.0, 4.0))
 	%ToolbarBar.add_theme_stylebox_override("panel", NiagaraTheme.flat_box(NiagaraTheme.BG_HEADER, 4, 1, NiagaraTheme.BORDER_SUBTLE, 8.0, 5.0))
+	%DocumentTabBar.add_theme_stylebox_override("panel", NiagaraTheme.flat_box(NiagaraTheme.BG_CANVAS, 3, 1, NiagaraTheme.BORDER_SUBTLE, 6.0, 3.0))
 	%OverviewHeaderBar.add_theme_stylebox_override("panel", NiagaraTheme.flat_box(NiagaraTheme.BG_HEADER, 0, 1, NiagaraTheme.BORDER_SUBTLE, 8.0, 5.0))
 	%TransportBar.add_theme_stylebox_override("panel", NiagaraTheme.flat_box(NiagaraTheme.BG_HEADER, 3, 1, NiagaraTheme.BORDER_SUBTLE, 6.0, 4.0))
 	%SelectionHeaderCard.add_theme_stylebox_override("panel", NiagaraTheme.flat_box(NiagaraTheme.BG_HEADER, 3, 1, NiagaraTheme.BORDER_SUBTLE, 8.0, 6.0))
@@ -242,6 +261,7 @@ func _apply_niagara_theme() -> void:
 	%SaveEffect.icon = NiagaraTheme.icon("save", NiagaraTheme.TEXT_PRIMARY, 14)
 	%SaveAsEffect.icon = NiagaraTheme.icon("save", NiagaraTheme.TEXT_SECONDARY, 14)
 	%SavePlayerScene.icon = NiagaraTheme.icon("export", NiagaraTheme.TEXT_PRIMARY, 14)
+	%UndockWindow.icon = NiagaraTheme.icon("window", NiagaraTheme.TEXT_PRIMARY, 14)
 	%UndoEdit.icon = NiagaraTheme.icon("undo", NiagaraTheme.TEXT_PRIMARY, 14)
 	%RedoEdit.icon = NiagaraTheme.icon("redo", NiagaraTheme.TEXT_PRIMARY, 14)
 	%SelectSystem.icon = NiagaraTheme.icon("system", NiagaraTheme.TEXT_SECONDARY, 14)
@@ -271,10 +291,14 @@ func _setup_menus() -> void:
 	var presets := Metadata.emitter_presets()
 	for i in range(presets.size()):
 		var p: Dictionary = presets[i]
-		add_popup.add_icon_item(NiagaraTheme.icon("emitter", NiagaraTheme.CAT_EMITTER, 14), p.label, i)
+		add_popup.add_icon_item(NiagaraTheme.icon("emitter", NiagaraTheme.TEXT_SECONDARY, 14), p.label, i)
 		add_popup.set_item_tooltip(i, p.description)
+	add_popup.add_separator()
+	add_popup.add_icon_item(NiagaraTheme.icon("open", NiagaraTheme.TEXT_PRIMARY, 14), "From File…", 1000)
 	add_popup.id_pressed.connect(func(id: int):
-		if id >= 0 and id < presets.size():
+		if id == 1000:
+			_show_load_emitter_dialog()
+		elif id >= 0 and id < presets.size():
 			_add_preset_emitter(presets[id].id)
 	)
 
@@ -366,10 +390,106 @@ func _cycle_preview_background() -> void:
 		ground_mesh.material.set_shader_parameter("ground_color", preset.ground)
 
 func _exit_tree() -> void:
+	if _reparenting_window:
+		return
 	if editor_mode and is_node_ready():
 		preserve_session()
-	if is_instance_valid(history):
+	var freed_histories := {}
+	for tab in _tabs:
+		var h: UndoRedo = tab.get("history")
+		if is_instance_valid(h) and not freed_histories.has(h.get_instance_id()):
+			freed_histories[h.get_instance_id()] = true
+			h.free()
+	_tabs.clear()
+	_active_tab_index = -1
+	if is_instance_valid(history) and not freed_histories.has(history.get_instance_id()):
 		history.free()
+	history = null
+	if is_instance_valid(_floating_window):
+		_floating_window.queue_free()
+		_floating_window = null
+
+var _reparenting_window: bool = false
+
+func is_floating_window() -> bool:
+	return is_instance_valid(_floating_window) and get_parent() == _floating_window
+
+func focus_floating_window() -> void:
+	if is_instance_valid(_floating_window):
+		_floating_window.show()
+		_floating_window.grab_focus()
+
+func _floating_window_title() -> String:
+	if effect == null:
+		return "Angara FX"
+	return "Angara FX — " + effect.display_name + (" *" if is_dirty() else "")
+
+func _update_floating_window_title() -> void:
+	if is_instance_valid(_floating_window):
+		_floating_window.title = _floating_window_title()
+
+func toggle_separate_window() -> void:
+	if is_floating_window():
+		dock_back_to_editor()
+	else:
+		undock_to_separate_window()
+
+func undock_to_separate_window() -> bool:
+	if is_floating_window() or not is_inside_tree():
+		return false
+	var tree := get_tree()
+	if tree == null or tree.root == null:
+		return false
+	_dock_parent = get_parent()
+	_dock_index = get_index()
+	if _dock_parent == null:
+		return false
+
+	var win := Window.new()
+	win.name = "AngaraFXFloatingWindow"
+	win.title = _floating_window_title()
+	win.borderless = false
+	win.unresizable = false
+	win.transient = false
+	win.wrap_controls = false
+	win.min_size = Vector2i(960, 600)
+	var start_w := maxi(int(size.x), 1280)
+	var start_h := maxi(int(size.y), 800)
+	win.size = Vector2i(start_w, start_h)
+	win.close_requested.connect(dock_back_to_editor)
+	tree.root.add_child(win)
+
+	_reparenting_window = true
+	reparent(win, false)
+	_reparenting_window = false
+	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	visible = true
+	_floating_window = win
+	win.popup_centered(Vector2i(start_w, start_h))
+	%UndockWindow.text = "Dock Back"
+	%UndockWindow.tooltip_text = "Return Angara FX to the Godot editor main screen"
+	%Status.text = "Detached to separate OS window (drag freely, maximize, or press F11 for fullscreen)."
+	return true
+
+func dock_back_to_editor() -> bool:
+	if not is_instance_valid(_floating_window):
+		return false
+	var win := _floating_window
+	_floating_window = null
+	if is_instance_valid(_dock_parent):
+		_reparenting_window = true
+		reparent(_dock_parent, false)
+		_reparenting_window = false
+		if _dock_index >= 0 and _dock_index < _dock_parent.get_child_count():
+			_dock_parent.move_child(self, _dock_index)
+		set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+		visible = true
+	win.hide()
+	win.queue_free()
+	%UndockWindow.text = "Separate Window"
+	%UndockWindow.tooltip_text = "Move Angara FX into a separate resizable OS window (F11 toggles fullscreen)"
+	%Status.text = "Docked back to editor."
+	return true
 
 func set_editor_mode(value: bool) -> void:
 	editor_mode = value
@@ -444,18 +564,12 @@ func _request_action(action: Callable) -> void:
 	else:
 		action.call()
 
-func request_open_resource(resource: Resource) -> void:
-	_request_action(_load_document.bind(resource, resource.resource_path))
-
 func _new_effect() -> void:
 	var resource: Resource = NBNativeWorkspaceDocument.new_effect(DOCUMENT_SCHEMAS)
 	open_unsaved_effect(resource)
 
 func open_unsaved_effect(resource: Resource) -> void:
-	_load_document(resource, "")
-	saved_version = -1
-	_saved_fingerprint = ""
-	_update_title()
+	_open_in_tab(resource, "", true)
 	%RecoveryTimer.start()
 
 func _open_file(path: String) -> void:
@@ -465,7 +579,285 @@ func _open_file(path: String) -> void:
 	if resource == null:
 		%Status.text = "Open failed: choose an Angara FX effect .tres."
 		return
-	_load_document(resource, path)
+	# If this exact path is already open in a non-active tab, switch to it; if it's the active tab, reload it cleanly.
+	for i in range(_tabs.size()):
+		if str(_tabs[i].document_path) == path and not path.is_empty():
+			if i == _active_tab_index:
+				_load_document(resource, path)
+			else:
+				_activate_tab(i)
+			return
+	_open_in_tab(resource, path, false)
+
+func request_open_resource(resource: Resource) -> void:
+	if resource == null:
+		return
+	var path: String = resource.resource_path
+	if not path.is_empty():
+		for i in range(_tabs.size()):
+			if str(_tabs[i].document_path) == path:
+				_activate_tab(i)
+				return
+	_open_in_tab(resource, path, path.is_empty())
+
+func _tab_is_dirty(tab: Dictionary) -> bool:
+	var eff: Resource = tab.get("effect")
+	if eff == null:
+		return false
+	var saved_fp: String = str(tab.get("saved_fingerprint", ""))
+	if saved_fp.is_empty():
+		return true
+	return Fingerprint.compute(eff) != saved_fp
+
+func has_any_dirty_tab() -> bool:
+	if _tabs.is_empty():
+		return is_dirty()
+	_snapshot_active_tab()
+	for tab in _tabs:
+		if _tab_is_dirty(tab):
+			return true
+	return false
+
+func get_tab_count() -> int:
+	return _tabs.size()
+
+func get_active_tab_index() -> int:
+	return _active_tab_index
+
+func get_tab_sim_ticks(index: int) -> int:
+	if index < 0 or index >= _tabs.size():
+		return 0
+	return int(_tabs[index].get("sim_ticks", 0))
+
+func get_live_player_count() -> int:
+	var count := 0
+	if has_node("%World"):
+		for c in %World.get_children():
+			if c.has_method("get_particle_snapshot") or c.has_method("advance"):
+				count += 1
+	return count
+
+func get_live_subviewport_count() -> int:
+	return _count_subviewports(self)
+
+func _count_subviewports(node: Node) -> int:
+	var total := 1 if node is SubViewport else 0
+	for c in node.get_children():
+		total += _count_subviewports(c)
+	return total
+
+func _snapshot_active_tab() -> void:
+	if _active_tab_index < 0 or _active_tab_index >= _tabs.size():
+		return
+	var tab: Dictionary = _tabs[_active_tab_index]
+	tab.effect = effect
+	tab.document_path = document_path
+	tab.history = history
+	tab.saved_version = saved_version
+	tab.saved_fingerprint = _saved_fingerprint
+	tab.selected_emitter = selected_emitter
+	tab.selected_emitters = selected_emitters.duplicate()
+	tab.selected_stage = selected_stage
+	tab.selected_module = selected_module
+	tab.selected_renderer = selected_renderer
+	tab.selection_kind = _selection_kind
+	tab.isolated_emitters = _isolated_emitters.duplicate()
+	tab.collapsed_stages = _collapsed_stages.duplicate()
+	tab.collapsed_sections = _collapsed_sections.duplicate()
+	tab.active_details_category = _active_details_category
+	tab.preview_time = preview_time
+	tab.is_playing = false
+	if has_node("%PreviewCamera"):
+		tab.camera_pos = %PreviewCamera.position
+	tab.preview_target = _preview_target
+	if has_node("%Overview"):
+		tab.overview_zoom = %Overview.zoom
+		tab.overview_pan = %Overview.pan
+		tab.overview_positions = %Overview.node_positions.duplicate()
+
+func _open_in_tab(resource: Resource, path: String, make_dirty: bool) -> void:
+	_snapshot_active_tab()
+	var tab_history: UndoRedo
+	if _tabs.is_empty() and is_instance_valid(history):
+		tab_history = history
+		tab_history.clear_history()
+	else:
+		tab_history = UndoRedo.new()
+	var fp := "" if make_dirty else (Fingerprint.compute(resource) if (resource != null and not path.is_empty()) else "")
+	var tab: Dictionary = {
+		"id": _next_tab_id,
+		"effect": resource,
+		"document_path": path,
+		"history": tab_history,
+		"saved_version": -1 if make_dirty else tab_history.get_version(),
+		"saved_fingerprint": fp,
+		"selected_emitter": null,
+		"selected_emitters": [],
+		"selected_stage": null,
+		"selected_module": null,
+		"selected_renderer": null,
+		"selection_kind": "properties",
+		"isolated_emitters": [],
+		"collapsed_stages": {},
+		"collapsed_sections": {},
+		"active_details_category": "",
+		"preview_time": 0.0,
+		"is_playing": false,
+		"camera_pos": Vector3(1.5, 0.95, 1.5),
+		"preview_target": Vector3(0.0, 0.35, 0.0),
+		"overview_zoom": 1.0,
+		"overview_pan": Vector2(24.0, 24.0),
+		"overview_positions": {},
+		"sim_ticks": 0,
+	}
+	_next_tab_id += 1
+	_tabs.append(tab)
+	_activate_tab(_tabs.size() - 1)
+
+func _activate_tab(index: int) -> void:
+	if index < 0 or index >= _tabs.size():
+		return
+	if _active_tab_index >= 0 and _active_tab_index < _tabs.size() and _active_tab_index != index:
+		# Stop playback cleanly on outgoing tab so it consumes 0 CPU/GPU ticks in background.
+		is_playing = false
+		_snapshot_active_tab()
+	_active_tab_index = index
+	var tab: Dictionary = _tabs[index]
+	effect = tab.effect
+	_track_document()
+	document_path = str(tab.document_path)
+	history = tab.history
+	saved_version = int(tab.saved_version)
+	_saved_fingerprint = str(tab.saved_fingerprint)
+	selected_emitter = tab.selected_emitter
+	selected_emitters.clear()
+	for em in tab.selected_emitters:
+		selected_emitters.append(em)
+	selected_stage = tab.selected_stage
+	selected_module = tab.selected_module
+	selected_renderer = tab.selected_renderer
+	_selection_kind = str(tab.selection_kind)
+	_isolated_emitters.clear()
+	for em in tab.isolated_emitters:
+		_isolated_emitters.append(em)
+	_collapsed_stages = tab.collapsed_stages.duplicate()
+	_collapsed_sections = tab.collapsed_sections.duplicate()
+	_active_details_category = str(tab.active_details_category)
+	_last_details_context = ""
+	material_renderer = null
+	mesh_renderer = null
+	mesh_entry = null
+	_mesh_entry_expanded.clear()
+	_renderer_advanced.clear()
+	_active_curve_entry = null
+	_active_curve_path = []
+	_recovery_file = ""
+	_recovery_version = -999
+	_recovery_fingerprint = ""
+	preview_time = float(tab.preview_time)
+	is_playing = false
+	_preview_target = tab.preview_target
+	if has_node("%PreviewCamera"):
+		%PreviewCamera.position = tab.camera_pos
+		%PreviewCamera.look_at(_preview_target, Vector3.UP)
+	if has_node("%Overview"):
+		%Overview.set_node_positions(tab.overview_positions)
+		%Overview.set_navigation(float(tab.overview_zoom), tab.overview_pan)
+	_refresh_all()
+	# Rebind single shared EffectPlayer to the active tab's document (0 players for inactive tabs).
+	_ensure_player()
+	if is_instance_valid(player):
+		player.seek(preview_time)
+		preview_time = player.simulation_time
+	_update_transport()
+	_rebuild_tab_bar()
+	_update_floating_window_title()
+
+func _request_close_tab(index: int) -> void:
+	if index < 0 or index >= _tabs.size():
+		return
+	if index == _active_tab_index:
+		_snapshot_active_tab()
+	if _tab_is_dirty(_tabs[index]):
+		pending_action = _close_tab_now.bind(index)
+		%DiscardDialog.popup_centered()
+	else:
+		_close_tab_now(index)
+
+func _close_tab_now(index: int) -> void:
+	if index < 0 or index >= _tabs.size():
+		return
+	var closing: Dictionary = _tabs[index]
+	var h: UndoRedo = closing.get("history")
+	_tabs.remove_at(index)
+	if is_instance_valid(h):
+		if h == history:
+			history = UndoRedo.new()
+		h.free()
+	if _tabs.is_empty():
+		_active_tab_index = -1
+		effect = null
+		_track_document()
+		document_path = ""
+		selected_emitter = null
+		selected_emitters.clear()
+		selected_stage = null
+		selected_module = null
+		selected_renderer = null
+		is_playing = false
+		if is_instance_valid(player):
+			player.effect = null
+		_refresh_all()
+		_rebuild_tab_bar()
+		_update_floating_window_title()
+		return
+	var next_idx := clampi(index if index < _tabs.size() else _tabs.size() - 1, 0, _tabs.size() - 1)
+	_active_tab_index = -1
+	_activate_tab(next_idx)
+
+func _rebuild_tab_bar() -> void:
+	if not has_node("%TabStrip"):
+		return
+	_clear(%TabStrip)
+	%DocumentTabBar.visible = not _tabs.is_empty()
+	for i in range(_tabs.size()):
+		var tab: Dictionary = _tabs[i]
+		var is_active := (i == _active_tab_index)
+		var eff: Resource = tab.get("effect")
+		var tab_dirty := is_dirty() if is_active else _tab_is_dirty(tab)
+		var label_text: String = (str(eff.display_name) if eff != null else "Untitled") + (" *" if tab_dirty else "")
+
+		var pill := PanelContainer.new()
+		var bg := NiagaraTheme.BG_PANEL if is_active else NiagaraTheme.BG_DEEP
+		var border := NiagaraTheme.SELECT_BORDER if is_active else NiagaraTheme.BORDER_SUBTLE
+		var sb := NiagaraTheme.flat_box(bg, 3, 1, border, 6.0, 2.0)
+		if is_active:
+			sb.border_width_top = 2
+		pill.add_theme_stylebox_override("panel", sb)
+		%TabStrip.add_child(pill)
+
+		var row := HBoxContainer.new()
+		row.add_theme_constant_override("separation", 4)
+		pill.add_child(row)
+
+		var btn := Button.new()
+		btn.flat = true
+		btn.text = label_text
+		btn.tooltip_text = str(tab.document_path) if not str(tab.document_path).is_empty() else "Unsaved system"
+		btn.add_theme_font_size_override("font_size", 11)
+		btn.add_theme_color_override("font_color", NiagaraTheme.TEXT_PRIMARY if is_active else NiagaraTheme.TEXT_SECONDARY)
+		NiagaraTheme.apply_ghost_button(btn, Color(1, 1, 1, 0.05), 3.0, 1.0)
+		btn.pressed.connect(_activate_tab.bind(i))
+		row.add_child(btn)
+
+		var close_btn := Button.new()
+		close_btn.flat = true
+		close_btn.icon = NiagaraTheme.icon("close", NiagaraTheme.TEXT_MUTED, 11)
+		close_btn.tooltip_text = "Close tab"
+		close_btn.custom_minimum_size = Vector2(18, 18)
+		NiagaraTheme.apply_ghost_button(close_btn, NiagaraTheme.BG_HOVER, 1.0, 1.0)
+		close_btn.pressed.connect(_request_close_tab.bind(i))
+		row.add_child(close_btn)
 
 func _capture_selection() -> Dictionary:
 	return NBNativeEditorActions.capture_selection(selected_emitters, selected_emitter, selected_stage, selected_module)
@@ -511,6 +903,40 @@ func _load_document(resource: Resource, path: String) -> void:
 	_refresh_all()
 	_restart()
 	%Overview.reset_view()
+	if _active_tab_index < 0 or _active_tab_index >= _tabs.size():
+		var tab_hist := history
+		_tabs.append({
+			"id": _next_tab_id,
+			"effect": effect,
+			"document_path": document_path,
+			"history": tab_hist,
+			"saved_version": saved_version,
+			"saved_fingerprint": _saved_fingerprint,
+			"selected_emitter": null,
+			"selected_emitters": [],
+			"selected_stage": null,
+			"selected_module": null,
+			"selected_renderer": null,
+			"selection_kind": "properties",
+			"isolated_emitters": [],
+			"collapsed_stages": {},
+			"collapsed_sections": {},
+			"active_details_category": "",
+			"preview_time": 0.0,
+			"is_playing": false,
+			"camera_pos": %PreviewCamera.position if has_node("%PreviewCamera") else Vector3(1.5, 0.95, 1.5),
+			"preview_target": _preview_target,
+			"overview_zoom": 1.0,
+			"overview_pan": Vector2(24.0, 24.0),
+			"overview_positions": {},
+			"sim_ticks": 0,
+		})
+		_next_tab_id += 1
+		_active_tab_index = _tabs.size() - 1
+	else:
+		_snapshot_active_tab()
+	_rebuild_tab_bar()
+	_update_floating_window_title()
 
 func _show_save_dialog() -> void:
 	if effect == null:
@@ -579,6 +1005,8 @@ func _update_title() -> void:
 	%AddEmitterMenu.disabled = effect == null
 	%SelectSystem.disabled = effect == null
 	%ToggleParamCreator.disabled = effect == null
+	_rebuild_tab_bar()
+	_update_floating_window_title()
 	document_state_changed.emit()
 
 func _clear(container: Node) -> void:
@@ -1153,6 +1581,8 @@ func _populate_selection_actions(kind: String) -> void:
 			%SelectionActions.add_child(b)
 	elif kind == "emitter" and selected_emitter != null:
 		for pair in [
+			["save", "Save emitter to file…", _show_save_emitter_dialog.bind(selected_emitter)],
+			["copy", "Copy emitter (Ctrl+C)", copy_emitter],
 			["duplicate", "Duplicate emitter (Ctrl+D)", duplicate_emitters],
 			["trash", "Remove emitter (Delete)", remove_emitters],
 		]:
@@ -2232,6 +2662,120 @@ func paste_module(stage: Resource = null) -> bool:
 func _clone_authored(source: Resource) -> Resource:
 	return DocumentCopy.copy(source, true)
 
+func _unique_emitter_name(base_name: String, existing: Array = []) -> String:
+	var clean := base_name.strip_edges()
+	if clean.is_empty():
+		clean = "Emitter"
+	var used := {}
+	if effect != null:
+		for em in effect.emitters:
+			used[str(em.display_name)] = true
+	for name_item in existing:
+		used[str(name_item)] = true
+	if not used.has(clean):
+		return clean
+	var idx := 2
+	while used.has("%s_%d" % [clean, idx]):
+		idx += 1
+	return "%s_%d" % [clean, idx]
+
+func copy_emitter() -> bool:
+	if effect == null:
+		return false
+	var targets: Array[Resource] = []
+	if not selected_emitters.is_empty():
+		targets = selected_emitters.duplicate()
+	elif selected_emitter != null:
+		targets = [selected_emitter]
+	if targets.is_empty():
+		return false
+	if EmitterClipboard.copy_emitters(targets):
+		%Status.text = "Copied %d emitter%s. Press Ctrl+V to paste into any open system." % [targets.size(), "s" if targets.size() > 1 else ""]
+		return true
+	return false
+
+func paste_emitter() -> bool:
+	if effect == null:
+		return false
+	var copies: Array[Resource] = EmitterClipboard.paste_copies()
+	if copies.is_empty():
+		%Status.text = "No emitter in clipboard."
+		return false
+	var emitters: Array[Resource] = effect.emitters.duplicate()
+	var added_names: Array[String] = []
+	for em in copies:
+		var unique := _unique_emitter_name(str(em.display_name), added_names)
+		em.display_name = unique
+		added_names.append(unique)
+		emitters.append(em)
+	_edit_property(effect, "emitters", emitters, "Paste emitter" if copies.size() == 1 else "Paste emitters")
+	selected_emitters = copies
+	selected_emitter = copies.back()
+	selected_module = null
+	selected_stage = null
+	selected_renderer = null
+	_selection_kind = "properties"
+	_refresh_all()
+	%Status.text = "Pasted %s" % ", ".join(PackedStringArray(added_names))
+	return true
+
+func _show_save_emitter_dialog(emitter: Resource = null) -> void:
+	var target: Resource = emitter if emitter != null else selected_emitter
+	if target == null:
+		return
+	_emitter_to_save = target
+	%SaveEmitterDialog.current_file = str(target.display_name).validate_filename() + ".emitter.tres"
+	%SaveEmitterDialog.popup_centered_ratio(0.75)
+
+func _on_save_emitter_selected(path: String) -> void:
+	if _emitter_to_save == null:
+		return
+	save_emitter_to_file(_emitter_to_save, path)
+	_emitter_to_save = null
+
+func save_emitter_to_file(emitter: Resource, path: String) -> Error:
+	if emitter == null or path.is_empty():
+		return ERR_INVALID_PARAMETER
+	var out_path := path if path.to_lower().ends_with(".tres") else (path + ".tres")
+	var asset := EmitterAsset.new()
+	asset.emitter_name = str(emitter.display_name)
+	asset.emitter = DocumentCopy.copy(emitter, false)
+	var err := ResourceSaver.save(asset, out_path)
+	if err == OK:
+		%Status.text = "Saved emitter asset: " + out_path
+	else:
+		%Status.text = "Save emitter failed: " + error_string(err)
+	return err
+
+func _show_load_emitter_dialog() -> void:
+	if effect == null:
+		return
+	%LoadEmitterDialog.popup_centered_ratio(0.75)
+
+func load_emitter_from_file(path: String) -> Resource:
+	if effect == null or path.is_empty():
+		return null
+	var loaded := ResourceLoader.load(path, "", ResourceLoader.CACHE_MODE_IGNORE)
+	if loaded == null:
+		%Status.text = "Could not load emitter file: " + path
+		return null
+	var src_emitter: Resource = null
+	if loaded.get_script() == EmitterAsset:
+		src_emitter = loaded.emitter
+	elif loaded.get_script() == Emitter:
+		src_emitter = loaded
+	if src_emitter == null:
+		%Status.text = "Not an Angara FX emitter resource: " + path
+		return null
+	var copy: Resource = DocumentCopy.copy(src_emitter, true)
+	copy.display_name = _unique_emitter_name(str(copy.display_name))
+	var emitters: Array[Resource] = effect.emitters.duplicate()
+	emitters.append(copy)
+	_edit_property(effect, "emitters", emitters, "Load emitter from file")
+	_select_emitter(copy)
+	%Status.text = "Loaded emitter '%s' from %s" % [copy.display_name, path.get_file()]
+	return copy
+
 func duplicate_emitters() -> void:
 	if effect == null or selected_emitters.is_empty():
 		return
@@ -2400,6 +2944,8 @@ func _process(delta: float) -> void:
 		cam.look_at(_preview_target, Vector3.UP)
 	if is_playing:
 		player.advance(minf(delta * _playback_speed, 0.1))
+		if _active_tab_index >= 0 and _active_tab_index < _tabs.size():
+			_tabs[_active_tab_index].sim_ticks = int(_tabs[_active_tab_index].get("sim_ticks", 0)) + 1
 	preview_time = player.simulation_time
 	if is_playing and preview_time >= %Duration.value:
 		if %Loop.button_pressed:
@@ -2447,7 +2993,7 @@ func _picker_opening(picker: FileDialog) -> void:
 	call_deferred("_refresh_picker_tooltips")
 
 func _owned_file_dialogs() -> Array[FileDialog]:
-	var pickers: Array[FileDialog] = [%OpenDialog, %SaveDialog, %PlayerSceneDialog, %MaterialDialog, %MeshDialog]
+	var pickers: Array[FileDialog] = [%OpenDialog, %SaveDialog, %PlayerSceneDialog, %MaterialDialog, %MeshDialog, %SaveEmitterDialog, %LoadEmitterDialog]
 	for extension in _workspace_extensions:
 		pickers.append_array(extension.get_file_dialogs())
 	return pickers
@@ -2654,7 +3200,10 @@ func _show_canvas_context_menu(global_pos: Vector2) -> void:
 	var m := _ensure_context_menu()
 	var presets := Metadata.emitter_presets()
 	for i in range(presets.size()):
-		_add_ctx_item(m, i, "Add Emitter: " + presets[i].label, _add_preset_emitter.bind(presets[i].id), "emitter", NiagaraTheme.CAT_EMITTER)
+		_add_ctx_item(m, i, "Add Emitter: " + presets[i].label, _add_preset_emitter.bind(presets[i].id), "emitter", NiagaraTheme.TEXT_SECONDARY)
+	_add_ctx_item(m, 90, "Add Emitter From File…", _show_load_emitter_dialog, "open")
+	if EmitterClipboard.has_emitters():
+		_add_ctx_item(m, 91, "Paste Emitter (Ctrl+V)", paste_emitter, "copy")
 	m.add_separator()
 	_add_ctx_item(m, 100, "Auto-Arrange Graph", %Overview.auto_arrange, "layout")
 	_add_ctx_item(m, 101, "Frame All Nodes", %Overview.frame_all, "focus")
@@ -2670,7 +3219,12 @@ func _show_emitter_context_menu(emitter: Resource, global_pos: Vector2) -> void:
 	_add_ctx_item(m, 2, "Un-isolate Emitter" if emitter in _isolated_emitters else "Isolate Emitter (Solo)", _toggle_isolate_emitter.bind(emitter), "isolate", NiagaraTheme.ISOLATED)
 	m.add_separator()
 	_add_ctx_item(m, 3, "Rename Emitter (F2)", func(): _select_emitter(emitter); _show_emitter_rename())
+	_add_ctx_item(m, 6, "Copy Emitter (Ctrl+C)", func(): _select_emitter(emitter); copy_emitter(), "copy")
+	if EmitterClipboard.has_emitters():
+		_add_ctx_item(m, 7, "Paste Emitter (Ctrl+V)", paste_emitter, "copy")
 	_add_ctx_item(m, 4, "Duplicate Emitter (Ctrl+D)", func(): _select_emitter(emitter); duplicate_emitters(), "duplicate")
+	_add_ctx_item(m, 8, "Save Emitter As…", func(): _show_save_emitter_dialog(emitter), "save")
+	m.add_separator()
 	_add_ctx_item(m, 5, "Delete Emitter", func(): _select_emitter(emitter); remove_emitters(), "trash", NiagaraTheme.STATUS_ERROR)
 	m.position = Vector2i(global_pos)
 	m.popup()
@@ -2778,8 +3332,15 @@ func _restore_session() -> void:
 func _unhandled_key_input(event: InputEvent) -> void:
 	if not is_visible_in_tree() or not event is InputEventKey or not event.pressed or event.echo:
 		return
+	if event.keycode == KEY_F11 and is_floating_window():
+		if _floating_window.mode == Window.MODE_FULLSCREEN:
+			_floating_window.mode = Window.MODE_WINDOWED
+		else:
+			_floating_window.mode = Window.MODE_FULLSCREEN
+		get_viewport().set_input_as_handled()
+		return
 	var focus: Control = get_viewport().gui_get_focus_owner()
-	var typing := focus is LineEdit or focus is TextEdit
+	var typing := focus is LineEdit or focus is TextEdit or focus is SpinBox or (focus != null and focus.get_parent() is SpinBox)
 	if event.ctrl_pressed or event.meta_pressed:
 		if event.keycode == KEY_S:
 			save_document()
@@ -2797,9 +3358,20 @@ func _unhandled_key_input(event: InputEvent) -> void:
 			get_viewport().set_input_as_handled()
 		elif not typing and event.keycode in [KEY_C, KEY_V, KEY_D]:
 			if event.keycode == KEY_C:
-				copy_module()
+				if selected_module != null:
+					copy_module()
+				elif not selected_emitters.is_empty() or selected_emitter != null:
+					copy_emitter()
 			elif event.keycode == KEY_V:
-				paste_module()
+				if EmitterClipboard.is_active_clipboard():
+					paste_emitter()
+				elif selected_stage != null or selected_module != null:
+					if not paste_module() and EmitterClipboard.has_emitters():
+						paste_emitter()
+				elif EmitterClipboard.has_emitters():
+					paste_emitter()
+				else:
+					paste_module()
 			elif selected_module != null:
 				_duplicate_module()
 			else:

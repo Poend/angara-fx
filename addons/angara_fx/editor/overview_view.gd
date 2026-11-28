@@ -6,6 +6,7 @@ signal navigation_changed(zoom: float)
 signal canvas_context_menu_requested(global_pos: Vector2)
 signal canvas_background_clicked
 signal node_moved(card_key: String, pos: Vector2)
+signal emitter_file_dropped(path: String)
 
 const MIN_ZOOM: float = 0.30
 const MAX_ZOOM: float = 1.80
@@ -255,6 +256,24 @@ func _has_scroll_ancestor(node: Control) -> bool:
 			return true
 		cur = cur.get_parent()
 	return false
+
+func _can_drop_data(_at_position: Vector2, data: Variant) -> bool:
+	if data is Dictionary and str(data.get("type", "")) == "files":
+		var files: Variant = data.get("files", [])
+		if files is PackedStringArray or files is Array:
+			for f in files:
+				if str(f).get_extension().to_lower() == "tres":
+					return true
+	return false
+
+func _drop_data(_at_position: Vector2, data: Variant) -> void:
+	if data is Dictionary and str(data.get("type", "")) == "files":
+		var files: Variant = data.get("files", [])
+		if files is PackedStringArray or files is Array:
+			for f in files:
+				var p := str(f)
+				if p.get_extension().to_lower() == "tres":
+					emitter_file_dropped.emit(p)
 
 func _gui_input(event: InputEvent) -> void:
 	if event is InputEventMouseButton and not event.pressed:

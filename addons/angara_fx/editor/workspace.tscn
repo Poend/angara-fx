@@ -158,11 +158,41 @@ layout_mode = 2
 text = "Ready"
 tooltip_text = "Click to inspect diagnostics in Log tab"
 
+[node name="UndockWindow" type="Button" parent="Layout/ToolbarBar/ToolbarRow/ToolbarRight"]
+unique_name_in_owner = true
+layout_mode = 2
+text = "Separate Window"
+tooltip_text = "Move Angara FX into a separate resizable OS window (F11 toggles fullscreen)"
+
 [node name="FocusWorkspace" type="Button" parent="Layout/ToolbarBar/ToolbarRow/ToolbarRight"]
 unique_name_in_owner = true
 visible = false
 layout_mode = 2
 text = "Focus workspace"
+
+[node name="DocumentTabBar" type="PanelContainer" parent="Layout"]
+unique_name_in_owner = true
+layout_mode = 2
+
+[node name="TabBarRow" type="HBoxContainer" parent="Layout/DocumentTabBar"]
+layout_mode = 2
+theme_override_constants/separation = 4
+
+[node name="TabScroll" type="ScrollContainer" parent="Layout/DocumentTabBar/TabBarRow"]
+layout_mode = 2
+size_flags_horizontal = 3
+vertical_scroll_mode = 0
+
+[node name="TabStrip" type="HBoxContainer" parent="Layout/DocumentTabBar/TabBarRow/TabScroll"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_constants/separation = 3
+
+[node name="NewTabBtn" type="Button" parent="Layout/DocumentTabBar/TabBarRow"]
+unique_name_in_owner = true
+layout_mode = 2
+text = "+"
+tooltip_text = "Open a new system tab"
 
 [node name="MainSplit" type="VBoxContainer" parent="Layout"]
 unique_name_in_owner = true
@@ -1003,6 +1033,22 @@ size = Vector2i(900, 600)
 file_mode = 0
 access = 0
 filters = PackedStringArray("*.tres ; Mesh text resource")
+
+[node name="SaveEmitterDialog" type="FileDialog" parent="."]
+unique_name_in_owner = true
+title = "Save emitter as reusable resource"
+size = Vector2i(900, 600)
+file_mode = 4
+access = 0
+filters = PackedStringArray("*.tres ; Angara FX emitter resource")
+
+[node name="LoadEmitterDialog" type="FileDialog" parent="."]
+unique_name_in_owner = true
+title = "Load emitter from file"
+size = Vector2i(900, 600)
+file_mode = 0
+access = 0
+filters = PackedStringArray("*.tres ; Angara FX emitter resource")
 
 [node name="RenameEmitterDialog" type="ConfirmationDialog" parent="."]
 unique_name_in_owner = true
