@@ -6,9 +6,9 @@ extends SceneTree
 
 const SceneCtrl = preload("res://redefinefx_water_scene.gd")
 
-var _out_root := "C:/Users/maxte/Documents/gaara/.godot/redefinefx_iter4/godot"
+var _out_root := "C:/Users/maxte/Documents/gaara/.godot/redefinefx_iter5/godot"
 var _ue_root := "C:/Users/maxte/Documents/gaara/.godot/redefinefx_iter3"
-var _effect_path := "res://imported/redefinefx_iter4/NS_RedefineFX_Water/effect.tres"
+var _effect_path := "res://redefinefx_imported/RedefineFXWater/NS_RedefineFX_Water/effect.tres"
 var _keyframes_only := false
 var _scene: Node3D = null
 

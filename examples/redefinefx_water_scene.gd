@@ -7,7 +7,7 @@ extends Node3D
 
 const FlipRuntime = preload("res://addons/angara_fx/runtime/flip3d_runtime.gd")
 
-@export var effect_path: String = "res://imported/redefinefx_iter4/NS_RedefineFX_Water/effect.tres"
+@export var effect_path: String = "res://redefinefx_imported/RedefineFXWater/NS_RedefineFX_Water/effect.tres"
 @export var assets_dir: String = "res://redefinefx_assets/scene_assets"
 @export var contract_dir: String = "res://redefinefx_assets/contract"
 @export var auto_run_f6: bool = true
@@ -31,6 +31,8 @@ var mannequins: Array[Node3D] = []
 var mannequin_aps: Array[AnimationPlayer] = []
 var mannequin_meshes: Array[MeshInstance3D] = []
 var mannequin_skels: Array[Skeleton3D] = []
+var _poses_cache: Dictionary = {}
+var _bone_map_cache: Dictionary = {}
 
 var mat_dark: StandardMaterial3D = null
 var mat_silver: StandardMaterial3D = null
@@ -74,6 +76,17 @@ static func ue_rot_to_godot_basis(rot_deg: Array) -> Basis:
 	var right_g := Vector3(right_ue.y, right_ue.z, -right_ue.x)
 	var up_g := Vector3(up_ue.y, up_ue.z, -up_ue.x)
 	return Basis(right_g, up_g, -fwd_g).orthonormalized()
+
+static func ue_quat_to_godot_basis(q_xyzw: Array) -> Basis:
+	if q_xyzw.size() < 4:
+		return Basis.IDENTITY
+	var q := Quaternion(float(q_xyzw[0]), float(q_xyzw[1]), float(q_xyzw[2]), float(q_xyzw[3])).normalized()
+	var r := Basis(q)
+	var c0 := r.x; var c1 := r.y; var c2 := r.z
+	var gx := Vector3(c1.y, c1.z, -c1.x)
+	var gy := Vector3(c2.y, c2.z, -c2.x)
+	var gz := Vector3(-c0.y, -c0.z, c0.x)
+	return Basis(gx, gy, gz).orthonormalized()
 
 static func _make_studio_mat(col_lin: Color, rough: float, metal: float) -> StandardMaterial3D:
 	var m := StandardMaterial3D.new()
@@ -128,8 +141,8 @@ func _build_mannequin_instance(mat: Material) -> Node3D:
 		var scn: PackedScene = ResourceLoader.load(manny_path)
 		if scn != null:
 			var inst := scn.instantiate() as Node3D
-			# Match UE mannequin facing direction (Yaw=0 -> +X_ue = -Z_godot)
-			inst.rotation_degrees = Vector3.ZERO
+			# Exact FBX->Godot alignment: skel parent maps (x_ue,-y_ue,z_ue) -> (x_ue,z_ue,y_ue); +90 deg Y maps -> (y_ue,z_ue,-x_ue)
+			inst.basis = Basis(Vector3(0.0, 0.0, -1.0), Vector3(0.0, 1.0, 0.0), Vector3(1.0, 0.0, 0.0))
 			holder.add_child(inst)
 			var mi := _find_first(inst, "MeshInstance3D") as MeshInstance3D
 			var sk := _find_first(inst, "Skeleton3D") as Skeleton3D
@@ -335,8 +348,50 @@ func build_scene() -> void:
 
 func load_effect() -> bool:
 	if _effect == null:
-		_effect = ResourceLoader.load(effect_path, "", ResourceLoader.CACHE_MODE_IGNORE_DEEP)
+		var p := effect_path
+		if not ResourceLoader.exists(p) and ResourceLoader.exists("res://imported/redefinefx_iter4/NS_RedefineFX_Water/effect.tres"):
+			p = "res://imported/redefinefx_iter4/NS_RedefineFX_Water/effect.tres"
+		_effect = ResourceLoader.load(p, "", ResourceLoader.CACHE_MODE_IGNORE_DEEP)
 	return _effect != null
+
+func _get_shot_poses(shot_name: String) -> Dictionary:
+	if _poses_cache.has(shot_name):
+		return _poses_cache[shot_name] as Dictionary
+	var p := contract_dir.path_join("poses_%s.json" % shot_name)
+	var entry := {"bone_names": [], "by_step": {}}
+	if FileAccess.file_exists(p):
+		var parsed: Variant = JSON.parse_string(FileAccess.get_file_as_string(p))
+		if parsed is Dictionary:
+			var d := parsed as Dictionary
+			entry["bone_names"] = d.get("bone_names", [])
+			var by_step := {}
+			for st_var in d.get("steps", []):
+				if st_var is Dictionary:
+					by_step[int((st_var as Dictionary).get("sim_step", -1))] = (st_var as Dictionary).get("figures", [])
+			entry["by_step"] = by_step
+	_poses_cache[shot_name] = entry
+	return entry
+
+func _apply_exact_pose(sk: Skeleton3D, bone_names: Array, bones_local: Array) -> void:
+	var sk_id := sk.get_instance_id()
+	var bmap: PackedInt32Array
+	if _bone_map_cache.has(sk_id):
+		bmap = _bone_map_cache[sk_id]
+	else:
+		bmap = PackedInt32Array()
+		bmap.resize(bone_names.size())
+		for bi in range(bone_names.size()):
+			bmap[bi] = sk.find_bone(str(bone_names[bi]))
+		_bone_map_cache[sk_id] = bmap
+	var n := mini(bmap.size(), bones_local.size())
+	for bi in range(n):
+		var idx := bmap[bi]
+		if idx < 0:
+			continue
+		var t: Array = bones_local[bi]
+		sk.set_bone_pose_position(idx, Vector3(float(t[0]), -float(t[1]), float(t[2])) * 0.01)
+		sk.set_bone_pose_rotation(idx, Quaternion(-float(t[3]), float(t[4]), -float(t[5]), float(t[6])).normalized())
+	sk.force_update_all_bone_transforms()
 
 func recreate_player(seed_val: int, first_step: Dictionary, refraction_strength: float = 0.0) -> void:
 	if player != null and is_instance_valid(player):
@@ -443,27 +498,37 @@ func apply_step_visuals(shot_name: String, step_data: Dictionary) -> void:
 			break
 	sphere_mesh.visible = has_sph
 
-	# Figures (Manny skeletal meshes driven by gait_time_sec)
+	# Figures (exact 89-bone UE poses when poses_<shot>.json is present; gait_cycle fallback otherwise)
 	var figs: Array = step_data.get("figures", [])
+	var pose_entry := _get_shot_poses(shot_name)
+	var sim_step := int(step_data.get("sim_step", -1))
+	var pose_by_step: Dictionary = pose_entry["by_step"]
+	var pose_figs: Array = pose_by_step.get(sim_step, [])
+	var pose_bnames: Array = pose_entry["bone_names"]
 	for i in range(mannequins.size()):
 		if i < figs.size():
 			var fg: Dictionary = figs[i]
 			mannequins[i].visible = true
-			mannequins[i].position = ue_pos_to_godot(fg["root_cm"])
-			var rot_d: Array = fg.get("rotation_deg", [0.0, 0.0, 0.0])
-			# UE Yaw rotates clockwise looking down +Z -> Godot -Y rotation
-			mannequins[i].rotation_degrees = Vector3(0.0, -float(rot_d[1]) + 90.0, 0.0)
 			var is_silver := str(fg.get("material", "")).contains("Silver")
 			if mannequin_meshes[i] != null:
 				mannequin_meshes[i].material_override = mat_silver if is_silver else mat_dark
-			var ap := mannequin_aps[i]
-			if ap != null and ap.has_animation(&"rfx/walk"):
-				var anim := ap.get_animation(&"rfx/walk")
-				# UE exports gait_cycle as normalized phase frac(gait_time_sec * 1.05 + phase) in [0, 1)
-				var norm_phase := float(fg["gait_cycle"]) if fg.has("gait_cycle") else (float(fg.get("gait_time_sec", 0.0)) * 1.05 + float(fg.get("phase", 0.0)))
-				var t_anim := fposmod(norm_phase, 1.0) * anim.length
-				ap.assigned_animation = &"rfx/walk"
-				ap.seek(t_anim, true)
+			var sk := mannequin_skels[i]
+			if sk != null and i < pose_figs.size() and pose_figs[i] is Dictionary:
+				var pf: Dictionary = pose_figs[i]
+				mannequins[i].position = ue_pos_to_godot(pf.get("root_cm", fg["root_cm"]))
+				mannequins[i].basis = ue_quat_to_godot_basis(pf.get("root_quaternion_xyzw", [0.0, 0.0, 0.0, 1.0]))
+				_apply_exact_pose(sk, pose_bnames, pf.get("bones_local", []))
+			else:
+				mannequins[i].position = ue_pos_to_godot(fg["root_cm"])
+				var rot_d: Array = fg.get("rotation_deg", [0.0, 0.0, 0.0])
+				mannequins[i].rotation_degrees = Vector3(0.0, -float(rot_d[1]) + 90.0, 0.0)
+				var ap := mannequin_aps[i]
+				if ap != null and ap.has_animation(&"rfx/walk"):
+					var anim := ap.get_animation(&"rfx/walk")
+					var norm_phase := float(fg["gait_cycle"]) if fg.has("gait_cycle") else (float(fg.get("gait_time_sec", 0.0)) * 1.05 + float(fg.get("phase", 0.0)))
+					var t_anim := fposmod(norm_phase, 1.0) * anim.length
+					ap.assigned_animation = &"rfx/walk"
+					ap.seek(t_anim, true)
 		else:
 			mannequins[i].visible = false
 
