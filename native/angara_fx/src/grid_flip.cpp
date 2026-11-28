@@ -842,13 +842,15 @@ void apply_rfx_transport(uint idx, vec3 pos_pre, inout vec3 pos, inout vec3 vel,
     float shell = 1.0 - smoothstep(7.0, 34.0, abs(radial - 49.0));
     float flank = smoothstep(-10.0, 28.0, axial) * (1.0 - smoothstep(36.0, 63.0, abs(lateral)));
     float lift = clamp((speed - 65.0) / 180.0, 0.0, 1.0) * wet * shell * flank;
+    float return_scale = (in_motion.x > 0.0) ? 0.58 : 1.0;
+    lift *= return_scale;
     float rim = clamp(abs(lateral) / 53.0, 0.0, 1.0);
     float h = fract(sin(float(idx % 16381u) * 12.9898) * 43758.5453);
     float h2 = fract(sin(float(idx % 14081u) * 2.132) * 18613.43);
     float scatter = step(0.68, h);
     vec3 target = vec3(
         forward * ((1.46 - 0.46 * rim + 0.18 * (h2 - 0.5)) * speed) + vec2(-forward.y, forward.x) * (lateral * 1.55 + (h2 - 0.5) * 68.0 * scatter),
-        min(492.0, 1.46 * speed + 0.36 * max(in_motion.z, 0.0)) * (1.0 - 0.23 * rim) * (0.94 + 0.09 * h2 + 0.15 * scatter)
+        min(492.0, 1.46 * speed + 0.36 * max(in_motion.z, 0.0)) * (1.0 - 0.23 * rim) * (0.94 + 0.09 * h2 + 0.15 * scatter) * return_scale
     );
     out_res += max(0.0, target.z - in_inc.z) * vec3(0.0, 0.0, 1.0) * lift * 0.83;
     out_res.xy = mix(out_res.xy, target.xy, 0.49 * lift);
@@ -1100,10 +1102,10 @@ void main() {
     bool high_crest = (wpos_cell.y > 0.78);
     if ((flags & 1) != 0 && pc.vort_vel.z > 0.0) {
         // Strict vorticity threshold suppresses low-wave residual sloshing (A92/A97) and stopped sphere while firing at moving colliders (D/E) and high bow crests (A44)
-        bool active_col = near_collider && spd > 0.90;
-        float vmin = active_col ? (pc.vort_vel.x * 0.38)
-                   : (high_crest ? (pc.vort_vel.x * 0.85)
-                   : (near_air ? (pc.vort_vel.x * 3.80) : (pc.vort_vel.x * 4.00)));
+        bool active_col = near_collider && spd > 1.05;
+        float vmin = active_col ? (pc.vort_vel.x * 0.35)
+                   : (high_crest ? (pc.vort_vel.x * 0.80)
+                   : (near_air ? (pc.vort_vel.x * 4.20) : (pc.vort_vel.x * 4.40)));
         float denom = max(pc.vort_vel.y * 0.80 - vmin, 0.5);
         energy += clamp((vort - vmin) / denom, 0.0, 1.0) * pc.vort_vel.z;
     }
@@ -1111,17 +1113,17 @@ void main() {
         float denom = max(pc.vthr_sdf.y - pc.vthr_sdf.x, 0.5);
         energy += clamp((spd - pc.vthr_sdf.x) / denom, 0.0, 1.0) * pc.vort_vel.w;
     }
-    bool active_col_emit = near_collider && spd > 0.90;
+    bool active_col_emit = near_collider && spd > 1.05;
     if (active_col_emit) {
-        energy += clamp((spd - 0.85) / 1.15, 0.0, 0.95);
-        energy *= 2.25;
+        energy += clamp((spd - 0.95) / 1.05, 0.0, 1.0);
+        energy *= 2.40;
     } else if (near_air) {
-        energy *= high_crest ? 1.40 : 0.10;
+        energy *= high_crest ? 1.65 : 0.06;
     }
     if (energy <= 0.03) return;
 
     uint seed = uint(pc.limits_seed.z) ^ (uint(cell) * 747796405u) ^ (uint(pc.limits_seed.w) * 2654435761u);
-    float high_crest_damp = high_crest ? 1.60 : (active_col_emit ? 2.55 : 0.05);
+    float high_crest_damp = high_crest ? 2.05 : (active_col_emit ? 2.85 : 0.02);
     float prob = clamp(energy * pc.bmax_mult.w * pc.bmin_dt.w * 13.5 * high_crest_damp, 0.0, 0.95);
     if (rand01(seed) >= prob) return;
 
@@ -1145,15 +1147,15 @@ void main() {
     // Classify initial state: 0=spray (air/crest with upward/fast motion), 1=foam (surface), 2=bubble (submerged)
     float st = 1.0;
     float r_st = rand01(seed);
-    float spray_prob = high_crest ? 0.82 : ((active_col_emit && spd > 1.40) ? 0.82 : 0.20);
+    float spray_prob = high_crest ? 0.88 : ((active_col_emit && spd > 1.35) ? 0.88 : 0.14);
     if (sdf_m > fband * 0.35 || (near_air && sdf_m > -fband * 0.40 && (pvel.y > 0.32 || (spd > 0.65 && r_st < spray_prob)))) {
         st = 0.0;
         // High bow crests carry natural spindrift/sheet arc; low foot wakes scale with fluid speed so D (~35 cm) and E (~8 cm) match UE
         if (high_crest) {
-            pvel.y = clamp(pvel.y * 0.72 + 0.45 * rand01(seed), -0.2, 2.35);
+            pvel.y = clamp(pvel.y * 0.78 + 0.55 * rand01(seed), -0.1, 2.50);
         } else {
-            float up_boost = clamp((spd - 1.25) * 1.45, 0.0, 2.15) * (0.45 + 0.55 * rand01(seed));
-            pvel.y = clamp(max(pvel.y, 0.26 + up_boost), 0.18, 2.90);
+            float up_boost = clamp((spd - 1.25) * 1.55, 0.0, 2.25) * (0.45 + 0.55 * rand01(seed));
+            pvel.y = clamp(max(pvel.y, 0.25 + up_boost), 0.18, 2.95);
             wpos.y += cell_sz.y * 0.35;
         }
     } else if (sdf_m < -fband) {

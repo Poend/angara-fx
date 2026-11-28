@@ -480,7 +480,7 @@ void fragment() {
 		float crest_lift = smoothstep(70.0, 168.0, p_ue.z);
 		float aeration = crest_lift * (0.45 + 0.55 * clamp(1.0 - abs(n_ue.z), 0.0, 1.0));
 		vec3 crest_rad = vec3(0.1875, 1.20, 1.05) * 0.26;
-		studio_refl = 0.285 * (crest_rad * aeration + 0.90 * glares + sky_scatter_radiance * (1.06 + 0.08 * facet) + sky_c * f + vec3(0.012, 0.095, 0.091) * pow(facet, 3.0) + 0.78 * (2.2 * key_g + 2.3 * rim_g) * (0.16 + 0.84 * f)) * (1.0 - foam);
+		studio_refl = 0.285 * (crest_rad * aeration + 0.90 * glares + sky_scatter_radiance * (1.12 + 0.05 * facet) + vec3(0.006, 0.015, 0.032) + sky_c * (0.88 * f) + vec3(0.008, 0.062, 0.060) * pow(facet, 3.0) + 0.78 * (2.2 * key_g + 2.3 * rim_g) * (0.16 + 0.84 * f)) * (1.0 - foam);
 	}
 	EMISSION = (1.0 - surface_opacity) * (1.0 - foam) * bg_fresnel * behind_color * light_transmit * transmit + sky_inscatter + studio_refl;
 	BACKLIGHT = (capillary_strength > 1.0e-4) ? (scatter_albedo * 0.25) : scatter_albedo;
