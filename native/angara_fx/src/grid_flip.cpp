@@ -400,7 +400,7 @@ bool eval_colliders(vec3 wpos, int ncol, out vec3 out_vwall) {
             best_sd = sd;
             hit = true;
             vec3 rot_v = vec3(dot(c.grad_r0.xyz, rel), dot(c.grad_r1.xyz, rel), dot(c.grad_r2.xyz, rel));
-            float vm = (c.vel_mult.w > 1.2) ? ((ctype == 2 || ctype == 3) ? 0.42 : 0.48) : c.vel_mult.w;
+            float vm = (c.vel_mult.w > 1.2) ? ((ctype == 2 || ctype == 3) ? 0.42 : 0.30) : c.vel_mult.w;
             out_vwall = (c.vel_mult.xyz + rot_v) * vm;
         }
     }
@@ -810,6 +810,10 @@ bool collide_analytical(vec3 wpos, int ncol, float margin, out vec3 pushed_pos, 
             vec3 rot_v = vec3(dot(c.grad_r0.xyz, new_rel), dot(c.grad_r1.xyz, new_rel), dot(c.grad_r2.xyz, new_rel));
             out_nrm = n_world;
             float vm = min(c.vel_mult.w, 1.0) * (((ctype == 2 || ctype == 3) && c.vel_mult.w > 1.2) ? 0.42 : ((c.vel_mult.w > 1.2) ? 0.48 : 1.0));
+            if (rfx.flags_pad.x > 0.5 && ctype == 0) {
+                // Avoid double-counting sphere momentum already applied by grid pressure projection + apply_rfx_transport
+                vm *= 0.35;
+            }
             out_vwall = (c.vel_mult.xyz + rot_v) * vm;
             hit = true;
         }
@@ -955,7 +959,7 @@ void main() {
                     float vn = dot(vel - cvwall, cnrm);
                     if (vn < 0.0) vel -= cnrm * vn;
                     vec3 vt_rel = (cvwall - vel) - cnrm * dot(cvwall - vel, cnrm);
-                    vel += vt_rel * 0.22;
+                    vel += vt_rel * ((rfx.flags_pad.x > 0.5) ? 0.08 : 0.22);
                 }
             }
             ivec3 next = clamp(ivec3(floor((candidate - pc.bmin_cnt.xyz) / ext * vec3(sz))), ivec3(0), sz - 1);
@@ -1095,10 +1099,11 @@ void main() {
     vec3 wpos_cell = pc.bmin_dt.xyz + uvw * ext;
     bool high_crest = (wpos_cell.y > 0.78);
     if ((flags & 1) != 0 && pc.vort_vel.z > 0.0) {
-        // Strict vorticity threshold suppresses low-wave residual sloshing (A92/A97) while firing at moving colliders (D/E) and high bow crests (A44)
-        float vmin = near_collider ? (pc.vort_vel.x * 0.42)
+        // Strict vorticity threshold suppresses low-wave residual sloshing (A92/A97) and stopped sphere while firing at moving colliders (D/E) and high bow crests (A44)
+        bool active_col = near_collider && spd > 0.90;
+        float vmin = active_col ? (pc.vort_vel.x * 0.38)
                    : (high_crest ? (pc.vort_vel.x * 0.85)
-                   : (near_air ? (pc.vort_vel.x * 3.10) : (pc.vort_vel.x * 3.30)));
+                   : (near_air ? (pc.vort_vel.x * 3.80) : (pc.vort_vel.x * 4.00)));
         float denom = max(pc.vort_vel.y * 0.80 - vmin, 0.5);
         energy += clamp((vort - vmin) / denom, 0.0, 1.0) * pc.vort_vel.z;
     }
@@ -1106,16 +1111,17 @@ void main() {
         float denom = max(pc.vthr_sdf.y - pc.vthr_sdf.x, 0.5);
         energy += clamp((spd - pc.vthr_sdf.x) / denom, 0.0, 1.0) * pc.vort_vel.w;
     }
-    if (near_collider && spd > 0.55) {
-        energy += clamp((spd - 0.55) / 1.35, 0.0, 0.85);
-        energy *= 1.95;
+    bool active_col_emit = near_collider && spd > 0.90;
+    if (active_col_emit) {
+        energy += clamp((spd - 0.85) / 1.15, 0.0, 0.95);
+        energy *= 2.25;
     } else if (near_air) {
-        energy *= high_crest ? 1.35 : 0.25;
+        energy *= high_crest ? 1.40 : 0.10;
     }
     if (energy <= 0.03) return;
 
     uint seed = uint(pc.limits_seed.z) ^ (uint(cell) * 747796405u) ^ (uint(pc.limits_seed.w) * 2654435761u);
-    float high_crest_damp = high_crest ? 1.55 : (near_collider ? 2.10 : 0.18);
+    float high_crest_damp = high_crest ? 1.60 : (active_col_emit ? 2.55 : 0.05);
     float prob = clamp(energy * pc.bmax_mult.w * pc.bmin_dt.w * 13.5 * high_crest_damp, 0.0, 0.95);
     if (rand01(seed) >= prob) return;
 
@@ -1139,15 +1145,15 @@ void main() {
     // Classify initial state: 0=spray (air/crest with upward/fast motion), 1=foam (surface), 2=bubble (submerged)
     float st = 1.0;
     float r_st = rand01(seed);
-    float spray_prob = high_crest ? 0.80 : ((near_collider && spd > 1.25) ? 0.62 : 0.25);
-    if (sdf_m > fband * 0.35 || (near_air && sdf_m > -fband * 0.40 && (pvel.y > 0.30 || (spd > 0.65 && r_st < spray_prob)))) {
+    float spray_prob = high_crest ? 0.82 : ((active_col_emit && spd > 1.40) ? 0.82 : 0.20);
+    if (sdf_m > fband * 0.35 || (near_air && sdf_m > -fband * 0.40 && (pvel.y > 0.32 || (spd > 0.65 && r_st < spray_prob)))) {
         st = 0.0;
         // High bow crests carry natural spindrift/sheet arc; low foot wakes scale with fluid speed so D (~35 cm) and E (~8 cm) match UE
         if (high_crest) {
             pvel.y = clamp(pvel.y * 0.72 + 0.45 * rand01(seed), -0.2, 2.35);
         } else {
-            float up_boost = clamp((spd - 1.15) * 1.15, 0.0, 1.85) * (0.45 + 0.55 * rand01(seed));
-            pvel.y = clamp(max(pvel.y, 0.30 + up_boost), 0.22, 2.80);
+            float up_boost = clamp((spd - 1.25) * 1.45, 0.0, 2.15) * (0.45 + 0.55 * rand01(seed));
+            pvel.y = clamp(max(pvel.y, 0.26 + up_boost), 0.18, 2.90);
             wpos.y += cell_sz.y * 0.35;
         }
     } else if (sdf_m < -fband) {
