@@ -845,14 +845,14 @@ void apply_rfx_transport(uint idx, vec3 pos_pre, inout vec3 pos, inout vec3 vel,
         forward * ((1.46 - 0.46 * rim + 0.18 * (h2 - 0.5)) * speed) + vec2(-forward.y, forward.x) * (lateral * 1.55 + (h2 - 0.5) * 68.0 * scatter),
         min(492.0, 1.46 * speed + 0.36 * max(in_motion.z, 0.0)) * (1.0 - 0.23 * rim) * (0.94 + 0.09 * h2 + 0.15 * scatter)
     );
-    out_res += max(0.0, target.z - in_inc.z) * vec3(0.0, 0.0, 1.0) * lift * 0.15;
-    out_res.xy = mix(out_res.xy, target.xy, 0.13 * lift);
+    out_res += max(0.0, target.z - in_inc.z) * vec3(0.0, 0.0, 1.0) * lift * 0.83;
+    out_res.xy = mix(out_res.xy, target.xy, 0.49 * lift);
 
     float age = rfx_f.f[idx].flight_age.w;
     vec3 flight = rfx_f.f[idx].flight_age.xyz;
     vec3 start = rfx_f.f[idx].site_pad.xyz;
-    if (age <= 0.0 && lift > 0.50 && in_centre.z > 28.0 && in_liq.z > 39.0 && in_liq.z < 56.0 && h2 > 0.36 &&
-        (scatter > 0.5 || (h2 > 0.48 && abs(in_liq.z - 47.0 - 3.0 * sin(0.15 * lateral)) < 5.4 && abs(radial - 49.0) < 14.0)) && speed > 115.0) {
+    if (age <= 0.0 && lift > 0.48 && in_centre.z > 28.0 && in_liq.z > 39.0 && in_liq.z < 56.0 && h2 > 0.18 &&
+        (scatter > 0.5 || (h2 > 0.34 && abs(in_liq.z - 47.0 - 3.0 * sin(0.15 * lateral)) < 5.4 && abs(radial - 49.0) < 14.0)) && speed > 115.0) {
         start = in_adv;
         flight = target;
         age = 0.001;
@@ -869,11 +869,18 @@ void apply_rfx_transport(uint idx, vec3 pos_pre, inout vec3 pos, inout vec3 vel,
             age += dt_s;
         }
     }
+    // Literal UE HLSL order: record Out_Flight before release flow, Out_Mark for primary spindrift/aerated/breaking
+    rfx_f.f[idx].flight_age = vec4(out_res, age);
+    float primary_mark = (age > 0.085 && scatter > 0.5 && out_shift.z > 72.0) ? 1.0 : 0.0;
     float releaseMask = smoothstep(155.0, 287.0, in_adv.x) * smoothstep(54.0, 97.0, in_adv.z);
     out_shift += rfx.release_flow_ue.xyz * dt_s * releaseMask;
     out_res += rfx.release_flow_ue.xyz * dt_s * 2.1 * releaseMask;
-    rfx_f.f[idx].flight_age = vec4(out_res, age);
-    rfx_f.f[idx].site_pad = vec4(out_shift, 0.0);
+    if (age > 0.08 && scatter < 0.5 && out_shift.z > 86.0 && h2 > 0.45) {
+        primary_mark = 2.0;
+    } else if (in_adv.z > 78.0 && length(in_inc) > 43.0 && h > 0.83 && age <= 0.0) {
+        primary_mark = 2.0;
+    }
+    rfx_f.f[idx].site_pad = vec4(out_shift, primary_mark);
 
     vec3 rel_ue = out_shift - orig_ue;
     pos = vec3(rel_ue.y, rel_ue.z, -rel_ue.x) * 0.01;
@@ -1084,26 +1091,26 @@ void main() {
     int flags = pc.gsize_flags.w;
     if ((flags & 1) != 0 && pc.vort_vel.z > 0.0) {
         // Strict vorticity threshold suppresses residual sloshing (A92/A121) while firing sharply at moving feet/sphere
-        float vmin = near_collider ? (pc.vort_vel.x * 0.42) : (near_air ? (pc.vort_vel.x * 0.85) : pc.vort_vel.x);
-        float denom = max(pc.vort_vel.y * 0.75 - vmin, 0.5);
+        float vmin = near_collider ? (pc.vort_vel.x * 0.45) : (near_air ? (pc.vort_vel.x * 1.15) : (pc.vort_vel.x * 1.30));
+        float denom = max(pc.vort_vel.y * 0.80 - vmin, 0.5);
         energy += clamp((vort - vmin) / denom, 0.0, 1.0) * pc.vort_vel.z;
     }
     if ((flags & 2) != 0 && pc.vort_vel.w > 0.0) {
         float denom = max(pc.vthr_sdf.y - pc.vthr_sdf.x, 0.5);
         energy += clamp((spd - pc.vthr_sdf.x) / denom, 0.0, 1.0) * pc.vort_vel.w;
     }
-    if (near_collider && spd > 0.45) {
-        energy += clamp((spd - 0.45) / 1.4, 0.0, 0.85);
-        energy *= 1.85;
+    if (near_collider && spd > 0.55) {
+        energy += clamp((spd - 0.55) / 1.4, 0.0, 0.80);
+        energy *= 1.75;
     } else if (near_air) {
-        energy *= 1.15;
+        energy *= 0.95;
     }
-    if (energy <= 0.02) return;
+    if (energy <= 0.03) return;
 
     uint seed = uint(pc.limits_seed.z) ^ (uint(cell) * 747796405u) ^ (uint(pc.limits_seed.w) * 2654435761u);
     vec3 wpos_cell = pc.bmin_dt.xyz + uvw * ext;
-    float high_crest_damp = (wpos_cell.y > 0.78) ? 0.88 : (near_collider ? 1.65 : 1.30);
-    float prob = clamp(energy * pc.bmax_mult.w * pc.bmin_dt.w * 10.5 * high_crest_damp, 0.0, 0.94);
+    float high_crest_damp = (wpos_cell.y > 0.78) ? 0.82 : (near_collider ? 1.85 : 1.15);
+    float prob = clamp(energy * pc.bmax_mult.w * pc.bmin_dt.w * 13.5 * high_crest_damp, 0.0, 0.95);
     if (rand01(seed) >= prob) return;
 
     uint spawned = atomicAdd(cnt.c[0], 1u);
@@ -1126,14 +1133,14 @@ void main() {
     // Classify initial state: 0=spray (air/crest with upward/fast motion), 1=foam (surface), 2=bubble (submerged)
     float st = 1.0;
     float r_st = rand01(seed);
-    if (sdf_m > fband * 0.58 || (near_air && sdf_m > -fband * 0.30 && (pvel.y > 0.85 || (spd > 1.05 && r_st < 0.08)))) {
+    if (sdf_m > fband * 0.35 || (near_air && sdf_m > -fband * 0.40 && (pvel.y > 0.32 || (spd > 0.65 && r_st < 0.32)))) {
         st = 0.0;
-        // High bow sheets already have elevation; low foot wakes need ballistic vertical kick to match D p95 ~115 cm
+        // High bow sheets already have elevation; low foot wakes match synchronous UE D/E spray p95 (~57 / 37 cm)
         if (wpos.y > 0.78) {
-            pvel.y = clamp(pvel.y * 0.42, -0.5, 1.35);
+            pvel.y = clamp(pvel.y * 0.40, -0.5, 1.30);
         } else {
-            pvel.y = clamp(max(pvel.y, 2.45 + 3.05 * rand01(seed)), 1.9, 5.6);
-            wpos.y += cell_sz.y * 0.65;
+            pvel.y = clamp(max(pvel.y, 1.05 + 1.65 * rand01(seed)), 0.80, 2.85);
+            wpos.y += cell_sz.y * 0.50;
         }
     } else if (sdf_m < -fband) {
         st = 2.0;
