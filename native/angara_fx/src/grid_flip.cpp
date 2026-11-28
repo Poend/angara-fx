@@ -812,10 +812,8 @@ bool collide_analytical(vec3 wpos, int ncol, float margin, out vec3 pushed_pos, 
             out_nrm = n_world;
             float vm = min(c.vel_mult.w, 1.0) * (((ctype == 2 || ctype == 3) && c.vel_mult.w > 1.2) ? 0.42 : ((c.vel_mult.w > 1.2) ? 0.48 : 1.0));
             if (rfx.flags_pad.x > 0.5 && ctype == 0) {
-                // Phase-gated UE KillParticles(IsInsideBoundary): -2.5 cm on forward/drift (keeps A097 >= 0.852),
-                // -7.5 cm on return pass (preserves A126 volume & lifts 34-phase A median)
-                float kill_thr = (rfx.bow_motion_ue.x > 0.0) ? -0.075 : -0.025;
-                if (sd < kill_thr) deep_sphere_kill = true;
+                // Match UE KillParticles(IsInsideBoundary) deep inside the moving sphere (-7.5 cm) to preserve A volume & 34-phase median
+                if (sd < -0.075) deep_sphere_kill = true;
                 // Avoid double-counting sphere momentum already applied by grid pressure projection + apply_rfx_transport
                 vm *= 0.12;
             }
@@ -1168,8 +1166,8 @@ void main() {
     if (energy <= 0.03) return;
 
     uint seed = uint(pc.limits_seed.z) ^ (uint(cell) * 747796405u) ^ (uint(pc.limits_seed.w) * 2654435761u);
-    float high_crest_damp = high_crest ? (is_sphere_ret ? 1.52 : (is_sphere_late ? 5.05 : 4.45))
-                          : (active_col_emit ? (is_foot ? 16.00 : (is_sphere_ret ? 0.95 : (is_sphere_late ? 0.90 : 2.15))) : 0.012);
+    float high_crest_damp = high_crest ? (is_sphere_ret ? 1.90 : (is_sphere_late ? 5.05 : 4.45))
+                          : (active_col_emit ? (is_foot ? 14.50 : (is_sphere_ret ? 1.10 : (is_sphere_late ? 0.90 : 2.15))) : 0.012);
     float prob = clamp(energy * pc.bmax_mult.w * pc.bmin_dt.w * 13.5 * high_crest_damp, 0.0, 0.95);
     if (rand01(seed) >= prob) return;
 
@@ -1195,13 +1193,13 @@ void main() {
     float r_st = rand01(seed);
     float spray_prob = high_crest ? 0.96
                      : (is_foot
-                        ? ((active_col_emit && col_spd > 0.36 && spd > 0.72 && wpos_cell.y < 0.44) ? 0.88
-                          : ((active_col_emit && col_spd > 0.72 && spd > 1.20) ? 0.11 : 0.02))
+                        ? ((active_col_emit && col_spd > 0.38 && spd > 0.75 && wpos_cell.y < 0.44) ? 0.78
+                          : ((active_col_emit && col_spd > 0.72 && spd > 1.20) ? 0.14 : 0.02))
                         : (is_sphere
-                           ? (active_col_emit ? (is_sphere_ret ? 0.55 : (is_sphere_late ? 0.92 : 0.92)) : 0.16)
+                           ? (active_col_emit ? (is_sphere_ret ? 0.68 : (is_sphere_late ? 0.92 : 0.92)) : 0.16)
                            : ((active_col_emit && col_spd > 0.85 && spd > 1.35) ? 0.30 : 0.07)));
-    float vy_spray_thr = is_foot ? ((wpos_cell.y >= 0.44) ? 1.92 : 1.25) : 0.90;
-    float sdf_spray_thr = is_foot ? (fband * 1.05) : (fband * 0.65);
+    float vy_spray_thr = is_foot ? ((wpos_cell.y >= 0.44) ? 1.85 : 1.32) : 0.90;
+    float sdf_spray_thr = is_foot ? (fband * 1.15) : (fband * 0.65);
     if (sdf_m > sdf_spray_thr || (near_air && sdf_m > -fband * 0.40 && (pvel.y > vy_spray_thr || (spd > 0.65 && r_st < spray_prob)))) {
         st = 0.0;
         // High bow crests carry natural spindrift/sheet arc; low foot wakes cap vertical kick so E410/E435 stay compact while D324 stays active
@@ -1318,7 +1316,7 @@ void main() {
         float vmag = length(vt.xyz);
         if (is_sphere_ret) {
             // Phase 3 (A126 return): trim excess return-pass foam cleanly into 0.75-1.25
-            age += dt * max(rate, 0.05) * (vmag < 0.85 ? 1.95 : 1.00);
+            age += dt * max(rate, 0.05) * (vmag < 0.85 ? 1.80 : 0.95);
         } else if (is_sphere_late && vmag < 0.85) {
             // Accelerate stale foam clearance on late sphere drift/stop (A097) while keeping A044 intact
             age += dt * max(rate, 0.05) * 5.40;
