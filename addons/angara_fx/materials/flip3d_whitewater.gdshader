@@ -127,7 +127,7 @@ void fragment() {
 
 	float fade_in = smoothstep(0.0, 0.08, rel_age);
 	float fade_out = pow(max(1.0 - rel_age, 0.0), fade_power);
-	float state_gain = (st_idx < 0.5) ? 0.25 : ((st_idx < 1.5) ? 0.292 : 0.16);
+	float state_gain = (st_idx < 0.5) ? 0.25 : ((st_idx < 1.5) ? 0.285 : 0.16);
 	float alpha = clamp(radial * breakup * fade_in * fade_out * v_info.w * state_gain, 0.0, 1.0);
 	if (alpha < 0.025) {
 		discard;

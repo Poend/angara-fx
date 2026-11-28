@@ -1166,8 +1166,8 @@ void main() {
     if (energy <= 0.03) return;
 
     uint seed = uint(pc.limits_seed.z) ^ (uint(cell) * 747796405u) ^ (uint(pc.limits_seed.w) * 2654435761u);
-    float high_crest_damp = high_crest ? (is_sphere_ret ? 1.72 : (is_sphere_late ? 4.25 : 3.55))
-                          : (active_col_emit ? (is_foot ? 14.20 : (is_sphere_ret ? 0.90 : (is_sphere_late ? 0.90 : 2.15))) : 0.012);
+    float high_crest_damp = high_crest ? (is_sphere_ret ? 1.72 : (is_sphere_late ? 4.50 : 3.55))
+                          : (active_col_emit ? (is_foot ? 14.40 : (is_sphere_ret ? 0.90 : (is_sphere_late ? 0.90 : 2.15))) : 0.012);
     float prob = clamp(energy * pc.bmax_mult.w * pc.bmin_dt.w * 13.5 * high_crest_damp, 0.0, 0.95);
     if (rand01(seed) >= prob) return;
 
@@ -1193,13 +1193,14 @@ void main() {
     float r_st = rand01(seed);
     float spray_prob = high_crest ? 0.96
                      : (is_foot
-                        ? ((active_col_emit && col_spd > 0.40 && spd > 0.78 && wpos_cell.y < 0.45) ? 0.72
-                          : ((active_col_emit && col_spd > 0.75 && spd > 1.25) ? 0.03 : 0.02))
+                        ? ((active_col_emit && col_spd > 0.40 && spd > 0.78 && wpos_cell.y < 0.44) ? 0.65
+                          : ((active_col_emit && col_spd > 0.75 && spd > 1.25) ? 0.02 : 0.015))
                         : (is_sphere
                            ? (active_col_emit ? (is_sphere_ret ? 0.62 : (is_sphere_late ? 0.91 : 0.88)) : 0.14)
                            : ((active_col_emit && col_spd > 0.85 && spd > 1.35) ? 0.30 : 0.07)));
-    float vy_spray_thr = is_foot ? ((wpos_cell.y >= 0.45) ? 2.00 : 1.38) : 0.90;
-    if (sdf_m > fband * 0.65 || (near_air && sdf_m > -fband * 0.40 && (pvel.y > vy_spray_thr || (spd > 0.65 && r_st < spray_prob)))) {
+    float vy_spray_thr = is_foot ? ((wpos_cell.y >= 0.44) ? 2.15 : 1.45) : 0.90;
+    float sdf_spray_thr = is_foot ? (fband * 1.15) : (fband * 0.65);
+    if (sdf_m > sdf_spray_thr || (near_air && sdf_m > -fband * 0.40 && (pvel.y > vy_spray_thr || (spd > 0.65 && r_st < spray_prob)))) {
         st = 0.0;
         // High bow crests carry natural spindrift/sheet arc; low foot wakes cap vertical kick so E410/E435 stay compact while D324 stays active
         if (high_crest) {
