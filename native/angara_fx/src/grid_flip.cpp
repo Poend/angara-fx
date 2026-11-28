@@ -812,10 +812,8 @@ bool collide_analytical(vec3 wpos, int ncol, float margin, out vec3 pushed_pos, 
             out_nrm = n_world;
             float vm = min(c.vel_mult.w, 1.0) * (((ctype == 2 || ctype == 3) && c.vel_mult.w > 1.2) ? 0.42 : ((c.vel_mult.w > 1.2) ? 0.48 : 1.0));
             if (rfx.flags_pad.x > 0.5 && ctype == 0) {
-                // Phase-2 only (-3.8 cm during slow drift in_centre.x < 10 && in_motion.x <= 0) trims f=93..102 GD_only
-                // while keeping -7.5 cm on Phase 1 (A044) and Phase 3 (A126) to preserve tank volume & 6/6 A whitewater
-                float kill_thr = (rfx.bow_centre_ue.x < 10.0 && rfx.bow_motion_ue.x <= 0.0) ? -0.038 : -0.075;
-                if (sd < kill_thr) deep_sphere_kill = true;
+                // Match UE KillParticles(IsInsideBoundary) deep inside the moving sphere (-7.5 cm) to preserve 34-phase A median & 6/6 A whitewater
+                if (sd < -0.075) deep_sphere_kill = true;
                 // Avoid double-counting sphere momentum already applied by grid pressure projection + apply_rfx_transport
                 vm *= 0.12;
             }
@@ -1169,7 +1167,7 @@ void main() {
 
     uint seed = uint(pc.limits_seed.z) ^ (uint(cell) * 747796405u) ^ (uint(pc.limits_seed.w) * 2654435761u);
     float high_crest_damp = high_crest ? (is_sphere_ret ? 1.90 : (is_sphere_late ? 5.05 : 4.45))
-                          : (active_col_emit ? (is_foot ? 14.30 : (is_sphere_ret ? 1.10 : (is_sphere_late ? 0.90 : 2.15))) : 0.012);
+                          : (active_col_emit ? (is_foot ? 14.90 : (is_sphere_ret ? 1.10 : (is_sphere_late ? 0.90 : 2.15))) : 0.012);
     float prob = clamp(energy * pc.bmax_mult.w * pc.bmin_dt.w * 13.5 * high_crest_damp, 0.0, 0.95);
     if (rand01(seed) >= prob) return;
 
@@ -1330,7 +1328,7 @@ void main() {
             if (vmag < 0.18) {
                 age += dt * max(rate, 0.05) * 1.10;
             } else {
-                age = max(0.0, age - dt * max(rate, 0.05) * 0.38);
+                age = max(0.0, age - dt * max(rate, 0.05) * 0.40);
             }
         } else if (vmag < 0.30) {
             age += dt * max(rate, 0.05) * 1.60;
