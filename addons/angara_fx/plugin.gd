@@ -59,7 +59,7 @@ func _save_external_data() -> void:
 
 func _get_unsaved_status(_for_scene: String) -> String:
 	if is_instance_valid(workspace):
-		var dirty := workspace.has_any_dirty_tab() if workspace.has_method("has_any_dirty_tab") else workspace.is_dirty()
+		var dirty: bool = bool(workspace.has_any_dirty_tab()) if workspace.has_method("has_any_dirty_tab") else bool(workspace.is_dirty())
 		if dirty:
 			if not workspace.recovery_error.is_empty():
 				return "Angara FX has unsaved changes and draft recovery failed. Save the effect to a writable location before closing: " + workspace.recovery_error
