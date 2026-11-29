@@ -3,9 +3,24 @@ extends EditorPlugin
 
 const Workspace = preload("res://addons/angara_fx/editor/workspace.tscn")
 const SavedEffects = preload("res://addons/angara_fx/runtime/saved_effects.gd")
+const PERF_HUD_AUTOLOAD := "AngaraPerfHud"
+const PERF_HUD_PATH := "res://addons/angara_fx/runtime/perf_hud.gd"
 var workspace: Control
 
+func _ensure_perf_hud_autoload() -> void:
+	if not ProjectSettings.has_setting("autoload/" + PERF_HUD_AUTOLOAD):
+		add_autoload_singleton(PERF_HUD_AUTOLOAD, PERF_HUD_PATH)
+		ProjectSettings.save()
+
+func _enable_plugin() -> void:
+	_ensure_perf_hud_autoload()
+
+func _disable_plugin() -> void:
+	remove_autoload_singleton(PERF_HUD_AUTOLOAD)
+	ProjectSettings.save()
+
 func _enter_tree() -> void:
+	_ensure_perf_hud_autoload.call_deferred()
 	resource_saved.connect(_resource_saved)
 	workspace = Workspace.instantiate()
 	EditorInterface.get_editor_main_screen().add_child(workspace)

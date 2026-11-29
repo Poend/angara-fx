@@ -62,6 +62,7 @@
 #include "grid2d_stages.h"
 #include "grid_flip.h"
 #include "niagara_subsystems.h"
+#include "perf_monitor.h"
 #include <godot_cpp/godot.hpp>
 #include <godot_cpp/core/class_db.hpp>
 
@@ -69,6 +70,7 @@ using namespace godot;
 static void initialize_native_bridge(ModuleInitializationLevel level) {
     if (level != MODULE_INITIALIZATION_LEVEL_SCENE) return;
     GDREGISTER_CLASS(NBNativeParticleEffect);
+    GDREGISTER_CLASS(NBNativePerfMonitor);
     GDREGISTER_CLASS(NBNativeDataInterfaces);
     GDREGISTER_CLASS(NBNativeRasterPass);
     GDREGISTER_CLASS(NBNativeLightingVolume);
