@@ -442,7 +442,64 @@ static func is_non_negative_int_param(input_name: String) -> bool:
 		return false
 	return true
 
+static func mesh_param_kind(module_name: String, input_name: String, value: Variant, target_type: String = "") -> String:
+	var tt := target_type.strip_edges().to_lower()
+	if tt.contains("skeletalmesh") or tt.contains("skeleton"):
+		return "skeletal_mesh"
+	if tt.contains("staticmesh") or tt == "mesh" or tt == "di<mesh>":
+		return "static_mesh"
+	var key := _normalize_param_key(input_name)
+	if key in ["skeletalmesh", "skeleton", "skeletalmeshasset", "skeletalmeshparameter"]:
+		return "skeletal_mesh"
+	if key in ["staticmesh", "staticmeshasset", "meshasset", "defaultmesh", "previewmesh", "meshparameter"]:
+		return "static_mesh"
+	if module_name.contains("SkeletalMesh") and key.contains("mesh") and not key.contains("mode") and not key.contains("type") and not key.contains("index") and not key.contains("scale") and not key.contains("lod"):
+		if value is String or value is Mesh or value == null:
+			return "skeletal_mesh"
+	if module_name.contains("StaticMesh") and key.contains("mesh") and not key.contains("mode") and not key.contains("type") and not key.contains("index") and not key.contains("scale") and not key.contains("lod"):
+		if value is String or value is Mesh or value == null:
+			return "static_mesh"
+	if value is String:
+		var trimmed: String = str(value).strip_edges()
+		if trimmed.begins_with("{") and (trimmed.contains('"PreviewMesh"') or trimmed.contains('"DefaultMesh"') or trimmed.contains('"SkinningMode"')):
+			return "skeletal_mesh" if (trimmed.contains('"SkinningMode"') or key.contains("skel")) else "static_mesh"
+	return ""
+
+static func extract_mesh_path(value: Variant) -> String:
+	if value is Resource:
+		return value.resource_path if not value.resource_path.is_empty() else value.resource_name
+	if value is String:
+		var trimmed: String = str(value).strip_edges()
+		if trimmed.begins_with("{"):
+			var parsed: Variant = JSON.parse_string(trimmed)
+			if parsed is Dictionary:
+				var def_m := str(parsed.get("DefaultMesh", ""))
+				if not def_m.is_empty() and def_m != "None":
+					return def_m
+				var prev_m := str(parsed.get("PreviewMesh", ""))
+				if not prev_m.is_empty() and prev_m != "None":
+					return prev_m
+			return ""
+		return trimmed
+	return ""
+
+static func apply_mesh_path_to_value(original: Variant, new_path: String) -> Variant:
+	if original is String and original.strip_edges().begins_with("{"):
+		var parsed: Variant = JSON.parse_string(original)
+		if parsed is Dictionary:
+			var copy: Dictionary = parsed.duplicate(true)
+			var stored := new_path if not new_path.is_empty() else "None"
+			if copy.has("DefaultMesh"):
+				copy["DefaultMesh"] = stored
+			if copy.has("PreviewMesh"):
+				copy["PreviewMesh"] = stored
+			return JSON.stringify(copy)
+	return new_path
+
 static func infer_value_type(module_name: String, input_name: String, value: Variant, target_type: String = "") -> String:
+	var mesh_kind := mesh_param_kind(module_name, input_name, value, target_type)
+	if not mesh_kind.is_empty():
+		return mesh_kind
 	if value is bool:
 		return "bool"
 	if value is int:

@@ -244,7 +244,7 @@ mouse_filter = 1
 unique_name_in_owner = true
 own_world_3d = true
 size = Vector2i(400, 320)
-render_target_update_mode = 4
+render_target_update_mode = 1
 
 [node name="World" type="Node3D" parent="Layout/MainSplit/Columns/LeftColumn/LeftSplit/PreviewPanel/PreviewFrame/PreviewContainer/PreviewViewport"]
 unique_name_in_owner = true

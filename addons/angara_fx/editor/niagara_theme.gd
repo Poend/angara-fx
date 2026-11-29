@@ -67,6 +67,8 @@ const PIN_COLORS := {
 	"curve": Color("#c48a47"),
 	"call": Color("#5a9fd4"),
 	"reference": Color("#8f7db8"),
+	"static_mesh": Color("#5a9fd4"),
+	"skeletal_mesh": Color("#5a9fd4"),
 	"string": Color("#8e98a8"),
 	"unknown": Color("#646e7e"),
 }

@@ -42,6 +42,9 @@ static func build_section_header(parent: Node, title: String, expanded: bool, on
 	body.visible = expanded
 	body.add_theme_constant_override("separation", 3)
 	wrapper.add_child(body)
+	wrapper.set_meta("section_body", body)
+	wrapper.set_meta("section_btn", btn)
+	body.set_meta("section_wrapper", wrapper)
 
 	btn.pressed.connect(func():
 		body.visible = not body.visible
@@ -467,6 +470,30 @@ static func add_value_control(
 				workspace.call_deferred("_build_details")
 		)
 		right.add_child(ob)
+	elif vtype in ["static_mesh", "skeletal_mesh"]:
+		var cur_path := Metadata.extract_mesh_path(value)
+		var btn := Button.new()
+		btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
+		btn.clip_text = true
+		btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+		btn.icon = NiagaraTheme.icon("mesh", NiagaraTheme.TEXT_SECONDARY, 13)
+		var disp := cur_path.get_file() if not cur_path.is_empty() else "<Select Mesh…>"
+		btn.text = disp + " ▾"
+		btn.tooltip_text = cur_path if not cur_path.is_empty() else "Click to search and select a project mesh"
+		NiagaraTheme.apply_pill_button(btn, NiagaraTheme.BG_INPUT, NiagaraTheme.BORDER_NORMAL, 7.0, 3.0)
+		btn.pressed.connect(func():
+			workspace.open_mesh_picker(btn, vtype, cur_path, func(chosen_path: String):
+				var current_val: Variant = _value_at(entry.value, path) if not path.is_empty() else entry.value
+				var updated: Variant = Metadata.apply_mesh_path_to_value(current_val, chosen_path)
+				workspace._edit_value(entry, path, updated)
+				var next_disp := chosen_path.get_file() if not chosen_path.is_empty() else "<Select Mesh…>"
+				btn.text = next_disp + " ▾"
+				btn.tooltip_text = chosen_path if not chosen_path.is_empty() else "Click to search and select a project mesh"
+			)
+		)
+		right.add_child(btn)
+		row_panel.set_meta("mesh_picker_button", btn)
 	elif vtype == "string":
 		var le := LineEdit.new()
 		le.size_flags_horizontal = Control.SIZE_EXPAND_FILL
