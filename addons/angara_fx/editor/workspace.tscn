@@ -953,6 +953,7 @@ theme_override_font_sizes/font_size = 11
 
 [node name="OpenDialog" type="FileDialog" parent="."]
 unique_name_in_owner = true
+disable_3d = true
 title = "Open effect resource"
 size = Vector2i(900, 600)
 file_mode = 0
@@ -961,6 +962,7 @@ filters = PackedStringArray("*.tres ; Godot text resource")
 
 [node name="SaveDialog" type="FileDialog" parent="."]
 unique_name_in_owner = true
+disable_3d = true
 title = "Save effect as text resource"
 size = Vector2i(900, 600)
 file_mode = 4
@@ -969,12 +971,14 @@ filters = PackedStringArray("*.tres ; Godot text resource")
 
 [node name="DiscardDialog" type="ConfirmationDialog" parent="."]
 unique_name_in_owner = true
+disable_3d = true
 title = "Unsaved effect"
 dialog_text = "The current effect has unsaved changes. Continue and replace it? A text recovery copy will be preserved."
 ok_button_text = "Continue"
 
 [node name="PlayerSceneDialog" type="FileDialog" parent="."]
 unique_name_in_owner = true
+disable_3d = true
 title = "Create a reusable particle scene"
 size = Vector2i(900, 600)
 file_mode = 4
@@ -983,6 +987,7 @@ filters = PackedStringArray("*.tscn ; Godot text scene")
 
 [node name="ModuleDialog" type="AcceptDialog" parent="."]
 unique_name_in_owner = true
+disable_3d = true
 title = "Add module"
 size = Vector2i(520, 480)
 
@@ -1020,6 +1025,7 @@ theme_override_constants/separation = 3
 
 [node name="MaterialDialog" type="FileDialog" parent="."]
 unique_name_in_owner = true
+disable_3d = true
 title = "Assign material resource"
 size = Vector2i(900, 600)
 file_mode = 0
@@ -1028,6 +1034,7 @@ filters = PackedStringArray("*.tres ; Material text resource")
 
 [node name="MeshDialog" type="FileDialog" parent="."]
 unique_name_in_owner = true
+disable_3d = true
 title = "Assign mesh resource"
 size = Vector2i(900, 600)
 file_mode = 0
@@ -1036,6 +1043,7 @@ filters = PackedStringArray("*.tres ; Mesh text resource")
 
 [node name="SaveEmitterDialog" type="FileDialog" parent="."]
 unique_name_in_owner = true
+disable_3d = true
 title = "Save emitter as reusable resource"
 size = Vector2i(900, 600)
 file_mode = 4
@@ -1044,6 +1052,7 @@ filters = PackedStringArray("*.tres ; Angara FX emitter resource")
 
 [node name="LoadEmitterDialog" type="FileDialog" parent="."]
 unique_name_in_owner = true
+disable_3d = true
 title = "Load emitter from file"
 size = Vector2i(900, 600)
 file_mode = 0
@@ -1052,6 +1061,7 @@ filters = PackedStringArray("*.tres ; Angara FX emitter resource")
 
 [node name="RenameEmitterDialog" type="ConfirmationDialog" parent="."]
 unique_name_in_owner = true
+disable_3d = true
 title = "Rename emitter"
 size = Vector2i(420, 120)
 

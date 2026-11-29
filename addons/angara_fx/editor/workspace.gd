@@ -126,10 +126,11 @@ var _tabs: Array[Dictionary] = []
 var _active_tab_index: int = -1
 var _next_tab_id: int = 1
 
-# Separate OS window undocking state
+# Separate OS window undocking state & global modal tracking
 var _floating_window: Window = null
 var _dock_parent: Node = null
 var _dock_index: int = -1
+var _open_modals: Dictionary = {}
 
 func _ready() -> void:
 	_apply_niagara_theme()
@@ -250,6 +251,8 @@ func _connect_signals() -> void:
 	%PickerTooltipTimer.timeout.connect(_refresh_picker_tooltips)
 	for picker: FileDialog in _owned_file_dialogs():
 		picker.about_to_popup.connect(_picker_opening.bind(picker))
+	for dlg: Window in [%OpenDialog, %SaveDialog, %DiscardDialog, %PlayerSceneDialog, %ModuleDialog, %MaterialDialog, %MeshDialog, %SaveEmitterDialog, %LoadEmitterDialog, %RenameEmitterDialog]:
+		_register_modal_window(dlg)
 
 	# Curves tab signals
 	%MainCurvePlot.curve_committed.connect(_on_main_curve_committed)
@@ -372,14 +375,59 @@ func _setup_preview_helpers() -> void:
 	_reset_preview_camera()
 	_sync_preview_update_mode()
 
+func _is_any_modal_open() -> bool:
+	return not _open_modals.is_empty()
+
+func _register_modal_window(win: Window) -> void:
+	if win == null:
+		return
+	win.disable_3d = true
+	win.msaa_2d = Viewport.MSAA_DISABLED
+	win.msaa_3d = Viewport.MSAA_DISABLED
+	win.screen_space_aa = Viewport.SCREEN_SPACE_AA_DISABLED
+	win.gui_snap_controls_to_pixels = true
+	if not win.has_meta("_angara_modal_tracked"):
+		win.set_meta("_angara_modal_tracked", true)
+		win.visibility_changed.connect(_on_modal_visibility_changed.bind(win))
+
+func _on_modal_visibility_changed(win: Window) -> void:
+	if not is_instance_valid(win):
+		return
+	var id := win.get_instance_id()
+	if win.visible:
+		var was_empty := _open_modals.is_empty()
+		_open_modals[id] = true
+		if was_empty:
+			if has_node("%PreviewViewport"):
+				%PreviewViewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
+			if has_node("%Overview"):
+				%Overview.set_process_input(false)
+	else:
+		_open_modals.erase(id)
+		if _open_modals.is_empty():
+			if has_node("%Overview"):
+				%Overview.set_process_input(true)
+			_sync_preview_update_mode()
+			_request_preview_redraw()
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_VISIBILITY_CHANGED and is_node_ready():
+		_sync_preview_update_mode()
+
 func _sync_preview_update_mode() -> void:
 	if not has_node("%PreviewViewport"):
+		return
+	if _is_any_modal_open() or not is_visible_in_tree():
+		%PreviewViewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
 		return
 	var continuous: bool = is_playing or (has_node("%ToggleTurntable") and bool(%ToggleTurntable.button_pressed))
 	%PreviewViewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS if continuous else SubViewport.UPDATE_ONCE
 
 func _request_preview_redraw() -> void:
 	if not has_node("%PreviewViewport"):
+		return
+	if _is_any_modal_open() or not is_visible_in_tree():
+		%PreviewViewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
 		return
 	if is_playing or (has_node("%ToggleTurntable") and %ToggleTurntable.button_pressed):
 		%PreviewViewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
@@ -488,6 +536,10 @@ func undock_to_separate_window() -> bool:
 	var win := Window.new()
 	win.name = "AngaraFXFloatingWindow"
 	win.title = _floating_window_title()
+	win.disable_3d = true
+	win.msaa_2d = Viewport.MSAA_DISABLED
+	win.msaa_3d = Viewport.MSAA_DISABLED
+	win.screen_space_aa = Viewport.SCREEN_SPACE_AA_DISABLED
 	win.borderless = false
 	win.unresizable = false
 	win.transient = false
@@ -550,6 +602,7 @@ func add_workspace_extension(extension: Control) -> void:
 	for picker: FileDialog in extension.get_file_dialogs():
 		picker_ids.append(picker.get_instance_id())
 		picker.about_to_popup.connect(_picker_opening.bind(picker))
+		_register_modal_window(picker)
 	extension.tree_exiting.connect(_remove_workspace_extension.bind(extension, picker_ids), CONNECT_ONE_SHOT)
 
 func _remove_workspace_extension(extension: Control, picker_ids: PackedInt64Array) -> void:
@@ -2083,6 +2136,7 @@ func _ensure_mesh_picker() -> PopupPanel:
 	if not is_instance_valid(_mesh_picker):
 		_mesh_picker = MeshPickerPopup.new()
 		add_child(_mesh_picker)
+		_register_modal_window(_mesh_picker)
 		_mesh_picker.mesh_selected.connect(func(path: String):
 			if _mesh_picker_callback.is_valid():
 				_mesh_picker_callback.call(path)
@@ -3089,7 +3143,7 @@ func _seek(value: float) -> void:
 	_request_preview_redraw()
 
 func _process(delta: float) -> void:
-	if not is_visible_in_tree() or effect == null or not is_instance_valid(player):
+	if not is_visible_in_tree() or _is_any_modal_open() or effect == null or not is_instance_valid(player):
 		return
 	var turntable_on: bool = bool(%ToggleTurntable.button_pressed)
 	if not is_playing and not turntable_on:
@@ -3147,8 +3201,7 @@ func _picker_opening(picker: FileDialog) -> void:
 	_picker_signatures.erase(picker.get_instance_id())
 	_picker_lists[picker.get_instance_id()] = []
 	_clear_picker_tooltips(picker, _picker_lists[picker.get_instance_id()])
-	%PickerTooltipTimer.start()
-	call_deferred("_refresh_picker_tooltips")
+	%PickerTooltipTimer.stop()
 
 func _owned_file_dialogs() -> Array[FileDialog]:
 	var pickers: Array[FileDialog] = [%OpenDialog, %SaveDialog, %PlayerSceneDialog, %MaterialDialog, %MeshDialog, %SaveEmitterDialog, %LoadEmitterDialog]
@@ -3340,6 +3393,7 @@ func _ensure_context_menu() -> PopupMenu:
 	if _context_menu == null:
 		_context_menu = PopupMenu.new()
 		add_child(_context_menu)
+		_register_modal_window(_context_menu)
 		_context_menu.id_pressed.connect(func(id: int):
 			if _context_actions.has(id):
 				var cb: Callable = _context_actions[id]

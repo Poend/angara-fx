@@ -25,6 +25,11 @@ var _current_path: String = ""
 var _filtered: Array[Dictionary] = []
 
 func _ready() -> void:
+	disable_3d = true
+	msaa_2d = Viewport.MSAA_DISABLED
+	msaa_3d = Viewport.MSAA_DISABLED
+	screen_space_aa = Viewport.SCREEN_SPACE_AA_DISABLED
+	gui_snap_controls_to_pixels = true
 	transparent_bg = false
 	wrap_controls = false
 	size = Vector2i(420, 340)
