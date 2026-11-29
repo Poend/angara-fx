@@ -298,7 +298,7 @@ const OPERATION_WRITES={
 	"BoxLocation":["Particles.Position","StackContext.Position"],
 	"CylinderLocation":["Particles.Position","StackContext.Position"],
 	"GridLocation":["Particles.Position","StackContext.Position"],
-	"StaticMeshLocation":["Particles.Position","StackContext.Position","Particles.Velocity"],
+	"StaticMeshLocation":["Particles.Position","StackContext.Position","Particles.Velocity","Particles.StaticMeshLocation.SampledUV"],"DissolveMask":["Particles.Alive"],
 	"SplineLocation":["Particles.Position","StackContext.Position","Particles.Velocity"],
 	"SkeletalMeshLocation":["Particles.Position","StackContext.Position","Particles.Velocity"],
 	"BeamSetup":["Particles.Position","StackContext.Position"],

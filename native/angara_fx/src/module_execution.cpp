@@ -83,7 +83,7 @@ bool NBNativeParticleModules::execute(const Ref<Resource> &op, Dictionary p, Dic
         return value(op, key, fallback, ctx, occurrence);
     };
     auto raw = [&](const String &key, const Variant &fallback) { return input(op, key, fallback); };
-    if (name == "ParticleState@1.0" || name == "ParticleState@1.1") {
+    if (name == "ParticleState" || name == "ParticleState@1.0" || name == "ParticleState@1.1") {
         bool first = number(p, "age") <= double(ctx.get("Engine.DeltaTime", 0.));
         p["first_frame"] = first;
         double lifetime = f(v("Lifetime", p.get("lifetime", 1.))), safe = f(std::max(lifetime, .00001));

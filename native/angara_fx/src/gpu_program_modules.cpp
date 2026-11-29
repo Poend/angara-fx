@@ -115,7 +115,7 @@ String Builder::module() {
         return point_velocity();
     if (name == "AddVelocity")
         return velocity();
-    if (name == "ParticleState@1.0" || name == "ParticleState@1.1")
+    if (name == "ParticleState" || name == "ParticleState@1.0" || name == "ParticleState@1.1")
         return particle_state();
     if (name == "GravityForce")
         return cat({"p.force+=nb_transform(", input("Gravity", Array::make(0, 0, -980), "vec3"), ",",

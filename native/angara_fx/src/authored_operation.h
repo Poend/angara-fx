@@ -35,6 +35,8 @@ inline bool parse_scale(const Ref<Resource> &op, Scale &out) {
 }
 inline Ref<Texture2D> texture(const Ref<Resource> &op, const Dictionary &params) {
     Variant input = NBNativeRuntimeOperations::fast_input(op, "Texture");
+    if (input.get_type() == Variant::NIL)
+        input = NBNativeRuntimeOperations::fast_input(op, "DissolveTexture");
     if (input.get_type() == Variant::OBJECT) return input;
     if (input.get_type() == Variant::DICTIONARY) {
         Dictionary ref = input;
@@ -47,4 +49,5 @@ inline Ref<Texture2D> texture(const Ref<Resource> &op, const Dictionary &params)
     return params.get(input, Variant());
 }
 constexpr const char *sampled_color = "Particles.SampleTexture.SampledColor";
+constexpr const char *sampled_uv = "Particles.StaticMeshLocation.SampledUV";
 } // namespace godot::nbauthored

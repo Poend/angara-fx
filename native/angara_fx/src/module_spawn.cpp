@@ -1103,6 +1103,8 @@ bool NBNativeParticleModules::execute_advanced(const Ref<Resource> &op, Dictiona
     if (name == "StaticMeshLocation") {
         String param_name = String(raw(op, "MeshParameter", "User.StaticMesh"));
         Variant obj_v = ctx.get(param_name, raw(op, "Mesh", Variant()));
+        if (obj_v.get_type() != Variant::OBJECT)
+            obj_v = ctx.get("User.StaticMesh", Variant());
         Ref<Mesh> mesh = obj_v.get_type() == Variant::OBJECT ? Ref<Mesh>(Object::cast_to<Mesh>(obj_v.get_validated_object())) : Ref<Mesh>();
         if (mesh.is_valid()) {
             double u = double(random_range(op, "MeshU", 0., 1., ctx));
@@ -1115,6 +1117,9 @@ bool NBNativeParticleModules::execute_advanced(const Ref<Resource> &op, Dictiona
                 Vector3 pt = Vector3(s["position_ue"]) * sc + off;
                 String space = mode("CoordinateSpace", "Local");
                 p["position"] = NBNativeValues::vector3(p.get("position", Vector3())) + transform(pt, space, ctx, true);
+                Dictionary attrs = p.get("attributes", Dictionary());
+                attrs[nbauthored::sampled_uv] = Vector2(s.get("uv", Vector2(0.5, 0.5)));
+                p["attributes"] = attrs;
                 if (bool(raw(op, "WriteNormalToVelocity", false))) {
                     Vector3 nrm = transform(Vector3(s["normal_ue"]), space, ctx, false).normalized();
                     double nstr = double(v("NormalVelocityStrength", 100.));
@@ -1263,6 +1268,44 @@ bool NBNativeParticleModules::execute_advanced(const Ref<Resource> &op, Dictiona
         Dictionary attrs = p.get("attributes", Dictionary());
         attrs[nbauthored::sampled_color] = a.lerp(b,y-y0);
         p["attributes"] = attrs;
+        return true;
+    }
+    if (name == "DissolveMask") {
+        Ref<Texture2D> tex = nbauthored::texture(op, ctx);
+        if (tex.is_null()) {
+            Variant tv = ctx.get("User.Texture Sample", ctx.get("User.DissolveTexture", Variant()));
+            if (tv.get_type() == Variant::OBJECT)
+                tex = Ref<Texture2D>(Object::cast_to<Texture2D>(tv.get_validated_object()));
+        }
+        if (tex.is_valid()) {
+            Ref<Image> img = NBNativeDataInterfaces::frame_texture_image(tex);
+            if (img.is_valid() && img->get_width() > 0 && img->get_height() > 0) {
+                Dictionary attrs = p.get("attributes", Dictionary());
+                Vector2 def_uv = attrs.has(nbauthored::sampled_uv) ? Vector2(attrs[nbauthored::sampled_uv]) : Vector2(0.5, 0.5);
+                Vector2 uv = NBNativeValues::vector2(v("UV", def_uv), def_uv);
+                double u_wrap = uv.x - std::floor(uv.x);
+                double v_wrap = uv.y - std::floor(uv.y);
+                int w = img->get_width(), h = img->get_height();
+                double x = u_wrap * double(w) - 0.5;
+                double y = v_wrap * double(h) - 0.5;
+                int x0 = (int(std::floor(x)) % w + w) % w;
+                int y0 = (int(std::floor(y)) % h + h) % h;
+                int x1 = (x0 + 1) % w;
+                int y1 = (y0 + 1) % h;
+                double fx = x - std::floor(x);
+                double fy = y - std::floor(y);
+                Color c0 = img->get_pixel(x0, y0).lerp(img->get_pixel(x1, y0), fx);
+                Color c1 = img->get_pixel(x0, y1).lerp(img->get_pixel(x1, y1), fx);
+                double tex_r = c0.lerp(c1, fy).r;
+                double alpha = double(v("Alpha", ctx.get("User.Alpha", 0.5)));
+                double inner_edge = double(v("innerEdge", 0.3));
+                double outer_edge = double(v("outerEdge", 0.4));
+                double mask = std::clamp(tex_r - (alpha * 2.0 - 1.0), 0.0, 1.0);
+                if (!(mask > inner_edge && mask < outer_edge)) {
+                    p["alive"] = false;
+                }
+            }
+        }
         return true;
     }
     if (name == "SampleTexture2D") {

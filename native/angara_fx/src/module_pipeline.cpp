@@ -494,7 +494,7 @@ void NBNativeParticleModules::update(Dictionary emitter, double delta, double ti
             }
             const String &nm = m.module_name;
             PodOp po;
-            if (nm == "ParticleState@1.0" || nm == "ParticleState@1.1") {
+            if (nm == "ParticleState" || nm == "ParticleState@1.0" || nm == "ParticleState@1.1") {
                 if (!bool(op_in(m, "KillParticlesWhenLifetimeHasElapsed", true))) {
                     can_pod = false;
                     break;

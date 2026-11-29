@@ -62,6 +62,7 @@ String NBNativeCompilerAttributes::value_type(const Variant &v, const Dictionary
             if (name == "Engine.Owner.SystemXAxis" || name == "Engine.Owner.SystemYAxis" || name == "Engine.Owner.SystemZAxis" || name == "Particles.CylinderLocation.CylinderNormal") return "vec3";
             if (name == "Engine.Owner.Rotation") return "quat";
             if (name == "Particles.SampleTexture.SampledColor") return "color";
+            if (name == "Particles.StaticMeshLocation.SampledUV") return "vec2";
             return known.get(name, "");
         }
         if (!equal(d.get("kind", Variant()), String("call"))) return "";
@@ -137,6 +138,15 @@ Dictionary NBNativeCompilerAttributes::build(const Ref<Resource> &emitter, bool 
                 particles.append(row);
                 declarations[nbauthored::sampled_color] = "color";
             }
+            if (particle_stage(stage_name) && String(op->get("module_name")) == "StaticMeshLocation" &&
+                    !declarations.has(nbauthored::sampled_uv)) {
+                Dictionary row;
+                row["name"] = String(nbauthored::sampled_uv);
+                row["type"] = "vec2";
+                row["slot"] = particles.size();
+                particles.append(row);
+                declarations[nbauthored::sampled_uv] = "vec2";
+            }
             if (particle_stage(stage_name) && String(op->get("module_name")) == nbfluid::source_module) {
                 for (const auto &field : nbfluid::source_fields) {
                     if (declarations.has(field.name)) {
@@ -197,6 +207,7 @@ Dictionary NBNativeCompilerAttributes::build(const Ref<Resource> &emitter, bool 
             if (!bool(op->get("enabled"))) continue;
             String kind = op->get("operation_kind"), name = op->get("module_name");
             if (name == "SampleTexture") available[nbauthored::sampled_color] = true;
+            if (name == "StaticMeshLocation") available[nbauthored::sampled_uv] = true;
             if (stage_name == "EmitterUpdate" && kind == "assignment" && saw_spawn && !native)
                 issue(layout, op, "Emitter assignments after spawning require per-spawn parameter snapshots that are not implemented.");
             if (stage_name == "EmitterUpdate" && named(name, {"SpawnRate", "SpawnBurst_Instantaneous", "SpawnBurst_Instantaneous@1.0"})) {
