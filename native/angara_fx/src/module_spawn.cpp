@@ -1101,6 +1101,32 @@ bool NBNativeParticleModules::execute_advanced(const Ref<Resource> &op, Dictiona
         return true;
     }
     if (name == "StaticMeshLocation") {
+        Variant skel_v = ctx.get("User.SkeletalMesh", Variant());
+        Node *skel_mi = skel_v.get_type() == Variant::OBJECT ? Object::cast_to<Node>(skel_v.get_validated_object()) : nullptr;
+        if (skel_mi) {
+            double u = double(random_range(op, "MeshU", 0., 1., ctx));
+            double v_r = double(random_range(op, "MeshV", 0., 1., ctx));
+            double tu = double(random_range(op, "MeshTri", 0., 1., ctx));
+            Dictionary s = NBNativeDataInterfaces::sample_skeletal_mesh(skel_mi, u, v_r, tu);
+            if (bool(s.get("valid", false))) {
+                Vector3 pos_ue = Vector3(s["position_ue"]) + NBNativeValues::vector3(v("Offset", Vector3()));
+                Vector3 nrm_ue = Vector3(s["normal_ue"]);
+                if (bool(ctx.get("local_space", true))) {
+                    Transform3D inv_sx = Transform3D(ctx.get("source_transform", Transform3D())).affine_inverse();
+                    pos_ue = NBNativeValues::godot_to_unreal(inv_sx.xform(NBNativeValues::unreal_to_godot(pos_ue)));
+                    nrm_ue = NBNativeValues::godot_to_unreal(inv_sx.basis.xform(NBNativeValues::unreal_to_godot(nrm_ue))).normalized();
+                }
+                p["position"] = pos_ue;
+                Dictionary attrs = p.get("attributes", Dictionary());
+                attrs[nbauthored::sampled_uv] = Vector2(s.get("uv", Vector2(0.5, 0.5)));
+                p["attributes"] = attrs;
+                if (bool(raw(op, "WriteNormalToVelocity", false))) {
+                    double nstr = double(v("NormalVelocityStrength", 100.));
+                    p["velocity"] = Vector3(p.get("velocity", Vector3())) + nrm_ue * nstr;
+                }
+            }
+            return true;
+        }
         String param_name = String(raw(op, "MeshParameter", "User.StaticMesh"));
         Variant obj_v = ctx.get(param_name, raw(op, "Mesh", Variant()));
         if (obj_v.get_type() != Variant::OBJECT)
@@ -1189,6 +1215,9 @@ bool NBNativeParticleModules::execute_advanced(const Ref<Resource> &op, Dictiona
                     nrm_ue = NBNativeValues::godot_to_unreal(inv_sx.basis.xform(NBNativeValues::unreal_to_godot(nrm_ue))).normalized();
                 }
                 p["position"] = pos_ue;
+                Dictionary attrs = p.get("attributes", Dictionary());
+                attrs[nbauthored::sampled_uv] = Vector2(s.get("uv", Vector2(0.5, 0.5)));
+                p["attributes"] = attrs;
                 if (bool(raw(op, "WriteNormalToVelocity", false))) {
                     double nstr = double(v("NormalVelocityStrength", 100.));
                     p["velocity"] = Vector3(p.get("velocity", Vector3())) + nrm_ue * nstr;
