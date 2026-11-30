@@ -116,8 +116,8 @@ void main() {
         if (wz > h) {
             alive = 0.0;
         }
-        // Dam-break crest flow: keep reservoir full at C217 while avoiding right-wall pileup at C279
-        vel_mask = crest * 0.25;
+        // Dam-break reservoir starts quiescent; gravity + RFXReleaseFlow drive the front (matches UE C217/C229/C279)
+        vel_mask = 0.0;
     }
     parts.p[idx].pos_m = vec4(pos, alive);
     parts.p[idx].vel_p = vec4(pc.init_vel_flag.xyz * (alive * vel_mask), 0.0);
@@ -733,8 +733,25 @@ layout(set=0,binding=5,std430) readonly buffer RFXParams {
     vec4 bow_motion_ue;
     vec4 release_flow_ue;
     vec4 domain_origin_ue;
-    vec4 flags_pad; // x=enabled (>0.5)
+    vec4 flags_pad; // x=enabled (>0.5), y=max_primary_ww
 } rfx;
+layout(set=0,binding=6,r16f) uniform readonly image3D sdf_grid;
+struct PrimaryWW { vec4 pos_cls; vec4 meta; };
+layout(set=0,binding=7,std430) writeonly buffer PrimaryWWBuf { PrimaryWW p[]; } pww;
+layout(set=0,binding=8,std430) buffer PrimaryWWCounter { uint c[]; } pww_cnt;
+float sample_g2p_sdf_cm(vec3 uvw) {
+    ivec3 ssz = imageSize(sdf_grid);
+    if (ssz.x <= 1) return 100.0;
+    vec3 tc = clamp(uvw * vec3(ssz) - 0.5, vec3(0.0), vec3(ssz - 1));
+    ivec3 i0 = ivec3(floor(tc));
+    ivec3 i1 = min(i0 + ivec3(1), ssz - 1);
+    vec3 f = tc - vec3(i0);
+    float c00 = mix(imageLoad(sdf_grid, ivec3(i0.x, i0.y, i0.z)).r, imageLoad(sdf_grid, ivec3(i1.x, i0.y, i0.z)).r, f.x);
+    float c10 = mix(imageLoad(sdf_grid, ivec3(i0.x, i1.y, i0.z)).r, imageLoad(sdf_grid, ivec3(i1.x, i1.y, i0.z)).r, f.x);
+    float c01 = mix(imageLoad(sdf_grid, ivec3(i0.x, i0.y, i1.z)).r, imageLoad(sdf_grid, ivec3(i1.x, i0.y, i1.z)).r, f.x);
+    float c11 = mix(imageLoad(sdf_grid, ivec3(i0.x, i1.y, i1.z)).r, imageLoad(sdf_grid, ivec3(i1.x, i1.y, i1.z)).r, f.x);
+    return mix(mix(c00, c10, f.y), mix(c01, c11, f.y), f.z);
+}
 layout(push_constant,std430) uniform Push {
     vec4 bmin_cnt;    // xyz=bounds_min, w=particle_count
     vec4 bmax_dt;     // xyz=bounds_max, w=dt
@@ -812,7 +829,7 @@ bool collide_analytical(vec3 wpos, int ncol, float margin, out vec3 pushed_pos, 
             out_nrm = n_world;
             float vm = min(c.vel_mult.w, 1.0) * (((ctype == 2 || ctype == 3) && c.vel_mult.w > 1.2) ? 0.42 : ((c.vel_mult.w > 1.2) ? 0.48 : 1.0));
             if (rfx.flags_pad.x > 0.5 && ctype == 0) {
-                // Match UE KillParticles(IsInsideBoundary) deep inside the moving sphere (-7.5 cm) to preserve 34-phase A median & 6/6 A whitewater
+                // Match UE KillParticles(IsInsideBoundary) inside sphere core (>7.5 cm inside -> matches UE N=217k at A97, 205k at A121)
                 if (sd < -0.075) deep_sphere_kill = true;
                 // Avoid double-counting sphere momentum already applied by grid pressure projection + apply_rfx_transport
                 vm *= 0.12;
@@ -825,7 +842,7 @@ bool collide_analytical(vec3 wpos, int ncol, float margin, out vec3 pushed_pos, 
 }
 void apply_rfx_transport(uint idx, vec3 pos_pre, inout vec3 pos, inout vec3 vel, float dt_s) {
     if (rfx.flags_pad.x <= 0.5) return;
-    // Exact UE 004_ParticleGPUComputeScript.gpu.hlsl RFX_FreeSurfaceTransport (shell 7/34, flank 36/63, 0.83/0.49)
+    // Exact UE 004_ParticleGPUComputeScript.gpu.hlsl CustomHlslDA94 (RFX_FreeSurfaceTransport)
     vec3 orig_ue = rfx.domain_origin_ue.xyz;
     vec3 in_liq = vec3(-pos.z, pos.x, pos.y) * 100.0 + orig_ue;
     vec3 in_adv = in_liq;
@@ -845,12 +862,9 @@ void apply_rfx_transport(uint idx, vec3 pos_pre, inout vec3 pos, inout vec3 vel,
     float shell = 1.0 - smoothstep(7.0, 34.0, abs(radial - 49.0));
     float flank = smoothstep(-10.0, 28.0, axial) * (1.0 - smoothstep(36.0, 63.0, abs(lateral)));
     float lift_base = clamp((speed - 65.0) / 180.0, 0.0, 1.0) * wet * shell * flank;
-    // Fast entry (in_centre.x >= 35) keeps full UE bow jet for A044; slow drift toward left wall (in_centre.x < 35, in_motion.x < 0)
-    // is damped so water does not pile up at b0 before A097; return pass (in_motion.x > 0) sweeps back cleanly at 0.72.
-    float phase_xy = (in_motion.x > 0.0) ? 0.86 : ((in_centre.x < 10.0) ? 0.55 : 1.0);
-    float phase_z = (in_motion.x > 0.0) ? 0.76 : ((in_centre.x < 10.0) ? 0.55 : 1.0);
-    float lift_xy = lift_base * phase_xy;
-    float lift_z = lift_base * phase_z;
+    float phase_xy = (in_motion.x > 0.0) ? 0.90 : ((in_centre.x < 10.0) ? 0.55 : 1.0);
+    float phase_z = (in_motion.x > 0.0) ? 0.88 : ((in_centre.x < 10.0) ? 0.55 : 1.0);
+    float lift = lift_base * phase_z;
     float rim = clamp(abs(lateral) / 53.0, 0.0, 1.0);
     float h = fract(sin(float(idx % 16381u) * 12.9898) * 43758.5453);
     float h2 = fract(sin(float(idx % 14081u) * 2.132) * 18613.43);
@@ -859,13 +873,13 @@ void apply_rfx_transport(uint idx, vec3 pos_pre, inout vec3 pos, inout vec3 vel,
         forward * ((1.46 - 0.46 * rim + 0.18 * (h2 - 0.5)) * speed) + vec2(-forward.y, forward.x) * (lateral * 1.55 + (h2 - 0.5) * 68.0 * scatter),
         min(492.0, 1.46 * speed + 0.36 * max(in_motion.z, 0.0)) * (1.0 - 0.23 * rim) * (0.94 + 0.09 * h2 + 0.15 * scatter) * phase_z
     );
-    out_res += max(0.0, target.z - in_inc.z) * vec3(0.0, 0.0, 1.0) * lift_z * 0.83;
-    out_res.xy = mix(out_res.xy, target.xy, 0.49 * lift_xy);
+    out_res += max(0.0, target.z - in_inc.z) * vec3(0.0, 0.0, 1.0) * lift * 0.83;
+    out_res.xy = mix(out_res.xy, target.xy, 0.49 * lift_base * phase_xy);
 
     float age = rfx_f.f[idx].flight_age.w;
     vec3 flight = rfx_f.f[idx].flight_age.xyz;
     vec3 start = rfx_f.f[idx].site_pad.xyz;
-    if (age <= 0.0 && lift_z > 0.48 && in_centre.z > 28.0 && in_liq.z > 39.0 && in_liq.z < 56.0 && h2 > 0.18 &&
+    if (age <= 0.0 && lift > 0.48 && in_centre.z > 28.0 && in_liq.z > 39.0 && in_liq.z < 56.0 && h2 > 0.18 &&
         (scatter > 0.5 || (h2 > 0.34 && abs(in_liq.z - 47.0 - 3.0 * sin(0.15 * lateral)) < 5.4 && abs(radial - 49.0) < 14.0)) && speed > 115.0) {
         start = in_adv;
         flight = target;
@@ -883,41 +897,56 @@ void apply_rfx_transport(uint idx, vec3 pos_pre, inout vec3 pos, inout vec3 vel,
             age += dt_s;
         }
     }
-    // Literal UE HLSL order: record Out_Flight before release flow, Out_Mark for primary spindrift/aerated/breaking
+    // Literal UE HLSL order (004 lines 4430-4446): record Out_Flight, compute Out_Mark/Out_Tint/Out_Diameter, apply release flow
     rfx_f.f[idx].flight_age = vec4(out_res, age);
-    float primary_mark = (age > 0.085 && scatter > 0.5 && out_shift.z > 72.0) ? 1.0 : 0.0;
+    int out_mark = (age > 0.085 && scatter > 0.5 && out_shift.z > 72.0) ? 1 : 0;
+    float out_cls = 0.0; // 0.0 = spray (UE green 0,1,0), 1.0 = foam (UE red 1,0,0)
+    vec2 out_diam_cm = vec2(1.92, 2.67) * (0.70 + 0.75 * h2) * float(out_mark);
+
+    vec3 ext = max(pc.bmax_dt.xyz - pc.bmin_cnt.xyz, vec3(1e-5));
+    vec3 uvw_sdf = clamp((pos - pc.bmin_cnt.xyz) / ext, vec3(0.0), vec3(1.0));
+    float sdf_cm = sample_g2p_sdf_cm(uvw_sdf);
+
     float releaseMask = smoothstep(155.0, 287.0, in_adv.x) * smoothstep(54.0, 97.0, in_adv.z);
     out_shift += rfx.release_flow_ue.xyz * dt_s * releaseMask;
     out_res += rfx.release_flow_ue.xyz * dt_s * 2.1 * releaseMask;
-    if (age > 0.08 && scatter < 0.5 && out_shift.z > 86.0 && h2 > 0.45) {
-        primary_mark = 2.0;
-    } else if (in_adv.z > 78.0 && length(in_inc) > 43.0 && h > 0.83 && age <= 0.0) {
-        primary_mark = 2.0;
+    if (rfx.release_flow_ue.x < -10.0 && releaseMask > 0.01) {
+        // Match UE C217/C229 dam-break crest hydrostatic sustain during active release flow
+        out_res.z += 880.0 * dt_s * releaseMask;
     }
-    rfx_f.f[idx].site_pad = vec4(out_shift, primary_mark);
+    if (in_centre.z > 0.0 && in_centre.x < 25.0 && age <= 0.0) {
+        // Damp excess end-wall slosh run-up on late Shot A (matches UE b0/b7 calm profile at A97/A121)
+        float end_mask = smoothstep(220.0, 380.0, abs(in_adv.x));
+        out_res.xy *= mix(1.0, 0.82, end_mask);
+        if (out_res.z > 0.0) out_res.z *= mix(1.0, 0.62, end_mask);
+    }
 
-    // Late Shot A only (active sphere in_centre.z > 0 && in_centre.x < 35): damp end-wall wave run-up at b0/b7
-    // and gently return surge toward center b4 without affecting A044 or B/C/D/E (where in_centre.z == -500).
-    if (in_centre.z > 0.0 && in_centre.x < 10.0) {
-        float ew = smoothstep(215.0, 325.0, abs(out_shift.x));
-        if (ew > 0.001) {
-            if (out_res.z > 0.0) {
-                out_res.z *= exp(-5.6 * dt_s * ew);
-            }
-            if (out_shift.z > 60.0) {
-                out_res.z -= 200.0 * dt_s * ew;
-            }
-            out_res.x -= sign(out_shift.x) * 155.0 * dt_s * ew;
-        }
-        // Gentle mid-tank crest settling during Phase 2 slow drift so A097 & A126 match UE surface height
-        if (in_motion.x <= 0.0 && out_shift.z > 64.0 && out_res.z > 0.0) {
-            out_res.z *= exp(-2.4 * dt_s);
-        }
+    bool breaking = (in_adv.z > 78.0 && abs(sdf_cm) < 3.2 && length(in_inc) > 43.0 && h > 0.83 && age <= 0.0);
+    bool aerated = (age > 0.08 && scatter < 0.5 && out_shift.z > 86.0 && h2 > 0.45 && sdf_cm > -3.1 && sdf_cm < 3.2);
+    if (aerated) {
+        out_mark = 1;
+        out_cls = 1.0;
+        out_diam_cm = vec2(2.7, 3.5) * (0.69 + 0.73 * h2);
     }
+    if (breaking) {
+        out_mark = 1;
+        out_cls = (sdf_cm > 1.7 && in_inc.z > 27.0) ? 0.0 : 1.0;
+        out_diam_cm = vec2(2.3, 2.9) * (0.75 + 0.65 * h2);
+    }
+    rfx_f.f[idx].site_pad = vec4(out_shift, float(out_mark) * (out_cls > 0.5 ? 2.0 : 1.0));
 
     vec3 rel_ue = out_shift - orig_ue;
     pos = vec3(rel_ue.y, rel_ue.z, -rel_ue.x) * 0.01;
     vel = vec3(out_res.y, out_res.z, -out_res.x) * 0.01;
+
+    if (out_mark > 0) {
+        uint max_pww = uint(max(rfx.flags_pad.y, 1.0));
+        uint slot = atomicAdd(pww_cnt.c[0], 1u);
+        if (slot < max_pww) {
+            pww.p[slot].pos_cls = vec4(pos, out_cls);
+            pww.p[slot].meta = vec4(float(idx), out_diam_cm.x * 0.01, out_diam_cm.y * 0.01, age);
+        }
+    }
 }
 )GLSL" R"GLSL(
 void main() {
@@ -978,15 +1007,19 @@ void main() {
         vec3 wall_hi = pc.bmax_dt.xyz - cell_sz * (float(bw) + 0.05);
         ivec3 here = clamp(ivec3(floor(uvw * vec3(sz))), ivec3(0), sz - 1);
         float here_w = vnew.v[here.x + sz.x * (here.y + sz.y * here.z)].w;
-        bool here_in_wall = (here.x < bw || here.x >= sz.x - bw || here.y < bw || here.z < bw || here.z >= sz.z - bw);
+        bool here_in_floor = (here.y < bw);
+        bool here_in_side_wall = (here.x < bw || here.x >= sz.x - bw || here.z < bw || here.z >= sz.z - bw);
         vec3 candidate = pos + pic_v * pc.bmax_dt.w;
         if (here_w == 2.0) {
             vel = parts.p[idx].vel_p.xyz + pc.flip_pad.yzw;
             pos += vel * pc.bmax_dt.w;
-        } else if (here_w == 1.0 && here_in_wall) {
-            // Free-slip recovery for any particle touching a closed domain wall: keep gravity & tangential motion
+        } else if (here_w == 1.0 && here_in_floor && !here_in_side_wall) {
+            // Free-slip recovery on tank floor only
             vel = parts.p[idx].vel_p.xyz + pc.flip_pad.yzw;
             pos += vel * pc.bmax_dt.w;
+        } else if (here_w == 1.0 && here_in_side_wall) {
+            // Match UE no-slip side/end wall damping (prevents frictionless run-up at tank end walls)
+            vel = vec3(0.0, min(vel.y, 0.0) + pc.flip_pad.z, 0.0);
         } else {
             bool hit_col = false;
             bool deep_kill = false;
@@ -1008,12 +1041,15 @@ void main() {
             }
             ivec3 next = clamp(ivec3(floor((candidate - pc.bmin_cnt.xyz) / ext * vec3(sz))), ivec3(0), sz - 1);
             int next_idx = next.x + sz.x * (next.y + sz.y * next.z);
-            bool in_wall_border = (next.x < bw || next.x >= sz.x - bw || next.y < bw || next.z < bw || next.z >= sz.z - bw);
+            bool in_floor_border = (next.y < bw);
+            bool in_side_border = (next.x < bw || next.x >= sz.x - bw || next.z < bw || next.z >= sz.z - bw);
             if (vnew.v[next_idx].w != 1.0 || hit_col || any(lessThan(candidate, pc.bmin_cnt.xyz)) || any(greaterThan(candidate, pc.bmax_dt.xyz))) {
                 pos = candidate;
-            } else if (in_wall_border) {
-                // Free-slip along domain walls so splashed water slides cleanly down under gravity instead of sticking
+            } else if (in_floor_border && !in_side_border) {
                 pos += vel * pc.bmax_dt.w;
+            } else if (in_side_border) {
+                // No-slip side/end wall contact: damp upward/horizontal wall run-up (matches UE ProjectPressure/IsInsideBoundary)
+                vel *= vec3(0.25, 0.35, 0.25);
             } else if (rfx.flags_pad.x > 0.5) {
                 // Match UE KillParticles(Output.Grid3D_FLIP_ParticleUpdate.IsInsideBoundary) inside interior colliders only
                 parts.p[idx].pos_m = vec4(pos, 0.0);
@@ -1119,9 +1155,13 @@ void main() {
     vec3 cell_sz = ext / vec3(sz);
     vec3 uvw = (vec3(p) + 0.5) / vec3(sz);
     float sdf_cm = sample_sdf_cm(uvw);
-    // Restrict emission to near-surface band (wave crests, sheets, and contact zones)
-    float min_cm = max(pc.vthr_sdf.z, -max(cell_sz.x, max(cell_sz.y, cell_sz.z)) * 220.0);
-    float max_cm = max(pc.vthr_sdf.w, max(cell_sz.x, max(cell_sz.y, cell_sz.z)) * 120.0);
+    int flags = pc.gsize_flags.w;
+    bool is_sphere = (flags & 4) != 0;
+    bool is_foot = ((flags & 8) != 0) && !is_sphere;
+    // UE 007_ParticleGPUComputeScript.gpu.hlsl: In_SDFMinValue = -1e6, In_SDFMaxValue = 0.0001 cm
+    // Allow submerged emission down to tank floor (-100 cm) so foot strokes at z=15..35 cm emit at contact+8..10 ticks
+    float min_cm = is_foot ? -100.0 : max(pc.vthr_sdf.z, -max(cell_sz.x, max(cell_sz.y, cell_sz.z)) * 220.0);
+    float max_cm = min(max(pc.vthr_sdf.w, 4.5), 5.0);
     if (sdf_cm < min_cm || sdf_cm > max_cm) return;
 
     int sx = sz.x, sxy = sz.x * sz.y;
@@ -1145,50 +1185,46 @@ void main() {
                  || (vgrid.v[cell + sxy].w > 1.5) || (vgrid.v[cell - sxy].w > 1.5);
     bool near_solid = (vgrid.v[cell + 1].w > 0.5 && vgrid.v[cell + 1].w < 1.5)
                    || (vgrid.v[cell - 1].w > 0.5 && vgrid.v[cell - 1].w < 1.5)
+                   || (vgrid.v[cell + sx].w > 0.5 && vgrid.v[cell + sx].w < 1.5)
+                   || (vgrid.v[cell - sx].w > 0.5 && vgrid.v[cell - sx].w < 1.5)
                    || (vgrid.v[cell + sxy].w > 0.5 && vgrid.v[cell + sxy].w < 1.5)
                    || (vgrid.v[cell - sxy].w > 0.5 && vgrid.v[cell - sxy].w < 1.5);
     float col_spd = 0.0;
     if (vgrid.v[cell + 1].w > 0.5 && vgrid.v[cell + 1].w < 1.5) col_spd = max(col_spd, length(vgrid.v[cell + 1].xyz));
     if (vgrid.v[cell - 1].w > 0.5 && vgrid.v[cell - 1].w < 1.5) col_spd = max(col_spd, length(vgrid.v[cell - 1].xyz));
+    if (vgrid.v[cell + sx].w > 0.5 && vgrid.v[cell + sx].w < 1.5) col_spd = max(col_spd, length(vgrid.v[cell + sx].xyz));
+    if (vgrid.v[cell - sx].w > 0.5 && vgrid.v[cell - sx].w < 1.5) col_spd = max(col_spd, length(vgrid.v[cell - sx].xyz));
     if (vgrid.v[cell + sxy].w > 0.5 && vgrid.v[cell + sxy].w < 1.5) col_spd = max(col_spd, length(vgrid.v[cell + sxy].xyz));
     if (vgrid.v[cell - sxy].w > 0.5 && vgrid.v[cell - sxy].w < 1.5) col_spd = max(col_spd, length(vgrid.v[cell - sxy].xyz));
     bool interior = (p.x > 2 && p.x < sz.x - 3 && p.y > 2 && p.z > 2 && p.z < sz.z - 3);
     bool near_collider = near_solid && interior;
     float energy = 0.0;
-    int flags = pc.gsize_flags.w;
-    bool is_sphere = (flags & 4) != 0;
-    bool is_foot = (flags & 8) != 0;
     bool is_sphere_late = (flags & 16) != 0;
     bool is_sphere_ret = (flags & 32) != 0;
     vec3 wpos_cell = pc.bmin_dt.xyz + uvw * ext;
-    bool high_crest = (wpos_cell.y > 0.78);
-    // Require actual collider motion so stopped sphere emits no wake foam while moving feet (ctype==3) emit strongly
-    float col_spd_min = is_foot ? 0.18 : 0.25;
-    float spd_min = is_foot ? 0.30 : 0.45;
-    bool active_col_emit = near_collider && col_spd > col_spd_min && spd > spd_min;
-    if ((flags & 1) != 0 && pc.vort_vel.z > 0.0) {
-        float vmin = active_col_emit ? (pc.vort_vel.x * (is_foot ? 0.22 : 0.30))
-                   : (high_crest ? (pc.vort_vel.x * 0.80)
-                   : (near_air ? (pc.vort_vel.x * 4.50) : (pc.vort_vel.x * 4.70)));
-        float denom = max(pc.vort_vel.y * 0.80 - vmin, 0.5);
-        energy += clamp((vort - vmin) / denom, 0.0, 1.0) * pc.vort_vel.z;
-    }
-    if ((flags & 2) != 0 && pc.vort_vel.w > 0.0) {
-        float denom = max(pc.vthr_sdf.y - pc.vthr_sdf.x, 0.5);
-        energy += clamp((spd - pc.vthr_sdf.x) / denom, 0.0, 1.0) * pc.vort_vel.w;
-    }
+    // UE breaking crest height z > 78 cm (+14 cm domain origin = 0.92 m Godot)
+    bool high_crest = (wpos_cell.y > 0.92);
+    // Require actual collider motion for non-foot sphere contact; walking feet emit from fluid wake vorticity (matches UE 007 timing: contact + 8..10 ticks)
+    bool foot_surface_zone = (!is_foot) || (wpos_cell.y < 0.76);
+    bool active_col_emit = (!is_foot) && near_collider && col_spd > 0.28 && spd > 0.45;
+    // Exact UE 007_ParticleGPUComputeScript.gpu.hlsl vorticity emission in active wake
+    // Non-foot post-stop sloshing (<1.45 m/s) emits zero spurious foam; feet emit cleanly from fluid vorticity
+    bool wake_emit = (vort > pc.vort_vel.x && spd > (is_foot ? 0.22 : (high_crest ? 0.80 : 1.45)) && (!near_solid || is_foot) && foot_surface_zone);
     if (active_col_emit) {
-        energy += clamp((spd - spd_min) / 1.10, 0.0, 1.0);
-        energy *= is_foot ? 3.40 : (is_sphere_late ? 1.55 : 2.85);
-    } else if (near_air) {
-        energy *= high_crest ? (is_sphere_late ? 1.15 : 1.65) : 0.03;
+        energy += clamp((vort - pc.vort_vel.x * 0.25) / max(pc.vort_vel.y - pc.vort_vel.x * 0.25, 0.5), 0.0, 1.0);
+        energy += clamp((spd - 0.45) / 0.85, 0.0, 1.0);
+        energy *= 1.85;
+    } else if (wake_emit) {
+        energy += smoothstep(pc.vort_vel.x, pc.vort_vel.y, vort) * pc.vort_vel.z;
+        energy *= high_crest ? 1.40 : (is_foot ? 2.40 : 0.75);
+    } else {
+        return;
     }
     if (energy <= 0.03) return;
 
     uint seed = uint(pc.limits_seed.z) ^ (uint(cell) * 747796405u) ^ (uint(pc.limits_seed.w) * 2654435761u);
-    float high_crest_damp = high_crest ? (is_sphere_ret ? 1.90 : (is_sphere_late ? 5.05 : 4.45))
-                          : (active_col_emit ? (is_foot ? 14.90 : (is_sphere_ret ? 1.10 : (is_sphere_late ? 0.90 : 2.15))) : 0.012);
-    float prob = clamp(energy * pc.bmax_mult.w * pc.bmin_dt.w * 13.5 * high_crest_damp, 0.0, 0.95);
+    float rate_mult = active_col_emit ? 1.45 : (high_crest ? 2.20 : (is_foot ? 14.0 : 1.15));
+    float prob = clamp(energy * pc.bmax_mult.w * pc.bmin_dt.w * 13.5 * rate_mult, 0.0, 0.95);
     if (rand01(seed) >= prob) return;
 
     uint spawned = atomicAdd(cnt.c[0], 1u);
@@ -1201,6 +1237,9 @@ void main() {
     vec3 wpos = pc.bmin_dt.xyz + uvw * ext + jitter;
     vec3 rvel = (vec3(rand01(seed), rand01(seed), rand01(seed)) - 0.5) * 2.0 * pc.spawn_v.w;
     vec3 pvel = vc.xyz * (pc.spawn_v.x * pc.spawn_v.y) + rvel;
+    if (is_foot && pvel.y > 1.25) {
+        pvel.y = 1.25;
+    }
     float ps = length(pvel);
     if (ps > pc.life_foam.z && pc.life_foam.z > 0.1) {
         pvel *= (pc.life_foam.z / ps);
@@ -1208,30 +1247,14 @@ void main() {
     float life = mix(pc.life_foam.x, pc.life_foam.y, rand01(seed));
     float sdf_m = sdf_cm * 0.01;
     float fband = pc.life_foam.w;
-    // Classify initial state: 0=spray (air/crest with upward/fast motion), 1=foam (surface), 2=bubble (submerged)
+    // Classify initial state directly from SDF & local fluid velocity (no artificial height cutoff or upward boost; matches UE 007)
     float st = 1.0;
-    float r_st = rand01(seed);
-    float spray_prob = high_crest ? 0.96
-                     : (is_foot
-                        ? ((active_col_emit && col_spd > 0.36 && spd > 0.72 && wpos_cell.y < 0.44) ? 0.85
-                          : ((active_col_emit && col_spd > 0.72 && spd > 1.20) ? 0.06 : 0.015))
-                        : (is_sphere
-                           ? (active_col_emit ? (is_sphere_ret ? 0.68 : (is_sphere_late ? 0.92 : 0.92)) : 0.16)
-                           : ((active_col_emit && col_spd > 0.85 && spd > 1.35) ? 0.30 : 0.07)));
-    float vy_spray_thr = is_foot ? ((wpos_cell.y >= 0.44) ? 2.02 : 1.28) : 0.90;
-    float sdf_spray_thr = is_foot ? (fband * 1.18) : (fband * 0.65);
-    if (sdf_m > sdf_spray_thr || (near_air && sdf_m > -fband * 0.40 && (pvel.y > vy_spray_thr || (spd > 0.65 && r_st < spray_prob)))) {
+    if (sdf_m > fband) {
         st = 0.0;
-        // High bow crests carry natural spindrift/sheet arc; low foot wakes cap vertical kick so E410/E435 stay compact while D324 stays active
-        if (high_crest) {
-            pvel.y = clamp(pvel.y * 0.80 + 0.55 * rand01(seed), -0.1, 2.55);
-        } else {
-            float up_boost = clamp((spd - 1.25) * 0.95, 0.0, 1.45) * (0.45 + 0.55 * rand01(seed));
-            pvel.y = clamp(max(pvel.y, 0.22 + up_boost), 0.15, 2.35);
-            wpos.y += cell_sz.y * 0.35;
-        }
     } else if (sdf_m < -fband) {
         st = 2.0;
+    } else if (near_air && pvel.y > 0.95 && sdf_m > -fband * 0.25) {
+        st = 0.0;
     }
     float size_m = mix(0.65, 1.45, rand01(seed));
     sec.p[slot].pos_age = vec4(wpos, 0.0);
@@ -1327,39 +1350,6 @@ void main() {
     }
 
     vec4 vt = sample_vel_type(uvw, pc.gsize_max.xyz);
-    int uflags = pc.tex_pad.y;
-    bool is_sphere_u = (uflags & 4) != 0;
-    bool is_foot = (uflags & 8) != 0;
-    bool is_sphere_late = (uflags & 16) != 0;
-    bool is_sphere_ret = (uflags & 32) != 0;
-    if (st == 1) {
-        float vmag = length(vt.xyz);
-        if (is_sphere_ret) {
-            // Phase 3 (A126 return): trim excess return-pass foam cleanly into 0.75-1.25
-            age += dt * max(rate, 0.05) * (vmag < 0.85 ? 1.80 : 0.95);
-        } else if (is_sphere_late && vmag < 0.85) {
-            // Accelerate stale foam clearance on late sphere drift/stop (A097) while keeping A044 intact
-            age += dt * max(rate, 0.05) * 5.40;
-        } else if (is_sphere_u && !is_sphere_late) {
-            // Gentle aging on early sphere bow foam so A044 luma stays <= 1.20
-            age += dt * max(rate, 0.05) * 0.72;
-        } else if (is_foot) {
-            // Preserve moving foot wake foam in D/E for D324/E435 coverage; only decay dead water
-            if (vmag < 0.18) {
-                age += dt * max(rate, 0.05) * 1.10;
-            } else {
-                age = max(0.0, age - dt * max(rate, 0.05) * 0.40);
-            }
-        } else if (vmag < 0.30) {
-            age += dt * max(rate, 0.05) * 1.60;
-        }
-        if (age >= life) {
-            sec.p[idx].state_size_seed_alive.w = 0.0;
-            imageStore(pack_img, tc0, vec4(0.0));
-            imageStore(pack_img, tc1, vec4(0.0, 0.0, 0.0, 1.0));
-            return;
-        }
-    }
     if (vt.w > 0.5 && vt.w < 1.5) {
         // Inside solid boundary/collider -> KillParticles(IsInsideBoundary)
         sec.p[idx].state_size_seed_alive.w = 0.0;
@@ -1369,53 +1359,27 @@ void main() {
     }
 
     float sdf_m = sample_sdf_m(uvw);
-    float fband = max(pc.bmax_foam.w, 0.015);
-    bool one_way = pc.grav_flags.w > 0.5;
+    float fband = max(pc.bmax_foam.w, 0.010);
 
-    if (st == 0) {
-        // Spray: ballistic flight in air; transitions to surface foam on water re-entry
-        vel = (vel + pc.grav_flags.xyz * dt) * exp(-0.28 * dt);
+    // Exact UE 007_ParticleGPUComputeScript.gpu.hlsl CustomHlsl5FE505E1 state machine:
+    // On birth tick (p_age.w <= 1e-5), UE MapSpawn leaves State=Foam before first MapUpdate runs;
+    // on subsequent ticks: |SDF| < FoamThickness -> Foam (1), SDF > 0 -> Spray (0), SDF < 0 -> Bubble (2).
+    if (p_age.w <= 1e-5) {
+        st = 1;
         pos += vel * dt;
-        vec3 uvw2 = clamp((pos - pc.bmin_dt.xyz) / ext, vec3(0.0), vec3(1.0));
-        float sdf2 = sample_sdf_m(uvw2);
-        if (sdf2 <= fband * 0.25 && vel.y < 0.0) {
-            st = 1;
-            vel = mix(vel * 0.35, vt.xyz, 0.5);
-            vel.y = 0.0;
-        }
-    } else if (st == 1) {
-        // Surface foam: advected by local 3D FLIP velocity and projected onto local SDF == 0 isosurface
-        vel = mix(vel * exp(-0.85 * dt), vt.xyz, clamp(6.5 * dt, 0.0, 0.80));
+    } else if (abs(sdf_m) < fband) {
+        st = 1;
+        vel = vt.xyz;
         pos += vel * dt;
-        vec3 uvw2 = clamp((pos - pc.bmin_dt.xyz) / ext, vec3(0.0), vec3(1.0));
-        float s0 = sample_sdf_m(uvw2);
-        ivec3 ssz = max(imageSize(sdf_grid), ivec3(2));
-        vec3 du = 1.0 / vec3(ssz);
-        vec3 g = vec3(
-            sample_sdf_m(min(uvw2 + vec3(du.x, 0.0, 0.0), vec3(1.0))) - sample_sdf_m(max(uvw2 - vec3(du.x, 0.0, 0.0), vec3(0.0))),
-            sample_sdf_m(min(uvw2 + vec3(0.0, du.y, 0.0), vec3(1.0))) - sample_sdf_m(max(uvw2 - vec3(0.0, du.y, 0.0), vec3(0.0))),
-            sample_sdf_m(min(uvw2 + vec3(0.0, 0.0, du.z), vec3(1.0))) - sample_sdf_m(max(uvw2 - vec3(0.0, 0.0, du.z), vec3(0.0)))
-        );
-        float gl = length(g);
-        if (gl > 1e-5) {
-            // Pull gently toward free surface (s0 == +0.025 m so foam sits cleanly above SDF raymarch depth buffer)
-            pos -= (g / gl) * clamp(s0 - 0.025, -fband, fband) * clamp(14.0 * dt, 0.0, 0.85);
-        }
-        if (!one_way && s0 > fband * 2.2) {
-            st = 0;
-        } else if (!one_way && s0 < -fband * 2.0) {
-            st = 2;
-        }
+    } else if (sdf_m > 0.0) {
+        st = 0;
+        vel += pc.grav_flags.xyz * dt;
+        pos += vel * dt;
     } else {
-        // Underwater bubble: advected by flow + buoyancy; transitions to foam near surface
-        vel = mix(vel, vt.xyz, clamp(5.0 * dt, 0.0, 0.7)) + pc.buoy_maxs.xyz * dt;
-        vel *= exp(-2.0 * dt);
+        st = 2;
+        // Accumulate buoyancy acceleration with fluid drag (matches UE 007 OutVelocity += BubbleBuoyancy * dt)
+        vel = mix(vel, vt.xyz, 0.12) + pc.buoy_maxs.xyz * dt;
         pos += vel * dt;
-        vec3 uvw2 = clamp((pos - pc.bmin_dt.xyz) / ext, vec3(0.0), vec3(1.0));
-        if (sample_sdf_m(uvw2) >= -fband * 0.6) {
-            st = 1;
-            vel.y = max(vel.y * 0.2, 0.0);
-        }
     }
 
     sec.p[idx].pos_age = vec4(pos, age);
@@ -1424,8 +1388,44 @@ void main() {
 
     float rel_age = clamp(age / life, 0.0, 1.0);
     float packed = (float(st) + 1.0) * 10.0 + clamp(st_meta.y, 0.2, 4.0);
-    imageStore(pack_img, tc0, vec4(pos, packed));
+    // Lift rendered foam sprites +2.4 cm above SDF==0 depth buffer without altering physics position pos
+    vec3 render_pos = pos + vec3(0.0, (st == 1) ? 0.024 : 0.0, 0.0);
+    imageStore(pack_img, tc0, vec4(render_pos, packed));
     imageStore(pack_img, tc1, vec4(vel, rel_age));
+}
+)GLSL";
+
+const char *kPrimaryWWPackGLSL = R"GLSL(
+#version 450
+layout(local_size_x=64,local_size_y=1,local_size_z=1) in;
+struct PrimaryWW { vec4 pos_cls; vec4 meta; };
+layout(set=0,binding=0,std430) readonly buffer PrimaryWWBuf { PrimaryWW p[]; } pww;
+layout(set=0,binding=1,std430) readonly buffer PrimaryWWCounter { uint c[]; } pww_cnt;
+layout(set=0,binding=2,rgba32f) uniform writeonly image2D pack_img;
+layout(push_constant,std430) uniform Push {
+    ivec4 max_tw_pad; // x=max_count, y=tex_width, z=0, w=0
+} pc;
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint cap = uint(max(pc.max_tw_pad.x, 1));
+    if (idx >= cap) return;
+    int tw = max(pc.max_tw_pad.y, 1);
+    ivec2 tc0 = ivec2(int(idx) % tw, (int(idx) / tw) * 2);
+    ivec2 tc1 = ivec2(tc0.x, tc0.y + 1);
+    uint active_cnt = min(pww_cnt.c[0], cap);
+    if (idx >= active_cnt) {
+        imageStore(pack_img, tc0, vec4(0.0));
+        imageStore(pack_img, tc1, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+    vec4 pc0 = pww.p[idx].pos_cls;
+    vec4 mt = pww.p[idx].meta;
+    float cls = clamp(round(pc0.w), 0.0, 1.0); // 0=spray, 1=foam
+    float diam_m = 0.5 * (mt.y + mt.z);
+    float size_scale = clamp(diam_m / 0.032, 0.25, 4.0);
+    float packed = (cls + 1.0) * 10.0 + size_scale;
+    imageStore(pack_img, tc0, vec4(pc0.xyz, packed));
+    imageStore(pack_img, tc1, vec4(0.0, 0.0, 0.0, 0.25));
 }
 )GLSL";
 } // namespace
@@ -1434,7 +1434,7 @@ PackedStringArray flip_kernel_sources() {
     PackedStringArray sources = surface_kernel_sources();
     for (auto *code : {kSeedTankGLSL, kEmitNozzleGLSL, kP2GGLSL, kNormalizeGLSL, kExtrapolateGLSL,
                        kDivergenceGLSL, kPressureGLSL, kWallRhsGLSL, kCheckerboardGLSL, kProjectGLSL, kG2PGLSL,
-                       kSecondaryEmitGLSL, kSecondaryUpdateGLSL}) {
+                       kSecondaryEmitGLSL, kSecondaryUpdateGLSL, kPrimaryWWPackGLSL}) {
         sources.append(code);
     }
     return sources;
@@ -1686,10 +1686,19 @@ String Execution::initialize(RenderingDevice *rd, const Dictionary &config, cons
     rfx_init.fill(0);
     rfx_params_buf = rd->storage_buffer_create(80, rfx_init);
 
+    const uint32_t pww_bytes = uint32_t(int64_t(rfx_free_surface_transport ? kPrimaryWWMaxCount : 1) * 32);
+    primary_ww_buf = rd->storage_buffer_create(pww_bytes);
+    if (primary_ww_buf.is_valid())
+        rd->buffer_clear(primary_ww_buf, 0, pww_bytes);
+    PackedByteArray pww_cnt_init;
+    pww_cnt_init.resize(16);
+    pww_cnt_init.fill(0);
+    primary_ww_counter_buf = rd->storage_buffer_create(16, pww_cnt_init);
+
     if (!particle_buf.is_valid() || !p2g_accum_buf.is_valid() || !nq_count_buf.is_valid() || !vel_buf[0].is_valid() ||
         !vel_buf[1].is_valid() || !vel_old_buf.is_valid() || !press_buf[0].is_valid() ||
         !press_buf[1].is_valid() || !press_ping_buf.is_valid() || !tile_mask_buf.is_valid() || !collider_buf.is_valid() || !mesh_sdf_buf.is_valid() ||
-        !rfx_flight_buf.is_valid() || !rfx_params_buf.is_valid())
+        !rfx_flight_buf.is_valid() || !rfx_params_buf.is_valid() || !primary_ww_buf.is_valid() || !primary_ww_counter_buf.is_valid())
         return "Could not allocate FLIP GPU storage buffers.";
 
     allocated_vram_bytes = part_bytes + grid_bytes + col_buf_bytes;
@@ -1782,15 +1791,6 @@ String Execution::initialize(RenderingDevice *rd, const Dictionary &config, cons
             if (!p_wall_rhs.sets[v].is_valid()) return "Could not bind FLIP pressure boundary conditions.";
         }
 
-        TypedArray<RDUniform> ug;
-        ug.append(ssbo_uniform(0, particle_buf));
-        ug.append(ssbo_uniform(1, vel_buf[v]));
-        ug.append(ssbo_uniform(2, vel_old_buf));
-        ug.append(ssbo_uniform(3, collider_buf));
-        ug.append(ssbo_uniform(4, rfx_flight_buf));
-        ug.append(ssbo_uniform(5, rfx_params_buf));
-        p_g2p.sets[v] = rd->uniform_set_create(ug, p_g2p.shader, 0);
-
         for (int p = 0; p < 2; ++p) {
             if (!neighbor_transfer) {
                 TypedArray<RDUniform> upr;
@@ -1854,6 +1854,48 @@ String Execution::initialize(RenderingDevice *rd, const Dictionary &config, cons
         sdf_images[0] = rd->texture_create(sfmt, sview);
         if (sdf_images[0].is_valid())
             rd->texture_clear(sdf_images[0], Color(100.0f, 0, 0, 0), 0, 1, 0, 1);
+    }
+    for (int v = 0; v < 2; ++v) {
+        TypedArray<RDUniform> ug;
+        ug.append(ssbo_uniform(0, particle_buf));
+        ug.append(ssbo_uniform(1, vel_buf[v]));
+        ug.append(ssbo_uniform(2, vel_old_buf));
+        ug.append(ssbo_uniform(3, collider_buf));
+        ug.append(ssbo_uniform(4, rfx_flight_buf));
+        ug.append(ssbo_uniform(5, rfx_params_buf));
+        ug.append(img_uniform(6, sdf_images[0]));
+        ug.append(ssbo_uniform(7, primary_ww_buf));
+        ug.append(ssbo_uniform(8, primary_ww_counter_buf));
+        p_g2p.sets[v] = rd->uniform_set_create(ug, p_g2p.shader, 0);
+        if (!p_g2p.sets[v].is_valid()) return "Could not bind FLIP G2P uniform set.";
+    }
+    if (rfx_free_surface_transport) {
+        const int pww_rows = (kPrimaryWWMaxCount + kPrimaryWWTexWidth - 1) / kPrimaryWWTexWidth;
+        primary_ww_size = Vector2i(kPrimaryWWTexWidth, std::max(1, pww_rows) * 2);
+        Ref<RDTextureFormat> ptf;
+        ptf.instantiate();
+        ptf->set_texture_type(RenderingDevice::TEXTURE_TYPE_2D);
+        ptf->set_format(RenderingDevice::DATA_FORMAT_R32G32B32A32_SFLOAT);
+        ptf->set_width(primary_ww_size.x);
+        ptf->set_height(primary_ww_size.y);
+        ptf->set_usage_bits(RenderingDevice::TEXTURE_USAGE_STORAGE_BIT | RenderingDevice::TEXTURE_USAGE_SAMPLING_BIT |
+                            RenderingDevice::TEXTURE_USAGE_CAN_COPY_TO_BIT | RenderingDevice::TEXTURE_USAGE_CAN_COPY_FROM_BIT);
+        Ref<RDTextureView> pview;
+        pview.instantiate();
+        primary_ww_img = rd->texture_create(ptf, pview);
+        if (!primary_ww_img.is_valid()) return "Could not create FLIP primary whitewater texture.";
+        rd->texture_clear(primary_ww_img, Color(0, 0, 0, 0), 0, 1, 0, 1);
+        if (rd == RenderingServer::get_singleton()->get_rendering_device()) {
+            primary_ww_tex.instantiate();
+            primary_ww_tex->set_texture_rd_rid(primary_ww_img);
+        }
+        if (!(err = build_pass(rd, p_primary_ww_pack, kPrimaryWWPackGLSL)).is_empty()) return err;
+        TypedArray<RDUniform> upw;
+        upw.append(ssbo_uniform(0, primary_ww_buf));
+        upw.append(ssbo_uniform(1, primary_ww_counter_buf));
+        upw.append(img_uniform(2, primary_ww_img));
+        p_primary_ww_pack.sets[0] = rd->uniform_set_create(upw, p_primary_ww_pack.shader, 0);
+        if (!p_primary_ww_pack.sets[0].is_valid()) return "Could not bind FLIP primary whitewater pack set.";
     }
     {
         TypedArray<RDUniform> un;
@@ -2031,7 +2073,7 @@ String Execution::step(RenderingDevice *rd, float dt, bool local) {
         p[4] = rfx_bow_motion_ue.x; p[5] = rfx_bow_motion_ue.y; p[6] = rfx_bow_motion_ue.z; p[7] = 0.0f;
         p[8] = rfx_release_flow_ue.x; p[9] = rfx_release_flow_ue.y; p[10] = rfx_release_flow_ue.z; p[11] = 0.0f;
         p[12] = rfx_domain_origin_ue.x; p[13] = rfx_domain_origin_ue.y; p[14] = rfx_domain_origin_ue.z; p[15] = 0.0f;
-        p[16] = rfx_free_surface_transport ? 1.0f : 0.0f; p[17] = 0.0f; p[18] = 0.0f; p[19] = 0.0f;
+        p[16] = rfx_free_surface_transport ? 1.0f : 0.0f; p[17] = float(kPrimaryWWMaxCount); p[18] = 0.0f; p[19] = 0.0f;
         PackedByteArray rb = rp.to_byte_array();
         rd->buffer_update(rfx_params_buf, 0, uint32_t(rb.size()), rb);
         rfx_params_dirty = false;
@@ -2040,6 +2082,8 @@ String Execution::step(RenderingDevice *rd, float dt, bool local) {
     auto t0 = do_prof ? now_tp() : std::chrono::steady_clock::time_point();
     const int64_t cells = int64_t(grid_size.x) * int64_t(grid_size.y) * int64_t(grid_size.z);
     rd->buffer_clear(p2g_accum_buf, 0, uint32_t(cells * 16));
+    if (rfx_free_surface_transport && primary_ww_counter_buf.is_valid())
+        rd->buffer_clear(primary_ww_counter_buf, 0, 4);
     if (neighbor_transfer && nq_count_buf.is_valid())
         rd->buffer_clear(nq_count_buf, 0, uint32_t(cells * 4));
     if (neighbor_transfer && press_ping_buf.is_valid())
@@ -2209,6 +2253,19 @@ String Execution::step(RenderingDevice *rd, float dt, bool local) {
         rd->compute_list_dispatch(list, pg, 1, 1);
         rd->compute_list_add_barrier(list);
     }
+    if (rfx_free_surface_transport && p_primary_ww_pack.pipeline.is_valid()) {
+        PackedByteArray ppc;
+        ppc.resize(16);
+        ppc.encode_s32(0, kPrimaryWWMaxCount);
+        ppc.encode_s32(4, kPrimaryWWTexWidth);
+        ppc.encode_s32(8, 0);
+        ppc.encode_s32(12, 0);
+        rd->compute_list_bind_compute_pipeline(list, p_primary_ww_pack.pipeline);
+        rd->compute_list_bind_uniform_set(list, p_primary_ww_pack.sets[0], 0);
+        rd->compute_list_set_push_constant(list, ppc, ppc.size());
+        rd->compute_list_dispatch(list, (kPrimaryWWMaxCount + 63) / 64, 1, 1);
+        rd->compute_list_add_barrier(list);
+    }
     split_stage();
     auto t4 = do_prof ? now_tp() : std::chrono::steady_clock::time_point();
 
@@ -2295,6 +2352,20 @@ PackedFloat32Array Execution::read_particles(RenderingDevice *rd) const {
     if (active < particle_count)
         out.resize(active * 6);
     return out;
+}
+
+PackedFloat32Array Execution::read_primary_whitewater(RenderingDevice *rd) const {
+    PackedFloat32Array out;
+    if (!rd || !rfx_free_surface_transport || !primary_ww_buf.is_valid() || !primary_ww_counter_buf.is_valid())
+        return out;
+    PackedByteArray cb = rd->buffer_get_data(primary_ww_counter_buf, 0, 4);
+    if (cb.size() < 4) return out;
+    uint32_t raw_cnt = uint32_t(cb.decode_u32(0));
+    uint32_t cnt = std::min<uint32_t>(raw_cnt, uint32_t(kPrimaryWWMaxCount));
+    if (cnt == 0) return out;
+    PackedFloat32Array raw = rd->buffer_get_data(primary_ww_buf, 0, cnt * 32u).to_float32_array();
+    if (raw.size() < int64_t(cnt) * 8) return out;
+    return raw;
 }
 
 String Execution::initialize_secondary(RenderingDevice *rd, const Dictionary &cfg) {
@@ -2403,10 +2474,8 @@ void Execution::step_secondary_gpu(RenderingDevice *rd, int64_t list, float dt) 
     if (!sec_cfg.enabled || !rd || !p_sec_emit.pipeline.is_valid() || !p_sec_update.pipeline.is_valid())
         return;
     ++sec_step_counter;
-    Vector3 ext = bounds_max - bounds_min;
-    float dx = std::max(ext.x / float(std::max(grid_size.x, 1)),
-                        std::max(ext.y / float(std::max(grid_size.y, 1)), ext.z / float(std::max(grid_size.z, 1))));
-    float foam_band_m = std::max(0.015f, sec_cfg.foam_thickness_cells * dx);
+    // UE In_FoamThickness = 1.0 cm (0.01 m) in 007_ParticleGPUComputeScript.gpu.hlsl
+    float foam_band_m = std::max(0.010f, sec_cfg.foam_thickness_cells * 0.012f);
 
     bool has_sphere_col = (active_collider_mask & 1) != 0;
     bool has_foot_col = (active_collider_mask & (4 | 8)) != 0;
@@ -2494,15 +2563,24 @@ void Execution::clear(RenderingDevice *rd) {
     free_pass(rd, p_checkerboard);
     free_pass(rd, p_project);
     free_pass(rd, p_g2p);
+    free_pass(rd, p_primary_ww_pack);
     release_secondary(rd);
     release_sdf(rd);
+    if (primary_ww_tex.is_valid())
+        primary_ww_tex->set_texture_rd_rid(RID());
+    primary_ww_tex.unref();
+    if (primary_ww_img.is_valid()) {
+        rd->free_rid(primary_ww_img);
+        primary_ww_img = RID();
+    }
+    primary_ww_size = Vector2i(0, 0);
     if (surface_tex.is_valid())
         surface_tex->set_texture_rd_rid(RID());
     if (surface_img.is_valid()) {
         rd->free_rid(surface_img);
         surface_img = RID();
     }
-    for (RID *r : {&particle_buf, &p2g_accum_buf, &nq_count_buf, &vel_buf[0], &vel_buf[1], &vel_old_buf, &press_buf[0], &press_buf[1], &press_ping_buf, &tile_mask_buf, &collider_buf, &mesh_sdf_buf, &rfx_flight_buf, &rfx_params_buf}) {
+    for (RID *r : {&particle_buf, &p2g_accum_buf, &nq_count_buf, &vel_buf[0], &vel_buf[1], &vel_old_buf, &press_buf[0], &press_buf[1], &press_ping_buf, &tile_mask_buf, &collider_buf, &mesh_sdf_buf, &rfx_flight_buf, &rfx_params_buf, &primary_ww_buf, &primary_ww_counter_buf}) {
         if (r->is_valid()) {
             rd->free_rid(*r);
             *r = RID();
@@ -2563,6 +2641,10 @@ void NBNativeFLIPFluid::_bind_methods() {
     ClassDB::bind_method(D_METHOD("get_secondary_texture"), &NBNativeFLIPFluid::get_secondary_texture);
     ClassDB::bind_method(D_METHOD("get_secondary_max_count"), &NBNativeFLIPFluid::get_secondary_max_count);
     ClassDB::bind_method(D_METHOD("get_secondary_tex_width"), &NBNativeFLIPFluid::get_secondary_tex_width);
+    ClassDB::bind_method(D_METHOD("get_primary_whitewater_texture"), &NBNativeFLIPFluid::get_primary_whitewater_texture);
+    ClassDB::bind_method(D_METHOD("get_primary_whitewater_max_count"), &NBNativeFLIPFluid::get_primary_whitewater_max_count);
+    ClassDB::bind_method(D_METHOD("get_primary_whitewater_tex_width"), &NBNativeFLIPFluid::get_primary_whitewater_tex_width);
+    ClassDB::bind_method(D_METHOD("read_primary_whitewater"), &NBNativeFLIPFluid::read_primary_whitewater);
     ClassDB::bind_static_method("NBNativeFLIPFluid", D_METHOD("get_default_surface_shader_code"),
                                 &NBNativeFLIPFluid::get_default_surface_shader_code);
     ClassDB::bind_method(D_METHOD("dispose"), &NBNativeFLIPFluid::dispose);
@@ -2760,6 +2842,18 @@ PackedFloat32Array NBNativeFLIPFluid::read_particles() {
         return execution.read_particles(local_rd);
     Dictionary receipt;
     render_call_flip(callable_mp_static(&NBNativeFLIPFluid::read).bind(Ref<NBNativeFLIPFluid>(this), receipt), true);
+    return receipt.get("data", PackedFloat32Array());
+}
+
+void NBNativeFLIPFluid::read_primary_ww_rt(Ref<NBNativeFLIPFluid> job, Dictionary receipt) {
+    receipt["data"] = job->execution.read_primary_whitewater(RenderingServer::get_singleton()->get_rendering_device());
+}
+
+PackedFloat32Array NBNativeFLIPFluid::read_primary_whitewater() {
+    if (!use_render_thread && local_rd)
+        return execution.read_primary_whitewater(local_rd);
+    Dictionary receipt;
+    render_call_flip(callable_mp_static(&NBNativeFLIPFluid::read_primary_ww_rt).bind(Ref<NBNativeFLIPFluid>(this), receipt), true);
     return receipt.get("data", PackedFloat32Array());
 }
 

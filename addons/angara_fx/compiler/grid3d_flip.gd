@@ -210,12 +210,12 @@ static func _extract_secondary_config(emitter: Resource, params: Dictionary) -> 
 		"random_velocity_m": 0.25,
 		"max_speed_m": 10.0,
 		"foam_thickness": 1.0,
-		"spray_aging_rate": 1.15,
-		"foam_aging_rate": 1.58,
+		"spray_aging_rate": 1.0,
+		"foam_aging_rate": 1.0,
 		"bubble_aging_rate": 1.0,
-		"bubble_buoyancy": Vector3(0.0, 3.2, 0.0),
-		"life_min": 1.15,
-		"life_max": 1.90,
+		"bubble_buoyancy": Vector3(0.0, 9.8, 0.0),
+		"life_min": 2.0,
+		"life_max": 3.0,
 		"sprite_size_m": 0.032,
 		"one_way_state_change": false,
 		"max_per_frame": 512,
@@ -292,16 +292,16 @@ static func _extract_secondary_config(emitter: Resource, params: Dictionary) -> 
 			if buoy_v != null:
 				var b_ue := _vec3(_resolve_value(buoy_v, params, [0.0, 0.0, 980.0]), Vector3(0.0, 0.0, 980.0))
 				cfg["bubble_buoyancy"] = Vector3(b_ue.y, b_ue.z, -b_ue.x) * 0.01
-			if mn.contains("InitializeParticle"):
+			if mn.contains("InitializeParticle") or mn.contains("ScratchModule"):
 				var lraw: Variant = _get_op_input_ci(op, ["Lifetime", "LifetimeMin"])
 				if lraw is Dictionary and str((lraw as Dictionary).get("kind", "")) == "call" and str((lraw as Dictionary).get("name", "")) in ["UniformRangedFloat", "RandomRangeFloat"]:
 					var largs: Array = (lraw as Dictionary).get("arguments", [])
-					cfg["life_min"] = maxf(0.15, _num(_arg_val(largs, "Minimum", params, 0.8), 0.8))
-					cfg["life_max"] = maxf(float(cfg["life_min"]), _num(_arg_val(largs, "Maximum", params, 1.8), 1.8))
+					cfg["life_min"] = maxf(0.15, _num(_arg_val(largs, "Minimum", params, 2.0), 2.0))
+					cfg["life_max"] = maxf(float(cfg["life_min"]), _num(_arg_val(largs, "Maximum", params, 3.0), 3.0))
 				elif lraw != null:
-					var lv := maxf(0.15, _num(_resolve_value(lraw, params, 1.2), 1.2))
-					cfg["life_min"] = lv * 0.75
-					cfg["life_max"] = lv * 1.25
+					var lv := maxf(0.15, _num(_resolve_value(lraw, params, 2.5), 2.5))
+					cfg["life_min"] = lv * 0.80
+					cfg["life_max"] = lv * 1.20
 				var sraw: Variant = _get_op_input_ci(op, ["UniformSpriteSize", "SpriteSize"])
 				if sraw != null:
 					var sv: Variant = _resolve_value(sraw, params, null)

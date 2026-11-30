@@ -20,6 +20,8 @@ class Execution {
     static constexpr int kMaxParticlesLimit = 2500000;
     static constexpr int kMaxColliders = 128;
     static constexpr int kSecondaryTexWidth = 256;
+    static constexpr int kPrimaryWWMaxCount = 8192;
+    static constexpr int kPrimaryWWTexWidth = 256;
 
   private:
     Vector3i grid_size = Vector3i(32, 32, 32);
@@ -141,9 +143,16 @@ class Execution {
     Vector3 rfx_bow_motion_ue = Vector3(0.0f, 0.0f, 0.0f);
     Vector3 rfx_release_flow_ue = Vector3(0.0f, 0.0f, 0.0f);
     Vector3 rfx_domain_origin_ue = Vector3(0.0f, 0.0f, 0.0f);
-    RID rfx_flight_buf;  // max_particles * 32 bytes: vec4(flight_ue.xyz, age), vec4(site_ue.xyz, pad)
+    RID rfx_flight_buf;  // max_particles * 32 bytes: vec4(flight_ue.xyz, age), vec4(site_ue.xyz, mark_pack)
     RID rfx_params_buf;  // 80 bytes: bow_centre_ue, bow_motion_ue, release_flow_ue, domain_origin_ue, flags_maxsec
     bool rfx_params_dirty = true;
+    // GPU-resident Primary Whitewater (UE VisibilityTag==1 spindrift / aerated / breaking sprites)
+    Pass p_primary_ww_pack;
+    RID primary_ww_buf;         // kPrimaryWWMaxCount * 32 bytes: vec4(pos.xyz, class), vec4(id, diam_x_m, diam_y_m, age)
+    RID primary_ww_counter_buf; // 16 bytes: uint count
+    RID primary_ww_img;         // RGBA32F Texture2DRD (256 x ceil(8192/256)*2)
+    Ref<Texture2DRD> primary_ww_tex;
+    Vector2i primary_ww_size = Vector2i(0, 0);
 
     String initialize_sdf(RenderingDevice *rd, const Dictionary &config);
     void clear_sdf_raster(RenderingDevice *rd);
@@ -183,6 +192,10 @@ class Execution {
     Ref<Texture2DRD> get_secondary_texture() const { return sec_pack_tex; }
     int get_secondary_max_count() const { return sec_cfg.enabled ? sec_cfg.max_particles : 0; }
     int get_secondary_tex_width() const { return kSecondaryTexWidth; }
+    Ref<Texture2DRD> get_primary_whitewater_texture() const { return primary_ww_tex; }
+    int get_primary_whitewater_max_count() const { return rfx_free_surface_transport ? kPrimaryWWMaxCount : 0; }
+    int get_primary_whitewater_tex_width() const { return kPrimaryWWTexWidth; }
+    PackedFloat32Array read_primary_whitewater(RenderingDevice *rd) const;
     void clear(RenderingDevice *rd);
 };
 } // namespace nbflip
@@ -208,6 +221,7 @@ class NBNativeFLIPFluid : public RefCounted {
     static void advance(Ref<NBNativeFLIPFluid> job, float dt);
     static void rebuild_sdf_rt(Ref<NBNativeFLIPFluid> job);
     static void read(Ref<NBNativeFLIPFluid> job, Dictionary receipt);
+    static void read_primary_ww_rt(Ref<NBNativeFLIPFluid> job, Dictionary receipt);
     static void read_sdf_rt(Ref<NBNativeFLIPFluid> job, Dictionary receipt);
     static void write_sdf_rt(Ref<NBNativeFLIPFluid> job, PackedFloat32Array values, Vector3i expected_size, Dictionary receipt);
     static void extract_mesh_rt(Ref<NBNativeFLIPFluid> job, float iso_level, Dictionary receipt);
@@ -244,6 +258,10 @@ class NBNativeFLIPFluid : public RefCounted {
     Ref<Texture2DRD> get_secondary_texture() const { return execution.get_secondary_texture(); }
     int get_secondary_max_count() const { return execution.get_secondary_max_count(); }
     int get_secondary_tex_width() const { return execution.get_secondary_tex_width(); }
+    Ref<Texture2DRD> get_primary_whitewater_texture() const { return execution.get_primary_whitewater_texture(); }
+    int get_primary_whitewater_max_count() const { return execution.get_primary_whitewater_max_count(); }
+    int get_primary_whitewater_tex_width() const { return execution.get_primary_whitewater_tex_width(); }
+    PackedFloat32Array read_primary_whitewater();
     static String get_default_surface_shader_code();
     void dispose();
 };

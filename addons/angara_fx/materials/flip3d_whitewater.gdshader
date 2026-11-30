@@ -6,8 +6,8 @@ uniform int tex_width = 256;
 uniform vec3 spray_color = vec3(0.90, 0.96, 1.0);
 uniform vec3 foam_color = vec3(0.86, 0.94, 0.98);
 uniform vec3 bubble_color = vec3(0.72, 0.88, 0.96);
-uniform float spray_opacity : hint_range(0.0, 2.0) = 0.88;
-uniform float foam_opacity : hint_range(0.0, 2.0) = 0.82;
+uniform float spray_opacity : hint_range(0.0, 2.0) = 1.05;
+uniform float foam_opacity : hint_range(0.0, 2.0) = 0.58;
 uniform float bubble_opacity : hint_range(0.0, 2.0) = 0.35;
 uniform float base_sprite_size = 0.032;
 uniform float fade_power = 1.15;
@@ -60,8 +60,8 @@ void vertex() {
 
 			// Size profile: spray droplets are crisp, foam expands gently across surface wake.
 			float age_scale = (st_idx < 0.5)
-				? mix(0.76, 0.48, rel_age)
-				: ((st_idx < 1.5) ? mix(0.85, 1.18, rel_age) : mix(0.45, 0.60, rel_age));
+				? mix(1.08, 0.72, rel_age)
+				: ((st_idx < 1.5) ? mix(0.88, 1.22, rel_age) : mix(0.45, 0.60, rel_age));
 			float r = base_sprite_size * size_mult * age_scale;
 
 			// Camera-facing billboard axes in local space (MODEL_MATRIX transforms local -> world).
@@ -127,7 +127,7 @@ void fragment() {
 
 	float fade_in = smoothstep(0.0, 0.08, rel_age);
 	float fade_out = pow(max(1.0 - rel_age, 0.0), fade_power);
-	float state_gain = (st_idx < 0.5) ? 0.25 : ((st_idx < 1.5) ? 0.276 : 0.16);
+	float state_gain = (st_idx < 0.5) ? 0.21 : ((st_idx < 1.5) ? 0.205 : 0.16);
 	float alpha = clamp(radial * breakup * fade_in * fade_out * v_info.w * state_gain, 0.0, 1.0);
 	if (alpha < 0.025) {
 		discard;
