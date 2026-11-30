@@ -138,6 +138,7 @@ class Execution {
     // Optional RFX_TankInitialProfile & RFX_FreeSurfaceTransport extensions (from imported UE graph)
     bool rfx_tank_profile = false;
     bool rfx_free_surface_transport = false;
+    bool preserve_volume = false;
     Vector3 rfx_initial_flow = Vector3(0.0f, 0.0f, 0.0f);
     Vector3 rfx_bow_centre_ue = Vector3(0.0f, 0.0f, 0.0f);
     Vector3 rfx_bow_motion_ue = Vector3(0.0f, 0.0f, 0.0f);

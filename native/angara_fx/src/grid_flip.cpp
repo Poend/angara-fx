@@ -825,7 +825,7 @@ bool collide_analytical(vec3 wpos, int ncol, float margin, out vec3 pushed_pos, 
             out_nrm = n_world;
             float vm = min(c.vel_mult.w, 1.0) * (((ctype == 2 || ctype == 3) && c.vel_mult.w > 1.2) ? 0.42 : ((c.vel_mult.w > 1.2) ? 0.48 : 1.0));
             if (rfx.flags_pad.x > 0.5 && ctype == 0) {
-                vm *= 0.12;
+                vm *= (rfx.flags_pad.z > 0.5) ? 0.85 : 0.12;
             }
             out_vwall = (c.vel_mult.xyz + rot_v) * vm;
             hit = true;
@@ -1045,7 +1045,7 @@ void main() {
             } else if (in_x_border) {
                 // Mild side-wall friction on Y walls (preserves Shot A back-wall width while preventing Shot C side-wall slip & A103 run-up)
                 vel *= vec3(0.50, 0.55, 0.50);
-            } else if (rfx.flags_pad.x > 0.5) {
+            } else if (rfx.flags_pad.x > 0.5 && rfx.flags_pad.z < 0.5) {
                 // Match UE KillParticles(Output.Grid3D_FLIP_ParticleUpdate.IsInsideBoundary) inside interior colliders
                 parts.p[idx].pos_m = vec4(pos, 0.0);
                 parts.p[idx].vel_p = vec4(0.0);
@@ -1053,7 +1053,7 @@ void main() {
             } else {
                 vec3 vsolid = vnew.v[next_idx].xyz;
                 if (ncol > 0 && dot(vsolid, vsolid) > 1e-6) {
-                    vel = mix(vel, vsolid, 0.45);
+                    vel = mix(vel, vsolid, 0.65);
                 }
                 pos = candidate;
             }
@@ -1062,7 +1062,7 @@ void main() {
         if ((open_faces & 1) == 0 && pos.x < wall_lo.x) { pos.x = wall_lo.x; if (vel.x < 0.0) vel.x = 0.0; }
         if ((open_faces & 2) == 0 && pos.x > wall_hi.x) { pos.x = wall_hi.x; if (vel.x > 0.0) vel.x = 0.0; }
         if ((open_faces & 4) == 0 && pos.y < wall_lo.y) { pos.y = wall_lo.y; if (vel.y < 0.0) vel.y = 0.0; }
-        if ((open_faces & 8) == 0 && pos.y > wall_hi.y) { pos.y = wall_hi.y; if (vel.y > 0.0) vel.y = 0.0; }
+        if (((open_faces & 8) == 0 || rfx.flags_pad.z > 0.5) && pos.y > wall_hi.y) { pos.y = wall_hi.y; if (vel.y > 0.0) vel.y = 0.0; }
         if ((open_faces & 16) == 0 && pos.z < wall_lo.z) { pos.z = wall_lo.z; if (vel.z < 0.0) vel.z = 0.0; }
         if ((open_faces & 32) == 0 && pos.z > wall_hi.z) { pos.z = wall_hi.z; if (vel.z > 0.0) vel.z = 0.0; }
         apply_rfx_transport(idx, pos4.xyz, pos, vel, pc.bmax_dt.w, any_hit_col);
@@ -1548,6 +1548,7 @@ String Execution::initialize(RenderingDevice *rd, const Dictionary &config, cons
     rng_seed = uint32_t(int64_t(config.get("rng_seed", 4242)));
     rfx_tank_profile = bool(config.get("rfx_tank_profile", false));
     rfx_free_surface_transport = bool(config.get("rfx_free_surface_transport", false));
+    preserve_volume = bool(config.get("preserve_volume", false));
     rfx_initial_flow = config.get("rfx_initial_flow", Vector3(0.0f, 0.0f, 0.0f));
     rfx_domain_origin_ue = config.get("rfx_domain_origin_ue", Vector3(0.0f, 0.0f, 0.0f));
     rfx_bow_centre_ue = Vector3(0.0f, 0.0f, -500.0f);
@@ -2067,7 +2068,7 @@ String Execution::step(RenderingDevice *rd, float dt, bool local) {
         p[4] = rfx_bow_motion_ue.x; p[5] = rfx_bow_motion_ue.y; p[6] = rfx_bow_motion_ue.z; p[7] = 0.0f;
         p[8] = rfx_release_flow_ue.x; p[9] = rfx_release_flow_ue.y; p[10] = rfx_release_flow_ue.z; p[11] = 0.0f;
         p[12] = rfx_domain_origin_ue.x; p[13] = rfx_domain_origin_ue.y; p[14] = rfx_domain_origin_ue.z; p[15] = 0.0f;
-        p[16] = rfx_free_surface_transport ? 1.0f : 0.0f; p[17] = float(kPrimaryWWMaxCount); p[18] = 0.0f; p[19] = 0.0f;
+        p[16] = rfx_free_surface_transport ? 1.0f : 0.0f; p[17] = float(kPrimaryWWMaxCount); p[18] = preserve_volume ? 1.0f : 0.0f; p[19] = 0.0f;
         PackedByteArray rb = rp.to_byte_array();
         rd->buffer_update(rfx_params_buf, 0, uint32_t(rb.size()), rb);
         rfx_params_dirty = false;
