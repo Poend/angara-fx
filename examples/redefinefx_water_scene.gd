@@ -503,6 +503,14 @@ func apply_step_visuals(shot_name: String, step_data: Dictionary) -> void:
 	var sim_step := int(step_data.get("sim_step", -1))
 	var pose_by_step: Dictionary = pose_entry["by_step"]
 	var pose_figs: Array = pose_by_step.get(sim_step, [])
+	if pose_figs.is_empty() and shot_name == "StopTest" and not pose_by_step.is_empty():
+		var last_step := -1
+		for k in pose_by_step.keys():
+			var ks := int(k)
+			if ks <= sim_step and ks > last_step:
+				last_step = ks
+		if last_step >= 0:
+			pose_figs = pose_by_step[last_step]
 	var pose_bnames: Array = pose_entry["bone_names"]
 	for i in range(mannequins.size()):
 		if i < figs.size():

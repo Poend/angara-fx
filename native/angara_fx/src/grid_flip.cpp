@@ -829,9 +829,8 @@ bool collide_analytical(vec3 wpos, int ncol, float margin, out vec3 pushed_pos, 
             out_nrm = n_world;
             float vm = min(c.vel_mult.w, 1.0) * (((ctype == 2 || ctype == 3) && c.vel_mult.w > 1.2) ? 0.42 : ((c.vel_mult.w > 1.2) ? 0.48 : 1.0));
             if (rfx.flags_pad.x > 0.5 && ctype == 0) {
-                // Match UE KillParticles(IsInsideBoundary) inside sphere core (>7.5 cm inside -> matches UE N=217k at A97, 205k at A121)
-                if (sd < -0.075) deep_sphere_kill = true;
-                // Avoid double-counting sphere momentum already applied by grid pressure projection + apply_rfx_transport
+                // Match UE KillParticles(IsInsideBoundary) inside sphere core (>6.0 cm inside)
+                if (sd < -0.060) deep_sphere_kill = true;
                 vm *= 0.12;
             }
             out_vwall = (c.vel_mult.xyz + rot_v) * vm;
@@ -840,7 +839,7 @@ bool collide_analytical(vec3 wpos, int ncol, float margin, out vec3 pushed_pos, 
     }
     return hit;
 }
-void apply_rfx_transport(uint idx, vec3 pos_pre, inout vec3 pos, inout vec3 vel, float dt_s) {
+void apply_rfx_transport(uint idx, vec3 pos_pre, inout vec3 pos, inout vec3 vel, float dt_s, bool hit_col) {
     if (rfx.flags_pad.x <= 0.5) return;
     // Exact UE 004_ParticleGPUComputeScript.gpu.hlsl CustomHlslDA94 (RFX_FreeSurfaceTransport)
     vec3 orig_ue = rfx.domain_origin_ue.xyz;
@@ -862,8 +861,8 @@ void apply_rfx_transport(uint idx, vec3 pos_pre, inout vec3 pos, inout vec3 vel,
     float shell = 1.0 - smoothstep(7.0, 34.0, abs(radial - 49.0));
     float flank = smoothstep(-10.0, 28.0, axial) * (1.0 - smoothstep(36.0, 63.0, abs(lateral)));
     float lift_base = clamp((speed - 65.0) / 180.0, 0.0, 1.0) * wet * shell * flank;
-    float phase_xy = (in_motion.x > 0.0) ? 0.90 : ((in_centre.x < 10.0) ? 0.55 : 1.0);
-    float phase_z = (in_motion.x > 0.0) ? 0.88 : ((in_centre.x < 10.0) ? 0.55 : 1.0);
+    float phase_xy = (in_motion.x > 0.0) ? 0.96 : ((in_centre.x < 10.0) ? 0.58 : 1.0);
+    float phase_z = (in_motion.x > 0.0) ? 0.88 : ((in_centre.x < 10.0) ? 0.58 : 1.0);
     float lift = lift_base * phase_z;
     float rim = clamp(abs(lateral) / 53.0, 0.0, 1.0);
     float h = fract(sin(float(idx % 16381u) * 12.9898) * 43758.5453);
@@ -879,7 +878,7 @@ void apply_rfx_transport(uint idx, vec3 pos_pre, inout vec3 pos, inout vec3 vel,
     float age = rfx_f.f[idx].flight_age.w;
     vec3 flight = rfx_f.f[idx].flight_age.xyz;
     vec3 start = rfx_f.f[idx].site_pad.xyz;
-    if (age <= 0.0 && lift > 0.48 && in_centre.z > 28.0 && in_liq.z > 39.0 && in_liq.z < 56.0 && h2 > 0.18 &&
+    if (!hit_col && age <= 0.0 && lift > 0.58 && in_centre.z > 28.0 && in_liq.z > 39.0 && in_liq.z < 56.0 && h2 > 0.18 &&
         (scatter > 0.5 || (h2 > 0.34 && abs(in_liq.z - 47.0 - 3.0 * sin(0.15 * lateral)) < 5.4 && abs(radial - 49.0) < 14.0)) && speed > 115.0) {
         start = in_adv;
         flight = target;
@@ -910,12 +909,10 @@ void apply_rfx_transport(uint idx, vec3 pos_pre, inout vec3 pos, inout vec3 vel,
     float releaseMask = smoothstep(155.0, 287.0, in_adv.x) * smoothstep(54.0, 97.0, in_adv.z);
     out_shift += rfx.release_flow_ue.xyz * dt_s * releaseMask;
     out_res += rfx.release_flow_ue.xyz * dt_s * 2.1 * releaseMask;
-    if (rfx.release_flow_ue.x < -10.0 && releaseMask > 0.01) {
-        // Match UE C217/C229 dam-break crest hydrostatic sustain during active release flow
-        out_res.z += 880.0 * dt_s * releaseMask;
+    if (rfx.release_flow_ue.x < -10.0 && releaseMask > 0.01 && in_adv.z > 78.0) {
+        out_res.z += 800.0 * dt_s * releaseMask;
     }
     if (in_centre.z > 0.0 && in_centre.x < 25.0 && age <= 0.0) {
-        // Damp excess end-wall slosh run-up on late Shot A (matches UE b0/b7 calm profile at A97/A121)
         float end_mask = smoothstep(220.0, 380.0, abs(in_adv.x));
         out_res.xy *= mix(1.0, 0.82, end_mask);
         if (out_res.z > 0.0) out_res.z *= mix(1.0, 0.62, end_mask);
@@ -1010,6 +1007,7 @@ void main() {
         bool here_in_floor = (here.y < bw);
         bool here_in_side_wall = (here.x < bw || here.x >= sz.x - bw || here.z < bw || here.z >= sz.z - bw);
         vec3 candidate = pos + pic_v * pc.bmax_dt.w;
+        bool any_hit_col = false;
         if (here_w == 2.0) {
             vel = parts.p[idx].vel_p.xyz + pc.flip_pad.yzw;
             pos += vel * pc.bmax_dt.w;
@@ -1032,6 +1030,7 @@ void main() {
                         return;
                     }
                     hit_col = true;
+                    any_hit_col = true;
                     candidate = pushed;
                     float vn = dot(vel - cvwall, cnrm);
                     if (vn < 0.0) vel -= cnrm * vn;
@@ -1071,7 +1070,7 @@ void main() {
         if ((open_faces & 8) == 0 && pos.y > wall_hi.y) { pos.y = wall_hi.y; if (vel.y > 0.0) vel.y = 0.0; }
         if ((open_faces & 16) == 0 && pos.z < wall_lo.z) { pos.z = wall_lo.z; if (vel.z < 0.0) vel.z = 0.0; }
         if ((open_faces & 32) == 0 && pos.z > wall_hi.z) { pos.z = wall_hi.z; if (vel.z > 0.0) vel.z = 0.0; }
-        apply_rfx_transport(idx, pos4.xyz, pos, vel, pc.bmax_dt.w);
+        apply_rfx_transport(idx, pos4.xyz, pos, vel, pc.bmax_dt.w, any_hit_col);
         parts.p[idx].pos_m.xyz = pos;
         parts.p[idx].vel_p.xyz = vel;
         return;
@@ -1097,7 +1096,7 @@ void main() {
     if ((open_faces & 8) == 0 && pos.y > hi.y) { pos.y = hi.y; if (vel.y > 0.0) vel.y = 0.0; }
     if ((open_faces & 16) == 0 && pos.z < lo.z) { pos.z = lo.z; if (vel.z < 0.0) vel.z = 0.0; }
     if ((open_faces & 32) == 0 && pos.z > hi.z) { pos.z = hi.z; if (vel.z > 0.0) vel.z = 0.0; }
-    apply_rfx_transport(idx, pos4.xyz, pos, vel, pc.bmax_dt.w);
+    apply_rfx_transport(idx, pos4.xyz, pos, vel, pc.bmax_dt.w, false);
     parts.p[idx].pos_m.xyz = pos;
     parts.p[idx].vel_p.xyz = vel;
 }
@@ -1159,8 +1158,8 @@ void main() {
     bool is_sphere = (flags & 4) != 0;
     bool is_foot = ((flags & 8) != 0) && !is_sphere;
     // UE 007_ParticleGPUComputeScript.gpu.hlsl: In_SDFMinValue = -1e6, In_SDFMaxValue = 0.0001 cm
-    // Allow submerged emission down to tank floor (-100 cm) so foot strokes at z=15..35 cm emit at contact+8..10 ticks
-    float min_cm = is_foot ? -100.0 : max(pc.vthr_sdf.z, -max(cell_sz.x, max(cell_sz.y, cell_sz.z)) * 220.0);
+    // Allow full submerged depth (-100 cm) matching UE (needed for both foot strokes and StopTest t=120..150 residual vorticity)
+    float min_cm = -100.0;
     float max_cm = min(max(pc.vthr_sdf.w, 4.5), 5.0);
     if (sdf_cm < min_cm || sdf_cm > max_cm) return;
 
@@ -1207,23 +1206,23 @@ void main() {
     // Require actual collider motion for non-foot sphere contact; walking feet emit from fluid wake vorticity (matches UE 007 timing: contact + 8..10 ticks)
     bool foot_surface_zone = (!is_foot) || (wpos_cell.y < 0.76);
     bool active_col_emit = (!is_foot) && near_collider && col_spd > 0.28 && spd > 0.45;
-    // Exact UE 007_ParticleGPUComputeScript.gpu.hlsl vorticity emission in active wake
-    // Non-foot post-stop sloshing (<1.45 m/s) emits zero spurious foam; feet emit cleanly from fluid vorticity
-    bool wake_emit = (vort > pc.vort_vel.x && spd > (is_foot ? 0.22 : (high_crest ? 0.80 : 1.45)) && (!near_solid || is_foot) && foot_surface_zone);
+    // Exact UE 007_ParticleGPUComputeScript.gpu.hlsl vorticity emission (StaticTest has vort==0 & spd==0 -> 0 births)
+    float vort_thr = is_foot ? pc.vort_vel.x : (pc.vort_vel.x * 0.18);
+    bool wake_emit = (vort > vort_thr && spd > (is_foot ? 0.18 : 0.06) && (!near_solid || is_foot) && foot_surface_zone);
     if (active_col_emit) {
         energy += clamp((vort - pc.vort_vel.x * 0.25) / max(pc.vort_vel.y - pc.vort_vel.x * 0.25, 0.5), 0.0, 1.0);
         energy += clamp((spd - 0.45) / 0.85, 0.0, 1.0);
         energy *= 1.85;
     } else if (wake_emit) {
-        energy += smoothstep(pc.vort_vel.x, pc.vort_vel.y, vort) * pc.vort_vel.z;
-        energy *= high_crest ? 1.40 : (is_foot ? 2.40 : 0.75);
+        energy += clamp((vort - vort_thr) / max(pc.vort_vel.y - vort_thr, 1.0), 0.0, 1.0) * pc.vort_vel.z;
+        energy *= high_crest ? 1.40 : (is_foot ? 1.55 : 0.45);
     } else {
         return;
     }
-    if (energy <= 0.03) return;
+    if (energy <= 0.002) return;
 
     uint seed = uint(pc.limits_seed.z) ^ (uint(cell) * 747796405u) ^ (uint(pc.limits_seed.w) * 2654435761u);
-    float rate_mult = active_col_emit ? 1.45 : (high_crest ? 2.20 : (is_foot ? 14.0 : 1.15));
+    float rate_mult = active_col_emit ? 1.45 : (high_crest ? 2.00 : (is_foot ? 2.40 : 0.45));
     float prob = clamp(energy * pc.bmax_mult.w * pc.bmin_dt.w * 13.5 * rate_mult, 0.0, 0.95);
     if (rand01(seed) >= prob) return;
 
@@ -1237,9 +1236,6 @@ void main() {
     vec3 wpos = pc.bmin_dt.xyz + uvw * ext + jitter;
     vec3 rvel = (vec3(rand01(seed), rand01(seed), rand01(seed)) - 0.5) * 2.0 * pc.spawn_v.w;
     vec3 pvel = vc.xyz * (pc.spawn_v.x * pc.spawn_v.y) + rvel;
-    if (is_foot && pvel.y > 1.25) {
-        pvel.y = 1.25;
-    }
     float ps = length(pvel);
     if (ps > pc.life_foam.z && pc.life_foam.z > 0.1) {
         pvel *= (pc.life_foam.z / ps);

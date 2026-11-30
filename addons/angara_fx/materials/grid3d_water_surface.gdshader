@@ -464,8 +464,8 @@ void fragment() {
 		vec3 p_ue = vec3(-hit_world.z, hit_world.x, hit_world.y) * 100.0;
 		vec2 p_cap = p_ue.xy * capillary_frequency;
 		float t_cap = simulation_time;
-		float sx = 0.09 * cos(0.57 * p_cap.x + 0.21 * p_cap.y - 4.1 * t_cap) + 0.055 * cos(-0.2 * p_cap.x + 0.42 * p_cap.y + 2.7 * t_cap);
-		float sy = 0.065 * cos(0.57 * p_cap.x + 0.21 * p_cap.y - 4.1 * t_cap) + 0.11 * cos(-0.2 * p_cap.x + 0.42 * p_cap.y + 2.7 * t_cap);
+		float sx = 0.90 * (0.09 * cos(0.57 * p_cap.x + 0.21 * p_cap.y - 4.1 * t_cap) + 0.055 * cos(-0.2 * p_cap.x + 0.42 * p_cap.y + 2.7 * t_cap));
+		float sy = 0.90 * (0.065 * cos(0.57 * p_cap.x + 0.21 * p_cap.y - 4.1 * t_cap) + 0.11 * cos(-0.2 * p_cap.x + 0.42 * p_cap.y + 2.7 * t_cap));
 		n_ue = normalize(n_ue + vec3(sx, sy, 0.0));
 		vec3 r_ue = reflect(-v_ue, n_ue);
 		float f = 0.025 + 0.975 * pow(1.0 - clamp(dot(n_ue, v_ue), 0.0, 1.0), 5.0);
@@ -476,11 +476,11 @@ void fragment() {
 		float g1 = pow(clamp(dot(r_ue, normalize(vec3(0.25, 0.80, 0.55))), 0.0, 1.0), 52.0);
 		float g2 = pow(clamp(dot(r_ue, normalize(vec3(-0.40, 0.77, 0.50))), 0.0, 1.0), 85.0);
 		float g3 = pow(clamp(dot(r_ue, normalize(vec3(0.65, 0.54, 0.54))), 0.0, 1.0), 65.0);
-		vec3 glares = vec3(glint_radiance) * (g1 + g2 + 0.5 * g3) * (0.24 + 1.05 * f);
+		vec3 glares = vec3(glint_radiance) * (g1 + g2 + 0.5 * g3) * (0.32 + 0.90 * f);
 		float crest_lift = smoothstep(70.0, 168.0, p_ue.z);
 		float aeration = crest_lift * (0.45 + 0.55 * clamp(1.0 - abs(n_ue.z), 0.0, 1.0));
 		vec3 crest_rad = vec3(0.1875, 1.20, 1.05) * 0.26;
-		studio_refl = 0.285 * (crest_rad * aeration + 1.08 * glares + sky_scatter_radiance * (1.07 + 0.08 * facet) + vec3(0.005, 0.013, 0.028) + sky_c * (0.52 * f) + vec3(0.0125, 0.086, 0.083) * pow(facet, 3.0) + 0.71 * (2.2 * key_g + 2.3 * rim_g) * (0.16 + 0.84 * f)) * (1.0 - foam);
+		studio_refl = 0.285 * (crest_rad * aeration + 1.00 * glares + sky_scatter_radiance * (1.10 + 0.09 * facet) + vec3(0.014, 0.024, 0.040) + sky_c * (0.50 * f) + vec3(0.0125, 0.086, 0.083) * pow(facet, 3.0) + 0.71 * (2.2 * key_g + 2.3 * rim_g) * (0.16 + 0.84 * f)) * (1.0 - foam);
 	}
 	EMISSION = (1.0 - surface_opacity) * (1.0 - foam) * bg_fresnel * behind_color * light_transmit * transmit + sky_inscatter + studio_refl;
 	BACKLIGHT = (capillary_strength > 1.0e-4) ? (scatter_albedo * 0.25) : scatter_albedo;
