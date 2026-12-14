@@ -4,6 +4,8 @@
 #include "gpu_persistent.h"
 #include "particle_view.h"
 #include "vm_scalar.h"
+#include <godot_cpp/classes/file_access.hpp>
+#include <godot_cpp/classes/os.hpp>
 #include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/classes/json.hpp>
 #include <godot_cpp/classes/rd_sampler_state.hpp>
@@ -3231,6 +3233,26 @@ String Gas3DExecution::step(RenderingDevice *rd, const Dictionary &frame_data, b
         rd->compute_list_end();
         const PackedByteArray press = rd->texture_get_data(press_img, 0);
         const PackedByteArray rhs = rd->texture_get_data(pressure_rhs, 0);
+        // Optional raw parity-packed sweeps for replaying a cell against the
+        // matching six pre-projection faces. The RHS and velocity are immutable
+        // during SOR. Read velocity only once and never on the normal tick path.
+        const String trace_dir = OS::get_singleton()->get_environment("NB_GRID_SWEEP_DIRECTORY");
+        if (!trace_dir.is_empty() && trace_dir.is_absolute_path()) {
+            const String prefix = String::num_int64(trace_tick) + "_";
+            auto snapshot = [&](const String &channel, const PackedByteArray &data) {
+                const String dest = trace_dir.path_join(prefix + channel + ".bin");
+                if (FileAccess::file_exists(dest)) return;
+                Ref<FileAccess> file = FileAccess::open(dest, FileAccess::WRITE);
+                if (file.is_valid()) file->store_buffer(data);
+                else UtilityFunctions::push_warning("Cannot write pressure trace ", dest);
+            };
+            if (iteration == 0) {
+                snapshot("velocity", rd->texture_get_data(vel_img[vel_idx], 0));
+                snapshot("rhs", rhs);
+                UtilityFunctions::print("GridSweepInput ", trace_tick, " ", sim_size, " ", ubo.dx, " ", ubo.dt);
+            }
+            snapshot("pressure_" + String::num_int64(iteration), press);
+        }
         const int width = (sim_size.x+1)/2;
         auto address = [&](int x, int y, int z) {
             return 4*((z*sim_size.y+y)*width*2 + ((x+y+z)&1)*width + x/2);
