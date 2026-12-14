@@ -3224,21 +3224,10 @@ String Gas3DExecution::step(RenderingDevice *rd, const Dictionary &frame_data, b
         rd->compute_list_add_barrier(list);
     }
 
-    // 5. In-Place Red-Black SOR Pressure Solve (half-width X dispatch: 0% divergence, 2x fewer threads!)
-    {
-        for (int it = 1; it < pressure_iters; ++it) {
-            Pass &pp = (it & 1) ? p_pressure_odd : p_pressure_even;
-            rd->compute_list_bind_compute_pipeline(list, pp.pipeline);
-            rd->compute_list_bind_uniform_set(list, pp.sets[vel_idx], 0);
-            rd->compute_list_dispatch(list, g_sim_rb.x, g_sim_rb.y, g_sim_rb.z);
-            rd->compute_list_add_barrier(list);
-        }
-    }
-
-    trace_phase("pressure", press_img, 4, 0);
     // Reconstruct the pressure equation on interior cells from the actual
     // parity-packed solver inputs. Exclude walls, which use a different divisor.
-    if (trace && paired_source && compact_pressure && (trace_tick == 47 || trace_tick == 72)) {
+    const bool trace_pressure = trace && paired_source && compact_pressure && (trace_tick == 47 || trace_tick == 72);
+    auto trace_sweep = [&](int iteration) {
         rd->compute_list_end();
         const PackedByteArray press = rd->texture_get_data(press_img, 0);
         const PackedByteArray rhs = rd->texture_get_data(pressure_rhs, 0);
@@ -3246,6 +3235,8 @@ String Gas3DExecution::step(RenderingDevice *rd, const Dictionary &frame_data, b
         auto address = [&](int x, int y, int z) {
             return 4*((z*sim_size.y+y)*width*2 + ((x+y+z)&1)*width + x/2);
         };
+        int walls = 0, full = 0;
+        double active = 0, opposite = 0;
         double div_abs = 0, residual = 0, peak = 0;
         int count = 0;
         for (int z=1; z<sim_size.z-1; ++z)
@@ -3253,7 +3244,8 @@ String Gas3DExecution::step(RenderingDevice *rd, const Dictionary &frame_data, b
                 for (int x=1; x<sim_size.x-1; ++x) {
                     const int i = address(x,y,z);
                     const uint32_t word = rhs.decode_u32(i);
-                    if ((word & 0xffff0000u) != (0x7fc00000u | (6u<<16))) continue;
+                    if ((word & 0xfff80000u) != 0x7fc00000u) { ++full; continue; }
+                    if (((word >> 16) & 7u) != 6u) { ++walls; continue; }
                     const double divergence = rhs.decode_half(i);
                     const double lap = press.decode_float(address(x-1,y,z)) + press.decode_float(address(x+1,y,z))
                         + press.decode_float(address(x,y-1,z)) + press.decode_float(address(x,y+1,z))
@@ -3262,12 +3254,33 @@ String Gas3DExecution::step(RenderingDevice *rd, const Dictionary &frame_data, b
                     const double e = std::abs(divergence - lap*ubo.dt/(ubo.dx*ubo.dx));
                     div_abs += std::abs(divergence);
                     residual += e;
+                    if (((x+y+z)&1) == (iteration&1)) active += e;
+                    else opposite += e;
                     peak = std::max(peak,e);
                     ++count;
                 }
-        UtilityFunctions::print("GridResidual ",trace_tick," ",count," ",div_abs," ",residual," ",peak," ",pressure_iters);
+        UtilityFunctions::print("GridSweep ",trace_tick," ",iteration," ",pressure_iters," ",ubo.relaxation,
+                " ",count," ",walls," ",full," ",active," ",opposite," ",peak);
+        if (iteration+1 == pressure_iters)
+            UtilityFunctions::print("GridResidual ",trace_tick," ",count," ",div_abs," ",residual," ",peak," ",pressure_iters);
         list = rd->compute_list_begin();
+    };
+    // Divergence writes the first parity. Only diagnostics force a readback.
+    if (trace_pressure) trace_sweep(0);
+    // 5. In-Place Red-Black SOR Pressure Solve (half-width X dispatch: 0% divergence, 2x fewer threads!)
+    {
+        for (int it = 1; it < pressure_iters; ++it) {
+            Pass &pp = (it & 1) ? p_pressure_odd : p_pressure_even;
+            rd->compute_list_bind_compute_pipeline(list, pp.pipeline);
+            rd->compute_list_bind_uniform_set(list, pp.sets[vel_idx], 0);
+            rd->compute_list_dispatch(list, g_sim_rb.x, g_sim_rb.y, g_sim_rb.z);
+            rd->compute_list_add_barrier(list);
+            if (trace_pressure) trace_sweep(it);
+        }
     }
+
+    trace_phase("pressure", press_img, 4, 0);
+
     // 6. Project Pressure + Velocity Dissipation (and overlap 7. Half-Res Lighting without extra barrier!)
     {
         rd->compute_list_bind_compute_pipeline(list, p_project.pipeline);
