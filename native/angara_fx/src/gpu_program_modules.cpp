@@ -476,11 +476,23 @@ String Builder::module() {
         if (initial_velocity_slot < 0)
             initial_velocity_slot = int(attribute_rows.size());
         String init_vel = cat({"(spawning?p.velocity:p.attributes[", integer(initial_velocity_slot), "].xyz)"});
+        // NormalizeDistanceRange uses the full origin distance, before the
+        // axis cross product. Keep linked radii live across parameter edits.
+        String influence;
+        if (operation->call("get_input", "UseInfluenceFalloff", Variant()).get_type() != Variant::NIL) {
+            influence = cat({"float influence=1.0; if (", input("UseInfluenceFalloff", false, "bool"),
+                             ") { float radius=", input("InfluenceFalloffRadius", 100.0),
+                             "; float range_value=clamp(min(vl,radius)/max(radius,0.0001),0.0,1.0);"
+                             " if (", input("InvertInfluenceFalloff", true, "bool"),
+                             ") range_value=1.0-range_value; float exponent=", input("InfluenceFalloffExponent", 1.0),
+                             "; influence=range_value>0.0?pow(range_value,exponent):(exponent<=0.0?1.0:0.0); } "});
+        }
         return cat({"{\nvec3 vo=", input("VortexOrigin", reference("Engine.Emitter.SimulationPosition"), "vec3"),
                     "; vec3 va=normalize(", input("VortexAxis", Array::make(0, 0, 1), "vec3"),
                     "+vec3(0,0,1e-6)); vec3 vd=p.position-vo; float vl=length(vd);"
-                    " vec3 dir=vl>1e-5?vd/vl:vec3(1,0,0);"
-                    " p.velocity=", init_vel, "+(cross(va,dir)*", input(amt_pin, 200.0),
+                    " vec3 dir=vl>1e-5?vd/vl:vec3(1,0,0);",
+                    influence, " p.velocity=", init_vel, "+(cross(va,dir)*",
+                    influence.is_empty() ? String() : String("influence*"), input(amt_pin, 200.0),
                     "-dir*", input("OriginPullAmount", 0.0), ")*dt;\n}"});
     }
     if (nbauthored::is_custom_shape_module(name)) {

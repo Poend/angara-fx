@@ -2,6 +2,7 @@
 #include "effect_compiler.h"
 #include "value_evaluator.h"
 #include <cmath>
+#include <string_view>
 
 namespace godot::nbsource {
 using nbcompiler::Compiler;
@@ -55,6 +56,41 @@ Dictionary instance_int_parameter(const Dictionary &c, const String &expression)
         return Dictionary();
     return defaults[0];
 }
+namespace {
+constexpr bool field_collision(std::string_view a, std::string_view b) {
+    if (a == b || a.rfind('.') != b.rfind('.'))
+        return false;
+    const size_t start = a.rfind('.') + 1;
+    if (a.substr(0, start) != b.substr(0, start))
+        return false;
+    size_t i = start, j = start;
+    for (;;) {
+        while (i < a.size() && a[i] == ' ') ++i;
+        while (j < b.size() && b[j] == ' ') ++j;
+        if (i == a.size() || j == b.size()) return i == a.size() && j == b.size();
+        if (a[i++] != b[j++]) return false;
+    }
+}
+static_assert(field_collision("Particles.New float", "Particles.Newfloat"));
+static_assert(field_collision("Particles.New float", "Particles.Ne wfloat"));
+static_assert(!field_collision("Particles.New float", "Particles.New float"));
+static_assert(!field_collision("Particles.New float", "Transient.Newfloat"));
+static_assert(!field_collision("Particles.New float", "Particles.Newfloat2"));
+}
+
+bool colliding_particle_field(const String &field, const Array &operations) {
+    if (!field.begins_with("Particles.")) return false;
+    const CharString name = field.utf8();
+    for (int i = 0; i < operations.size(); ++i) {
+        Ref<Resource> op = operations[i];
+        if (op.is_null() || !bool(op->get("enabled")) ||
+            !equal(op->get("operation_kind"), String("assignment"))) continue;
+        const String other = op->get("module_name");
+        if (field_collision(name.get_data(), other.utf8().get_data())) return true;
+    }
+    return false;
+}
+
 void bind(const Array &calls, Array used, Dictionary bindings, const String &key, const String &target,
           int components, Array errors) {
     Array matches;

@@ -2132,6 +2132,27 @@ void NBNativeEffectController::run_gpu(Node *player, Dictionary emitter, double 
                             Array::make(ordered, unique, incoming.size(), ids.size(), removed);
                         packet_probe.erase(input_key);
                         previous_ids[name] = ids;
+                        // A selected tick may request one comparable row. GPU
+                        // compaction order can differ, so use the lowest live ID.
+                        if (!ids.is_empty() && bool(packet_probe.get("sample_first_live", false))) {
+                            int64_t row = 0;
+                            for (int64_t i = 1; i < ids.size(); ++i)
+                                if (ids[i] < ids[row]) row = i;
+                            const int64_t stride = buffer->get_stride_bytes();
+                            Dictionary particle = Dictionary(lanes[row]).duplicate(true);
+                            Array sample = Array::make(particle);
+                            if (NBNativeGPUBuffers::unpack(buffer->get_bytes().slice(row * stride, (row + 1) * stride),
+                                                           sample, native->get_program())) {
+                                const Vector3 pos = particle["position"], vel = particle["velocity"];
+                                const Color rgba = particle["color"];
+                                const Dictionary attrs = particle.get("attributes", Dictionary());
+                                packet_probe[String("first_live/") + name] = Array::make(
+                                    ids[row], Array::make(pos.x, pos.y, pos.z), Array::make(vel.x, vel.y, vel.z),
+                                    Array::make(rgba.r, rgba.g, rgba.b, rgba.a),
+                                    attrs.get("Particles.RendererVisibilityTag", Variant()), particle["age"],
+                                    particle["lifetime"]);
+                            }
+                        }
                     } else {
                         packet_probe[String("output_ids/") + name] = ids;
                     }

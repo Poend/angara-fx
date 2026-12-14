@@ -318,6 +318,48 @@ TypedArray<String> NBNativeRasterPass::submit_surface(Node *owner, MeshInstance3
         if (!programs.has(key))
             programs[key] = builder->call("build", material);
         Dictionary program = programs[key];
+        // The compositor submits a separate RD program. Replacing the hidden
+        // scene node's shader does not affect this draw. Instrument a private
+        // copy only for a uniquely identified source slot on this owner.
+        if (batch && stock_raster && owner->has_meta("_nb_surface_observation") &&
+            program.has("fragment") && material->has_meta("angara_fx_system_material")) {
+            Dictionary request = owner->get_meta("_nb_surface_observation");
+            Dictionary system_info = material->get_meta("angara_fx_system_material");
+            Array contexts = system_info.get("contexts", Array());
+            Dictionary scoped = owner->get("_scoped_status");
+            Array order = scoped.get("draw_order", Array());
+            String emitter_id = request.get("emitter", ""), renderer_id = request.get("renderer", "");
+            int slot = -1;
+            for (int i = 0; i < order.size(); ++i) {
+                Dictionary ctx = order[i];
+                if (String(ctx.get("emitter_stable_id", "")) != emitter_id ||
+                    String(ctx.get("renderer_stable_id", "")) != renderer_id) continue;
+                if (slot >= 0) { slot = -1; break; }
+                slot = int64_t(ctx.get("context_slot", -1));
+                if (slot < 0 || slot >= contexts.size()) { slot = -1; break; }
+            }
+            const String mode = request.get("mode", "");
+            String output;
+            if (mode == "count") output = "out_color=vec4(1.,1.,1.,0.);";
+            if (mode == "blank") output = "discard;";
+            if (mode == "rgb") output = "out_color=vec4(nb_final_color,1.);";
+            if (mode == "depth") output =
+                "float z=textureLod(nb_depth_texture,SCREEN_UV,0.).r;"
+                "vec4 h=INV_PROJECTION_MATRIX*vec4(SCREEN_UV*2.-1.,z,1.);"
+                "out_color=vec4(ALPHA,max(0.,-VERTEX.z),z>0.?max(0.,-h.z/max(h.w,1e-6)):0.,1.);";
+            String fragment = program["fragment"];
+            const int end = fragment.rfind("}");
+            if (slot >= 0 && !renderer_id.is_empty() && !emitter_id.is_empty() && !output.is_empty() &&
+                end > 0 && fragment.contains("nb_context_slot") && fragment.contains("nb_final_color")) {
+                const String index = String::num_int64(slot);
+                key += ":observation:" + index + ":" + mode;
+                program = program.duplicate(false);
+                program["fragment"] = fragment.left(end) + "\n{ if(nb_context_slot!=" + index +
+                                      ") discard; " + output + " }\n" + fragment.substr(end);
+                request["slot"] = slot;
+                request["material_rid"] = int64_t(material->get_rid().get_id());
+            }
+        }
         Array program_errors = program["errors"];
         if (!program_errors.is_empty()) {
             errors.append_array(program_errors);

@@ -19,6 +19,7 @@ class NBNativeSourceProgram : public RefCounted {
 namespace nbsource {
 bool signed32(const Variant &value);
 Dictionary instance_int_parameter(const Dictionary &contract, const String &expression);
+bool colliding_particle_field(const String &field, const Array &operations);
 void bind(const Array &calls, Array used, Dictionary bindings, const String &key, const String &target,
           int components, Array errors);
 void bind_intrinsic(const Array &calls, Array used, Dictionary bindings, const String &key,

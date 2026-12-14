@@ -314,6 +314,11 @@ Dictionary module_programs(const Dictionary &plan, const Dictionary &packet, Dic
                 }
                 Array leaves = random_leaves(value, path);
                 String base_target = assignment ? module : alias + "." + name;
+                if (assignment && backend == "gpu_compute" && colliding_particle_field(module, operations)) {
+                    emit_error("Ambiguous authored particle fields after HLSL lowering: " + module,
+                               "rng_expression_ambiguous");
+                    continue;
+                }
                 if (count != leaves.size() || leaves.is_empty()) {
                     emit_error(
                         "Multiple composed RNG expressions require unambiguous compiled value mapping: " +
