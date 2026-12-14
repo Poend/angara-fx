@@ -7,6 +7,7 @@
 #include <godot_cpp/classes/world3d.hpp>
 #include <godot_cpp/classes/engine.hpp>
 #include <chrono>
+#include <unordered_set>
 #include "effect_controller.h"
 #include "effect_revision.h"
 #include "player_runtime_state.h"
@@ -2100,7 +2101,40 @@ void NBNativeEffectController::run_gpu(Node *player, Dictionary emitter, double 
                     ids.resize(lanes.size());
                     for (int i = 0; i < lanes.size(); ++i)
                         ids.set(i, int64_t(Dictionary(lanes[i]).get("id", -1)));
-                    packet_probe[String("output_ids/") + emitter_name(emitter)] = ids;
+                    const String name = emitter_name(emitter);
+                    // Optional diagnostic state belongs to this reader and activation.
+                    // Keep only one generation in memory and emit retirements as deltas.
+                    if (packet_observer->has_meta("_nb_probe_previous")) {
+                        Dictionary previous_ids = packet_observer->get_meta("_nb_probe_previous");
+                        const String input_key = String("input_ids/") + name;
+                        const PackedInt64Array incoming = packet_probe[input_key];
+                        const PackedInt64Array prior = previous_ids.get(name, PackedInt64Array());
+                        const int64_t expected = incoming.size() - input.size();
+                        bool ordered = true;
+                        if (births_only && previous_ids.has(name)) {
+                            ordered = prior.size() == expected;
+                            for (int64_t i = 0; ordered && i < expected; ++i)
+                                ordered = prior[i] == incoming[i];
+                        }
+                        std::unordered_set<int64_t> live;
+                        live.reserve(incoming.size());
+                        for (int64_t i = 0; i < incoming.size(); ++i)
+                            live.insert(incoming[i]);
+                        bool unique = int64_t(live.size()) == incoming.size();
+                        for (int64_t i = 0; i < ids.size(); ++i)
+                            if (!live.erase(ids[i]))
+                                unique = false;
+                        PackedInt64Array removed;
+                        for (int64_t i = 0; i < incoming.size(); ++i)
+                            if (live.count(incoming[i]))
+                                removed.push_back(incoming[i]);
+                        packet_probe[String("delta/") + name] =
+                            Array::make(ordered, unique, incoming.size(), ids.size(), removed);
+                        packet_probe.erase(input_key);
+                        previous_ids[name] = ids;
+                    } else {
+                        packet_probe[String("output_ids/") + name] = ids;
+                    }
                 }
                 if(resident_only) {
                     if(stock_host) {
