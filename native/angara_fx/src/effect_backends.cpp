@@ -1984,9 +1984,19 @@ void NBNativeEffectController::run_gpu(Node *player, Dictionary emitter, double 
                             succeeded = native->step_persistent(birth_bytes, births.size(), delta, time,
                                                                 plan["duration"], plan["local_space"],
                                                                 player->get("_step_source_end"), parameters);
-                            if (succeeded)
+                            if (succeeded) {
                                 buffer->mark_persistent_ahead(native->get_instance_id(),
                                                               native->get_persistent_generation());
+                                // The resident path may never publish a CPU reader snapshot.
+                                // Record the generation at the actual buffer handoff, without readback.
+                                Ref<NBNativeVMReaders> observers = player->get("_particle_readers");
+                                if (observers.is_valid() && observers->has_meta("_nb_reader_probe")) {
+                                    Dictionary probe = observers->get_meta("_nb_reader_probe");
+                                    probe[String("resident/") + emitter_name(emitter)] = Array::make(
+                                        int64_t(native->get_instance_id()), int64_t(native->get_persistent_generation()),
+                                        native->get_last_source_dispatch_counter(), births.size(), time);
+                                }
+                            }
                         }
                         mark("backend_run");
                     }
