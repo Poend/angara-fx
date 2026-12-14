@@ -2048,6 +2048,13 @@ void NBNativeEffectController::run_gpu(Node *player, Dictionary emitter, double 
                     }
                 }
                 packet_probe[String("packet/") + emitter_name(emitter)] = receipt;
+                // Preserve lane order. Counts alone cannot expose replaced survivors.
+                const Array lanes = buffer->metadata_rows();
+                PackedInt64Array ids;
+                ids.resize(lanes.size());
+                for (int i = 0; i < lanes.size(); ++i)
+                    ids.set(i, int64_t(Dictionary(lanes[i]).get("id", -1)));
+                packet_probe[String("input_ids/") + emitter_name(emitter)] = ids;
             }
             if (errors.is_empty() && !native->get_particle_reader_columns().is_empty() && buffer->get_count() > 0) {
                 PackedByteArray packet;
@@ -2085,9 +2092,16 @@ void NBNativeEffectController::run_gpu(Node *player, Dictionary emitter, double 
                 native->set_error_message(errors[0]);
             if (succeeded) {
                 emitter["gpu_buffer"] = buffer;
-                if (observe_packet)
+                if (observe_packet) {
                     packet_probe[String("compacted/") + emitter_name(emitter)] = Array::make(
                         buffer->get_count(), native->get_dispatch_count(), native->get_last_source_dispatch_counter());
+                    const Array lanes = buffer->metadata_rows();
+                    PackedInt64Array ids;
+                    ids.resize(lanes.size());
+                    for (int i = 0; i < lanes.size(); ++i)
+                        ids.set(i, int64_t(Dictionary(lanes[i]).get("id", -1)));
+                    packet_probe[String("output_ids/") + emitter_name(emitter)] = ids;
+                }
                 if(resident_only) {
                     if(stock_host) {
                         emitter["particles"]=Array();emitter["gpu_births_only"]=true;
