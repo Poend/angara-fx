@@ -281,7 +281,17 @@ Dictionary Context::parameter(const String &kind, const String &name, const Vari
         }
         if (bool(options.get("embedded", false))) {
             Dictionary values = options.get("values", Dictionary());
-            uniforms[uniform] = values.get(base, uniforms[uniform]);
+            if (options.has("renderer_named_parameters")) {
+                // A newly reachable parameter has no previous value. Its own
+                // graph default wins over any unrelated sealed ordinal.
+                Dictionary named = options["renderer_named_parameters"];
+                Variant prior = named.get(key, Variant());
+                if ((channels == 1 && nbdocument::number(prior)) ||
+                    (channels != 1 && prior.get_type() == Variant::VECTOR4))
+                    uniforms[uniform] = prior;
+            } else {
+                uniforms[uniform] = values.get(base, uniforms[uniform]);
+            }
         }
         bindings.append(dict({{"kind", kind}, {"parameter", name}, {"uniform", uniform}}));
     }

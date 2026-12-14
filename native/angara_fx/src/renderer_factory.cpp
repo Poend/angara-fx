@@ -667,9 +667,17 @@ Dictionary NBNativeRendererGeometry::create_renderer(Node3D *host, const Ref<Res
                 if (!selected.is_empty()) {
                     Dictionary values = NBNativeMaterialPrograms::current_values(mat);
                     Dictionary volumes;
+                    Dictionary named_parameters;
                     for (const Variant &raw : Array(program.get("bindings", Array()))) {
                         Dictionary slot = raw;
-                        if (String(slot.get("kind", "")) != "volume_texture") continue;
+                        const String kind = slot.get("kind", "");
+                        const String parameter = slot.get("parameter", "");
+                        const String symbol = slot.get("uniform", "");
+                        // Switching branches can change every ordinal. Preserve the
+                        // semantic key used by Context::parameter, including its kind.
+                        if (!parameter.is_empty() && symbol.begins_with("p") && values.has(symbol))
+                            named_parameters[kind + String(":") + parameter] = values[symbol];
+                        if (kind != "volume_texture") continue;
                         String path = slot.get("source_path", "");
                         Variant texture = values.get(slot["uniform"], Variant());
                         volumes[path + String(":") + String(slot.get("parameter", ""))] = texture;
@@ -680,6 +688,7 @@ Dictionary NBNativeRendererGeometry::create_renderer(Node3D *host, const Ref<Res
                     opts["embedded"] = true;
                     opts["values"] = values;
                     opts["renderer_volumes"] = volumes;
+                    opts["renderer_named_parameters"] = named_parameters;
                     opts["renderer_switches"] = selected;
                     opts["native_texture_formats"] = program.get("native_texture_formats", Dictionary());
                     Dictionary rebuilt = NBNativeMaterialCompiler::compile(graph, Dictionary(), opts, Dictionary());
