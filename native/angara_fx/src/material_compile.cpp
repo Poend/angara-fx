@@ -811,7 +811,9 @@ void fragment() {
 )VOL" + body + R"VOL(
         vec3 attenuation = exp(-nb_vol_ext * step_cm);
         radiance += tr * nb_emit * step_cm;
-        scatter += tr * (vec3(1.0) - attenuation) * nb_scatter;
+        // UE live shading integrates the scattering coefficient at the
+        // current sample, then advances the Beer transmittance for the next.
+        scatter += tr * (nb_scatter * nb_vol_ext) * step_cm;
         tr *= attenuation;
     }
     float coverage = max(1.0-dot(tr,vec3(1.0/3.0)),0.00001);

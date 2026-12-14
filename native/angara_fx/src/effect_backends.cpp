@@ -2029,6 +2029,26 @@ void NBNativeEffectController::run_gpu(Node *player, Dictionary emitter, double 
                     errors = buffer->append_particles(input.slice(buffer->get_count()));
             }
             mark("buffer_preparation");
+            // The numerical buffer path publishes independently of persistent
+            // simulation. Snapshot only the appended ABI rows under the probe.
+            Ref<NBNativeVMReaders> packet_observer = player->get("_particle_readers");
+            Dictionary packet_probe;
+            const bool observe_packet = packet_observer.is_valid() && packet_observer->has_meta("_nb_reader_probe");
+            if (observe_packet && errors.is_empty()) {
+                packet_probe = packet_observer->get_meta("_nb_reader_probe");
+                const int64_t before = buffer->get_count();
+                const int64_t stride = buffer->get_stride_bytes();
+                Array receipt = Array::make(before, stride, births_only, input.size());
+                if (births_only && input.size() > 0 && before >= input.size() && stride > 0) {
+                    const PackedByteArray bytes = buffer->dispatch_bytes();
+                    if (before * stride <= bytes.size()) {
+                        PackedByteArray added = bytes.slice((before-input.size())*stride, before*stride);
+                        receipt.append(int64_t(Variant(added).hash()));
+                        receipt.append(added.slice(0, stride).hex_encode());
+                    }
+                }
+                packet_probe[String("packet/") + emitter_name(emitter)] = receipt;
+            }
             if (errors.is_empty() && !native->get_particle_reader_columns().is_empty() && buffer->get_count() > 0) {
                 PackedByteArray packet;
                 String error = nbreader::pack(native->get_particle_reader_columns(),player->get("_emitters"),packet);
@@ -2065,6 +2085,9 @@ void NBNativeEffectController::run_gpu(Node *player, Dictionary emitter, double 
                 native->set_error_message(errors[0]);
             if (succeeded) {
                 emitter["gpu_buffer"] = buffer;
+                if (observe_packet)
+                    packet_probe[String("compacted/") + emitter_name(emitter)] = Array::make(
+                        buffer->get_count(), native->get_dispatch_count(), native->get_last_source_dispatch_counter());
                 if(resident_only) {
                     if(stock_host) {
                         emitter["particles"]=Array();emitter["gpu_births_only"]=true;
