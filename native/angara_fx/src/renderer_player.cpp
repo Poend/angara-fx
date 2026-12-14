@@ -1838,6 +1838,20 @@ void NBNativeRendererGeometry::synchronize_player(Node3D *host, const Ref<Script
                         if (volume_mat->has_meta("_nb_legacy_volume_sample"))
                             volume_mat->set_shader_parameter("nb_paired_rg", tex->get_meta("_nb_grid_paired_rg", false));
                         Vector3 extent = tex->get_meta("_nb_grid_extent_cm");
+                        const Dictionary resolution_binding = source->call("get_input", "VolumeResolutionMaxAxisBinding", Dictionary());
+                        Vector4 march;
+                        if (String(resolution_binding.get("dataSetName", "")) == "NumCellsMaxAxisScalar" &&
+                            bool(resolution_binding.get("bBindingExistsOnSource", false))) {
+                            const double cells = tex->get_meta("_nb_grid_max_axis", 0.0);
+                            const double step = source->call("get_input", "StepFactor", 1.0);
+                            const double longest = extent[extent.max_axis_index()];
+                            if (cells > 0 && longest > 0 && step > 0) {
+                                const Vector3 dims = (extent * (cells / longest)).ceil();
+                                // The proxy box uses Godot axes Y,Z,X of the UE grid.
+                                march = Vector4(dims.y, dims.z, dims.x, step);
+                            }
+                        }
+                        volume_mat->set_shader_parameter("nb_volume_voxels_step", march);
                         Dictionary resolved = volume_mat->get_meta("_nb_volume_switches", Dictionary());
                         const Vector3 pivot = tex->get_meta("_nb_grid_local_pivot", Vector3(0.5,0.5,0.5));
                         const Vector3 origin_offset = (Vector3(0.5,0.5,0.5)-pivot)*extent;

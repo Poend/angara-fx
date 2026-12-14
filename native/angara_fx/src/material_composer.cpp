@@ -219,7 +219,9 @@ Dictionary NBNativeMaterialComposer::build(const TypedArray<Dictionary> &context
         };
         const int64_t mat_slot = int64_t(context.get("material_slot", index));
         comp_opts["material_slot"] = mat_slot;
-        comp_opts["geometry_uvs"] = kind == 2 || kind == 3;
+        // A world-oriented sprite can be just as oblique as a mesh. Bind
+        // its verified resident tail so hardware filters both UV axes.
+        comp_opts["geometry_uvs"] = kind == 1 || kind == 2 || kind == 3;
         Dictionary sec_contract;
         if (context.get("section_contract", Variant()).get_type() == Variant::DICTIONARY)
             sec_contract = Dictionary(context["section_contract"]);

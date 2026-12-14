@@ -2568,6 +2568,8 @@ String Gas3DExecution::step(RenderingDevice *rd, const Dictionary &frame_data, b
     }
     if (sim_rt_tex.is_valid() && !reader_emitter.is_empty()) {
         sim_rt_tex->set_meta("_nb_grid_extent_cm", ext);
+        sim_rt_tex->set_meta("_nb_grid_max_axis", dict_float(params, "Emitter.NumCellsMaxAxisScalar",
+            float(std::max({scalar_size.x, scalar_size.y, scalar_size.z}))));
         sim_rt_tex->set_meta("_nb_grid_local_pivot", pivot);
         sim_rt_tex->set_meta("_nb_grid_paired_rg", paired_source);
         for (int i = 0; i < 4; ++i) {

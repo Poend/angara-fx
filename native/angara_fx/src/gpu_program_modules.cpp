@@ -487,13 +487,15 @@ String Builder::module() {
                              ") range_value=1.0-range_value; float exponent=", input("InfluenceFalloffExponent", 1.0),
                              "; influence=range_value>0.0?pow(range_value,exponent):(exponent<=0.0?1.0:0.0); } "});
         }
+        // TransformVector preserves the axis magnitude. NormalizeDistanceRange
+        // normalizes only StartPosition - EndPosition, falling back to +Z.
         return cat({"{\nvec3 vo=", input("VortexOrigin", reference("Engine.Emitter.SimulationPosition"), "vec3"),
-                    "; vec3 va=normalize(", input("VortexAxis", Array::make(0, 0, 1), "vec3"),
-                    "+vec3(0,0,1e-6)); vec3 vd=p.position-vo; float vl=length(vd);"
-                    " vec3 dir=vl>1e-5?vd/vl:vec3(1,0,0);",
-                    influence, " p.velocity=", init_vel, "+(cross(va,dir)*",
+                    "; vec3 va=", input("VortexAxis", Array::make(0, 0, 1), "vec3"),
+                    "; vec3 vd=vo-p.position; float d2=dot(vd,vd); float vl=d2<1e-10?0.0:sqrt(d2);"
+                    " vec3 dir=d2<1e-10?vec3(0,0,1):vd*inversesqrt(d2);",
+                    influence, " p.velocity=", init_vel, "+(cross(dir,va)*",
                     influence.is_empty() ? String() : String("influence*"), input(amt_pin, 200.0),
-                    "-dir*", input("OriginPullAmount", 0.0), ")*dt;\n}"});
+                    "+dir*", input("OriginPullAmount", 0.0), ")*dt;\n}"});
     }
     if (nbauthored::is_custom_shape_module(name)) {
         String off_pin = operation->call("get_input", "Offset", Variant()).get_type() != Variant::NIL ? "Offset" : "ShapeOffset";

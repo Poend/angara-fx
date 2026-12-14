@@ -779,6 +779,7 @@ vec4 nb_legacy_volume_read(sampler3D volume_map, vec3 coord) {
 uniform sampler2D nb_volume_depth : hint_depth_texture, repeat_disable, filter_nearest;
 uniform mat4 nb_volume_world_to_box;
 uniform bool nb_volume_has_box = false;
+uniform vec4 nb_volume_voxels_step = vec4(0.0);
 void fragment() {
     vec3 eye = INV_VIEW_MATRIX[3].xyz;
     vec3 exit_point = (INV_VIEW_MATRIX * vec4(VERTEX,1.0)).xyz;
@@ -801,12 +802,23 @@ void fragment() {
     }
     if (far_t <= near_t) discard;
     float step_m = (far_t-near_t)/96.0;
+    int steps = 96;
+    if (nb_volume_has_box && nb_volume_voxels_step.w > 0.0) {
+        // UE CalcStepSize intersects a half voxel along the ray. dir is
+        // measured in unit-box coordinates per world meter.
+        vec3 rate = abs(dir) * nb_volume_voxels_step.xyz;
+        float voxel_step = 0.5 * nb_volume_voxels_step.w / max(max(rate.x,rate.y),max(rate.z,1e-8));
+        mat3 box = inverse(mat3(world_to_box));
+        float diagonal = length(vec3(length(box[0]),length(box[1]),length(box[2])));
+        step_m = max(max(voxel_step,0.0001),diagonal / 512.0);
+        steps = clamp(int(ceil((far_t-near_t)/step_m)),1,512);
+    }
     // Local ray distances for Niagara's volume graph are in centimeters.
     float step_cm = step_m * 100.0;
     vec3 tr = vec3(1.0);
     vec3 scatter = vec3(0.0);
     vec3 radiance = vec3(0.0);
-    for (int i=0;i<96;i++) {
+    for (int i=0;i<steps;i++) {
         vec3 nb_world_sample = eye + ray*(near_t+(float(i)+0.5)*step_m);
 )VOL" + body + R"VOL(
         vec3 attenuation = exp(-nb_vol_ext * step_cm);
