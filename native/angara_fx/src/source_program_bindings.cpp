@@ -64,6 +64,22 @@ void bind(const Array &calls, Array used, Dictionary bindings, const String &key
             int64_t(call.get("components", 0)) == components)
             matches.append(i);
     }
+    // Niagara strips spaces from authored particle attribute identifiers in
+    // translated HLSL. Keep the original binding key and compiled ordinal.
+    // Never fold a namespace, choose between sites, or reuse a consumed call.
+    if (matches.is_empty() && target.begins_with("Particles.") && target.contains(" ")) {
+        const int dot = target.rfind(".");
+        const String field = target.substr(dot + 1).replace(" ", "");
+        if (!field.is_empty() && field.is_valid_identifier()) {
+            const String symbol = target.left(dot + 1) + field;
+            for (int i = 0; i < calls.size(); ++i) {
+                Dictionary call = calls[i];
+                if (int64_t(call.get("components", 0)) == components &&
+                    Array(call.get("semantic_targets", Array())).has(symbol))
+                    matches.append(i);
+            }
+        }
+    }
     if (matches.is_empty() && target.contains(".")) {
         int dot = target.rfind(".");
         String target_mod = target.left(dot);
