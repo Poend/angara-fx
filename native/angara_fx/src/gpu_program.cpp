@@ -3,6 +3,7 @@
 #include "compiler_frontend.h"
 #include "attribute_values.h"
 #include "value_evaluator.h"
+#include <godot_cpp/classes/json.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <cmath>
 
@@ -52,7 +53,41 @@ Dictionary Builder::build(const Dictionary &plan, const Dictionary &p) {
         emitter_deterministic = bool(NBNativeValues::input_value(emitter->get("settings"), "Determinism", false));
         emitter_seed = int64_t(NBNativeValues::input_value(emitter->get("settings"), "RandomSeed", 0));
     }
-    Array rows = attribute_layout.get("particle", Array());
+    if (emitter.is_valid()) {
+        Array renderers = emitter->get("renderers");
+        for (int i = 0; i < renderers.size(); ++i) {
+            Ref<Resource> renderer = renderers[i];
+            if (renderer.is_valid() && String(renderer->get("renderer_type")) == "SpriteRenderer") {
+                subimage_blend = bool(renderer->call("get_input", "bSubImageBlend", false));
+                break;
+            }
+        }
+    }
+    Array rows = Array(attribute_layout.get("particle", Array())).duplicate();
+    // These CPU builtins have no fixed GPU offsets. Allocate typed attribute entries
+    // only when the initializer writes them, before any temporary slots.
+    Dictionary all_stages = plan["stages"];
+    Array spawn_ops = all_stages.get("ParticleSpawn", Array());
+    for (int i = 0; i < spawn_ops.size(); ++i) {
+        Ref<Resource> op = spawn_ops[i];
+        if (op.is_null() || !bool(op->get("enabled")) || String(op->get("module_name")) != "V2/InitializeParticle")
+            continue;
+        operation = op;
+        auto reserve = [&](const String &name, const String &type) {
+            for (int j = 0; j < rows.size(); ++j)
+                if (Dictionary(rows[j]).get("name", "") == Variant(name))
+                    return;
+            Dictionary entry;
+            entry["name"] = name;
+            entry["type"] = type;
+            entry["slot"] = rows.size();
+            rows.append(entry);
+        };
+        if (mode("RibbonWidthMode", "Unset") == "DirectSet")
+            reserve("Particles.RibbonWidth", "float");
+        if (nbcompiler::named(mode("RibbonFacingMode", "Unset"), {"Custom", "DirectSet"}))
+            reserve("Particles.RibbonFacing", "vec3");
+    }
     for (int i = 0; i < rows.size(); ++i) {
         Dictionary row = rows[i];
         attribute_rows[row["name"]] = row;
@@ -61,6 +96,29 @@ Dictionary Builder::build(const Dictionary &plan, const Dictionary &p) {
     if (bool(rng.get("supported", false)))
         source_rng = rng;
     Dictionary stages = plan["stages"];
+    Array eu_ops = stages.get("EmitterUpdate", Array());
+    for (int i = 0; i < eu_ops.size(); ++i) {
+        Ref<Resource> op = eu_ops[i];
+        if (op.is_null() || !bool(op->get("enabled")))
+            continue;
+        String mn = op->get("module_name");
+        if (mn == "SpawnParticlesFromOtherEmitter" || mn == "SpawnParticlesFromOtherEmitter@1.0") {
+            Variant rr = op->call("get_input", "AttributeReader", Variant());
+            if (rr.get_type() == Variant::STRING && String(rr).begins_with("{"))
+                rr = JSON::parse_string(String(rr));
+            if (rr.get_type() == Variant::DICTIONARY) {
+                Dictionary d = rr;
+                if (d.has("EmitterBinding") && d["EmitterBinding"].get_type() == Variant::DICTIONARY)
+                    default_reader_emitter = Dictionary(d["EmitterBinding"]).get("emitterName", "");
+                else if (d.has("emitterName"))
+                    default_reader_emitter = d.get("emitterName", "");
+            } else if (rr.get_type() == Variant::STRING) {
+                default_reader_emitter = rr;
+            }
+            if (!default_reader_emitter.is_empty())
+                break;
+        }
+    }
     stage_name = "ParticleSpawn";
     Dictionary defaults = plan.get("source_output_defaults", Dictionary());
     literal_outputs = defaults.get(stage_name, Dictionary());
@@ -82,6 +140,7 @@ Dictionary Builder::build(const Dictionary &plan, const Dictionary &p) {
                                 ? "&& !newborn"
                                 : "");
     int count = attribute_rows.size();
+    Array particle_layout = rows;
     String loads, stores, initial;
     Array values = attribute_rows.values();
     for (int i = 0; i < values.size(); ++i) {
@@ -96,6 +155,19 @@ Dictionary Builder::build(const Dictionary &plan, const Dictionary &p) {
         initial +=
             cat({"p.attributes[", Dictionary(attribute_rows[keys[i]])["slot"].stringify(), "]=p.attributes[",
                  Dictionary(attribute_rows[initial_names[keys[i]]])["slot"].stringify(), "];\n"});
+    if (initial_velocity_slot >= 0) {
+        String slot = integer(initial_velocity_slot);
+        String base = integer(stride + initial_velocity_slot);
+        loads += cat({"p.attributes[", slot, "]=particles.data[base+", base, "u];\n"});
+        stores += cat({"particles.data[base+", base, "u]=p.attributes[", slot, "];\n"});
+        initial += cat({"p.attributes[", slot, "]=vec4(p.velocity,0.0);\n"});
+        Dictionary row;
+        row["name"] = "Particles.Initial.Velocity";
+        row["type"] = "vec3";
+        row["slot"] = initial_velocity_slot;
+        particle_layout.append(row);
+        count = particle_layout.size();
+    }
     source = source.replace("/*NB_STRIDE*/", integer(stride + count) + "u")
                  .replace("/*NB_ATTRIBUTE_FIELDS*/",
                           count > 0 ? cat({"vec4 attributes[", integer(count), "];"}) : String())
@@ -107,19 +179,28 @@ Dictionary Builder::build(const Dictionary &plan, const Dictionary &p) {
         source = source.replace("NB_READER_BASE", integer(8 + parameters.size()));
         result["reader_columns"] = reader_columns;
     }
+    if (!source_rng.is_empty()) {
+        String prof_key = String(source_rng.get("seed_mode", "")) + ":" +
+                          String::num_int64(int64_t(source_rng.get("seed", 0)));
+        source = "// nb_rng_profile: " + prof_key + "\n" + source;
+    }
     result["supported"] = errors.is_empty();
     result["errors"] = errors;
     result["cache_slots"] = cache_slots;
     result["parameters"] = parameters;
     result["static_parameters"] = static_parameters;
     result["source"] = source;
-    result["attribute_layout"] = attribute_layout.get("particle", Array());
+    result["attribute_layout"] = particle_layout;
     result["stride_vec4"] = stride + count;
     result["vector_fields"] = vector_fields;
     return result;
 }
 String Builder::stage(const Array &operations) {
     Array code;
+    curl_pending = gravity_after_curl = false;
+    bool uses_curl = false;
+    ring_frame = false;
+    bool needs_ring_frame = false;
     module_outputs.clear();
     module_output_types.clear();
     for (int i = 0; i < operations.size(); ++i) {
@@ -135,17 +216,32 @@ String Builder::stage(const Array &operations) {
             module_outputs[keys[n]] = identifier;
             String type = names[keys[n]];
             module_output_types[keys[n]] = type;
-            code.append(type + " " + identifier + (type == "bool" ? "=false;" : "=vec3(0.0);"));
+            String init = type == "bool"    ? "false"
+                          : type == "int"   ? "0"
+                          : type == "float" ? "0.0"
+                                            : type + "(0.0)";
+            code.append(type + " " + identifier + "=" + init + ";");
         }
     }
     for (int i = 0; i < operations.size(); ++i) {
         Ref<Resource> op = operations[i];
         if (bool(op->get("enabled"))) {
             operation = op;
+            String name = op->get("module_name");
+            if (name != "GravityForce" && name != "SolveForcesAndVelocity")
+                curl_pending = gravity_after_curl = false;
             String text = module();
+            uses_curl |= curl_pending;
+            if (name == "SolveForcesAndVelocity")
+                curl_pending = gravity_after_curl = false;
+            needs_ring_frame |= ring_frame;
             code.append(cat({"{ // ", op->get("module_name"), "\n", text, "\n}"}));
         }
     }
+    if (uses_curl)
+        code.push_front("vec3 nb_curl_sample, nb_other_force; float nb_curl_strength;");
+    if (needs_ring_frame)
+        code.push_front("vec3 nb_ring_tangent=vec3(1,0,0), nb_ring_normal=vec3(0,0,1);");
     return joined(code, "\n");
 }
 String Builder::input(const String &name, const Variant &fallback, const String &type, int occurrence) {

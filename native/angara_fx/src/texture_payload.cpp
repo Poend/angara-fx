@@ -20,12 +20,14 @@ Dictionary NBNativeTextureBuilder::build(const Dictionary &indexed, const Dictio
     }
     Variant raw = json(path);
     Dictionary payload = raw.get_type() == Variant::DICTIONARY ? Dictionary(raw) : Dictionary();
+    String byte_encoding = Variant(payload.get("byte_encoding", "")).stringify();
+    const bool is_raw_stream = (byte_encoding == "raw_mip_stream_v1");
     if (raw.get_type() != Variant::DICTIONARY ||
         !nbdocument::equal(payload.get("schema_version", Variant()), 1) ||
         payload.get("producer", Variant()) != Variant("NiagaraBridgeSourceLibrary.ReadBuiltTextureMips") ||
         payload.get("status", Variant()) != Variant("exported") ||
         payload.get("object_path", Variant()) != Variant(source) ||
-        payload.get("byte_encoding", Variant()) != Variant("uint8_decimal_array") ||
+        (byte_encoding != "uint8_decimal_array" && !is_raw_stream) ||
         bool(payload.get("source_packages_saved", true)) ||
         bool(payload.get("force_rebuild_invoked", true)) ||
         !bool(payload.get("source_package_unchanged", false)) ||
@@ -58,8 +60,11 @@ Dictionary NBNativeTextureBuilder::build(const Dictionary &indexed, const Dictio
                 enum_token(Variant(descriptor[field]).stringify()))
             error(result, String("Native build setting disagrees with the source descriptor: ") + field,
                   source);
-    if ((name == "PF_BC4" || name == "PF_BC5" || name == "PF_G8") && bool(payload.get("srgb", false)))
-        error(result, "Single/two-channel native source cannot use an sRGB image view.", source);
+    if ((name == "PF_BC4" || name == "PF_BC5" || name == "PF_G8" ||
+         name == "PF_FloatRGBA" || name == "PF_A32B32G32R32F" || name == "PF_R16F" ||
+         name == "PF_G16R16F" || name == "PF_FloatRGB") &&
+        bool(payload.get("srgb", false)))
+        error(result, "Single/two-channel or floating-point native source cannot use an sRGB image view.", source);
     if (!nbdocument::equal(payload.get("block_size_x", Variant()), f.block) ||
         !nbdocument::equal(payload.get("block_size_y", Variant()), f.block) ||
         !nbdocument::equal(payload.get("block_size_z", Variant()), 1) ||
@@ -98,22 +103,48 @@ Dictionary NBNativeTextureBuilder::build(const Dictionary &indexed, const Dictio
               source);
         return result;
     }
+    Ref<FileAccess> raw_stream;
+    String stream_path;
+    String stream_sha256;
+    int64_t stream_total_bytes = 0;
+    if (is_raw_stream) {
+        stream_path = project_path(Variant(payload.get("encoded_file", "")).stringify());
+        stream_sha256 = Variant(payload.get("encoded_sha256", "")).stringify();
+        if (stream_path.is_empty() || !FileAccess::file_exists(stream_path) || !valid_sha(stream_sha256)) {
+            error(result, "Native raw_mip_stream_v1 encoded_file/encoded_sha256 is missing or invalid.", source);
+            return result;
+        }
+        if (FileAccess::get_sha256(stream_path) != stream_sha256) {
+            error(result, "Native raw_mip_stream_v1 whole-stream SHA-256 mismatch.", source);
+            return result;
+        }
+        raw_stream = FileAccess::open(stream_path, FileAccess::READ);
+        if (raw_stream.is_null()) {
+            error(result, "Could not open native raw_mip_stream_v1 encoded_file.", source);
+            return result;
+        }
+        stream_total_bytes = int64_t(raw_stream->get_length());
+        if (!nbdocument::equal(stream_total_bytes, payload.get("encoded_bytes", Variant()))) {
+            error(result, "Native raw_mip_stream_v1 file size disagrees with encoded_bytes.", source);
+            return result;
+        }
+    }
+    const int64_t max_payload_bytes = is_raw_stream ? (256LL * 1024 * 1024) : (64LL * 1024 * 1024);
     PackedByteArray bytes;
     TypedArray<Dictionary> records;
+    int64_t expected_stream_offset = 0;
     for (int64_t level = 0; level < mips.size(); ++level) {
         Variant mip_v = mips[level];
         Dictionary mip = mip_v.get_type() == Variant::DICTIONARY ? Dictionary(mip_v) : Dictionary();
         int64_t w = MAX(int64_t(1), width >> level), h = MAX(int64_t(1), height >> level),
                 expected = ((w + f.block - 1) / f.block) * ((h + f.block - 1) / f.block) * f.bytes;
-        Variant data_v = mip.get("data", Variant());
-        Array data = data_v.get_type() == Variant::ARRAY ? Array(data_v) : Array();
         if (mip_v.get_type() != Variant::DICTIONARY || !nbdocument::equal(mip.get("level", Variant()), level) ||
             !nbdocument::equal(mip.get("size_x", Variant()), w) ||
             !nbdocument::equal(mip.get("size_y", Variant()), h) ||
             !nbdocument::equal(mip.get("size_z", Variant()), 1) ||
             !nbdocument::equal(mip.get("encoded_bytes", Variant()), expected) ||
-            !bool(mip.get("size_matches_block_layout", false)) || data_v.get_type() != Variant::ARRAY ||
-            data.size() != expected || bytes.size() + expected > 64 * 1024 * 1024) {
+            !bool(mip.get("size_matches_block_layout", false)) ||
+            int64_t(bytes.size()) + expected > max_payload_bytes) {
             error(result,
                   "Native mip dimensions/byte count/layout are invalid at level " + String::num_int64(level),
                   source);
@@ -126,16 +157,45 @@ Dictionary NBNativeTextureBuilder::build(const Dictionary &indexed, const Dictio
             return result;
         }
         PackedByteArray encoded;
-        encoded.resize(expected);
-        uint8_t *destination = encoded.ptrw();
-        for (int64_t i = 0; i < data.size(); ++i) {
-            Variant value = data[i];
-            if (!nbdocument::number(value) || !std::isfinite(double(value)) || double(value) < 0 ||
-                double(value) > 255 || std::floor(double(value)) != double(value)) {
-                error(result, "Native byte is not an integer in [0,255].", source);
+        if (is_raw_stream) {
+            int64_t byte_offset = int64_t(mip.get("byte_offset", -1));
+            if (byte_offset != expected_stream_offset || byte_offset < 0 ||
+                byte_offset + expected > stream_total_bytes) {
+                error(result,
+                      "Native raw_mip_stream_v1 byte_offset is non-contiguous or out of range at level " +
+                          String::num_int64(level),
+                      source);
                 return result;
             }
-            destination[i] = uint8_t(int64_t(value));
+            raw_stream->seek(uint64_t(byte_offset));
+            encoded = raw_stream->get_buffer(expected);
+            if (int64_t(encoded.size()) != expected) {
+                error(result,
+                      "Native raw_mip_stream_v1 truncated read at level " + String::num_int64(level),
+                      source);
+                return result;
+            }
+            expected_stream_offset += expected;
+        } else {
+            Variant data_v = mip.get("data", Variant());
+            Array data = data_v.get_type() == Variant::ARRAY ? Array(data_v) : Array();
+            if (data_v.get_type() != Variant::ARRAY || int64_t(data.size()) != expected) {
+                error(result,
+                      "Native mip dimensions/byte count/layout are invalid at level " + String::num_int64(level),
+                      source);
+                return result;
+            }
+            encoded.resize(expected);
+            uint8_t *destination = encoded.ptrw();
+            for (int64_t i = 0; i < data.size(); ++i) {
+                Variant value = data[i];
+                if (!nbdocument::number(value) || !std::isfinite(double(value)) || double(value) < 0 ||
+                    double(value) > 255 || std::floor(double(value)) != double(value)) {
+                    error(result, "Native byte is not an integer in [0,255].", source);
+                    return result;
+                }
+                destination[i] = uint8_t(int64_t(value));
+            }
         }
         if (Variant(hash_bytes(encoded)) != mip.get("encoded_sha256", Variant()) ||
             hash_bytes(encoded, HashingContext::HASH_SHA1).to_lower() !=
@@ -152,8 +212,12 @@ Dictionary NBNativeTextureBuilder::build(const Dictionary &indexed, const Dictio
         bytes.append_array(encoded);
         records.append(metadata);
     }
+    if (is_raw_stream && expected_stream_offset != stream_total_bytes) {
+        error(result, "Native raw_mip_stream_v1 contains trailing unreferenced bytes.", source);
+        return result;
+    }
     if (!nbdocument::equal(bytes.size(), entry.get("encoded_bytes", Variant())) ||
-        !nbdocument::equal(bytes.size(), payload.get("expected_encoded_bytes", Variant()))) {
+        !nbdocument::equal(bytes.size(), payload.get("expected_encoded_bytes", payload.get("encoded_bytes", Variant())))) {
         error(result, "Native total byte count is inconsistent.", source);
         return result;
     }

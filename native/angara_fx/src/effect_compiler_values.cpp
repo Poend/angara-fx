@@ -9,6 +9,7 @@
 #include "gpu_program.h"
 #include "ribbon_geometry.h"
 #include "vm_events.h"
+#include <godot_cpp/classes/json.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/core/error_macros.hpp>
 #include <cmath>
@@ -57,6 +58,26 @@ Variant Compiler::external(const String &dependency, const StringName &method, c
     return script->callv(method, args);
 }
 String Compiler::type(const Variant &v, const Dictionary &known) const {
+    if (v.get_type() == Variant::DICTIONARY) {
+        Dictionary d = v;
+        if (equal(d.get("kind", Variant()), String("call"))) {
+            String cname = d.get("name", "");
+            if (cname == "BreakComponent")
+                return "float";
+            if (cname == "MakeLinearColor")
+                return "color";
+            if (cname == "MakeVector4")
+                return "vec4";
+            if (cname == "MakeVector")
+                return "vec3";
+        } else if (equal(d.get("kind", Variant()), String("reference"))) {
+            String rname = d.get("name", "");
+            if (rname == "Transient.ParticleColorScaleFactor")
+                return "vec4";
+            if (rname.begins_with("Constants."))
+                return "float";
+        }
+    }
     return NBNativeCompilerAttributes::value_type(v, known, builtins, specs);
 }
 Variant Compiler::input(const Ref<Resource> &r, const String &key, const Variant &fallback) {
@@ -66,17 +87,156 @@ String Compiler::mode(const Ref<Resource> &r, const String &key, const Variant &
     return NBNativeValues::enum_name(input(r, key, fallback));
 }
 void Compiler::issue(Dictionary result, const Ref<Resource> &emitter, const Ref<Resource> &op,
-                     const String &severity, const String &message) {
+                     const String &severity, const String &message, const String &code,
+                     const String &scope, const String &source_condition) {
+    Variant em_val = emitter.is_valid() ? emitter->get("display_name") : Variant("");
+    Variant mod_val = op.is_valid() ? op->get("module_name") : Variant("");
+    Variant line_val = op.is_valid() ? op->get("line") : Variant(0);
+    String resolved_scope = scope.is_empty() ? (emitter.is_valid() ? String("emitter") : String("system")) : scope;
+    Array diagnostics = result["diagnostics"];
+    for (int i = 0; i < diagnostics.size(); ++i) {
+        if (diagnostics[i].get_type() != Variant::DICTIONARY)
+            continue;
+        Dictionary existing = diagnostics[i];
+        if (existing.get("severity", "") == Variant(severity) &&
+            existing.get("emitter", "") == em_val &&
+            existing.get("module", "") == mod_val &&
+            existing.get("line", 0) == line_val &&
+            existing.get("message", "") == Variant(message)) {
+            if (!existing.has("provenance"))
+                existing["provenance"] = "runtime_compiler";
+            if (!existing.has("active"))
+                existing["active"] = true;
+            if (!code.is_empty() && !existing.has("code"))
+                existing["code"] = code;
+            if (!source_condition.is_empty() && !existing.has("source_condition"))
+                existing["source_condition"] = source_condition;
+            if (!source_condition.is_empty() && !existing.has("source_condition_type"))
+                existing["source_condition_type"] = source_condition;
+            if (!existing.has("scope"))
+                existing["scope"] = resolved_scope;
+            if (severity == "error" || severity == "warning")
+                result["fully_supported"] = false;
+            return;
+        }
+    }
     Dictionary row;
     row["severity"] = severity;
-    row["emitter"] = emitter.is_valid() ? emitter->get("display_name") : Variant("");
-    row["module"] = op.is_valid() ? op->get("module_name") : Variant("");
-    row["line"] = op.is_valid() ? op->get("line") : Variant(0);
+    if (!code.is_empty())
+        row["code"] = code;
+    if (!source_condition.is_empty()) {
+        row["source_condition"] = source_condition;
+        row["source_condition_type"] = source_condition;
+    }
+    row["scope"] = resolved_scope;
+    row["emitter"] = em_val;
+    row["module"] = mod_val;
+    row["line"] = line_val;
     row["message"] = message;
-    Array diagnostics = result["diagnostics"];
+    row["provenance"] = "runtime_compiler";
+    row["active"] = true;
     diagnostics.append(row);
     if (severity == "error" || severity == "warning")
         result["fully_supported"] = false;
+}
+void Compiler::stamp_diagnostic_ids(Dictionary result, const String &source_system) {
+    Array diagnostics = result.get("diagnostics", Array());
+    auto first_field = [](const Dictionary &row, std::initializer_list<const char *> keys) -> String {
+        for (const char *k : keys) {
+            Variant v = row.get(k, Variant());
+            if (v.get_type() != Variant::STRING && v.get_type() != Variant::STRING_NAME)
+                continue;
+            String s = String(v).strip_edges();
+            if (!s.is_empty())
+                return s;
+        }
+        return String();
+    };
+    for (int i = 0; i < diagnostics.size(); ++i) {
+        if (diagnostics[i].get_type() != Variant::DICTIONARY)
+            continue;
+        Dictionary row = diagnostics[i];
+        if (!source_system.is_empty() && first_field(row, {"source_system", "system", "ue_path"}).is_empty())
+            row["source_system"] = source_system;
+        String sys = first_field(row, {"source_system", "system", "ue_path"}).to_lower();
+        String em = first_field(row, {"source_emitter_guid", "emitter_handle_guid", "emitter", "source_layer_guid"}).to_lower();
+        String stg = first_field(row, {"source_stage", "stage"}).trim_suffix("Script").to_lower();
+        String node = first_field(row, {"source_node_guid", "node_guid"}).to_lower();
+        String mod = first_field(row, {"source_module", "module"}).to_lower();
+        String ren = first_field(row, {"renderer_id", "renderer_stable_id", "source_renderer_guid", "renderer_guid", "source_renderer_object"}).to_lower();
+        Variant slot_v = row.get("renderer_index", row.get("renderer_slot", Variant()));
+        int64_t slot = (slot_v.get_type() == Variant::INT || slot_v.get_type() == Variant::FLOAT) ? int64_t(slot_v) : -1;
+        String loc = first_field(row, {"location", "source_material", "source_path"});
+        String code = String(row.get("code", ""));
+        String msg = String(row.get("message", ""));
+        String cond_type = first_field(row, {"source_condition_type"});
+        if (cond_type.is_empty() && row.has("source_condition")) {
+            Variant sc_v = row["source_condition"];
+            if (sc_v.get_type() == Variant::STRING || sc_v.get_type() == Variant::STRING_NAME)
+                cond_type = String(sc_v).strip_edges();
+            else if (sc_v.get_type() == Variant::DICTIONARY)
+                cond_type = first_field(Dictionary(sc_v), {"type"});
+        }
+        if (cond_type.is_empty()) {
+            if (!code.is_empty()) {
+                cond_type = code;
+            } else {
+                String ml = msg.to_lower();
+                if (ml.contains("fixed bounds"))
+                    cond_type = "fixed_bounds_retained";
+                else if (ml.contains("curl noise"))
+                    cond_type = "curl_noise_field_phase";
+                else if (ml.contains("native gpu modules") && ml.contains("rng"))
+                    cond_type = "gpu_rng_independent";
+                else if (ml.contains("curve") && (ml.contains("depend") || ml.contains("path") || ml.contains("lut")))
+                    cond_type = "curve_dependency_unverified";
+                else if (ml.contains("multiple composed rng expressions"))
+                    cond_type = "rng_expression_ambiguous";
+                else if (ml.contains("intrinsic geometric rng mapping") || ml.contains("shapelocation primitive"))
+                    cond_type = "shape_location_rng_unimplemented";
+                else if (ml.contains("unmapped compiled rng call"))
+                    cond_type = "compiled_rng_call_unmapped";
+                else if (ml.contains("incomplete/unpaired compiled rng stage"))
+                    cond_type = "compiled_rng_stage_unpaired";
+                else if (ml.contains("ribbon plane/screen uses source spline"))
+                    cond_type = "ribbon_geometry_fidelity_limit";
+                else if (ml.contains("gpu ribbon renderer uses resident readback"))
+                    cond_type = "gpu_ribbon_readback_history";
+                else if (ml.contains("paired compiled source contract"))
+                    cond_type = "compiled_source_contract_missing";
+                else if (ml.contains("spawninfo order"))
+                    cond_type = "spawn_info_order_unverified";
+                else if (ml.contains("rng"))
+                    cond_type = "rng_expression_ambiguous";
+                else
+                    cond_type = "other_uncoded";
+            }
+        }
+        row["source_condition_type"] = cond_type;
+        Dictionary sc_dict = (row.get("source_condition", Variant()).get_type() == Variant::DICTIONARY)
+                                 ? Dictionary(row["source_condition"])
+                                 : Dictionary();
+        sc_dict["type"] = cond_type;
+        if (!sc_dict.has("detail") || String(sc_dict.get("detail", "")).is_empty())
+            sc_dict["detail"] = msg;
+        if (!sc_dict.has("emitter_guid") || String(sc_dict.get("emitter_guid", "")).is_empty())
+            sc_dict["emitter_guid"] = first_field(row, {"source_emitter_guid", "emitter_handle_guid"});
+        if (!sc_dict.has("exact_stage") || String(sc_dict.get("exact_stage", "")).is_empty())
+            sc_dict["exact_stage"] = first_field(row, {"source_stage", "stage"});
+        if (!sc_dict.has("stage_usage_id") || String(sc_dict.get("stage_usage_id", "")).is_empty())
+            sc_dict["stage_usage_id"] = first_field(row, {"source_stage_usage_id"});
+        if (!sc_dict.has("material") || String(sc_dict.get("material", "")).is_empty())
+            sc_dict["material"] = first_field(row, {"source_material", "material"});
+        if (!sc_dict.has("slot") || sc_dict.get("slot", Variant()).get_type() == Variant::NIL)
+            sc_dict["slot"] = slot >= 0 ? Variant(slot) : Variant();
+        row["source_condition"] = sc_dict;
+        String reason = code.is_empty() ? msg : code;
+        Variant mod_id = !node.is_empty() ? Variant(node) : Variant(mod);
+        Array key = Array::make(sys, em, stg, mod_id, ren, slot, loc, reason,
+                                int64_t(row.get("line", 0)), row.get("scope", Variant()));
+        row["event_key"] = key;
+        row["event_id"] = JSON::stringify(key).sha256_text();
+    }
 }
 Dictionary Compiler::parameters(const Ref<Resource> &effect, const Dictionary &overrides) const {
     Dictionary p;
@@ -113,7 +273,8 @@ bool Compiler::check_value(const Variant &v, const Dictionary &p) const {
     String kind = d.get("kind", ""), name = d.get("name", "");
     if (kind == "call") {
         Array dynamic = contracts["dynamic_calls"];
-        if (!dynamic.has(name) && !specs.has(name))
+        if (!dynamic.has(name) && !specs.has(name) &&
+            !named(name, {"BreakComponent", "MakeLinearColor", "MakeVector4", "MakeVector"}))
             return false;
         if (specs.has(name) && !math_arguments(d, p))
             return false;
@@ -127,10 +288,14 @@ bool Compiler::check_value(const Variant &v, const Dictionary &p) const {
             if (!named(NBNativeValues::enum_name(NBNativeValues::input_value(args, "EvaluationType", "")),
                        {"", "SpawnOnly", "EveryFrame"}))
                 return false;
-            for (int i = 0; i < args.size(); ++i)
-                if (!named(Dictionary(args[i]).get("name", ""),
-                           {"Minimum", "Maximum", "RandomnessMode", "EvaluationType"}))
+            for (int i = 0; i < args.size(); ++i) {
+                String arg_name = Dictionary(args[i]).get("name", "");
+                bool allowed = named(arg_name, {"Minimum", "Maximum", "RandomnessMode", "EvaluationType"});
+                if (!allowed && name == "RandomRangeLinearColor")
+                    allowed = named(arg_name, {"ColorChannelMode", "Min", "Max"});
+                if (!allowed)
                     return false;
+            }
         }
         if (name == "MakeFloatFromVector2d" &&
             !named(NBNativeValues::enum_name(NBNativeValues::input_value(args, "Channel", "X")), {"X", "Y"}))
@@ -147,14 +312,14 @@ bool Compiler::check_value(const Variant &v, const Dictionary &p) const {
             bool color = name == "ColorFromCurve";
             Dictionary curve = NBNativeValues::resolve_curve(
                 NBNativeValues::input_value(args, color ? "ColorCurve" : "FloatCurve", Dictionary()), p);
-            if (color ? !equal(curve.get("kind", ""), String("color_curve_di"))
-                      : !named(curve.get("kind", ""), {"curve", "curve_di"}))
+            if (color ? !named(curve.get("kind", ""), {"color_curve_di", "curve", "reference"})
+                      : !named(curve.get("kind", ""), {"curve", "curve_di", "reference"}))
                 return false;
         }
         if (name == "Vector2DFromCurve") {
             Dictionary curve =
                 NBNativeValues::resolve_vector2_curve(NBNativeValues::input_value(args, "Vector2Curve"), p);
-            if (!equal(curve.get("kind", ""), String("vector2_curve_di")) ||
+            if (!named(curve.get("kind", ""), {"vector2_curve_di", "curve", "reference"}) ||
                 !Array(curve.get("errors", Array())).is_empty())
                 return false;
         }
@@ -180,7 +345,7 @@ bool Compiler::check_value(const Variant &v, const Dictionary &p) const {
             }
             Dictionary curve =
                 NBNativeValues::resolve_vector3_curve(NBNativeValues::input_value(args, "VectorCurve"), p);
-            if (!equal(curve.get("kind", ""), String("vector3_curve_di")) ||
+            if (!named(curve.get("kind", ""), {"vector3_curve_di", "curve", "reference"}) ||
                 !Array(curve.get("errors", Array())).is_empty())
                 return false;
         }
@@ -195,7 +360,7 @@ bool Compiler::check_value(const Variant &v, const Dictionary &p) const {
         if ((name.begins_with("Emitter.") || name.begins_with("Particles.") || name.begins_with("Output.")) &&
             p.has(name))
             return true;
-        if (builtins.has(name) || name == "Emitter.NormalizedLoopAge")
+        if (builtins.has(name) || name == "Emitter.NormalizedLoopAge" || name == "Engine.System.Age")
             return true;
         if (name.begins_with("User.")) {
             if (p.has(name))
@@ -211,11 +376,12 @@ bool Compiler::check_value(const Variant &v, const Dictionary &p) const {
         }
         Array references = contracts["references"];
         if (name.contains(".") && !references.has(name))
-            return named(name,
+            return name.begins_with("Constants.") ||
+                   named(name,
                          {"Engine.Owner.Scale", "Engine.Emitter.SimulationPosition", "StackContext.Position",
                           "Particles.Initial.Position", "Particles.InitialRotation", "Transient.FirstFrame",
                           "Particles.Initial.Scale", "Particles.Initial.MeshOrientation",
-                          "Transient.MeshScaleFactor"});
+                          "Transient.MeshScaleFactor", "Transient.ParticleColorScaleFactor"});
     }
     return true;
 }
@@ -428,6 +594,7 @@ Dictionary Compiler::attribute_types(const Ref<Resource> &effect, const Dictiona
     types["Particles.Initial.Color"] = "color";
     types["Particles.Initial.SpriteSize"] = "vec2";
     types["Transient.FirstFrame"] = "bool";
+    types["Transient.ParticleColorScaleFactor"] = "vec4";
     types["Particles.Initial.MeshOrientation"] = "quat";
     types["Particles.InitialRotation"] = "quat";
     return types;

@@ -3,6 +3,7 @@
 #include "compiler_frontend.h"
 #include "attribute_values.h"
 #include "value_evaluator.h"
+#include <godot_cpp/classes/json.hpp>
 
 namespace godot::nbgpu {
 using nbcompiler::named;
@@ -90,6 +91,11 @@ String Builder::expression(const Variant &value, const String &type, const Strin
                                                             : actual == "vec3" ? ".xyz"
                                                             : actual == "vec4" ? ""
                                                                                : ".x"});
+            // UE interpolates System.Age between ticks at the particle's spawn fraction.
+            // The lifecycle clock may have a different origin from dispatch time.
+            if ((name == "System.Age" || name == "Engine.System.Age") &&
+                stage_name == "ParticleSpawn" && interpolated_spawn)
+                text = cat({"(", text, "-(params.data[0].y-p.birth_time))"});
             if (name == "Emitter.Age" && stage_name == "ParticleSpawn" && interpolated_spawn) {
                 int previous = -1;
                 for (int i = 0; i < parameters.size(); ++i)
@@ -111,6 +117,10 @@ String Builder::expression(const Variant &value, const String &type, const Strin
         }
         if (name == "Transient.PhysicsDeltaTime")
             return typed_read("dt", "float", type);
+        if (name == "Particles.Previous.Position")
+            return typed_read("p.presolve_position", "vec3", type);
+        if (name == "Engine.InverseDeltaTime")
+            return typed_read("(dt>0.0?1.0/dt:0.0)", "float", type);
         if (name == "Transient.PhysicsDrag")
             return typed_read("p.drag", "float", type);
         if (name == "Transient.PhysicsForce")
@@ -119,12 +129,43 @@ String Builder::expression(const Variant &value, const String &type, const Strin
             return typed_read("p.velocity", "vec3", type);
         if (name == "Transient.PhysicsPosition")
             return typed_read("p.position", "vec3", type);
+        if (name == "Particles.UniqueID")
+            return typed_read("p.id", "float", type);
         if (name == "Particles.OwnerSpeed" || name == "Particles.Initial.OwnerSpeed")
             return typed_read("0.0", "float", type);
         if (name == "Particles.SampleTexture.SampledColor")
             return unsupported("sampled color read without a bound SampleTexture output");
         if (name == "Particles.CylinderLocation.CylinderNormal")
             return typed_read("normalize(vec3(p.position.xy,0.0)+vec3(1e-5,0.0,0.0))", "vec3", type);
+        if (ring_frame && (name == "StackContext.ShapeLocation.ShapeTangent" || name == "Particles.ShapeLocation.ShapeTangent"))
+            return typed_read("nb_ring_tangent", "vec3", type);
+        if (ring_frame && (name == "StackContext.ShapeLocation.ShapeNormal" || name == "Particles.ShapeLocation.ShapeNormal"))
+            return typed_read("nb_ring_normal", "vec3", type);
+        if (name == "StackContext.ShapeLocation.ShapeTangent" || name == "Particles.ShapeLocation.ShapeTangent")
+            return typed_read("normalize(cross(vec3(0.0,0.0,1.0),normalize(p.position+vec3(1e-5,0.0,0.0))))", "vec3", type);
+        if (name == "StackContext.ShapeLocation.ShapeNormal" || name == "Particles.ShapeLocation.ShapeNormal")
+            return typed_read("normalize(p.position+vec3(1e-5,0.0,0.0))", "vec3", type);
+        if (name == "StackContext.ShapeLocation.ShapePosition" || name == "Particles.ShapeLocation.ShapePosition")
+            return typed_read("p.position", "vec3", type);
+        if (name == "Particles.Initial.Velocity") {
+            if (initial_velocity_slot < 0)
+                initial_velocity_slot = int(attribute_rows.size());
+            return typed_read(cat({"(spawning?p.velocity:p.attributes[", integer(initial_velocity_slot), "].xyz)"}),
+                              "vec3", type);
+        }
+        if (name == "Output.SampleParticlesFromOtherEmitter.SampledVelocity")
+            return typed_read("p.velocity", "vec3", type);
+        if (name == "Output.SampleParticlesFromOtherEmitter.SampledPosition")
+            return typed_read("p.position", "vec3", type);
+        if (name == "Output.SampleParticlesFromOtherEmitter.SampledColor")
+            return typed_read("p.color", "vec4", type);
+        if (name == "Particles.RotationalInertia" && !attribute_rows.has(name))
+            return typed_read("1.0", "float", type);
+        if (name == "Particles.RotationalVelocity" || name == "Transient.PhysicsRotationalForce")
+            return typed_read("vec3(0.0)", "vec3", type);
+        if (name == "Engine.System.Age" || name == "System.Age")
+            return typed_read(stage_name == "ParticleSpawn" && interpolated_spawn ?
+                              "p.birth_time" : "params.data[0].y", "float", type);
         if (name == "Engine.Owner.Velocity")
             return typed_read("vec3(0.0)", "vec3", type);
         if (name == "Engine.Owner.Position")
@@ -139,6 +180,10 @@ String Builder::expression(const Variant &value, const String &type, const Strin
             return typed_read("vec3(0.0,1.0,0.0)", "vec3", type);
         if (name == "Engine.Owner.SystemZAxis")
             return typed_read("vec3(0.0,0.0,1.0)", "vec3", type);
+        if (name == "Transient.ParticleColorScaleFactor")
+            return typed_read("vec4(1.0)", "vec4", type);
+        if (name.begins_with("Constants."))
+            return zero();
         if (name.begins_with("User."))
             return zero();
         errors.append("Unsupported GPU reference: " + name);
@@ -282,10 +327,64 @@ String Builder::expression(const Variant &value, const String &type, const Strin
         return cat({"(", expr("Vector", Array::make(0, 0, 0), "vec3", "vec"), ").", comp});
     }
     if (name == "Multiply_FloatByInt") {
-        return cat({"((", expr("A", 1.0, "float", "a"), ")*float(", expr("B", 1, "int", "b"), "))"});
+        return cat({"((", expr("Float", arg("A", 1.0), "float", "a"), ")*float(",
+                    expr("Integer", arg("B", 1), "int", "b"), "))"});
     }
     if (name == "SelectLinearColorFromArray") {
-        return "vec4(1.0)";
+        Variant raw_arr = arg("ColorSelectionArray");
+        Array color_data;
+        if (raw_arr.get_type() == Variant::STRING) {
+            Variant parsed = JSON::parse_string(String(raw_arr));
+            if (parsed.get_type() == Variant::DICTIONARY)
+                color_data = Dictionary(parsed).get("ColorData", Array());
+        } else if (raw_arr.get_type() == Variant::DICTIONARY) {
+            color_data = Dictionary(raw_arr).get("ColorData", Array());
+        } else if (raw_arr.get_type() == Variant::ARRAY) {
+            color_data = raw_arr;
+        }
+        int n = int(color_data.size());
+        if (n <= 0)
+            return "vec4(1.0)";
+        auto col_lit = [&](int idx) -> String {
+            Variant item = color_data[idx];
+            double r = 1.0, g = 1.0, b = 1.0, a = 1.0;
+            if (item.get_type() == Variant::DICTIONARY) {
+                Dictionary cd = item;
+                r = double(cd.get("r", cd.get("R", 1.0)));
+                g = double(cd.get("g", cd.get("G", 1.0)));
+                b = double(cd.get("b", cd.get("B", 1.0)));
+                a = double(cd.get("a", cd.get("A", 1.0)));
+            } else if (item.get_type() == Variant::COLOR) {
+                Color c = item;
+                r = c.r; g = c.g; b = c.b; a = c.a;
+            }
+            return cat({"vec4(", number(r), ",", number(g), ",", number(b), ",", number(a), ")"});
+        };
+        if (n == 1)
+            return col_lit(0);
+        String sampling_mode = NBNativeValues::enum_name(arg("ArraySamplingMode", "Interpolate"));
+        if (sampling_mode == "SelectByIndex" || sampling_mode == "Index" || sampling_mode == "Random") {
+            String idx_expr = (sampling_mode == "Random")
+                                  ? cat({"clamp(int(floor(nb_range(p,0.0,", number(double(n) - 1e-4), "))),0,", integer(n - 1), ")"})
+                                  : cat({"clamp(", expr("Index", 0, "int", "index"), ",0,", integer(n - 1), ")"});
+            if (sampling_mode == "Random" && !source_rng.is_empty())
+                idx_expr = native_range(String(path) + "/index", {"0", integer(n - 1)}, "int");
+            String res = col_lit(n - 1);
+            for (int i = n - 2; i >= 0; --i)
+                res = cat({"((", idx_expr, "==", integer(i), ")?", col_lit(i), ":", res, ")"});
+            return res;
+        }
+        bool norm_interp = bool(arg("NormalizedInterpolation", true));
+        String interp = expr("Interpolation", 0.0, "float", "interpolation");
+        String t_expr = norm_interp
+                            ? cat({"(clamp(", interp, ",0.0,1.0)*", number(double(n - 1)), ")"})
+                            : cat({"clamp(", interp, ",0.0,", number(double(n - 1)), ")"});
+        String res = cat({"mix(", col_lit(n - 2), ",", col_lit(n - 1), ",clamp((", t_expr, ")-", number(double(n - 2)), ",0.0,1.0))"});
+        for (int i = n - 3; i >= 0; --i) {
+            String seg = cat({"mix(", col_lit(i), ",", col_lit(i + 1), ",clamp((", t_expr, ")-", number(double(i)), ",0.0,1.0))"});
+            res = cat({"((", t_expr, "<", number(double(i + 1)), ")?", seg, ":", res, ")"});
+        }
+        return res;
     }
     if (name == "Round_Float")
         return cat({"round(", expr("Float", 0.0, "float", "float"), ")"});
@@ -300,18 +399,32 @@ String Builder::expression(const Variant &value, const String &type, const Strin
                     expr(tkey, 1.0, "float", tkey.to_lower()), ":",
                     expr(fkey, 0.0, "float", fkey.to_lower()), ")"});
     }
-    if (name == "LerpLinearColors")
-        return cat({"mix(", expr("A", Array::make(1, 1, 1, 1), "vec4", "a"), ",",
-                    expr("B", Array::make(1, 1, 1, 1), "vec4", "b"), ",",
-                    expr("Alpha", 0.5, "float", "alpha"), ")"});
+    if (name == "LerpLinearColors") {
+        String a = arg("StartColor").get_type() != Variant::NIL
+                       ? expr("StartColor", Array::make(1, 1, 1, 1), "vec4", "startcolor")
+                       : expr("A", Array::make(1, 1, 1, 1), "vec4", "a");
+        String b = arg("EndColor").get_type() != Variant::NIL
+                       ? expr("EndColor", Array::make(1, 1, 1, 1), "vec4", "endcolor")
+                       : expr("B", Array::make(1, 1, 1, 1), "vec4", "b");
+        String t = arg("LerpFactor").get_type() != Variant::NIL
+                       ? expr("LerpFactor", 0.5, "float", "lerpfactor")
+                       : expr("Alpha", 0.5, "float", "alpha");
+        return cat({"mix(", a, ",", b, ",", t, ")"});
+    }
     if (name == "HueShiftLinearColor" || name == "HueShiftLinearColor@1.0") {
-        String col = expr("Color", Array::make(1, 1, 1, 1), "vec4", "color");
-        String shift = arg("HueShift").get_type() != Variant::NIL
-                           ? expr("HueShift", 0.0, "float", "hueshift")
-                           : expr("Hue", 0.0, "float", "hue");
-        return cat({"vec4(((", col, ").rgb*cos((", shift, ")*6.2831853)+cross(vec3(0.57735027),(", col,
-                    ").rgb)*sin((", shift, ")*6.2831853)+vec3(0.57735027)*dot(vec3(0.57735027),(", col,
-                    ").rgb)*(1.0-cos((", shift, ")*6.2831853))), (", col, ").a)"});
+        String col = arg("LinearColor").get_type() != Variant::NIL
+                         ? expr("LinearColor", Array::make(1, 1, 1, 1), "vec4", "linearcolor")
+                         : expr("Color", Array::make(1, 1, 1, 1), "vec4", "color");
+        String shift = arg("Hue").get_type() != Variant::NIL
+                           ? expr("Hue", 0.0, "float", "hue")
+                           : expr("HueShift", 0.0, "float", "hueshift");
+        String sat = expr("Saturation", 1.0, "float", "saturation");
+        String val = expr("Value", 1.0, "float", "value");
+        return cat({"nb_hue_shift(", col, ",", shift, ",", sat, ",", val, ")"});
+    }
+    if (name == "ModuloFloat") {
+        String a = expr("A", 0., "float", "a"), b = expr("B", 1., "float", "b");
+        return cat({"(abs(",b,")>1e-8?(",a,"-trunc(",a,"/",b,")*",b,"):0.0)"});
     }
     if (name == "Add_Float" || name == "Multiply_Float") {
         double fallback = name == "Multiply_Float" ? 1.0 : 0.0;
@@ -352,11 +465,187 @@ String Builder::expression(const Variant &value, const String &type, const Strin
         }
         return cat({name == "MakeVector2D" ? "vec2" : "vec3", "(", joined(parts, ","), ")"});
     }
+    if (name == "MakeVector4") {
+        Array parts;
+        for (const char *key : {"X", "Y", "Z", "W"})
+            parts.append(expr(key, 0.0, "float", String(key).to_lower()));
+        return cat({"vec4(", joined(parts, ","), ")"});
+    }
+    if (name == "MakeLinearColor") {
+        if (arg("RGB").get_type() != Variant::NIL) {
+            return cat({"vec4(", expr("RGB", Array::make(1, 1, 1), "vec3", "rgb"), ",",
+                        expr("A", 1.0, "float", "a"), ")"});
+        }
+        return cat({"vec4(", expr("R", 1.0, "float", "r"), ",", expr("G", 1.0, "float", "g"), ",",
+                    expr("B", 1.0, "float", "b"), ",", expr("A", 1.0, "float", "a"), ")"});
+    }
+    if (name == "BreakComponent") {
+        Variant val = arg("Value");
+        if (val.get_type() == Variant::NIL)
+            val = arg("Input");
+        if (val.get_type() == Variant::NIL)
+            val = arg("Vector");
+        String ch = NBNativeValues::enum_name(arg("Channel", arg("Component", "X"))).to_lower();
+        String swiz = "x";
+        if (ch == "y" || ch == "g" || ch == "1") swiz = "y";
+        else if (ch == "z" || ch == "b" || ch == "2") swiz = "z";
+        else if (ch == "w" || ch == "a" || ch == "3") swiz = "w";
+        String val_t = NBNativeAttributeValues::shader_type(
+            NBNativeCompilerAttributes::value_type(val, attribute_types, builtins, specs));
+        if (val_t.is_empty() || val_t == "float") {
+            if (swiz == "w") val_t = "vec4";
+            else if (swiz == "z") val_t = "vec3";
+            else if (swiz == "y") val_t = "vec2";
+            else val_t = "float";
+        }
+        if (val_t == "float")
+            return expression(val, "float", cat({path, "/value"}));
+        return cat({"(", expression(val, val_t, cat({path, "/value"})), ").", swiz});
+    }
     if (name == "MakeFloatFromVector2d")
         return cat({"(", expr("Vector2D", Array::make(0, 0), "vec2", "vector"), ").",
                     NBNativeValues::enum_name(arg("Channel", "X")) == "Y" ? "y" : "x"});
     if (name == "MakeVectorFromLinearColorRGB")
         return cat({"(", expr("Color", Array::make(0, 0, 0, 1), "vec4", "color"), ").rgb"});
+    if (name == "NormalizeDistanceRange") {
+        String sp = expr("StartPosition", Array::make(0, 0, 0), "vec3", "startposition");
+        String ep = expr("EndPosition", reference("Particles.Position"), "vec3", "endposition");
+        String dist = expr("Distance", 100.0, "float", "distance");
+        String norm = cat({"clamp(length((", ep, ")-(", sp, "))/max(", dist, ",0.0001),0.0,1.0)"});
+        if (bool(arg("InvertNormalizedRange", false)))
+            return cat({"(1.0-", norm, ")"});
+        return norm;
+    }
+    // UE 5.8 names the vector pin InputPosition. Older graphs use Vector.
+    if (name == "ConvertVectorToPosition" && arg("InputPosition").get_type() != Variant::NIL)
+        return expr("InputPosition", Array::make(0, 0, 0), "vec3", "inputposition");
+    if (name == "ConvertVectorToPosition")
+        return expr("Vector", Array::make(0, 0, 0), "vec3", "vector");
+    if (name == "ConvertPositionToVector" && arg("InputPosition").get_type() != Variant::NIL)
+        return expr("InputPosition", Array::make(0, 0, 0), "vec3", "input_position");
+    if (name == "ConvertPositionToVector")
+        return expr("Position", Array::make(0, 0, 0), "vec3", "position");
+    if (name == "Sine" || name == "Cosine") {
+        String pin = arg("NormalizedAngle").get_type() != Variant::NIL ? "NormalizedAngle" :
+                     arg("Input").get_type() != Variant::NIL ? String("Input") : name + "Input";
+        String x = expr(pin, 0.0, "float", pin.to_lower());
+        String period = expr("Period", 1.0, "float", "period");
+        String scale = expr("Scale", 1.0, "float", "scale");
+        String bias = expr("Bias", 0.0, "float", "bias");
+        String phase = cat({"nb_wave_phase(", x, ",", period, ")"});
+        return cat({"(", name == "Sine" ? "sin" : "cos", "(", phase, ")*(", scale, ")+(", bias, "))"});
+    }
+    if (name == "Multiply_Vector2D")
+        return cat({"(", expr("A", Array::make(1, 1), "vec2", "a"), "*", expr("B", Array::make(1, 1), "vec2", "b"), ")"});
+    if (name == "MakeIntFromFloat") {
+        String fv = expr("Float", 0.0, "float", "float");
+        String mode = NBNativeValues::enum_name(arg("ConversionMode", "Truncate"));
+        String fn = mode == "Floor" ? "floor" : (mode == "Ceil" ? "ceil" : (mode == "Round" ? "round" : "trunc"));
+        return cat({"int(", fn, "(", fv, "))"});
+    }
+    if (name == "MakeFloatFromInt") {
+        String iv = arg("Int").get_type() != Variant::NIL
+                        ? expr("Int", 0, "int", "int")
+                        : expr("Integer", 0, "int", "integer");
+        return cat({"float(", iv, ")"});
+    }
+    if (name == "Boolean_OrOperation" || name == "Boolean_AndOperation" || name == "Boolean_XorOperation") {
+        String a = expr("A", false, "bool", "a");
+        String b = expr("B", false, "bool", "b");
+        String op = name == "Boolean_OrOperation" ? "||" : (name == "Boolean_AndOperation" ? "&&" : "!=");
+        return cat({"((", a, ")", op, "(", b, "))"});
+    }
+    if (name == "Boolean_NotOperation") {
+        String a = arg("A").get_type() != Variant::NIL ? expr("A", false, "bool", "a")
+                                                       : expr("Boolean", false, "bool", "boolean");
+        return cat({"(!(", a, "))"});
+    }
+    if (name == "v2/SetBoolByFloatComparison" || name == "SetBoolByFloatComparison") {
+        String a_key = arg("InputA").get_type() != Variant::NIL ? "InputA" : "A";
+        String b_key = arg("InputB").get_type() != Variant::NIL ? "InputB" : "B";
+        String a = expr(a_key, 0.0, "float", "a");
+        String b = expr(b_key, 0.0, "float", "b");
+        Variant cmp_arg = arg("ComparisonType");
+        if (cmp_arg.get_type() == Variant::NIL)
+            cmp_arg = arg("Comparison", "GreaterThan");
+        String cmp = NBNativeValues::enum_name(cmp_arg).to_lower();
+        String op = ">";
+        if (cmp.contains("greater") && cmp.contains("equal")) op = ">=";
+        else if (cmp.contains("less") && cmp.contains("equal")) op = "<=";
+        else if (cmp.contains("less")) op = "<";
+        else if (cmp.contains("not") && cmp.contains("equal")) op = "!=";
+        else if (cmp.contains("equal")) op = "==";
+        return cat({"((", a, ")", op, "(", b, "))"});
+    }
+    if (name == "MakeQuatFromAxisAngle") {
+        String ax = expr("Axis", Array::make(0, 0, 1), "vec3", "axis");
+        String ang = arg("Angle").get_type() != Variant::NIL ? expr("Angle", 0.0, "float", "angle")
+                                                             : expr("AngleDegrees", 0.0, "float", "angle");
+        String fn = "nb_qaa_" + integer(helpers.size());
+        helpers.append(cat({"vec4 ", fn, "(vec3 ax,float deg){ float l=length(ax); vec3 n=l>1e-5?ax/l:vec3(0,0,1); "
+                            "float hr=radians(deg)*0.5; return vec4(n*sin(hr),cos(hr)); }"}));
+        return cat({fn, "(", ax, ",", ang, ")"});
+    }
+    if (name == "RandomRangeLinearColor") {
+        String lo = arg("Minimum").get_type() != Variant::NIL
+                        ? expr("Minimum", Array::make(0, 0, 0, 1), "vec4", "min")
+                        : expr("Min", Array::make(0, 0, 0, 1), "vec4", "min");
+        String hi = arg("Maximum").get_type() != Variant::NIL
+                        ? expr("Maximum", Array::make(1, 1, 1, 1), "vec4", "max")
+                        : expr("Max", Array::make(1, 1, 1, 1), "vec4", "max");
+        String channel_mode = NBNativeValues::enum_name(arg("ColorChannelMode", "Independent"));
+        String fn = "nb_rand_col_" + integer(helpers.size());
+        String body = cat({"vec4 lo=", lo, "; vec4 hi=", hi, "; vec4 value;\n"});
+        if (channel_mode == "LinkAll") {
+            body += "float _t=nb_random(p); value=mix(lo,hi,vec4(_t));\n";
+        } else if (channel_mode == "LinkRGB/LinkA" || channel_mode == "LinkRGB") {
+            if (!source_rng.is_empty()) {
+                String rgb = native_range(String(path) + "/rgb", {"0.0", "1.0"}, "float");
+                String alpha = native_range(String(path) + "/alpha", {"lo.a", "hi.a"}, "float");
+                body += cat({"value=vec4(mix(lo.rgb,hi.rgb,", rgb, "),", alpha, ");\n"});
+            } else {
+                body += "float _tr=nb_random(p); float _ta=nb_random(p); value=mix(lo,hi,vec4(_tr,_tr,_tr,_ta));\n";
+            }
+        } else {
+            body += "value=mix(lo,hi,vec4(nb_random(p),nb_random(p),nb_random(p),nb_random(p)));\n";
+        }
+        if (NBNativeValues::enum_name(arg("EvaluationType", "")) == "SpawnOnly") {
+            if (!cache_slots.has(path)) {
+                Dictionary slot;
+                slot["index"] = cache_slots.size();
+                slot["type"] = "vec4";
+                cache_slots[path] = slot;
+            }
+            int slot = Dictionary(cache_slots[path])["index"];
+            if (slot >= cache_limit) {
+                errors.append("GPU expression cache exceeds 16 SpawnOnly inputs.");
+                return zero();
+            }
+            String cached = cat({"p.cache[", integer(slot), "]"});
+            body = cat({"if((p.cache_mask & (1u<<", integer(slot), "u))!=0u) return ", cached, ";\n", body,
+                        "p.cache[", integer(slot), "]=value; p.cache_mask|=1u<<", integer(slot), "u;\n"});
+        }
+        helpers.append(cat({"vec4 ", fn, "(inout Particle p,float dt,float time,bool spawning) { ", body,
+                            "return value; }"}));
+        return fn + "(p,dt,time,spawning)";
+    }
+    if (name == "SimulationPosition") {
+        return "params.data[1].xyz";
+    }
+    if (name == "CrossProduct") {
+        String a_key = arg("VectorA").get_type() != Variant::NIL ? "VectorA" : "A";
+        String b_key = arg("VectorB").get_type() != Variant::NIL ? "VectorB" : "B";
+        String a = expr(a_key, Array::make(1, 0, 0), "vec3", "a");
+        String b = expr(b_key, Array::make(0, 0, 1), "vec3", "b");
+        if (bool(arg("NormalizeIncomingVectors", false))) {
+            a = cat({"nb_safe_direction(", a, ")"});
+            b = cat({"nb_safe_direction(", b, ")"});
+        }
+        String res = cat({"cross(", a, ",", b, ")"});
+        if (bool(arg("NormalizeOutput", false)))
+            res = cat({"nb_safe_direction(", res, ")"});
+        return res;
+    }
     errors.append("Unsupported GPU dynamic call: " + name);
     return zero();
 }

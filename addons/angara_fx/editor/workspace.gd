@@ -125,6 +125,9 @@ var _emitter_to_save: Resource = null
 var _tabs: Array[Dictionary] = []
 var _active_tab_index: int = -1
 var _next_tab_id: int = 1
+var _preview_refresh_generation: int = 0
+var _pending_preview_refresh: Dictionary = {}
+var _preview_rebuild_count: int = 0
 
 # Separate OS window undocking state & global modal tracking
 var _floating_window: Window = null
@@ -346,13 +349,9 @@ func _setup_menus() -> void:
 	)
 
 func _setup_preview_helpers() -> void:
-	# Origin XYZ axes gizmo
+	# The scene materials draw the grid and axes before transparent VFX without writing depth.
 	var mesh := ImmediateMesh.new()
-	var mat := StandardMaterial3D.new()
-	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	mat.vertex_color_use_as_albedo = true
-	mat.no_depth_test = false
-	mesh.surface_begin(Mesh.PRIMITIVE_LINES, mat)
+	mesh.surface_begin(Mesh.PRIMITIVE_LINES)
 	mesh.surface_set_color(NiagaraTheme.AXIS_X)
 	mesh.surface_add_vertex(Vector3.ZERO)
 	mesh.surface_add_vertex(Vector3(0.55, 0.0, 0.0))
@@ -806,6 +805,7 @@ func _open_in_tab(resource: Resource, path: String, make_dirty: bool) -> void:
 func _activate_tab(index: int) -> void:
 	if index < 0 or index >= _tabs.size():
 		return
+	_cancel_pending_preview_refresh()
 	if _active_tab_index >= 0 and _active_tab_index < _tabs.size() and _active_tab_index != index:
 		# Stop playback cleanly on outgoing tab so it consumes 0 CPU/GPU ticks in background.
 		is_playing = false
@@ -854,22 +854,13 @@ func _activate_tab(index: int) -> void:
 		%Overview.set_navigation(float(tab.overview_zoom), tab.overview_pan)
 	_refresh_all()
 	# Rebind single shared EffectPlayer to the active tab's document (0 players for inactive tabs).
-	_ensure_player()
-	if is_instance_valid(player):
-		if player.effect != effect:
-			player.effect = effect
-		if effect != null and not effect.emitters.is_empty():
-			player.seek(preview_time)
-			preview_time = player.simulation_time
-		else:
-			preview_time = 0.0
-	_update_transport()
-	_sync_preview_update_mode()
+	_apply_preview_at_time(preview_time, false)
 	_update_floating_window_title()
 
 func _request_close_tab(index: int) -> void:
 	if index < 0 or index >= _tabs.size():
 		return
+	_cancel_pending_preview_refresh()
 	if index == _active_tab_index:
 		_snapshot_active_tab()
 	if _tab_is_dirty(_tabs[index]):
@@ -2473,13 +2464,14 @@ func _document_changed(rebuild: bool = true) -> void:
 	if effect != null:
 		effect.emit_changed()
 	if rebuild:
+		_cancel_pending_preview_refresh()
 		_refresh_all()
 	else:
 		_update_title()
 		_refresh_curve_plots()
 		_build_tracks()
 		_update_diagnostics()
-	_restart()
+	_schedule_preview_refresh_for_edit()
 	if not _restoring:
 		%RecoveryTimer.start()
 
@@ -3105,17 +3097,61 @@ func _ensure_player() -> void:
 	player.autoplay = false
 	%World.add_child(player)
 
-func _restart() -> void:
-	preview_time = 0.0
-	%TimeSlider.set_value_no_signal(0.0)
+func _cancel_pending_preview_refresh() -> void:
+	_preview_refresh_generation += 1
+	_pending_preview_refresh.clear()
+
+func _schedule_preview_refresh_for_edit() -> void:
+	_preview_refresh_generation += 1
+	var gen := _preview_refresh_generation
+	var preserve_time := preview_time
+	var preserve_playing := is_playing
+	if not _pending_preview_refresh.is_empty() and _pending_preview_refresh.get("effect") == effect and int(_pending_preview_refresh.get("tab_index", -1)) == _active_tab_index:
+		preserve_time = float(_pending_preview_refresh.get("target_time", preview_time))
+		preserve_playing = bool(_pending_preview_refresh.get("was_playing", is_playing))
+	_pending_preview_refresh = {
+		"generation": gen,
+		"tab_index": _active_tab_index,
+		"effect": effect,
+		"target_time": preserve_time,
+		"was_playing": preserve_playing,
+	}
+	call_deferred("_flush_pending_preview_refresh", gen)
+
+func _flush_pending_preview_refresh(gen: int) -> void:
+	if gen != _preview_refresh_generation or _pending_preview_refresh.is_empty():
+		return
+	var req := _pending_preview_refresh
+	_pending_preview_refresh = {}
+	if int(req.get("tab_index", -1)) != _active_tab_index or req.get("effect") != effect:
+		return
+	_apply_preview_at_time(float(req.get("target_time", preview_time)), bool(req.get("was_playing", is_playing)))
+
+func _apply_preview_at_time(target_time: float, restore_playing: bool) -> void:
 	_ensure_player()
 	if is_instance_valid(player):
-		player.effect = effect
-		player.restart()
+		player.assign_effect_no_restart(effect)
+		var clamped := maxf(0.0, target_time)
+		if clamped > 0.0 and effect != null and not effect.emitters.is_empty():
+			var step := maxf(player.fixed_step, 0.001)
+			player.seek(snappedf(clamped, step))
+			preview_time = player.simulation_time
+		else:
+			player.restart()
+			preview_time = 0.0
+		_preview_rebuild_count += 1
 		_apply_isolation_filter()
+	else:
+		preview_time = maxf(0.0, target_time)
+	is_playing = restore_playing
+	_sync_preview_update_mode()
 	_update_transport()
 	_update_diagnostics()
 	_request_preview_redraw()
+
+func _restart() -> void:
+	_cancel_pending_preview_refresh()
+	_apply_preview_at_time(0.0, is_playing)
 
 func _toggle_play() -> void:
 	is_playing = not is_playing

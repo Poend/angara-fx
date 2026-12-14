@@ -6,6 +6,32 @@
 #include <chrono>
 
 namespace godot {
+// Check the complete dispatch list on the main thread. The worker only
+// sees a prepared stream and never touches the receipt dictionaries.
+static void bind_comparison_batches(NBEmitterPodStep &step, int64_t tick) {
+    if (!step.emitter.has("_comparison_vm_dispatches"))
+        return;
+    const Dictionary table = step.emitter["_comparison_vm_dispatches"];
+    const Dictionary records = table.get(tick + 1, Dictionary());
+    int used = 0;
+    auto bind = [&](NBVMPodJob &job, const String &slot) {
+        if (!job.use_inline_random)
+            return;
+        ++used;
+        if (!records.has(slot) || !NBNativeVMExecutor::bind_batch_state(job, records[slot]))
+            step.ok = false;
+    };
+    if (step.has_update)
+        bind(step.update_job, "update/0");
+    int ordinal = 0;
+    for (auto &job : step.spawn_jobs)
+        bind(job, "spawn/" + String::num_int64(ordinal++));
+    if (!step.ok || used != records.size()) {
+        step.ok = false;
+        step.error_msg = "CPU comparison batch count, chunk shape or random state differs.";
+    }
+}
+
 void NBNativeVMParticleStep::_bind_methods() {
     ClassDB::bind_static_method(
         "NBNativeVMParticleStep",
@@ -43,6 +69,8 @@ Dictionary NBNativeVMParticleStep::run(const Dictionary &emitter, const Dictiona
             errors.append(problems[n]);
         return !problems.is_empty();
     };
+    if (emitter.has("_comparison_vm_dispatches"))
+        return fail("Exact CPU replay requires a prepared particle dispatch.");
     if (readers.is_null() || events.is_null())
         return fail("Native particle step requires frame readers and events.");
     Dictionary adapters = emitter.get("native_vm", Dictionary()), plan = emitter.get("plan", Dictionary());
@@ -54,6 +82,16 @@ Dictionary NBNativeVMParticleStep::run(const Dictionary &emitter, const Dictiona
     Ref<NBNativeVMParticles> update = adapters.get("ParticleUpdate", Variant()),
                              spawn = adapters.get("ParticleSpawn", Variant());
     Array input = emitter.get("particles", Array());
+    Array authored_new;
+    if (bool(plan.get("vm_authored_spawn", false)) || spawn.is_null()) {
+        for (int n = 0; n < input.size(); ++n) {
+            Dictionary p = input[n];
+            if (bool(p.get("vm_authored_spawned", false))) {
+                p.erase("vm_authored_spawned");
+                authored_new.append(p);
+            }
+        }
+    }
     const bool capture_update = update.is_valid() && update->get_capture_execution();
     const bool vm_births_only = bool(emitter.get("vm_births_only", false));
     Ref<NBNativeParticleBuffer> buffer = emitter.get("vm_buffer", Variant());
@@ -76,9 +114,11 @@ Dictionary NBNativeVMParticleStep::run(const Dictionary &emitter, const Dictiona
     } else if (vm_births_only) {
         existing_count = buffer->get_count();
     } else {
-        for (int n = 0; n < input.size(); ++n)
-            if (!bool(Dictionary(input[n]).get("vm_needs_spawn", false)))
+        for (int n = 0; n < input.size(); ++n) {
+            Dictionary p = input[n];
+            if (!bool(p.get("vm_needs_spawn", false)) && !authored_new.has(p))
                 ++existing_count;
+        }
     }
     if (existing_count == 0)
         buffer.instantiate();
@@ -100,7 +140,7 @@ Dictionary NBNativeVMParticleStep::run(const Dictionary &emitter, const Dictiona
     }
     const int64_t total_input =
         ((vm_births_only && !capture_update) ? (existing_count + input.size()) : input.size()) + fast_spawn_total;
-    if (existing_count == 0 && batches.is_empty() && handlers.is_empty() && !capture_update) {
+    if (existing_count == 0 && batches.is_empty() && authored_new.is_empty() && handlers.is_empty() && !capture_update) {
         ids->allocate(int(total_input), int(tick + 1));
         mark("prepare_state");
         bool include_raw_fields = readers->needs_raw_fields();
@@ -229,6 +269,16 @@ Dictionary NBNativeVMParticleStep::run(const Dictionary &emitter, const Dictiona
             }
         }
         restore_spawn_keys();
+    }
+    if (!authored_new.is_empty() && update.is_valid()) {
+        Dictionary imported = update->import_full_buffer(authored_new);
+        if (failed(imported))
+            return result;
+        Ref<NBNativeParticleBuffer> born = imported["buffer"];
+        offset += born->get_count();
+        spawned_count += born->get_count();
+        if (!append(survivors, born))
+            return result;
     }
     // Readers need a projection only at actual cross-stage visibility boundaries.
     mark("spawn");
@@ -506,6 +556,7 @@ bool NBNativeVMParticleStep::prepare_pod_step(Node *player, Dictionary emitter, 
     out.ok = true;
     out.used_fast_frame = false;
     out.error_msg = nullptr;
+    bind_comparison_batches(out, tick);
     return true;
 }
 
@@ -671,7 +722,7 @@ bool NBNativeVMParticleStep::prepare_pod_step_fast(Node *player, Dictionary emit
     cur_ef.valid = true;
 
     const bool can_defer_worker =
-        pf.snapshot && pf.cur_sys_raw &&
+        !emitter.has("_comparison_vm_dispatches") && pf.snapshot && pf.cur_sys_raw &&
         (existing_count == 0 ||
          (buffer->has_raw_pod_for(update) &&
           update->get_executor()->is_pure_pod_fast_plan(pf.cur_sys_layout_id, emitter_prefix, pf.user_params_hash))) &&
@@ -847,10 +898,13 @@ bool NBNativeVMParticleStep::prepare_pod_step_fast(Node *player, Dictionary emit
     out.saved_fast_frame = cur_ef;
     out.saved_fast_frame.has_spawn_batch = false;
     out.error_msg = nullptr;
+    bind_comparison_batches(out, tick);
     return true;
 }
 
 void NBNativeVMParticleStep::run_pod_step(NBEmitterPodStep &step) {
+    if (!step.ok)
+        return;
     if (step.deferred_pure_pod) {
         step.ids->allocate(step.existing_count + step.fast_spawn_total, int(step.step_tick + 1));
         if (step.has_update) {

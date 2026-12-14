@@ -244,7 +244,21 @@ Dictionary NBNativeComponentBounds::calculator_box(const Dictionary &calculator,
         positions = snapshot["positions_cm"];
   double size = f32(.0001), inf = std::numeric_limits<double>::infinity();
   String kind = calculator["kind"];
-  if (kind == "mesh") {
+  if (kind == "decal") {
+    // FNiagaraBoundsCalculatorDecals takes GetMax().GetAbsMax() in cm.
+    size = 0.0;
+    Array values = snapshot.get("decal_sizes_cm", Array());
+    if (!values.is_empty()) {
+      if (values.size() != positions.size()) return error_box("Position/decal size count mismatch.");
+      Vector3 largest(-inf, -inf, -inf);
+      for (int i = 0; i < values.size(); ++i) {
+        if (values[i].get_type() != Variant::VECTOR3 || !Vector3(values[i]).is_finite())
+          return error_box("Invalid decal size in source bounds.");
+        largest = largest.max(Vector3(values[i]));
+      }
+      size = largest.abs()[largest.abs().max_axis_index()];
+    }
+  } else if (kind == "mesh") {
     Array scale = Array::make(1., 1., 1.);
     if (bool(calculator["scale_accessor_valid"])) {
       Variant raw = snapshot.get("mesh_scales", Variant());
@@ -402,13 +416,17 @@ Dictionary NBNativeComponentBounds::collect_for_policy(const Array &emitters, co
     snapshot["emitter_stable_id"] = id;
     // Public snapshot callers receive every lane. The native history step only
     // consumes particle columns for completed, dynamic CPU emitters.
+    bool collect_decal_size = false;
     bool needs_particles = true;
     if (bounds) {
       Dictionary entry = bounds->emitters.get(id, Dictionary());
+      Array inventory = entry.get("bounds_calculators", Array());
+      for (int j = 0; j < inventory.size(); ++j)
+        if (String(Dictionary(inventory[j]).get("kind", "")) == "decal") collect_decal_size = true;
       needs_particles = completed && !entry.is_empty() && String(entry["simulation_target"]) != "GPUComputeSim" &&
                         !bool(bounds->fixed_bounds(entry)["valid"]);
     }
-    TypedArray<Vector3> positions, scales;
+    TypedArray<Vector3> positions, scales, decal_sizes;
     TypedArray<Vector2> sizes;
     TypedArray<double> widths;
     if (needs_particles) {
@@ -417,6 +435,7 @@ Dictionary NBNativeComponentBounds::collect_for_policy(const Array &emitters, co
       Array particles = emitter["particles"];
       Ref<NBNativeParticleView> view = NBNativeParticleView::for_emitter(emitter);
       if (view.is_valid() && !view->get_errors().is_empty()) view.unref();
+      int64_t decal = collect_decal_size && view.is_valid() ? view->attribute_handle("Particles.DecalSize") : -1;
       int64_t position = -1, size = -1, scale = -1, width = -1;
       if (view.is_valid()) {
         position = view->field_handle("position"); size = view->field_handle("size");
@@ -424,10 +443,18 @@ Dictionary NBNativeComponentBounds::collect_for_policy(const Array &emitters, co
       }
       for (int64_t i = 0, count=view.is_valid() ? view->get_count() : particles.size(); i < count; ++i) {
         if (view.is_valid()) {
+          if (decal >= 0) {
+            Variant extent = view->read(decal, i);
+            if (extent.get_type() == Variant::VECTOR3) decal_sizes.append(extent);
+          }
           positions.append(view->read(position,i)); sizes.append(view->read(size,i));
           scales.append(view->read(scale,i)); widths.append(view->read(width,i));
         } else {
           Dictionary p = particles[i];
+          if (collect_decal_size) {
+            Variant extent = Dictionary(p.get("attributes", Dictionary())).get("Particles.DecalSize", Variant());
+            if (extent.get_type() == Variant::VECTOR3) decal_sizes.append(extent);
+          }
           positions.append(p["position"]); sizes.append(p["size"]);
           scales.append(p["mesh_scale"]); widths.append(p["ribbon_width"]);
         }
@@ -436,6 +463,7 @@ Dictionary NBNativeComponentBounds::collect_for_policy(const Array &emitters, co
     snapshot["positions_cm"] = positions;
     snapshot["sprite_sizes_cm"] = sizes;
     snapshot["mesh_scales"] = scales;
+    if (collect_decal_size) snapshot["decal_sizes_cm"] = decal_sizes;
     snapshot["ribbon_widths_cm"] = widths;
     snapshot["local_space"] = plan["local_space"];
     snapshot["backend"] =
@@ -484,6 +512,8 @@ String NBNativeComponentBounds::check_calculators(const Dictionary &item) {
         expected = "NiagaraMeshRendererProperties";
       else if (kind == "ribbon")
         expected = "NiagaraRibbonRendererProperties";
+      if (kind == "decal" && equal(calculator.get("renderer_class", Variant()), "NiagaraDecalRendererProperties"))
+        continue;
       if (expected.is_empty() ||
           !equal(calculator.get("renderer_class", Variant()), expected))
         return "Bounds calculator class/kind differs.";
@@ -643,7 +673,19 @@ Dictionary NBNativeComponentBounds::configure(const Dictionary &supplied) {
            stable = binding["emitter_stable_id"];
     if (!by_guid.has(id) || bound.has(id) || emitters.has(stable))
       return configuration_error("Missing/duplicate native bounds binding.");
-    Dictionary item = by_guid[id];
+    Dictionary item = Dictionary(by_guid[id]).duplicate(true);
+    // Legacy source profiles identify decal calculators by class only.
+    // Their default position binding uses the emitter dataset accessor.
+    Array inventory = item.get("bounds_calculators", Array());
+    for (int j = 0; j < inventory.size(); ++j) {
+      if (inventory[j].get_type() != Variant::DICTIONARY) continue;
+      Dictionary c = inventory[j];
+      if (String(c.get("renderer_class", "")) != "NiagaraDecalRendererProperties" ||
+          c.has("kind") || !item.has("position_accessor_valid")) continue;
+      c["kind"] = "decal";
+      c["supported"] = true;
+      c["position_accessor_valid"] = item["position_accessor_valid"];
+    }
     bound[id] = true;
     if (!bool(item["enabled"]))
       continue;
@@ -1085,7 +1127,7 @@ Dictionary NBNativeComponentBounds::step_from_emitters(const Array &runtime_emit
       }
 
       Array calc_list = calculators(source);
-      bool need_sprite = false, need_mesh = false, need_ribbon = false;
+      bool need_sprite = false, need_mesh = false, need_ribbon = false, need_decal = false;
       for (int c = 0; c < calc_list.size(); ++c) {
         Dictionary calc = calc_list[c];
         if (!bool(calc["position_accessor_valid"]))
@@ -1095,6 +1137,8 @@ Dictionary NBNativeComponentBounds::step_from_emitters(const Array &runtime_emit
           need_mesh |= bool(calc["scale_accessor_valid"]);
         else if (kind == "sprite")
           need_sprite |= bool(calc.get("sprite_size_accessor_valid", false));
+        else if (kind == "decal")
+          need_decal = true;
         else
           need_ribbon |= bool(calc.get("ribbon_width_accessor_valid", false));
       }
@@ -1215,6 +1259,33 @@ Dictionary NBNativeComponentBounds::step_from_emitters(const Array &runtime_emit
         }
       }
 
+      // Niagara decals expand by the absolute largest component of the
+      // component-wise maximum. An absent size accessor expands by zero.
+      double decal_extent = 0.;
+      if (need_decal) {
+        const int64_t handle = view.is_valid() ? view->attribute_handle("Particles.DecalSize") : -1;
+        Vector3 largest(-inf, -inf, -inf);
+        int64_t sizes = 0;
+        for (int64_t i = 0; i < count; ++i) {
+          Variant value;
+          if (view.is_valid()) {
+            if (handle < 0) break;
+            value = view->read(handle, i);
+          } else {
+            Dictionary particle = particles[i];
+            value = Dictionary(particle.get("attributes", Dictionary())).get("Particles.DecalSize", Variant());
+          }
+          if (value.get_type() == Variant::NIL) continue;
+          if (value.get_type() != Variant::VECTOR3 || !Vector3(value).is_finite())
+            return failure(Array::make("Invalid decal size in source bounds."));
+          largest = largest.max(Vector3(value));
+          ++sizes;
+        }
+        if (sizes && sizes != count)
+          return failure(Array::make("Position/decal size count mismatch."));
+        if (sizes) decal_extent = largest.abs()[largest.abs().max_axis_index()];
+      }
+
       BoundsBox combined;
       for (int c = 0; c < calc_list.size(); ++c) {
         Dictionary calculator = calc_list[c];
@@ -1254,6 +1325,8 @@ Dictionary NBNativeComponentBounds::step_from_emitters(const Array &runtime_emit
             cur.lo[row] -= offset;
             cur.hi[row] += offset;
           }
+        } else if (kind == "decal") {
+          size = decal_extent;
         } else {
           bool sprite = kind == "sprite";
           double val = 50.;

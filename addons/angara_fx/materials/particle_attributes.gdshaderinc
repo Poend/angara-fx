@@ -8,7 +8,10 @@ uniform int nb_particle_attribute_stride = 1;
 // One flat register carries discrete renderer metadata. Keeping four separate
 // scalar varyings wastes interpolator locations in mixed material programs.
 varying flat ivec4 nb_context_metadata;
-varying flat vec2 nb_subimage_size;
+// Keep the sprite frame constant across the triangle. Interpolating an
+// integer frame and flooring it in the fragment stage can select its neighbor.
+// Keep the ribbon random channel in the separate smooth attributes varying.
+varying flat vec3 nb_subimage_size;
 #define nb_dynamic_parameter_valid_mask nb_context_metadata.x
 #define nb_subimage_blend_flag nb_context_metadata.y
 #define nb_renderer_kind nb_context_metadata.z
@@ -54,7 +57,7 @@ vec2 nb_sprite_uv(vec2 uv) {
 }
 
 vec2 nb_atlas_uv(vec2 uv, float frame) {
-	vec2 grid = max(nb_subimage_size, vec2(1.0));
+	vec2 grid = max(nb_subimage_size.xy, vec2(1.0));
 	float index = clamp(floor(frame), 0.0, grid.x * grid.y - 1.0);
 	return (uv + vec2(mod(index, grid.x), floor(index / grid.x))) / grid;
 }

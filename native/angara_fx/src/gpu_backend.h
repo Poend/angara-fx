@@ -28,6 +28,7 @@ class NBNativeGPUBackend : public RefCounted {
     int64_t capacity = 0, width = 192;
     Dictionary program;
     Array particle_reader_columns;
+    int spline_header_slot = -1, distance_header_slot = -1, mesh_header_slot = -1;
     nbgrid::Execution grids;
     Ref<NBNativeGridVolumes> published_grids;
     Ref<NBNativeGPUPersistent> persistent;
@@ -38,6 +39,7 @@ class NBNativeGPUBackend : public RefCounted {
     Array grid_parameter_layouts;
     std::vector<uint32_t> positive_grid_parameters;
     Dictionary gas3d_program;
+    bool source_grid_reset = true;
     Dictionary volume_textures;
     Dictionary phase_timings;
     bool profile_phases = false;
@@ -92,6 +94,7 @@ class NBNativeGPUBackend : public RefCounted {
                     double duration, bool local, const Transform3D &source,
                     const Dictionary &parameters, bool compact = true);
     bool ensure_persistent();
+    bool needs_mesh_packet() const { return mesh_header_slot >= 0; }
     bool has_persistent_active() const { return persistent.is_valid() && persistent->is_active(); }
     void seed_persistent(const PackedByteArray &initial_bytes, int64_t initial_count);
     void reset_persistent();

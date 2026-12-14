@@ -47,6 +47,9 @@ Dictionary NBNativeRasterProgram::lower(const Dictionary &compiled, bool batch, 
         String path = String("res://addons/angara_fx/materials/") + name + String(".gdshaderinc");
         header = header.replace("#include \"" + path + String("\""), FileAccess::get_file_as_string(path));
     }
+    // Shader includes can come from a Windows checkout. Resolve the active
+    // branch before extracting uniforms, including when the include uses CRLF.
+    header = header.replace("\r\n", "\n");
     Ref<RegEx> branch;
     branch.instantiate();
     branch->compile("(?s)#ifdef NB_PARTICLE_CONTEXT_FROM_GEOMETRY\\n(.*?)#else\\n(.*?)#endif");
@@ -140,8 +143,17 @@ Dictionary NBNativeRasterProgram::lower(const Dictionary &compiled, bool batch, 
     }
     Array vertex_lines = Array(support["vertex"]).duplicate();
     vertex_lines.append_array(parts["vertex"]);
+    // Scene-normal reconstruction uses screen-space derivatives in the RD
+    // fallback. GLSL validates unused function bodies even in the vertex stage.
+    String vertex_support = header;
+    if (header.contains("nb_reconstruct_scene_world_normal(")) {
+        Ref<RegEx> scene_normal;
+        scene_normal.instantiate();
+        scene_normal->compile("(?ms)^vec3 nb_reconstruct_scene_world_normal[(].*?^}");
+        vertex_support = scene_normal->sub(header, "", true);
+    }
     String vertex =
-        common + vertex_header + header +
+        common + vertex_header + vertex_support +
         "\nlayout(set=1,binding=0,std430) readonly buffer Geometry { vec4 records[]; };\n#define VERTEX_ID "
         "gl_VertexIndex\nvoid main() {\nint base=gl_VertexIndex*10; vec3 VERTEX=records[base].xyz; vec3 "
         "NORMAL=records[base+1].xyz; vec4 tangent=records[base+2]; vec3 TANGENT=tangent.xyz; vec3 "
@@ -153,16 +165,17 @@ Dictionary NBNativeRasterProgram::lower(const Dictionary &compiled, bool batch, 
         "nb_geometry_normal=normalize(MODELVIEW_NORMAL_MATRIX*NORMAL); "
         "gl_Position=PROJECTION_MATRIX*view_position;\n" +
         vertex_epilogue + "\n}\n";
+    Array modes = parts["render_modes"];
+    const String depth_test = modes.has("depth_test_disabled") ? String() :
+        String("if(gl_FragCoord.z < textureLod(nb_depth_texture,SCREEN_UV,0.0).r) discard;\n");
     String fragment =
         common + fragment_header + header +
         "\nlayout(location=0) out vec4 out_color;\n#define FRONT_FACING gl_FrontFacing\n#define FRAGCOORD "
         "gl_FragCoord\n#define SCREEN_UV (gl_FragCoord.xy/VIEWPORT_SIZE)\nvoid main() {\nvec3 "
         "VERTEX=nb_view_position; vec3 NORMAL=normalize(nb_geometry_normal); vec3 VIEW=normalize(-VERTEX); "
         "vec3 ALBEDO=vec3(0.0),EMISSION=vec3(0.0); float ALPHA=1.0; float "
-        "METALLIC=0.0,SPECULAR=0.5,ROUGHNESS=0.5,AO=1.0;\nif(gl_FragCoord.z < "
-        "textureLod(nb_depth_texture,SCREEN_UV,0.0).r) discard;\n" +
+        "METALLIC=0.0,SPECULAR=0.5,ROUGHNESS=0.5,AO=1.0;\n" + depth_test +
         join(parts["fragment"], "\n") + "\n" + epilogue + "\n}\n";
-    Array modes = parts["render_modes"];
     return dict({{"errors", errors},
                  {"vertex", vertex},
                  {"fragment", fragment},

@@ -1,0 +1,2781 @@
+{
+  "schema_version": 1,
+  "engine": "Unreal Engine 5.8",
+  "bundle_path": "../bundle/bundle.json",
+  "bundle_key_rule": "Source package path with /Game/ removed.",
+  "fps": 30,
+  "duration_seconds_per_effect": 5.0,
+  "frame_count_per_effect": 150,
+  "expected_total_frame_count": 7350,
+  "resolution": [
+    960,
+    540
+  ],
+  "frame_encoding": "8-bit PNG with opaque alpha, from Unreal FinalColorLDR with render-target gamma 2.2.",
+  "simulation_ticks_per_second": 60,
+  "time_rule": "Frame n has presentation timestamp n/30. Trigger before two 1/60 s simulation ticks and capture after those ticks.",
+  "trigger_rule": "Restart the same Niagara component at each listed frame. A restart clears earlier particles. Persistent decal systems fire once to retain the authored opacity ramp and lifetime. UE uses the authored randomization mode with component seed offset 431.",
+  "collision_rule": "Blood simulation ticks after physics and before the world's asynchronous traces are dispatched, allowing the authored CPU collision events to spawn decals.",
+  "camera_rule_ue": "theta = start_angle + angular_speed * n / fps. Camera = center + (radius*cos(theta), radius*sin(theta), height_offset). Look at center. Theta is in degrees from +X toward +Y.",
+  "camera_rule_godot": "Camera = center + (radius*sin(theta), height_offset, -radius*cos(theta)) in meters. Look at center. Use vertical FOV.",
+  "energy_beam_orbit_scale": 0.9,
+  "ue_to_godot_position": "(Yue, Zue, -Xue) / 100",
+  "lighting": {
+    "studio": {
+      "directional_light": {
+        "direction_ue": [
+          0.5,
+          0.3,
+          -0.8
+        ],
+        "direction_godot": [
+          0.3,
+          -0.8,
+          -0.5
+        ],
+        "color_linear": [
+          1.0,
+          0.97,
+          0.91
+        ],
+        "illuminance_lux": 6.283,
+        "cast_shadows": false
+      },
+      "background": {
+        "file": "studio_backdrop.png",
+        "sha256": "64623013b2ccc0527a6b39edd1091e48f47565abbc09ecab21e33ac7652165ef",
+        "encoding": "8-bit sRGB PNG with explicit sRGB chunk",
+        "resolution": [
+          960,
+          540
+        ],
+        "placement": "Screen-aligned unlit plane centered at max(1200 cm, radius_cm * 2.5) from camera.",
+        "top_linear_rgb": [
+          0,
+          0,
+          0
+        ],
+        "bottom_linear_rgb": [
+          0,
+          0,
+          0
+        ],
+        "stripes": []
+      },
+      "blood_floor": {
+        "shape": "Round platform centered at x=0, y=0 with top at floor_z_cm.",
+        "diameter_field": "floor_width_cm",
+        "thickness_cm": 4,
+        "base_color_linear": [
+          0.022,
+          0.022,
+          0.022
+        ],
+        "finish": "Dark matte charcoal",
+        "roughness": 0.92,
+        "specular": 0.2,
+        "receives_decals": true,
+        "collision_profile": "BlockAll",
+        "cast_shadows": false
+      },
+      "exposure_bias_ev": 0,
+      "bloom_intensity": 0,
+      "backbuffer_quantization_dither_bits": 24
+    }
+  },
+  "effects": [
+    {
+      "order": 1,
+      "id": "EnergyBeam_NS_EletricLightning",
+      "pack": "EnergyBeam",
+      "asset_name": "NS_EletricLightning",
+      "title": "Electric Lightning",
+      "ue_object_path": "/Game/EnergyBeam/NS/NS_EletricLightning.NS_EletricLightning",
+      "bundle_key": "EnergyBeam/NS/NS_EletricLightning",
+      "frame_directory": "frames/EnergyBeam_NS_EletricLightning",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 2160.0,
+        "radius_godot_m": 21.6,
+        "height_offset_cm": 477.0,
+        "height_offset_godot_m": 4.77,
+        "pitch_degrees": -12.452952793832207,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0
+      ],
+      "trigger_timestamps_seconds": [
+        0.0
+      ],
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/EnergyBeam/NS/NS_EletricLightning.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 2,
+      "id": "EnergyBeam_NS_FireTongueLick",
+      "pack": "EnergyBeam",
+      "asset_name": "NS_FireTongueLick",
+      "title": "Fire Tongue Lick",
+      "ue_object_path": "/Game/EnergyBeam/NS/NS_FireTongueLick.NS_FireTongueLick",
+      "bundle_key": "EnergyBeam/NS/NS_FireTongueLick",
+      "frame_directory": "frames/EnergyBeam_NS_FireTongueLick",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 2970.0,
+        "radius_godot_m": 29.7,
+        "height_offset_cm": 657.0,
+        "height_offset_godot_m": 6.57,
+        "pitch_degrees": -12.473644908949323,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0
+      ],
+      "trigger_timestamps_seconds": [
+        0.0
+      ],
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/EnergyBeam/NS/NS_FireTongueLick.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 3,
+      "id": "EnergyBeam_NS_Hit_Constant_Fire",
+      "pack": "EnergyBeam",
+      "asset_name": "NS_Hit_Constant_Fire",
+      "title": "Fire Beam Impact",
+      "ue_object_path": "/Game/EnergyBeam/NS/NS_Hit_Constant_Fire.NS_Hit_Constant_Fire",
+      "bundle_key": "EnergyBeam/NS/NS_Hit_Constant_Fire",
+      "frame_directory": "frames/EnergyBeam_NS_Hit_Constant_Fire",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 342.0,
+        "radius_godot_m": 3.42,
+        "height_offset_cm": 117.0,
+        "height_offset_godot_m": 1.17,
+        "pitch_degrees": -18.88608736970929,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0
+      ],
+      "trigger_timestamps_seconds": [
+        0.0
+      ],
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/EnergyBeam/NS/NS_Hit_Constant_Fire.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 4,
+      "id": "EnergyBeam_NS_Hit_Constant_Ice",
+      "pack": "EnergyBeam",
+      "asset_name": "NS_Hit_Constant_Ice",
+      "title": "Ice Beam Impact",
+      "ue_object_path": "/Game/EnergyBeam/NS/NS_Hit_Constant_Ice.NS_Hit_Constant_Ice",
+      "bundle_key": "EnergyBeam/NS/NS_Hit_Constant_Ice",
+      "frame_directory": "frames/EnergyBeam_NS_Hit_Constant_Ice",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 342.0,
+        "radius_godot_m": 3.42,
+        "height_offset_cm": 117.0,
+        "height_offset_godot_m": 1.17,
+        "pitch_degrees": -18.88608736970929,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0
+      ],
+      "trigger_timestamps_seconds": [
+        0.0
+      ],
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/EnergyBeam/NS/NS_Hit_Constant_Ice.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 5,
+      "id": "EnergyBeam_NS_Hit_Constant_IonLaser",
+      "pack": "EnergyBeam",
+      "asset_name": "NS_Hit_Constant_IonLaser",
+      "title": "Ion Laser Beam Impact",
+      "ue_object_path": "/Game/EnergyBeam/NS/NS_Hit_Constant_IonLaser.NS_Hit_Constant_IonLaser",
+      "bundle_key": "EnergyBeam/NS/NS_Hit_Constant_IonLaser",
+      "frame_directory": "frames/EnergyBeam_NS_Hit_Constant_IonLaser",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 342.0,
+        "radius_godot_m": 3.42,
+        "height_offset_cm": 117.0,
+        "height_offset_godot_m": 1.17,
+        "pitch_degrees": -18.88608736970929,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0
+      ],
+      "trigger_timestamps_seconds": [
+        0.0
+      ],
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/EnergyBeam/NS/NS_Hit_Constant_IonLaser.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 6,
+      "id": "EnergyBeam_NS_Hit_Constant_Power",
+      "pack": "EnergyBeam",
+      "asset_name": "NS_Hit_Constant_Power",
+      "title": "Power Beam Impact",
+      "ue_object_path": "/Game/EnergyBeam/NS/NS_Hit_Constant_Power.NS_Hit_Constant_Power",
+      "bundle_key": "EnergyBeam/NS/NS_Hit_Constant_Power",
+      "frame_directory": "frames/EnergyBeam_NS_Hit_Constant_Power",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 342.0,
+        "radius_godot_m": 3.42,
+        "height_offset_cm": 117.0,
+        "height_offset_godot_m": 1.17,
+        "pitch_degrees": -18.88608736970929,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0
+      ],
+      "trigger_timestamps_seconds": [
+        0.0
+      ],
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/EnergyBeam/NS/NS_Hit_Constant_Power.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 7,
+      "id": "EnergyBeam_NS_Hit_Constant_Thunder",
+      "pack": "EnergyBeam",
+      "asset_name": "NS_Hit_Constant_Thunder",
+      "title": "Thunder Beam Impact",
+      "ue_object_path": "/Game/EnergyBeam/NS/NS_Hit_Constant_Thunder.NS_Hit_Constant_Thunder",
+      "bundle_key": "EnergyBeam/NS/NS_Hit_Constant_Thunder",
+      "frame_directory": "frames/EnergyBeam_NS_Hit_Constant_Thunder",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 342.0,
+        "radius_godot_m": 3.42,
+        "height_offset_cm": 117.0,
+        "height_offset_godot_m": 1.17,
+        "pitch_degrees": -18.88608736970929,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0
+      ],
+      "trigger_timestamps_seconds": [
+        0.0
+      ],
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/EnergyBeam/NS/NS_Hit_Constant_Thunder.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 8,
+      "id": "EnergyBeam_NS_Hit_Constant_Water",
+      "pack": "EnergyBeam",
+      "asset_name": "NS_Hit_Constant_Water",
+      "title": "Water Beam Impact",
+      "ue_object_path": "/Game/EnergyBeam/NS/NS_Hit_Constant_Water.NS_Hit_Constant_Water",
+      "bundle_key": "EnergyBeam/NS/NS_Hit_Constant_Water",
+      "frame_directory": "frames/EnergyBeam_NS_Hit_Constant_Water",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 342.0,
+        "radius_godot_m": 3.42,
+        "height_offset_cm": 117.0,
+        "height_offset_godot_m": 1.17,
+        "pitch_degrees": -18.88608736970929,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0
+      ],
+      "trigger_timestamps_seconds": [
+        0.0
+      ],
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/EnergyBeam/NS/NS_Hit_Constant_Water.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 9,
+      "id": "EnergyBeam_NS_IonLaser",
+      "pack": "EnergyBeam",
+      "asset_name": "NS_IonLaser",
+      "title": "Ion Laser",
+      "ue_object_path": "/Game/EnergyBeam/NS/NS_IonLaser.NS_IonLaser",
+      "bundle_key": "EnergyBeam/NS/NS_IonLaser",
+      "frame_directory": "frames/EnergyBeam_NS_IonLaser",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 2430.0,
+        "radius_godot_m": 24.3,
+        "height_offset_cm": 535.5,
+        "height_offset_godot_m": 5.355,
+        "pitch_degrees": -12.42765794847882,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0
+      ],
+      "trigger_timestamps_seconds": [
+        0.0
+      ],
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/EnergyBeam/NS/NS_IonLaser.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 10,
+      "id": "EnergyBeam_NS_PowerCannon",
+      "pack": "EnergyBeam",
+      "asset_name": "NS_PowerCannon",
+      "title": "Power Cannon",
+      "ue_object_path": "/Game/EnergyBeam/NS/NS_PowerCannon.NS_PowerCannon",
+      "bundle_key": "EnergyBeam/NS/NS_PowerCannon",
+      "frame_directory": "frames/EnergyBeam_NS_PowerCannon",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 4230.0,
+        "radius_godot_m": 42.3,
+        "height_offset_cm": 931.5,
+        "height_offset_godot_m": 9.315,
+        "pitch_degrees": -12.419045813706031,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0
+      ],
+      "trigger_timestamps_seconds": [
+        0.0
+      ],
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/EnergyBeam/NS/NS_PowerCannon.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 11,
+      "id": "EnergyBeam_NS_WaterTornado",
+      "pack": "EnergyBeam",
+      "asset_name": "NS_WaterTornado",
+      "title": "Water Tornado",
+      "ue_object_path": "/Game/EnergyBeam/NS/NS_WaterTornado.NS_WaterTornado",
+      "bundle_key": "EnergyBeam/NS/NS_WaterTornado",
+      "frame_directory": "frames/EnergyBeam_NS_WaterTornado",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 1980.0,
+        "radius_godot_m": 19.8,
+        "height_offset_cm": 436.5,
+        "height_offset_godot_m": 4.365,
+        "pitch_degrees": -12.432257377673302,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0
+      ],
+      "trigger_timestamps_seconds": [
+        0.0
+      ],
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/EnergyBeam/NS/NS_WaterTornado.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 12,
+      "id": "RealisticBlood_NS_AmputatedHead",
+      "pack": "RealisticBlood",
+      "asset_name": "NS_AmputatedHead",
+      "title": "Amputated Head",
+      "ue_object_path": "/Game/RealisticBlood/Amputated/Niagara/NS_AmputatedHead.NS_AmputatedHead",
+      "bundle_key": "RealisticBlood/Amputated/Niagara/NS_AmputatedHead",
+      "frame_directory": "frames/RealisticBlood_NS_AmputatedHead",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 215,
+        "radius_godot_m": 2.15,
+        "height_offset_cm": 115,
+        "height_offset_godot_m": 1.15,
+        "pitch_degrees": -28.141601232261724,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0
+      ],
+      "trigger_timestamps_seconds": [
+        0.0
+      ],
+      "floor_z_cm": -55,
+      "floor_width_cm": 400,
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/RealisticBlood/Amputated/Niagara/NS_AmputatedHead.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 13,
+      "id": "RealisticBlood_NS_AmputatedLimbs",
+      "pack": "RealisticBlood",
+      "asset_name": "NS_AmputatedLimbs",
+      "title": "Amputated Limbs",
+      "ue_object_path": "/Game/RealisticBlood/Amputated/Niagara/NS_AmputatedLimbs.NS_AmputatedLimbs",
+      "bundle_key": "RealisticBlood/Amputated/Niagara/NS_AmputatedLimbs",
+      "frame_directory": "frames/RealisticBlood_NS_AmputatedLimbs",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 215,
+        "radius_godot_m": 2.15,
+        "height_offset_cm": 115,
+        "height_offset_godot_m": 1.15,
+        "pitch_degrees": -28.141601232261724,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0
+      ],
+      "trigger_timestamps_seconds": [
+        0.0
+      ],
+      "floor_z_cm": -55,
+      "floor_width_cm": 400,
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/RealisticBlood/Amputated/Niagara/NS_AmputatedLimbs.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 14,
+      "id": "RealisticBlood_NS_Artery_High",
+      "pack": "RealisticBlood",
+      "asset_name": "NS_Artery_High",
+      "title": "Artery High",
+      "ue_object_path": "/Game/RealisticBlood/Artery/Niagara/NS_Artery_High.NS_Artery_High",
+      "bundle_key": "RealisticBlood/Artery/Niagara/NS_Artery_High",
+      "frame_directory": "frames/RealisticBlood_NS_Artery_High",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 215,
+        "radius_godot_m": 2.15,
+        "height_offset_cm": 115,
+        "height_offset_godot_m": 1.15,
+        "pitch_degrees": -28.141601232261724,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0
+      ],
+      "trigger_timestamps_seconds": [
+        0.0
+      ],
+      "floor_z_cm": -55,
+      "floor_width_cm": 400,
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/RealisticBlood/Artery/Niagara/NS_Artery_High.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 15,
+      "id": "RealisticBlood_NS_Artery_Low",
+      "pack": "RealisticBlood",
+      "asset_name": "NS_Artery_Low",
+      "title": "Artery Low",
+      "ue_object_path": "/Game/RealisticBlood/Artery/Niagara/NS_Artery_Low.NS_Artery_Low",
+      "bundle_key": "RealisticBlood/Artery/Niagara/NS_Artery_Low",
+      "frame_directory": "frames/RealisticBlood_NS_Artery_Low",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 215,
+        "radius_godot_m": 2.15,
+        "height_offset_cm": 115,
+        "height_offset_godot_m": 1.15,
+        "pitch_degrees": -28.141601232261724,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0
+      ],
+      "trigger_timestamps_seconds": [
+        0.0
+      ],
+      "floor_z_cm": -55,
+      "floor_width_cm": 400,
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/RealisticBlood/Artery/Niagara/NS_Artery_Low.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 16,
+      "id": "RealisticBlood_NS_Artery_Med",
+      "pack": "RealisticBlood",
+      "asset_name": "NS_Artery_Med",
+      "title": "Artery Medium",
+      "ue_object_path": "/Game/RealisticBlood/Artery/Niagara/NS_Artery_Med.NS_Artery_Med",
+      "bundle_key": "RealisticBlood/Artery/Niagara/NS_Artery_Med",
+      "frame_directory": "frames/RealisticBlood_NS_Artery_Med",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 215,
+        "radius_godot_m": 2.15,
+        "height_offset_cm": 115,
+        "height_offset_godot_m": 1.15,
+        "pitch_degrees": -28.141601232261724,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0
+      ],
+      "trigger_timestamps_seconds": [
+        0.0
+      ],
+      "floor_z_cm": -55,
+      "floor_width_cm": 400,
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/RealisticBlood/Artery/Niagara/NS_Artery_Med.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 17,
+      "id": "RealisticBlood_NS_BrainBurst",
+      "pack": "RealisticBlood",
+      "asset_name": "NS_BrainBurst",
+      "title": "Brain Burst",
+      "ue_object_path": "/Game/RealisticBlood/BrainBurst/Niagara/NS_BrainBurst.NS_BrainBurst",
+      "bundle_key": "RealisticBlood/BrainBurst/Niagara/NS_BrainBurst",
+      "frame_directory": "frames/RealisticBlood_NS_BrainBurst",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 275,
+        "radius_godot_m": 2.75,
+        "height_offset_cm": 135,
+        "height_offset_godot_m": 1.35,
+        "pitch_degrees": -26.146841235580894,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0,
+        45,
+        90
+      ],
+      "trigger_timestamps_seconds": [
+        0.0,
+        1.5,
+        3.0
+      ],
+      "floor_z_cm": -55,
+      "floor_width_cm": 400,
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/RealisticBlood/BrainBurst/Niagara/NS_BrainBurst.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 18,
+      "id": "RealisticBlood_NS_SphericalDecalSplatter",
+      "pack": "RealisticBlood",
+      "asset_name": "NS_SphericalDecalSplatter",
+      "title": "Spherical Decal Splatter",
+      "ue_object_path": "/Game/RealisticBlood/BrainBurst/Niagara/NS_SphericalDecalSplatter.NS_SphericalDecalSplatter",
+      "bundle_key": "RealisticBlood/BrainBurst/Niagara/NS_SphericalDecalSplatter",
+      "frame_directory": "frames/RealisticBlood_NS_SphericalDecalSplatter",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 350,
+        "radius_godot_m": 3.5,
+        "height_offset_cm": 285,
+        "height_offset_godot_m": 2.85,
+        "pitch_degrees": -39.15543412261314,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0
+      ],
+      "trigger_timestamps_seconds": [
+        0.0
+      ],
+      "floor_z_cm": -160,
+      "floor_width_cm": 700,
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/RealisticBlood/BrainBurst/Niagara/NS_SphericalDecalSplatter.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 19,
+      "id": "RealisticBlood_NS_SphericalDecalSplatter_Extreme",
+      "pack": "RealisticBlood",
+      "asset_name": "NS_SphericalDecalSplatter_Extreme",
+      "title": "Spherical Decal Splatter Extreme",
+      "ue_object_path": "/Game/RealisticBlood/BrainBurst/Niagara/NS_SphericalDecalSplatter_Extreme.NS_SphericalDecalSplatter_Extreme",
+      "bundle_key": "RealisticBlood/BrainBurst/Niagara/NS_SphericalDecalSplatter_Extreme",
+      "frame_directory": "frames/RealisticBlood_NS_SphericalDecalSplatter_Extreme",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 465,
+        "radius_godot_m": 4.65,
+        "height_offset_cm": 390,
+        "height_offset_godot_m": 3.9,
+        "pitch_degrees": -39.98688624496419,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0
+      ],
+      "trigger_timestamps_seconds": [
+        0.0
+      ],
+      "floor_z_cm": -160,
+      "floor_width_cm": 700,
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/RealisticBlood/BrainBurst/Niagara/NS_SphericalDecalSplatter_Extreme.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 20,
+      "id": "RealisticBlood_NS_BloodBurst_Extreme",
+      "pack": "RealisticBlood",
+      "asset_name": "NS_BloodBurst_Extreme",
+      "title": "Blood Burst Extreme",
+      "ue_object_path": "/Game/RealisticBlood/Burst/Niagara/NS_BloodBurst_Extreme.NS_BloodBurst_Extreme",
+      "bundle_key": "RealisticBlood/Burst/Niagara/NS_BloodBurst_Extreme",
+      "frame_directory": "frames/RealisticBlood_NS_BloodBurst_Extreme",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 230,
+        "radius_godot_m": 2.3,
+        "height_offset_cm": 125,
+        "height_offset_godot_m": 1.25,
+        "pitch_degrees": -28.523118606312032,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0,
+        45,
+        90
+      ],
+      "trigger_timestamps_seconds": [
+        0.0,
+        1.5,
+        3.0
+      ],
+      "floor_z_cm": -55,
+      "floor_width_cm": 400,
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/RealisticBlood/Burst/Niagara/NS_BloodBurst_Extreme.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 21,
+      "id": "RealisticBlood_NS_BloodBurst_High",
+      "pack": "RealisticBlood",
+      "asset_name": "NS_BloodBurst_High",
+      "title": "Blood Burst High",
+      "ue_object_path": "/Game/RealisticBlood/Burst/Niagara/NS_BloodBurst_High.NS_BloodBurst_High",
+      "bundle_key": "RealisticBlood/Burst/Niagara/NS_BloodBurst_High",
+      "frame_directory": "frames/RealisticBlood_NS_BloodBurst_High",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 230,
+        "radius_godot_m": 2.3,
+        "height_offset_cm": 125,
+        "height_offset_godot_m": 1.25,
+        "pitch_degrees": -28.523118606312032,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0,
+        45,
+        90
+      ],
+      "trigger_timestamps_seconds": [
+        0.0,
+        1.5,
+        3.0
+      ],
+      "floor_z_cm": -55,
+      "floor_width_cm": 400,
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/RealisticBlood/Burst/Niagara/NS_BloodBurst_High.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 22,
+      "id": "RealisticBlood_NS_BloodBurst_Low",
+      "pack": "RealisticBlood",
+      "asset_name": "NS_BloodBurst_Low",
+      "title": "Blood Burst Low",
+      "ue_object_path": "/Game/RealisticBlood/Burst/Niagara/NS_BloodBurst_Low.NS_BloodBurst_Low",
+      "bundle_key": "RealisticBlood/Burst/Niagara/NS_BloodBurst_Low",
+      "frame_directory": "frames/RealisticBlood_NS_BloodBurst_Low",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 230,
+        "radius_godot_m": 2.3,
+        "height_offset_cm": 125,
+        "height_offset_godot_m": 1.25,
+        "pitch_degrees": -28.523118606312032,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0,
+        45,
+        90
+      ],
+      "trigger_timestamps_seconds": [
+        0.0,
+        1.5,
+        3.0
+      ],
+      "floor_z_cm": -55,
+      "floor_width_cm": 400,
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/RealisticBlood/Burst/Niagara/NS_BloodBurst_Low.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 23,
+      "id": "RealisticBlood_NS_BloodBurst_Med",
+      "pack": "RealisticBlood",
+      "asset_name": "NS_BloodBurst_Med",
+      "title": "Blood Burst Medium",
+      "ue_object_path": "/Game/RealisticBlood/Burst/Niagara/NS_BloodBurst_Med.NS_BloodBurst_Med",
+      "bundle_key": "RealisticBlood/Burst/Niagara/NS_BloodBurst_Med",
+      "frame_directory": "frames/RealisticBlood_NS_BloodBurst_Med",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 230,
+        "radius_godot_m": 2.3,
+        "height_offset_cm": 125,
+        "height_offset_godot_m": 1.25,
+        "pitch_degrees": -28.523118606312032,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0,
+        45,
+        90
+      ],
+      "trigger_timestamps_seconds": [
+        0.0,
+        1.5,
+        3.0
+      ],
+      "floor_z_cm": -55,
+      "floor_width_cm": 400,
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/RealisticBlood/Burst/Niagara/NS_BloodBurst_Med.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 24,
+      "id": "RealisticBlood_NS_Dripping_High",
+      "pack": "RealisticBlood",
+      "asset_name": "NS_Dripping_High",
+      "title": "Dripping High",
+      "ue_object_path": "/Game/RealisticBlood/Dripping/Niagara/NS_Dripping_High.NS_Dripping_High",
+      "bundle_key": "RealisticBlood/Dripping/Niagara/NS_Dripping_High",
+      "frame_directory": "frames/RealisticBlood_NS_Dripping_High",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 230,
+        "radius_godot_m": 2.3,
+        "height_offset_cm": 125,
+        "height_offset_godot_m": 1.25,
+        "pitch_degrees": -28.523118606312032,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0
+      ],
+      "trigger_timestamps_seconds": [
+        0.0
+      ],
+      "floor_z_cm": -55,
+      "floor_width_cm": 400,
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/RealisticBlood/Dripping/Niagara/NS_Dripping_High.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 25,
+      "id": "RealisticBlood_NS_Dripping_Low",
+      "pack": "RealisticBlood",
+      "asset_name": "NS_Dripping_Low",
+      "title": "Dripping Low",
+      "ue_object_path": "/Game/RealisticBlood/Dripping/Niagara/NS_Dripping_Low.NS_Dripping_Low",
+      "bundle_key": "RealisticBlood/Dripping/Niagara/NS_Dripping_Low",
+      "frame_directory": "frames/RealisticBlood_NS_Dripping_Low",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 230,
+        "radius_godot_m": 2.3,
+        "height_offset_cm": 125,
+        "height_offset_godot_m": 1.25,
+        "pitch_degrees": -28.523118606312032,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0
+      ],
+      "trigger_timestamps_seconds": [
+        0.0
+      ],
+      "floor_z_cm": -55,
+      "floor_width_cm": 400,
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/RealisticBlood/Dripping/Niagara/NS_Dripping_Low.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 26,
+      "id": "RealisticBlood_NS_Dripping_Med",
+      "pack": "RealisticBlood",
+      "asset_name": "NS_Dripping_Med",
+      "title": "Dripping Medium",
+      "ue_object_path": "/Game/RealisticBlood/Dripping/Niagara/NS_Dripping_Med.NS_Dripping_Med",
+      "bundle_key": "RealisticBlood/Dripping/Niagara/NS_Dripping_Med",
+      "frame_directory": "frames/RealisticBlood_NS_Dripping_Med",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 230,
+        "radius_godot_m": 2.3,
+        "height_offset_cm": 125,
+        "height_offset_godot_m": 1.25,
+        "pitch_degrees": -28.523118606312032,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0
+      ],
+      "trigger_timestamps_seconds": [
+        0.0
+      ],
+      "floor_z_cm": -55,
+      "floor_width_cm": 400,
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/RealisticBlood/Dripping/Niagara/NS_Dripping_Med.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 27,
+      "id": "RealisticBlood_NS_Dripping_Splash_High",
+      "pack": "RealisticBlood",
+      "asset_name": "NS_Dripping_Splash_High",
+      "title": "Dripping Splash High",
+      "ue_object_path": "/Game/RealisticBlood/Dripping/Niagara/NS_Dripping_Splash_High.NS_Dripping_Splash_High",
+      "bundle_key": "RealisticBlood/Dripping/Niagara/NS_Dripping_Splash_High",
+      "frame_directory": "frames/RealisticBlood_NS_Dripping_Splash_High",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 230,
+        "radius_godot_m": 2.3,
+        "height_offset_cm": 125,
+        "height_offset_godot_m": 1.25,
+        "pitch_degrees": -28.523118606312032,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0
+      ],
+      "trigger_timestamps_seconds": [
+        0.0
+      ],
+      "floor_z_cm": -55,
+      "floor_width_cm": 400,
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/RealisticBlood/Dripping/Niagara/NS_Dripping_Splash_High.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 28,
+      "id": "RealisticBlood_NS_Dripping_Splash_Low",
+      "pack": "RealisticBlood",
+      "asset_name": "NS_Dripping_Splash_Low",
+      "title": "Dripping Splash Low",
+      "ue_object_path": "/Game/RealisticBlood/Dripping/Niagara/NS_Dripping_Splash_Low.NS_Dripping_Splash_Low",
+      "bundle_key": "RealisticBlood/Dripping/Niagara/NS_Dripping_Splash_Low",
+      "frame_directory": "frames/RealisticBlood_NS_Dripping_Splash_Low",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 230,
+        "radius_godot_m": 2.3,
+        "height_offset_cm": 125,
+        "height_offset_godot_m": 1.25,
+        "pitch_degrees": -28.523118606312032,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0
+      ],
+      "trigger_timestamps_seconds": [
+        0.0
+      ],
+      "floor_z_cm": -55,
+      "floor_width_cm": 400,
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/RealisticBlood/Dripping/Niagara/NS_Dripping_Splash_Low.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 29,
+      "id": "RealisticBlood_NS_Dripping_Splash_Mid",
+      "pack": "RealisticBlood",
+      "asset_name": "NS_Dripping_Splash_Mid",
+      "title": "Dripping Splash Medium",
+      "ue_object_path": "/Game/RealisticBlood/Dripping/Niagara/NS_Dripping_Splash_Mid.NS_Dripping_Splash_Mid",
+      "bundle_key": "RealisticBlood/Dripping/Niagara/NS_Dripping_Splash_Mid",
+      "frame_directory": "frames/RealisticBlood_NS_Dripping_Splash_Mid",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 230,
+        "radius_godot_m": 2.3,
+        "height_offset_cm": 125,
+        "height_offset_godot_m": 1.25,
+        "pitch_degrees": -28.523118606312032,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0
+      ],
+      "trigger_timestamps_seconds": [
+        0.0
+      ],
+      "floor_z_cm": -55,
+      "floor_width_cm": 400,
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/RealisticBlood/Dripping/Niagara/NS_Dripping_Splash_Mid.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 30,
+      "id": "RealisticBlood_NS_Dripping_Dynamic",
+      "pack": "RealisticBlood",
+      "asset_name": "NS_Dripping_Dynamic",
+      "title": "Dripping Dynamic",
+      "ue_object_path": "/Game/RealisticBlood/Dynamic/NS_Dripping_Dynamic.NS_Dripping_Dynamic",
+      "bundle_key": "RealisticBlood/Dynamic/NS_Dripping_Dynamic",
+      "frame_directory": "frames/RealisticBlood_NS_Dripping_Dynamic",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 230,
+        "radius_godot_m": 2.3,
+        "height_offset_cm": 125,
+        "height_offset_godot_m": 1.25,
+        "pitch_degrees": -28.523118606312032,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0
+      ],
+      "trigger_timestamps_seconds": [
+        0.0
+      ],
+      "floor_z_cm": -55,
+      "floor_width_cm": 400,
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/RealisticBlood/Dynamic/NS_Dripping_Dynamic.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 31,
+      "id": "RealisticBlood_NS_BulletHit_High",
+      "pack": "RealisticBlood",
+      "asset_name": "NS_BulletHit_High",
+      "title": "Bullet Hit High",
+      "ue_object_path": "/Game/RealisticBlood/Hit/Niagara/NS_BulletHit_High.NS_BulletHit_High",
+      "bundle_key": "RealisticBlood/Hit/Niagara/NS_BulletHit_High",
+      "frame_directory": "frames/RealisticBlood_NS_BulletHit_High",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 230,
+        "radius_godot_m": 2.3,
+        "height_offset_cm": 125,
+        "height_offset_godot_m": 1.25,
+        "pitch_degrees": -28.523118606312032,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0,
+        45,
+        90
+      ],
+      "trigger_timestamps_seconds": [
+        0.0,
+        1.5,
+        3.0
+      ],
+      "floor_z_cm": -55,
+      "floor_width_cm": 400,
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/RealisticBlood/Hit/Niagara/NS_BulletHit_High.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 32,
+      "id": "RealisticBlood_NS_BulletHit_Low",
+      "pack": "RealisticBlood",
+      "asset_name": "NS_BulletHit_Low",
+      "title": "Bullet Hit Low",
+      "ue_object_path": "/Game/RealisticBlood/Hit/Niagara/NS_BulletHit_Low.NS_BulletHit_Low",
+      "bundle_key": "RealisticBlood/Hit/Niagara/NS_BulletHit_Low",
+      "frame_directory": "frames/RealisticBlood_NS_BulletHit_Low",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 230,
+        "radius_godot_m": 2.3,
+        "height_offset_cm": 125,
+        "height_offset_godot_m": 1.25,
+        "pitch_degrees": -28.523118606312032,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0,
+        45,
+        90
+      ],
+      "trigger_timestamps_seconds": [
+        0.0,
+        1.5,
+        3.0
+      ],
+      "floor_z_cm": -55,
+      "floor_width_cm": 400,
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/RealisticBlood/Hit/Niagara/NS_BulletHit_Low.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 33,
+      "id": "RealisticBlood_NS_BulletHit_Med",
+      "pack": "RealisticBlood",
+      "asset_name": "NS_BulletHit_Med",
+      "title": "Bullet Hit Medium",
+      "ue_object_path": "/Game/RealisticBlood/Hit/Niagara/NS_BulletHit_Med.NS_BulletHit_Med",
+      "bundle_key": "RealisticBlood/Hit/Niagara/NS_BulletHit_Med",
+      "frame_directory": "frames/RealisticBlood_NS_BulletHit_Med",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 230,
+        "radius_godot_m": 2.3,
+        "height_offset_cm": 125,
+        "height_offset_godot_m": 1.25,
+        "pitch_degrees": -28.523118606312032,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0,
+        45,
+        90
+      ],
+      "trigger_timestamps_seconds": [
+        0.0,
+        1.5,
+        3.0
+      ],
+      "floor_z_cm": -55,
+      "floor_width_cm": 400,
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/RealisticBlood/Hit/Niagara/NS_BulletHit_Med.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 34,
+      "id": "RealisticBlood_NS_BulletHit_Sample",
+      "pack": "RealisticBlood",
+      "asset_name": "NS_BulletHit_Sample",
+      "title": "Bullet Hit Sample",
+      "ue_object_path": "/Game/RealisticBlood/Hit/Niagara/NS_BulletHit_Sample.NS_BulletHit_Sample",
+      "bundle_key": "RealisticBlood/Hit/Niagara/NS_BulletHit_Sample",
+      "frame_directory": "frames/RealisticBlood_NS_BulletHit_Sample",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 230,
+        "radius_godot_m": 2.3,
+        "height_offset_cm": 125,
+        "height_offset_godot_m": 1.25,
+        "pitch_degrees": -28.523118606312032,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0
+      ],
+      "trigger_timestamps_seconds": [
+        0.0
+      ],
+      "floor_z_cm": -55,
+      "floor_width_cm": 400,
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/RealisticBlood/Hit/Niagara/NS_BulletHit_Sample.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 35,
+      "id": "RealisticBlood_NS_Slash_High",
+      "pack": "RealisticBlood",
+      "asset_name": "NS_Slash_High",
+      "title": "Slash High",
+      "ue_object_path": "/Game/RealisticBlood/Slash/Niagara/NS_Slash_High.NS_Slash_High",
+      "bundle_key": "RealisticBlood/Slash/Niagara/NS_Slash_High",
+      "frame_directory": "frames/RealisticBlood_NS_Slash_High",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 230,
+        "radius_godot_m": 2.3,
+        "height_offset_cm": 125,
+        "height_offset_godot_m": 1.25,
+        "pitch_degrees": -28.523118606312032,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0,
+        45,
+        90
+      ],
+      "trigger_timestamps_seconds": [
+        0.0,
+        1.5,
+        3.0
+      ],
+      "floor_z_cm": -55,
+      "floor_width_cm": 400,
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/RealisticBlood/Slash/Niagara/NS_Slash_High.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 36,
+      "id": "RealisticBlood_NS_Slash_Low",
+      "pack": "RealisticBlood",
+      "asset_name": "NS_Slash_Low",
+      "title": "Slash Low",
+      "ue_object_path": "/Game/RealisticBlood/Slash/Niagara/NS_Slash_Low.NS_Slash_Low",
+      "bundle_key": "RealisticBlood/Slash/Niagara/NS_Slash_Low",
+      "frame_directory": "frames/RealisticBlood_NS_Slash_Low",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 230,
+        "radius_godot_m": 2.3,
+        "height_offset_cm": 125,
+        "height_offset_godot_m": 1.25,
+        "pitch_degrees": -28.523118606312032,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0,
+        45,
+        90
+      ],
+      "trigger_timestamps_seconds": [
+        0.0,
+        1.5,
+        3.0
+      ],
+      "floor_z_cm": -55,
+      "floor_width_cm": 400,
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/RealisticBlood/Slash/Niagara/NS_Slash_Low.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 37,
+      "id": "RealisticBlood_NS_Slash_Med",
+      "pack": "RealisticBlood",
+      "asset_name": "NS_Slash_Med",
+      "title": "Slash Medium",
+      "ue_object_path": "/Game/RealisticBlood/Slash/Niagara/NS_Slash_Med.NS_Slash_Med",
+      "bundle_key": "RealisticBlood/Slash/Niagara/NS_Slash_Med",
+      "frame_directory": "frames/RealisticBlood_NS_Slash_Med",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 230,
+        "radius_godot_m": 2.3,
+        "height_offset_cm": 125,
+        "height_offset_godot_m": 1.25,
+        "pitch_degrees": -28.523118606312032,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0,
+        45,
+        90
+      ],
+      "trigger_timestamps_seconds": [
+        0.0,
+        1.5,
+        3.0
+      ],
+      "floor_z_cm": -55,
+      "floor_width_cm": 400,
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/RealisticBlood/Slash/Niagara/NS_Slash_Med.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 38,
+      "id": "RealisticBlood_NS_BloodSplash_High",
+      "pack": "RealisticBlood",
+      "asset_name": "NS_BloodSplash_High",
+      "title": "Blood Splash High",
+      "ue_object_path": "/Game/RealisticBlood/Splash/Niagara/NS_BloodSplash_High.NS_BloodSplash_High",
+      "bundle_key": "RealisticBlood/Splash/Niagara/NS_BloodSplash_High",
+      "frame_directory": "frames/RealisticBlood_NS_BloodSplash_High",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 230,
+        "radius_godot_m": 2.3,
+        "height_offset_cm": 125,
+        "height_offset_godot_m": 1.25,
+        "pitch_degrees": -28.523118606312032,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0,
+        45,
+        90
+      ],
+      "trigger_timestamps_seconds": [
+        0.0,
+        1.5,
+        3.0
+      ],
+      "floor_z_cm": -55,
+      "floor_width_cm": 400,
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/RealisticBlood/Splash/Niagara/NS_BloodSplash_High.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 39,
+      "id": "RealisticBlood_NS_BloodSplash_Low",
+      "pack": "RealisticBlood",
+      "asset_name": "NS_BloodSplash_Low",
+      "title": "Blood Splash Low",
+      "ue_object_path": "/Game/RealisticBlood/Splash/Niagara/NS_BloodSplash_Low.NS_BloodSplash_Low",
+      "bundle_key": "RealisticBlood/Splash/Niagara/NS_BloodSplash_Low",
+      "frame_directory": "frames/RealisticBlood_NS_BloodSplash_Low",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 230,
+        "radius_godot_m": 2.3,
+        "height_offset_cm": 125,
+        "height_offset_godot_m": 1.25,
+        "pitch_degrees": -28.523118606312032,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0,
+        45,
+        90
+      ],
+      "trigger_timestamps_seconds": [
+        0.0,
+        1.5,
+        3.0
+      ],
+      "floor_z_cm": -55,
+      "floor_width_cm": 400,
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/RealisticBlood/Splash/Niagara/NS_BloodSplash_Low.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 40,
+      "id": "RealisticBlood_NS_BloodSplash_Med",
+      "pack": "RealisticBlood",
+      "asset_name": "NS_BloodSplash_Med",
+      "title": "Blood Splash Medium",
+      "ue_object_path": "/Game/RealisticBlood/Splash/Niagara/NS_BloodSplash_Med.NS_BloodSplash_Med",
+      "bundle_key": "RealisticBlood/Splash/Niagara/NS_BloodSplash_Med",
+      "frame_directory": "frames/RealisticBlood_NS_BloodSplash_Med",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 230,
+        "radius_godot_m": 2.3,
+        "height_offset_cm": 125,
+        "height_offset_godot_m": 1.25,
+        "pitch_degrees": -28.523118606312032,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0,
+        45,
+        90
+      ],
+      "trigger_timestamps_seconds": [
+        0.0,
+        1.5,
+        3.0
+      ],
+      "floor_z_cm": -55,
+      "floor_width_cm": 400,
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/RealisticBlood/Splash/Niagara/NS_BloodSplash_Med.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 41,
+      "id": "RealisticBlood_NS_Splatter_Directional_01_Decal",
+      "pack": "RealisticBlood",
+      "asset_name": "NS_Splatter_Directional_01_Decal",
+      "title": "Splatter Directional 01 Decal",
+      "ue_object_path": "/Game/RealisticBlood/Splatter/Niagara/NS_Splatter_Directional_01_Decal.NS_Splatter_Directional_01_Decal",
+      "bundle_key": "RealisticBlood/Splatter/Niagara/NS_Splatter_Directional_01_Decal",
+      "frame_directory": "frames/RealisticBlood_NS_Splatter_Directional_01_Decal",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 360,
+        "radius_godot_m": 3.6,
+        "height_offset_cm": 300,
+        "height_offset_godot_m": 3.0,
+        "pitch_degrees": -39.80557109226519,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0
+      ],
+      "trigger_timestamps_seconds": [
+        0.0
+      ],
+      "floor_z_cm": -55,
+      "floor_width_cm": 400,
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/RealisticBlood/Splatter/Niagara/NS_Splatter_Directional_01_Decal.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 42,
+      "id": "RealisticBlood_NS_Splatter_Directional_02_Decal",
+      "pack": "RealisticBlood",
+      "asset_name": "NS_Splatter_Directional_02_Decal",
+      "title": "Splatter Directional 02 Decal",
+      "ue_object_path": "/Game/RealisticBlood/Splatter/Niagara/NS_Splatter_Directional_02_Decal.NS_Splatter_Directional_02_Decal",
+      "bundle_key": "RealisticBlood/Splatter/Niagara/NS_Splatter_Directional_02_Decal",
+      "frame_directory": "frames/RealisticBlood_NS_Splatter_Directional_02_Decal",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 360,
+        "radius_godot_m": 3.6,
+        "height_offset_cm": 300,
+        "height_offset_godot_m": 3.0,
+        "pitch_degrees": -39.80557109226519,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0
+      ],
+      "trigger_timestamps_seconds": [
+        0.0
+      ],
+      "floor_z_cm": -55,
+      "floor_width_cm": 400,
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/RealisticBlood/Splatter/Niagara/NS_Splatter_Directional_02_Decal.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 43,
+      "id": "RealisticBlood_NS_Splatter_Omni_01_Decal",
+      "pack": "RealisticBlood",
+      "asset_name": "NS_Splatter_Omni_01_Decal",
+      "title": "Splatter Omni 01 Decal",
+      "ue_object_path": "/Game/RealisticBlood/Splatter/Niagara/NS_Splatter_Omni_01_Decal.NS_Splatter_Omni_01_Decal",
+      "bundle_key": "RealisticBlood/Splatter/Niagara/NS_Splatter_Omni_01_Decal",
+      "frame_directory": "frames/RealisticBlood_NS_Splatter_Omni_01_Decal",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 210,
+        "radius_godot_m": 2.1,
+        "height_offset_cm": 180,
+        "height_offset_godot_m": 1.8,
+        "pitch_degrees": -40.60129464500447,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0
+      ],
+      "trigger_timestamps_seconds": [
+        0.0
+      ],
+      "floor_z_cm": -55,
+      "floor_width_cm": 400,
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/RealisticBlood/Splatter/Niagara/NS_Splatter_Omni_01_Decal.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 44,
+      "id": "RealisticBlood_NS_Splatter_Omni_02_Decal",
+      "pack": "RealisticBlood",
+      "asset_name": "NS_Splatter_Omni_02_Decal",
+      "title": "Splatter Omni 02 Decal",
+      "ue_object_path": "/Game/RealisticBlood/Splatter/Niagara/NS_Splatter_Omni_02_Decal.NS_Splatter_Omni_02_Decal",
+      "bundle_key": "RealisticBlood/Splatter/Niagara/NS_Splatter_Omni_02_Decal",
+      "frame_directory": "frames/RealisticBlood_NS_Splatter_Omni_02_Decal",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 210,
+        "radius_godot_m": 2.1,
+        "height_offset_cm": 180,
+        "height_offset_godot_m": 1.8,
+        "pitch_degrees": -40.60129464500447,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0
+      ],
+      "trigger_timestamps_seconds": [
+        0.0
+      ],
+      "floor_z_cm": -55,
+      "floor_width_cm": 400,
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/RealisticBlood/Splatter/Niagara/NS_Splatter_Omni_02_Decal.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 45,
+      "id": "RealisticBlood_NS_Splatter_Omni_03_Decal",
+      "pack": "RealisticBlood",
+      "asset_name": "NS_Splatter_Omni_03_Decal",
+      "title": "Splatter Omni 03 Decal",
+      "ue_object_path": "/Game/RealisticBlood/Splatter/Niagara/NS_Splatter_Omni_03_Decal.NS_Splatter_Omni_03_Decal",
+      "bundle_key": "RealisticBlood/Splatter/Niagara/NS_Splatter_Omni_03_Decal",
+      "frame_directory": "frames/RealisticBlood_NS_Splatter_Omni_03_Decal",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 210,
+        "radius_godot_m": 2.1,
+        "height_offset_cm": 180,
+        "height_offset_godot_m": 1.8,
+        "pitch_degrees": -40.60129464500447,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0
+      ],
+      "trigger_timestamps_seconds": [
+        0.0
+      ],
+      "floor_z_cm": -55,
+      "floor_width_cm": 400,
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/RealisticBlood/Splatter/Niagara/NS_Splatter_Omni_03_Decal.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 46,
+      "id": "RealisticBlood_NS_Splatter_Omni_04_Decal",
+      "pack": "RealisticBlood",
+      "asset_name": "NS_Splatter_Omni_04_Decal",
+      "title": "Splatter Omni 04 Decal",
+      "ue_object_path": "/Game/RealisticBlood/Splatter/Niagara/NS_Splatter_Omni_04_Decal.NS_Splatter_Omni_04_Decal",
+      "bundle_key": "RealisticBlood/Splatter/Niagara/NS_Splatter_Omni_04_Decal",
+      "frame_directory": "frames/RealisticBlood_NS_Splatter_Omni_04_Decal",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 360,
+        "radius_godot_m": 3.6,
+        "height_offset_cm": 300,
+        "height_offset_godot_m": 3.0,
+        "pitch_degrees": -39.80557109226519,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0
+      ],
+      "trigger_timestamps_seconds": [
+        0.0
+      ],
+      "floor_z_cm": -55,
+      "floor_width_cm": 400,
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/RealisticBlood/Splatter/Niagara/NS_Splatter_Omni_04_Decal.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 47,
+      "id": "RealisticBlood_NS_Stab_High",
+      "pack": "RealisticBlood",
+      "asset_name": "NS_Stab_High",
+      "title": "Stab High",
+      "ue_object_path": "/Game/RealisticBlood/Stab/Niagara/NS_Stab_High.NS_Stab_High",
+      "bundle_key": "RealisticBlood/Stab/Niagara/NS_Stab_High",
+      "frame_directory": "frames/RealisticBlood_NS_Stab_High",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 230,
+        "radius_godot_m": 2.3,
+        "height_offset_cm": 125,
+        "height_offset_godot_m": 1.25,
+        "pitch_degrees": -28.523118606312032,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0,
+        45,
+        90
+      ],
+      "trigger_timestamps_seconds": [
+        0.0,
+        1.5,
+        3.0
+      ],
+      "floor_z_cm": -55,
+      "floor_width_cm": 400,
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/RealisticBlood/Stab/Niagara/NS_Stab_High.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 48,
+      "id": "RealisticBlood_NS_Stab_Low",
+      "pack": "RealisticBlood",
+      "asset_name": "NS_Stab_Low",
+      "title": "Stab Low",
+      "ue_object_path": "/Game/RealisticBlood/Stab/Niagara/NS_Stab_Low.NS_Stab_Low",
+      "bundle_key": "RealisticBlood/Stab/Niagara/NS_Stab_Low",
+      "frame_directory": "frames/RealisticBlood_NS_Stab_Low",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 230,
+        "radius_godot_m": 2.3,
+        "height_offset_cm": 125,
+        "height_offset_godot_m": 1.25,
+        "pitch_degrees": -28.523118606312032,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0,
+        45,
+        90
+      ],
+      "trigger_timestamps_seconds": [
+        0.0,
+        1.5,
+        3.0
+      ],
+      "floor_z_cm": -55,
+      "floor_width_cm": 400,
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/RealisticBlood/Stab/Niagara/NS_Stab_Low.tres",
+      "verified_frame_count": 150
+    },
+    {
+      "order": 49,
+      "id": "RealisticBlood_NS_Stab_Med",
+      "pack": "RealisticBlood",
+      "asset_name": "NS_Stab_Med",
+      "title": "Stab Medium",
+      "ue_object_path": "/Game/RealisticBlood/Stab/Niagara/NS_Stab_Med.NS_Stab_Med",
+      "bundle_key": "RealisticBlood/Stab/Niagara/NS_Stab_Med",
+      "frame_directory": "frames/RealisticBlood_NS_Stab_Med",
+      "frame_pattern": "frame_%04d.png",
+      "frame_count": 150,
+      "effect_origin_ue_cm": [
+        0,
+        0,
+        0
+      ],
+      "effect_origin_godot_m": [
+        0,
+        0,
+        0
+      ],
+      "camera": {
+        "center_ue_cm": [
+          0,
+          0,
+          0
+        ],
+        "center_godot_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_cm": 230,
+        "radius_godot_m": 2.3,
+        "height_offset_cm": 125,
+        "height_offset_godot_m": 1.25,
+        "pitch_degrees": -28.523118606312032,
+        "start_angle_degrees": 90,
+        "angular_speed_degrees_per_second": 72,
+        "horizontal_fov_degrees": 76.7244737832658,
+        "vertical_fov_degrees": 48
+      },
+      "lighting": "studio",
+      "trigger_frames": [
+        0,
+        45,
+        90
+      ],
+      "trigger_timestamps_seconds": [
+        0.0,
+        1.5,
+        3.0
+      ],
+      "floor_z_cm": -55,
+      "floor_width_cm": 400,
+      "bundle_plan": "res://.godot/beam_blood_comparison/bundle/plans/RealisticBlood/Stab/Niagara/NS_Stab_Med.tres",
+      "verified_frame_count": 150
+    }
+  ],
+  "verified_total_frame_count": 7350
+}

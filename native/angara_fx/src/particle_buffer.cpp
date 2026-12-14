@@ -241,7 +241,8 @@ Dictionary NBNativeParticleBuffer::snapshot(bool include_raw_fields) const {
     if (projector.is_null()) {
         Dictionary result;
         TypedArray<String> errors;
-        errors.append("Uninitialized resident particle buffer.");
+        if (!templates.is_empty())
+            errors.append("Uninitialized resident particle buffer.");
         result["errors"] = errors;
         result["particles"] = Array();
         return result;
@@ -271,7 +272,7 @@ Ref<NBNativeParticleView> NBNativeParticleBuffer::get_view() const {
     ensure_dataset_materialized();
     cached_view = NBNativeVMParticles::create_view(dataset, templates, variables, update_indices, update_counts,
                                                    has_metadata_attributes);
-    if (projector.is_null()) cached_view->add_error("Uninitialized resident particle buffer.");
+    if (projector.is_null() && !templates.is_empty()) cached_view->add_error("Uninitialized resident particle buffer.");
     return cached_view;
 }
 Array NBNativeParticleBuffer::metadata_rows() const {

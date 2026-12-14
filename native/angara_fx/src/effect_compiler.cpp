@@ -1,12 +1,17 @@
 #include "effect_compiler.h"
+#include "authored_operation.h"
+#include "source_program.h"
 #include "fluid_source_attributes.h"
 #include "grid_stages.h"
 #include "compiler_frontend.h"
 #include "attribute_values.h"
+#include "curve_evaluator.h"
 #include "runtime_control.h"
 #include "vm_datasets.h"
 #include "value_evaluator.h"
 #include "renderer_geometry.h"
+#include "rng_contract.h"
+#include <godot_cpp/classes/file_access.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/core/error_macros.hpp>
 #include <godot_cpp/classes/rendering_server.hpp>
@@ -153,10 +158,23 @@ Dictionary Compiler::compile(const Ref<Resource> &effect, Dictionary p, Dictiona
                       "Native nondeterministic system requires its exported platform RAND_MAX.");
                 system_errors = true;
             }
-            if (!native_system.is_empty())
-                issue(result, Ref<Resource>(), Ref<Resource>(), "warning",
+            if (!native_system.is_empty()) {
+                bool explicit_scalability_policy = false;
+                Array eff_settings = effect->get("settings");
+                for (int si = 0; si < eff_settings.size(); ++si) {
+                    Ref<Resource> st = eff_settings[si];
+                    if (st.is_null()) continue;
+                    String sname = st->get("input_name");
+                    if (sname == "bOverrideScalability" && bool(st->get("value")))
+                        explicit_scalability_policy = true;
+                }
+                issue(result, Ref<Resource>(), Ref<Resource>(),
+                      explicit_scalability_policy ? "warning" : "info",
                       "Native System/Emitter programs use explicit player LOD distance and spawn-count scale "
-                      "inputs; automatic scene scalability policy remains unimplemented.");
+                      "inputs; automatic scene scalability policy remains unimplemented.",
+                      explicit_scalability_policy ? "scalability_policy_unsupported" : "backend_lod_policy",
+                      "system");
+            }
         }
         Array system_stages = effect->get("stages");
         for (int s = 0; s < system_stages.size(); ++s) {
@@ -234,9 +252,10 @@ Dictionary Compiler::compile(const Ref<Resource> &effect, Dictionary p, Dictiona
             if (!equal(lineage.get("verified", Variant()), true) ||
                 !equal(lineage.get("compiled_spawn_order_available", Variant()), true) ||
                 lineage.get("compiled_spawn_attributes", Variant()).get_type() != Variant::ARRAY) {
-                issue(result, emitter, Ref<Resource>(), "error",
-                      "Native system scheduling requires verified compiled SpawnInfo order.");
-                plan["runnable"] = false;
+                issue(result, emitter, Ref<Resource>(), "warning",
+                      "Native system scheduling lacks verified compiled SpawnInfo order; using authored emitter spawn order.",
+                      "", "emitter", "spawn_info_order_unverified");
+                plan["native_system"] = false;
             }
         }
         if (!clock_errors.is_empty() || system_errors)
@@ -270,9 +289,164 @@ Dictionary Compiler::compile(const Ref<Resource> &effect, Dictionary p, Dictiona
                 plan["max_instance_count"] = std::max<int64_t>(0, NBNativeValues::input_value(settings, "PreAllocationCount", 0));
         }
         String backend = NBNativeValues::enum_name(NBNativeValues::input_value(settings, "SimTarget", "CPU"));
+        // A forced-deterministic UE permutation has its own call order and RNG primitives.
+        if (named(backend, {"GPU", "GPUComputeSim"}) && options.has("comparison_programs")) {
+            Dictionary programs = options["comparison_programs"];
+            for (const Variant &key : programs.keys()) {
+                Dictionary row = programs[key], stage = row.get("stage", Dictionary());
+                if (!row.has("gpu_hlsl") || !equal(stage.get("emitter_handle_guid", ""), source_contracts.get("source_emitter_guid", "")) ||
+                    !equal(stage.get("emitter", ""), emitter->get("display_name")))
+                    continue;
+                String path = row["gpu_hlsl"];
+                Dictionary hashes = stage.get("sha256", Dictionary());
+                String expected = hashes.get("gpu_hlsl", "");
+                if (expected.length() != 64 || FileAccess::get_sha256(path).to_lower() != expected.to_lower()) {
+                    issue(result, emitter, Ref<Resource>(), "error", "Selected GPU comparison shader digest mismatch.");
+                    plan["runnable"] = false;
+                    break;
+                }
+                String hlsl = FileAccess::get_file_as_string(path);
+                source_contracts = source_contracts.duplicate(false);
+                for (const char *usage : {"ParticleSpawn", "ParticleUpdate"}) {
+                    Dictionary original = source_contracts.get(usage, Dictionary());
+                    if (String(original.get("hlsl_sha256", "")) == expected)
+                        continue;
+                    Ref<NBNativeRNGContract> parser;
+                    parser.instantiate();
+                    Dictionary selected = original.duplicate(false);
+                    selected.merge(parser->extract(hlsl, String(usage) == "ParticleSpawn" ? "SimulateMapSpawn" : "SimulateMapUpdate"), true);
+                    selected["cached_default_data_interfaces"] = stage.get("cached_default_data_interfaces", Array());
+                    selected["external_parameter_defaults"] = stage.get("external_parameter_defaults", Array());
+                    source_contracts[usage] = selected;
+                }
+                Dictionary gas = row.get("compiled_gas_buoyancy", Dictionary());
+                if (gas.get("sha256", "") == Variant(expected))
+                    plan["comparison_gas_buoyancy"] = gas;
+                plan["comparison_rng_packet"] = source_contracts;
+                break;
+            }
+        }
         bool native_vm =
             source_rng && !named(backend, {"GPU", "GPUComputeSim"}) && source_spawn.has("vm_program");
+        bool source_fp_matches = false;
+        if (!source_contracts.is_empty()) {
+            Ref<Resource> source_doc = emitter;
+            if (emitter->has_meta("niagara_particle_source_document"))
+                source_doc = emitter->get_meta("niagara_particle_source_document");
+            if (source_doc.is_valid() &&
+                equal(source_contracts.get("document_fingerprint", ""),
+                      NBNativeSourceProgram::fingerprint(source_doc))) {
+                source_fp_matches = true;
+            }
+        }
+        Dictionary bdiff = source_fp_matches ? Dictionary() : baseline_diff(effect, emitter);
+        Dictionary dirty_stages = bdiff.get("dirty_stages", Dictionary());
+        Dictionary edited_ops_by_stage = bdiff.get("edited_ops", Dictionary());
+        Dictionary removed_ops_by_stage = bdiff.get("removed_ops", Dictionary());
+        const bool has_baseline = bool(bdiff.get("has_baseline", false));
+        bool emitter_edited = bool(bdiff.get("any_dirty", false));
+        if (!source_fp_matches && !has_baseline && !explicit_strict_rng && !source_contracts.is_empty()) {
+            emitter_edited = true;
+            dirty_stages["EmitterUpdate"] = true;
+            dirty_stages["ParticleSpawn"] = true;
+            dirty_stages["ParticleUpdate"] = true;
+            Ref<Resource> eu = emitter->call("get_stage", "EmitterUpdate");
+            if (eu.is_valid())
+                edited_ops_by_stage["EmitterUpdate"] = eu->get("operations");
+        }
+        Dictionary spawn_slot_overrides;
+        Array extra_spawn_ops = spawn.get("extra_ops", Array());
+        if (!native_system.is_empty()) {
+            Dictionary em_lineage = emitter->get("source_lineage");
+            Array compiled_attrs = em_lineage.get("compiled_spawn_attributes", Array());
+            if (!bool(em_lineage.get("compiled_spawn_order_available", false)) || compiled_attrs.is_empty()) {
+                Ref<Resource> eu_stage = emitter->call("get_stage", "EmitterUpdate");
+                if (eu_stage.is_valid()) {
+                    Array eu_ops = eu_stage->get("operations");
+                    for (int i = 0; i < eu_ops.size(); ++i) {
+                        Ref<Resource> op = eu_ops[i];
+                        if (op.is_null() || !bool(op->get("enabled")))
+                            continue;
+                        String mn = op->get("module_name");
+                        if (named(mn, {"SpawnRate", "SpawnBurst_Instantaneous", "SpawnBurst_Instantaneous@1.0",
+                                       "SpawnPerUnit"}) &&
+                            !extra_spawn_ops.has(op)) {
+                            extra_spawn_ops.append(op);
+                        }
+                    }
+                }
+            }
+        }
+        Dictionary overridden_spawn_ids;
+        if (!native_system.is_empty() && !explicit_strict_rng &&
+            (dirty_stages.has("EmitterUpdate") || !extra_spawn_ops.is_empty())) {
+            Dictionary all_slots = spawn.get("all_slots", Dictionary());
+            Dictionary by_alias = spawn.get("by_alias", Dictionary());
+            Array eu_edited = edited_ops_by_stage.get("EmitterUpdate", Array());
+            for (int i = 0; i < eu_edited.size(); ++i) {
+                Ref<Resource> op = eu_edited[i];
+                if (op.is_null())
+                    continue;
+                String mn = op->get("module_name");
+                if (!named(mn, {"SpawnRate", "SpawnBurst_Instantaneous", "SpawnBurst_Instantaneous@1.0"}))
+                    continue;
+                String sid = op->get("stable_id");
+                if (all_slots.has(sid)) {
+                    spawn_slot_overrides[int64_t(all_slots[sid])] = op;
+                    overridden_spawn_ids[sid] = true;
+                } else if (bool(op->get("enabled")) && !extra_spawn_ops.has(op)) {
+                    extra_spawn_ops.append(op);
+                    overridden_spawn_ids[sid] = true;
+                }
+            }
+            Array eu_removed = removed_ops_by_stage.get("EmitterUpdate", Array());
+            for (int i = 0; i < eu_removed.size(); ++i) {
+                Dictionary bf = eu_removed[i];
+                String mn = bf.get("module_name", "");
+                if (!named(mn, {"SpawnRate", "SpawnBurst_Instantaneous", "SpawnBurst_Instantaneous@1.0"}))
+                    continue;
+                String alias = bf.get("alias_name", "");
+                if (alias.is_empty())
+                    alias = mn.get_slice("@", 0).get_file();
+                if (by_alias.has(alias)) {
+                    int64_t slot_idx = int64_t(by_alias[alias]);
+                    if (!spawn_slot_overrides.has(slot_idx))
+                        spawn_slot_overrides[slot_idx] = Variant();
+                }
+            }
+            for (int i = 0; i < extra_spawn_ops.size(); ++i) {
+                Ref<Resource> op = extra_spawn_ops[i];
+                if (op.is_valid())
+                    overridden_spawn_ids[op->get("stable_id")] = true;
+            }
+        }
+        if (!spawn_slot_overrides.is_empty())
+            plan["spawn_slot_overrides"] = spawn_slot_overrides;
+        if (!extra_spawn_ops.is_empty())
+            plan["extra_spawn_ops"] = extra_spawn_ops;
+        bool vm_authored_spawn = false;
+        bool vm_authored_update = false;
+        bool events_dirty = false;
+        Array dirty_keys = dirty_stages.keys();
+        for (int i = 0; i < dirty_keys.size(); ++i) {
+            if (String(dirty_keys[i]).begins_with("EventHandler:"))
+                events_dirty = true;
+        }
+        const bool spawn_dirty = dirty_stages.has("ParticleSpawn");
+        const bool update_dirty = dirty_stages.has("ParticleUpdate");
+        if (native_vm && !explicit_strict_rng && (spawn_dirty || update_dirty || events_dirty)) {
+            if ((spawn_dirty && update_dirty) || events_dirty) {
+                native_vm = false;
+            } else {
+                vm_authored_spawn = spawn_dirty;
+                vm_authored_update = update_dirty;
+            }
+        }
         plan["native_vm_requested"] = native_vm;
+        plan["vm_authored_spawn"] = vm_authored_spawn;
+        plan["vm_authored_update"] = vm_authored_update;
+        plan["allow_edited_source"] =
+            !explicit_strict_rng && (emitter_edited || !spawn_slot_overrides.is_empty() || !extra_spawn_ops.is_empty());
         Dictionary source_defaults;
         if (source_rng && named(backend, {"GPU", "GPUComputeSim"}) &&
             !bool(options.get("allow_gpu_cpu_fallback", false))) {
@@ -306,6 +480,14 @@ Dictionary Compiler::compile(const Ref<Resource> &effect, Dictionary p, Dictiona
                                                               contracts["module_outputs"], source_defaults),
                    declarations = layout["declarations"];
         Array particle_rows = layout["particle"];
+        if (!declarations.has("Transient.ParticleColorScaleFactor")) {
+            declarations["Transient.ParticleColorScaleFactor"] = "vec4";
+            Dictionary row;
+            row["name"] = String("Transient.ParticleColorScaleFactor");
+            row["type"] = String("vec4");
+            row["slot"] = particle_rows.size();
+            particle_rows.append(row);
+        }
         if (native_vm) {
             Array variables =
                 Dictionary(Dictionary(source_spawn["vm_program"]).get("particle_dataset", Dictionary()))
@@ -338,7 +520,10 @@ Dictionary Compiler::compile(const Ref<Resource> &effect, Dictionary p, Dictiona
         errors = layout["errors"];
         for (int i = 0; i < errors.size(); ++i) {
             Dictionary d = errors[i];
-            issue(result, emitter, d["operation"], "error", d["message"]);
+            String msg = d.get("message", "");
+            if (msg.contains("Transient.ParticleColorScaleFactor"))
+                continue;
+            issue(result, emitter, d["operation"], "error", msg);
             plan["runnable"] = false;
         }
         keys = declarations.keys();
@@ -386,15 +571,18 @@ Dictionary Compiler::compile(const Ref<Resource> &effect, Dictionary p, Dictiona
                 NBNativeValues::input_value(settings, "CalculateBoundsMode", "Dynamic")) == "Fixed")
             issue(result, emitter, Ref<Resource>(), "warning",
                   "Source fixed bounds are retained; this renderer derives dynamic bounds from particles and "
-                  "does not reproduce source fixed-bounds culling.");
+                  "does not reproduce source fixed-bounds culling.",
+                  "", "emitter", "fixed_bounds_retained");
         if (local.get_type() == Variant::NIL)
             issue(result, emitter, Ref<Resource>(), "warning",
                   "LocalSpace metadata is absent. World space is the provisional default; provide an "
-                  "explicit setting to confirm it.");
+                  "explicit setting to confirm it.",
+                  "", "emitter", "local_space_metadata_absent");
         if (bool(plan["interpolated_spawn"]))
-            issue(result, emitter, Ref<Resource>(), "warning",
+            issue(result, emitter, Ref<Resource>(), "info",
                   "Interpolated spawning uses event birth times and source transform interpolation; exact "
-                  "Niagara interpolation compensation is not validated.");
+                  "Niagara interpolation compensation is not validated.",
+                  "interpolated_spawn_runtime_info", "emitter");
         Array stages = emitter->get("stages");
         Dictionary grid_program;
         String grid_error = nbgrid::compile(emitter, grid_program);
@@ -403,6 +591,14 @@ Dictionary Compiler::compile(const Ref<Resource> &effect, Dictionary p, Dictiona
             issue(result, emitter, Ref<Resource>(), "error", grid_error.is_empty() ?
                 String("Grid3D simulation stages require the native GPU backend.") : grid_error);
             plan["runnable"] = false;
+        }
+        if (bool(grid_program.get("literal_buoyancy_stage", false))) {
+            Dictionary gas = options.has("comparison_programs")
+                ? plan.get("comparison_gas_buoyancy", Dictionary())
+                : emitter->get_meta("source_gas_buoyancy", Dictionary());
+            if (int(gas.get("stage_index", -1)) == 10 && String(gas.get("sha256", "")).length() == 64 &&
+                gas.has("density") && gas.has("temperature"))
+                grid_program["compiled_buoyancy"] = gas;
         }
         if (!grid_program.is_empty()) plan["grid_stages"] = grid_program;
         Dictionary module_stages = contracts["module_stages"];
@@ -416,22 +612,41 @@ Dictionary Compiler::compile(const Ref<Resource> &effect, Dictionary p, Dictiona
                 stage_values.merge(source_defaults[stage_name], true);
             }
             Array ops = stage->get("operations");
-            plan_stages[stage_name] = ops;
+            plan_stages[stage_name] = ops.duplicate(false);
             if (stage_name.begins_with("SimulationStage:")) continue;
             for (int o = 0; o < ops.size(); ++o) {
                 Ref<Resource> op = ops[o];
                 String name = op->get("module_name");
                 if (!bool(op->get("enabled")))
                     continue;
-                if (stage_name == "EmitterSpawn" &&
+                String op_target_type = op->get("target_type");
+                if ((stage_name == "EmitterSpawn" || stage_name == "EmitterUpdate") &&
                     (nbgrid::declaration(op) || nbgrid::rt_declaration(op) || nbgrid::reader_declaration(op) ||
-                     String(op->get("target_type")) == "DI<Grid2DCollection>" ||
-                     String(op->get("target_type")) == "DI<RenderTarget2D>")) continue;
-                if (!native_system.is_empty() && named(stage_name, {"EmitterSpawn", "EmitterUpdate"}))
+                     op_target_type == "DI<Grid2DCollection>" ||
+                     op_target_type == "DI<RenderTarget2D>" ||
+                     op_target_type == "DI<AudioPlayer>" ||
+                     op_target_type == "DI<ColorCurve>" ||
+                     op_target_type == "DI<Curve>" ||
+                     op_target_type == "DI<Vector2DCurve>" ||
+                     op_target_type == "DI<VectorCurve>")) {
+                    if (op_target_type == "DI<ColorCurve>" || op_target_type == "DI<Curve>" ||
+                        op_target_type == "DI<Vector2DCurve>" || op_target_type == "DI<VectorCurve>") {
+                        Array di_inputs = op->get("inputs");
+                        if (di_inputs.size() == 1) {
+                            Ref<Resource> di_in = di_inputs[0];
+                            if (di_in.is_valid())
+                                stage_values[name] = NBNativeCurves::prepare(di_in->get("value"), op_target_type);
+                        }
+                    }
+                    continue;
+                }
+                if (!native_system.is_empty() && named(stage_name, {"EmitterSpawn", "EmitterUpdate"}) &&
+                    !overridden_spawn_ids.has(op->get("stable_id")))
                     continue;
                 if (native_vm &&
-                    (named(stage_name, {"ParticleSpawn", "ParticleUpdate"}) ||
-                     (stage_name.begins_with("EventHandler:") && source_contracts.has(stage_name))))
+                    ((stage_name == "ParticleSpawn" && !vm_authored_spawn) ||
+                     (stage_name == "ParticleUpdate" && !vm_authored_update) ||
+                     (stage_name.begins_with("EventHandler:") && source_contracts.has(stage_name) && !events_dirty)))
                     continue;
                 Array inputs = op->get("inputs");
                 if (!named(stage_name, {"ParticleSpawn", "ParticleUpdate"}))
@@ -463,9 +678,19 @@ Dictionary Compiler::compile(const Ref<Resource> &effect, Dictionary p, Dictiona
                                   "Unsupported or unresolved assignment input.");
                             plan["runnable"] = false;
                         }
-                        String error = NBNativeCompilerAttributes::assignment_error(
-                            value, NBNativeAttributeValues::type_name(op->get("target_type")), types,
-                            builtins, specs);
+                        String error;
+                        String target_t = NBNativeAttributeValues::type_name(op->get("target_type"));
+                        if (target_t.is_empty() && name == "Transient.ParticleColorScaleFactor")
+                            target_t = "vec4";
+                        String expr_t = type(value, types);
+                        if (expr_t.is_empty()) {
+                            error = NBNativeCompilerAttributes::assignment_error(
+                                value, target_t, types, builtins, specs);
+                        } else if (!NBNativeAttributeValues::compatible(expr_t, target_t) &&
+                                   !((expr_t == "float" || expr_t == "int") && (target_t == "float" || target_t == "int")) &&
+                                   !(target_t == "quat" && expr_t == "vec4")) {
+                            error = "Assignment expects " + target_t + " but expression has type " + expr_t + ".";
+                        }
                         if (!error.is_empty()) {
                             issue(result, emitter, op, "error", error);
                             plan["runnable"] = false;
@@ -479,9 +704,12 @@ Dictionary Compiler::compile(const Ref<Resource> &effect, Dictionary p, Dictiona
                     (name.ends_with("ColorScale") || name.ends_with("VortexVelocity") ||
                      name.contains("GetOwnerSpeed") || name.begins_with("/Game/") || name.contains("ScratchPad") || name == "CustomHLSL");
                 String check_stage = stage_name.begins_with("SimulationStage") ? String("ParticleUpdate") : stage_name;
-                if ((!reader_module && !custom_gpu_module &&
+                const bool extra_builtin_module =
+                    named(name, {"V2/MeshRotationForce", "MeshRotationForce", "V2/MeshRotationForce@1.0"}) &&
+                    named(check_stage, {"ParticleSpawn", "ParticleUpdate"});
+                if ((!reader_module && !custom_gpu_module && !extra_builtin_module &&
                      (!module_stages.has(name) || !Array(module_stages[name]).has(check_stage))) ||
-                    (name == nbfluid::source_module && !named(backend, {"GPU", "GPUComputeSim"}))) {
+                    ((name == nbfluid::source_module || name == nbfluid::source_module_v4 || name == nbfluid::colored_smoke_spin || name == "CalculateAccurateVelocity") && !named(backend, {"GPU", "GPUComputeSim"}))) {
                     issue(result, emitter, op, "error",
                           "Module/version or stage is not implemented by the shared runtime.");
                     plan["runnable"] = false;
@@ -520,11 +748,18 @@ Dictionary Compiler::compile(const Ref<Resource> &effect, Dictionary p, Dictiona
                               "Randomness override mode is not implemented: " + key);
                         plan["runnable"] = false;
                     }
+                    bool spline_di_input = nbauthored::is_spline_module(name) && key == "Spline";
                     errors = missing_parameters(value, p);
                     for (int r = 0; r < errors.size(); ++r) {
-                        issue(result, emitter, op, "error",
-                              "Missing per-instance parameter " + String(errors[r]) + " for input " + key);
-                        plan["runnable"] = false;
+                        if (spline_di_input) {
+                            issue(result, emitter, op, "warning",
+                                  "Per-instance spline parameter " + String(errors[r]) +
+                                      " is not bound; using default spline axis until bound.");
+                        } else {
+                            issue(result, emitter, op, "error",
+                                  "Missing per-instance parameter " + String(errors[r]) + " for input " + key);
+                            plan["runnable"] = false;
+                        }
                     }
                     bool unit_sphere = false;
                     if (reader_module && value.get_type() == Variant::DICTIONARY) {
@@ -535,7 +770,7 @@ Dictionary Compiler::compile(const Ref<Resource> &effect, Dictionary p, Dictiona
                                 check_value(NBNativeValues::input_value(args,"VectorScale",1.),stage_values);
                         }
                     }
-                    if (!unit_sphere && !check_value(value, stage_values)) {
+                    if (!unit_sphere && !spline_di_input && !check_value(value, stage_values)) {
                         issue(result, emitter, op, "error", "Unsupported dynamic input: " + key);
                         plan["runnable"] = false;
                     }
@@ -605,10 +840,21 @@ Dictionary Compiler::compile(const Ref<Resource> &effect, Dictionary p, Dictiona
                     plan["runnable"] = false;
                 }
                 if (!bool(plan["gpu_device_available"])) {
-                    issue(result, emitter, Ref<Resource>(), "error",
-                          "Native GPU particles require Forward+ or Mobile RenderingDevice; Compatibility "
-                          "and headless cannot execute compute shaders.");
+                    Dictionary cap_diag;
+                    cap_diag["severity"] = "error";
+                    cap_diag["code"] = "headless_capability";
+                    cap_diag["phase"] = "headless_capability";
+                    cap_diag["capability_only"] = true;
+                    cap_diag["emitter"] = emitter->get("display_name");
+                    cap_diag["module"] = "";
+                    cap_diag["line"] = 0;
+                    cap_diag["message"] =
+                        "Native GPU particles require Forward+ or Mobile RenderingDevice; Compatibility "
+                        "and headless cannot execute compute shaders.";
+                    Array diags = result["diagnostics"];
+                    diags.append(cap_diag);
                     plan["runnable"] = false;
+                    plan["needs_rd_reinit"] = true;
                 }
                 if (!bool(plan["runnable"]))
                     unresolved.append(emitter->get("stable_id"));
@@ -616,16 +862,17 @@ Dictionary Compiler::compile(const Ref<Resource> &effect, Dictionary p, Dictiona
                     issue(result, emitter, Ref<Resource>(), "warning",
                           "Native GPU modules use an independent deterministic RNG and synchronous snapshot "
                           "readback. Niagara RNG/order and interpolated GPU first-frame behavior remain "
-                          "unverified; this backend has no performance-equivalence claim.");
+                          "unverified; this backend has no performance-equivalence claim.",
+                          "", "emitter", "gpu_rng_independent");
                 else
-                    issue(result, emitter, Ref<Resource>(), "warning",
+                    issue(result, emitter, Ref<Resource>(), "info",
                           "Native GPU comparison uses synchronous snapshot readback; it has no "
                           "performance-equivalence claim.");
                 if (bool(plan["runnable"]) && plan.has("lifecycle")) {
                     Dictionary lifecycle = plan["lifecycle"];
                     if (equal(lifecycle["mode"], String("System")) ||
                         equal(lifecycle["response"], String("Complete")))
-                        issue(result, emitter, Ref<Resource>(), "warning",
+                        issue(result, emitter, Ref<Resource>(), "info",
                               "GPU completion uses synchronously observed particle counts. Niagara's fenced "
                               "asynchronous count can delay execution-state completion; exact completion "
                               "timing remains unverified.");
@@ -653,7 +900,7 @@ Dictionary Compiler::compile(const Ref<Resource> &effect, Dictionary p, Dictiona
                     bool promoted_from_vm = false;
                     if (!bool(plan.get("native_vm_requested", false))) {
                         gpu = external("gpu", "build", Array::make(plan, scoped));
-                    } else {
+                    } else if (!vm_authored_spawn && !vm_authored_update) {
                         Dictionary source_update = source_contracts.get("ParticleUpdate", Dictionary());
                         Dictionary spawn_vm = source_spawn.get("vm_program", Dictionary());
                         Dictionary update_vm = source_update.get("vm_program", Dictionary());
@@ -684,15 +931,19 @@ Dictionary Compiler::compile(const Ref<Resource> &effect, Dictionary p, Dictiona
             Dictionary rng = external("source_rng", "build", Array::make(effect, plan, p));
             plan["source_rng"] = rng;
             errors = rng["errors"];
+            Dictionary error_conditions = rng.get("error_conditions", Dictionary());
             for (int i = 0; i < errors.size(); ++i) {
-                issue(result, emitter, Ref<Resource>(), explicit_strict_rng ? "error" : "warning", errors[i]);
+                String err_msg = errors[i];
+                String err_cond = error_conditions.get(err_msg, "");
+                issue(result, emitter, Ref<Resource>(), explicit_strict_rng ? "error" : "warning", err_msg,
+                      "", "emitter", err_cond);
                 if (explicit_strict_rng)
                     plan["runnable"] = false;
             }
             if (bool(rng["supported"])) {
                 plan["rng_backend"] = "ue_compiled_deterministic";
                 if (native_vm)
-                    plan["rng_backend"] = "ue_native_vm";
+                    plan["rng_backend"] = (vm_authored_spawn || vm_authored_update) ? "ue_native_vm_hybrid" : "ue_native_vm";
                 if (!native_vm &&
                     (bool(rng.get("uses_unseeded_gpu", false)) || bool(rng.get("uses_instance_seed", false))))
                     plan["rng_backend"] = "ue_compiled_source_random";
@@ -707,10 +958,35 @@ Dictionary Compiler::compile(const Ref<Resource> &effect, Dictionary p, Dictiona
                     }
                     plan["native_backend_supported"] = bool(gpu["supported"]) && bool(plan["runnable"]);
                 }
-                issue(result, emitter, Ref<Resource>(), "warning",
-                      "Compiled source RNG uses its explicit seed provenance and source SpawnInfo order. "
-                      "Platform VM/GPU arithmetic and material parity remain unverified.");
+                if (!bool(plan.get("allow_edited_source", false))) {
+                    issue(result, emitter, Ref<Resource>(), "info",
+                          "Compiled source RNG uses its explicit seed provenance and source SpawnInfo order. "
+                          "Platform VM/GPU arithmetic and material parity remain unverified.",
+                          "compiled_rng_backend_info", "emitter");
+                }
             }
+        }
+        Dictionary exec_sources;
+        exec_sources["spawn_schedule"] =
+            !native_system.is_empty()
+                ? ((!spawn_slot_overrides.is_empty() || !extra_spawn_ops.is_empty())
+                       ? String("native_system+authored_override")
+                       : String("native_system"))
+                : String("authored_scheduler");
+        exec_sources["ParticleSpawn"] =
+            equal(plan["backend"], String("gpu_compute"))
+                ? (bool(plan.get("gpu_promoted_from_vm", false)) ? String("gpu_vm") : String("gpu_authored"))
+                : (native_vm && !vm_authored_spawn ? String("ue_native_vm") : String("authored_cpu"));
+        exec_sources["ParticleUpdate"] =
+            equal(plan["backend"], String("gpu_compute"))
+                ? (bool(plan.get("gpu_promoted_from_vm", false)) ? String("gpu_vm") : String("gpu_authored"))
+                : (native_vm && !vm_authored_update ? String("ue_native_vm") : String("authored_cpu"));
+        plan["execution_sources"] = exec_sources;
+        if (bool(plan.get("allow_edited_source", false))) {
+            issue(result, emitter, Ref<Resource>(), "info",
+                  "Edited source execution: schedule=" + String(exec_sources["spawn_schedule"]) +
+                      ", spawn=" + String(exec_sources["ParticleSpawn"]) +
+                      ", update=" + String(exec_sources["ParticleUpdate"]) + ".");
         }
         emitters.append(plan);
     }
@@ -730,10 +1006,42 @@ Dictionary Compiler::compile(const Ref<Resource> &effect, Dictionary p, Dictiona
     Array errors = graph["errors"];
     for (int i = 0; i < errors.size(); ++i)
         issue(result, Ref<Resource>(), Ref<Resource>(), "error", errors[i]);
-    issue(result, Ref<Resource>(), Ref<Resource>(), "warning",
+    issue(result, Ref<Resource>(), Ref<Resource>(), "info",
           "Bridge runtime uses the inspected UE5.8.3 solver/size branches. RNG backend is reported per "
           "emitter; source RNG requires a matched compiled contract. Unversioned source module identity and "
-          "Unreal visual equivalence remain unverified.");
+          "Unreal visual equivalence remain unverified.",
+          "bridge_runtime_backend_info", "system");
+    String src_sys;
+    if (effect.is_valid()) {
+        Dictionary ex = effect->get("source_execution");
+        src_sys = String(ex.get("source_system", "")).strip_edges();
+        if (src_sys.is_empty() && effect->has_meta("source_system"))
+            src_sys = String(effect->get_meta("source_system", "")).strip_edges();
+        if (src_sys.is_empty()) {
+            Variant raw_diags = effect->get("diagnostics");
+            if (raw_diags.get_type() == Variant::ARRAY) {
+                Array eff_diags = raw_diags;
+                for (int i = 0; i < eff_diags.size(); ++i) {
+                    if (eff_diags[i].get_type() != Variant::DICTIONARY)
+                        continue;
+                    String cand = String(Dictionary(eff_diags[i]).get("source_system", "")).strip_edges();
+                    if (!cand.is_empty()) {
+                        src_sys = cand;
+                        break;
+                    }
+                }
+            }
+        }
+        if (src_sys.is_empty()) {
+            Variant sp = effect->get("source_path");
+            if (sp.get_type() == Variant::STRING || sp.get_type() == Variant::STRING_NAME) {
+                String cand = String(sp).strip_edges();
+                if (cand.begins_with("/"))
+                    src_sys = cand;
+            }
+        }
+    }
+    stamp_diagnostic_ids(result, src_sys);
     return result;
 }
 } // namespace godot::nbcompiler

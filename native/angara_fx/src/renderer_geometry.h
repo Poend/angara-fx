@@ -21,6 +21,13 @@ struct NBRendererRow;
 enum class NBFacingMode { Camera, Plane, Custom, Position, DistanceBlend, Unknown };
 enum class NBAlignmentMode { Unaligned, Velocity, Custom, Other };
 struct NBSpriteFrame {
+    // NiagaraSpriteVertexFactory selects the atlas frame before interpolation.
+    // Carry a discrete cell center through the varying so fragment floor() cannot
+    // round down to the preceding tile. Blended frames retain their fraction.
+    bool discrete_atlas = false;
+    double atlas_coordinate(double index) const {
+        return discrete_atlas ? Math::floor(index) + 0.5 : index;
+    }
     Transform3D space;
     Basis inverse, view, vector_transform;
     Vector3 camera_position, view_right, view_up, view_forward;
@@ -193,6 +200,7 @@ class NBNativeRendererGeometry : public RefCounted {
     static void prepare_composite(Node3D *host, const Ref<Script> &composer, const Ref<Script> &program,
                                   const Ref<Script> &composite_type);
     static void composite_unavailable(Node *host, const String &message);
+    static void sync_material_views(Node3D *host);
     static void synchronize_composite(Node3D *host, Camera3D *camera, const Ref<Script> &compiler,
                                       const Dictionary &builtins);
     static void release_lights(Node *host);

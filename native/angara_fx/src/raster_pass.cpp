@@ -61,8 +61,8 @@ void NBNativeRasterPass::_bind_methods() {
     ClassDB::bind_static_method("NBNativeRasterPass",
                                 D_METHOD("texture", "rd", "size", "format", "usage", "data"),
                                 &NBNativeRasterPass::texture, DEFVAL(TypedArray<PackedByteArray>()));
-    ClassDB::bind_static_method("NBNativeRasterPass", D_METHOD("sampler", "rd", "hints"),
-                                &NBNativeRasterPass::sampler);
+    ClassDB::bind_static_method("NBNativeRasterPass", D_METHOD("sampler", "rd", "hints", "max_anisotropy"),
+                                &NBNativeRasterPass::sampler, DEFVAL(0));
     ClassDB::bind_static_method("NBNativeRasterPass", D_METHOD("release", "rd", "resources"),
                                 &NBNativeRasterPass::release);
     ClassDB::bind_static_method("NBNativeRasterPass",
@@ -87,8 +87,7 @@ NBNativeRasterPass::NBNativeRasterPass() {
     view["nb_view_color_limit"] = 32256.;
     view["nb_integrated_fog"] = Vector4(0, 0, 0, 1);
     height_fog["nb_height_fog_enabled"] = false;
-    lighting_config["errors"] =
-        Array::make("Native lit surfaces require an exported scene lighting context.");
+    lighting_config = NBNativeLightingVolume::configuration(Ref<Resource>());
 }
 void NBNativeRasterPass::initialize_pass(bool surface, const Dictionary &types, const String &copy,
                                          const String &apply) {
@@ -167,6 +166,22 @@ Dictionary NBNativeRasterPass::statistics() {
     Dictionary result = report.duplicate(true);
     if (surface_mode) {
         result["submissions"] = submissions.size();
+        // Inspect the CPU-side submission alongside the last completed raster.
+        // A draw with no indices is omitted during submission, before preparation.
+        int64_t submitted = 0, indices = 0;
+        const Array keys = submissions.keys();
+        for (int n = 0; n < keys.size(); ++n) {
+            const Dictionary group = submissions[keys[n]];
+            const Array draws = group["draws"];
+            submitted += draws.size();
+            for (int i = 0; i < draws.size(); ++i) {
+                const Dictionary draw = draws[i];
+                const PackedInt32Array index_data = draw["indices"];
+                indices += index_data.size();
+            }
+        }
+        result["submitted_draws"] = submitted;
+        result["submitted_indices"] = indices;
         result["particle_lights"] = collect_lights().size();
     }
     return result;
@@ -188,9 +203,16 @@ void NBNativeRasterPass::release_gpu(RenderingDevice *rd) {
     retire_geometry(persistent, true);
     persistent.append_array(draw_samplers.values());
     draw_samplers.clear();
-    persistent.append_array(Array::make(distortion_framebuffer, distortion_offsets, distortion_color, apply_pipeline,
-                                       apply_shader, copy_pipeline, copy_shader, fallback));
-    distortion_framebuffer = distortion_offsets = distortion_color = RID();
+    if (distortion_framebuffer.is_valid()) {
+        Dictionary fb_owner;
+        fb_owner["framebuffer"] = distortion_framebuffer;
+        persistent.append(fb_owner);
+    }
+    persistent.append_array(Array::make(distortion_offsets, distortion_color, scene_copy_tex, scene_black_fallback,
+                                       apply_pipeline, apply_shader, copy_pipeline, copy_shader, fallback));
+    distortion_framebuffer = distortion_offsets = distortion_color = scene_copy_tex = scene_black_fallback = RID();
+    scene_copy_size = Vector2i();
+    scene_copy_format = RenderingDevice::DATA_FORMAT_MAX;
     // Dispose cached geometry bindings before their shaders.
     retired.append(persistent);
     release_all(rd, retired, gpu_programs, Array());
@@ -241,7 +263,7 @@ RID NBNativeRasterPass::texture(RenderingDevice *rd, const Vector2i &size, int64
     view.instantiate();
     return rd->texture_create(descriptor, view, data);
 }
-RID NBNativeRasterPass::sampler(RenderingDevice *rd, const String &hints) {
+RID NBNativeRasterPass::sampler(RenderingDevice *rd, const String &hints, int max_anisotropy) {
     Ref<RDSamplerState> value;
     value.instantiate();
     auto filter = hints.contains("filter_linear") ? RenderingDevice::SAMPLER_FILTER_LINEAR
@@ -260,16 +282,23 @@ RID NBNativeRasterPass::sampler(RenderingDevice *rd, const String &hints) {
     value->set_use_anisotropy(hints.contains("anisotropic"));
     int64_t level = ProjectSettings::get_singleton()->get_setting(
         "rendering/textures/default_filters/anisotropic_filtering_level", 2);
-    value->set_anisotropy_max(double(int64_t(1) << level));
+    value->set_anisotropy_max(max_anisotropy > 0 ? double(max_anisotropy) : double(int64_t(1) << CLAMP(level, int64_t(0), int64_t(4))));
     return rd->sampler_create(value);
 }
 void NBNativeRasterPass::release(RenderingDevice *rd, const Array &resources) {
     for (int n = 0; n < resources.size(); ++n) {
         Variant entry = resources[n];
         if (entry.get_type() == Variant::DICTIONARY) {
-            RID rid = Dictionary(entry)["uniform_set"];
-            if (rd->uniform_set_is_valid(rid))
-                rd->free_rid(rid);
+            Dictionary owner = entry;
+            if (owner.has("uniform_set")) {
+                RID rid = owner["uniform_set"];
+                if (rd->uniform_set_is_valid(rid))
+                    rd->free_rid(rid);
+            } else if (owner.has("framebuffer")) {
+                RID rid = owner["framebuffer"];
+                if (rd->framebuffer_is_valid(rid))
+                    rd->free_rid(rid);
+            }
         } else {
             RID rid = entry;
             if (rid.is_valid())

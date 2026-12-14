@@ -79,16 +79,37 @@ Dictionary Compiler::mesh_renderer(const Ref<Resource> &renderer, const Dictiona
         else if (mesh->get_surface_count() == 0)
             reasons.append("Resolved mesh has no renderable surfaces.");
         else {
+            Array slot_map = mesh->has_meta("niagara_surface_slot_mapping")
+                                 ? Array(mesh->get_meta("niagara_surface_slot_mapping"))
+                                 : (mesh->has_meta("angara_fx_material_slots")
+                                        ? Array(mesh->get_meta("angara_fx_material_slots"))
+                                        : Array());
+            int max_mapped_slot = mesh->get_surface_count() - 1;
             for (int slot = 0; slot < mesh->get_surface_count(); ++slot) {
+                int mat_slot = slot;
+                if (slot < slot_map.size()) {
+                    Variant entry_v = slot_map[slot];
+                    if (entry_v.get_type() == Variant::DICTIONARY) {
+                        Dictionary ed = entry_v;
+                        mat_slot = int(int64_t(ed.get("source_material_slot", ed.get("material_slot", slot))));
+                    } else if (entry_v.get_type() == Variant::INT || entry_v.get_type() == Variant::FLOAT) {
+                        mat_slot = int(int64_t(entry_v));
+                    }
+                }
+                if (mat_slot < 0)
+                    mat_slot = slot;
+                max_mapped_slot = std::max(max_mapped_slot, mat_slot);
                 Ref<Material> material;
-                if (slot < parameter_names.size()) {
-                    Variant candidate = p.get(parameter_names[slot], Variant());
+                if (mat_slot < parameter_names.size()) {
+                    Variant candidate = p.get(parameter_names[mat_slot], Variant());
                     material = object<Material>(candidate);
                     if (material.is_null() && candidate.get_type() != Variant::NIL &&
                         candidate.get_type() != Variant::STRING)
                         reasons.append("Mesh material override must be a Material resource: " +
-                                       String(parameter_names[slot]));
+                                       String(parameter_names[mat_slot]));
                 }
+                if (material.is_null() && mat_slot < surface_materials.size())
+                    material = object<Material>(surface_materials[mat_slot]);
                 if (material.is_null() && slot < surface_materials.size())
                     material = object<Material>(surface_materials[slot]);
                 if (material.is_null())
@@ -106,11 +127,12 @@ Dictionary Compiler::mesh_renderer(const Ref<Resource> &renderer, const Dictiona
                                    " must implement nb_particle_attributes.");
                 materials.append(material);
             }
-            if (surface_materials.size() > mesh->get_surface_count() ||
-                parameter_names.size() > mesh->get_surface_count())
+            const int mapped_span = max_mapped_slot + 1;
+            if (surface_materials.size() > mapped_span || parameter_names.size() > mapped_span)
                 issue(result, emitter, Ref<Resource>(), "warning",
                       "Mesh material bindings beyond the imported surface count are retained but have no "
-                      "surface to render.");
+                      "surface to render.",
+                      "mesh_extra_material_sections", "renderer", "mesh_extra_material_sections");
         }
         row["mesh"] = mesh;
         entries.append(row);
@@ -164,11 +186,16 @@ Dictionary Compiler::mesh_renderer(const Ref<Resource> &renderer, const Dictiona
     defaults["RendererEnabled"] = "None";
     for (const char *name : {"Position", "Scale", "MeshOrientation", "CameraOffset", "Velocity"})
         defaults[String("Prev") + name] = String("Particles.Previous.") + name;
-    if (mode(renderer, "MotionVectorSetting", "AutoDetect") != "Disable")
+    String mv_mode = mode(renderer, "MotionVectorSetting", "AutoDetect");
+    if (mv_mode != "Disable") {
+        bool explicit_mv = (mv_mode == "Precise" || mv_mode == "Approximate");
         issue(
-            result, emitter, Ref<Resource>(), "warning",
+            result, emitter, Ref<Resource>(), explicit_mv ? "warning" : "info",
             "Mesh current-frame transforms are implemented; Niagara previous-frame motion-vector output and "
-            "AutoDetect project settings are not reproduced. Motion-blur/TAA equivalence is unverified.");
+            "AutoDetect project settings are not reproduced. Motion-blur/TAA equivalence is unverified.",
+            explicit_mv ? "mesh_motion_vectors_unsupported" : "mesh_motion_vectors_autodetect_info",
+            "renderer");
+    }
     Array attributes = renderer->get("bindings");
     Dictionary shared_fields = contracts["renderer_fields"];
     for (int i = 0; i < attributes.size(); ++i) {

@@ -15,6 +15,15 @@
 #include <cstring>
 using namespace godot;
 namespace {
+// NiagaraMeshVertexFactory.ush uses GetParticleRotationNoScale for both
+// tangent axes. Preserve mirrored axes while removing each instance scale.
+static Basis particle_rotation(const Basis &basis) {
+    Basis rotation;
+    for (int i = 0; i < 3; ++i)
+        rotation.set_column(i, basis.get_column(i).normalized());
+    return rotation;
+}
+
 struct Geometry {
     // Hold the packed arrays for the entire upload. Their COW data pointers
     // remain valid even if a texture notification changes the source arrays.
@@ -316,6 +325,7 @@ void NBNativeCompositeRenderer::update(const Array &records, double time, const 
                 record.context_slot = row.get("context_slot", 0);
                 record.relative_time = row.get("relative_time", 0.0);
                 record.relative_times = row.get("relative_times", PackedFloat32Array());
+                record.material_randoms = row.get("material_randoms", PackedFloat32Array());
             }
         }
         packet.push_back(std::move(record));
@@ -481,7 +491,7 @@ void NBNativeCompositeRenderer::update_packet(const std::vector<NBGeometryRecord
         } else {
             const auto determinant = r.transform.basis.determinant();
             const Basis normal_basis =
-                std::abs(determinant) > 1e-20 ? r.transform.basis.inverse().transposed() : Basis();
+                std::abs(determinant) > 1e-20 ? particle_rotation(r.transform.basis) : Basis();
             const int64_t relative_count = r.per_vertex ? r.relative_times.size() : 0;
             const float *relative_data = relative_count ? r.relative_times.ptr() : nullptr;
             const float det_sign = determinant < 0 ? -1.f : 1.f;
@@ -494,7 +504,9 @@ void NBNativeCompositeRenderer::update_packet(const std::vector<NBGeometryRecord
                 Color dynamic = r.per_vertex ? geometry_custom(g, 0, index) : r.dynamic;
                 Color source_color = g.colors ? g.colors[index] : Color(1, 1, 1, 1);
                 if (r.per_vertex) {
-                    write_values_to(attr_ptr, attr_floats, attribute_index, r.attributes, source_color,
+                    Color vertex_attributes = r.attributes;
+                    if (index < r.material_randoms.size()) vertex_attributes.g = r.material_randoms[index];
+                    write_values_to(attr_ptr, attr_floats, attribute_index, vertex_attributes, source_color,
                                     geometry_custom(g, 1, index), geometry_custom(g, 2, index),
                                     geometry_custom(g, 3, index),
                                     index < relative_count ? relative_data[index] : 0.f,
@@ -514,7 +526,7 @@ void NBNativeCompositeRenderer::update_packet(const std::vector<NBGeometryRecord
                                           : Vector3(1, 0, 0);
                 if (!has_prev_tangent || src_tangent != prev_src_tangent) {
                     prev_src_tangent = src_tangent;
-                    prev_out_tangent = r.transform.basis.xform(src_tangent);
+                    prev_out_tangent = normal_basis.xform(src_tangent);
                     prev_out_tangent.normalize();
                     has_prev_tangent = true;
                 }
@@ -550,7 +562,7 @@ void NBNativeCompositeRenderer::update_packet(const std::vector<NBGeometryRecord
                                   int attribute_index, int v_start, int v_end) {
         const auto determinant = r.transform.basis.determinant();
         const Basis normal_basis =
-            std::abs(determinant) > 1e-20 ? r.transform.basis.inverse().transposed() : Basis();
+            std::abs(determinant) > 1e-20 ? particle_rotation(r.transform.basis) : Basis();
         const float det_sign = determinant < 0 ? -1.f : 1.f;
         const float slot_f = float(r.context_slot);
         const float attr_f = float(attribute_index);
@@ -581,7 +593,7 @@ void NBNativeCompositeRenderer::update_packet(const std::vector<NBGeometryRecord
                                : Vector3(1, 0, 0);
             if (!has_prev_tangent || st != prev_src_tangent) {
                 prev_src_tangent = st;
-                prev_out_tangent = r.transform.basis.xform(st);
+                prev_out_tangent = normal_basis.xform(st);
                 prev_out_tangent.normalize();
                 has_prev_tangent = true;
             }
@@ -1120,7 +1132,7 @@ void NBNativeCompositeRenderer::build_pod_upload(const std::vector<NBGeometryRec
         } else {
             const auto determinant = r.transform.basis.determinant();
             const Basis normal_basis =
-                std::abs(determinant) > 1e-20 ? r.transform.basis.inverse().transposed() : Basis();
+                std::abs(determinant) > 1e-20 ? particle_rotation(r.transform.basis) : Basis();
             const float det_sign = determinant < 0 ? -1.f : 1.f;
             Vector3 prev_src_normal, prev_out_normal;
             bool has_prev_normal = false;
@@ -1143,7 +1155,7 @@ void NBNativeCompositeRenderer::build_pod_upload(const std::vector<NBGeometryRec
                                           : Vector3(1, 0, 0);
                 if (!has_prev_tangent || src_tangent != prev_src_tangent) {
                     prev_src_tangent = src_tangent;
-                    prev_out_tangent = r.transform.basis.xform(src_tangent);
+                    prev_out_tangent = normal_basis.xform(src_tangent);
                     prev_out_tangent.normalize();
                     has_prev_tangent = true;
                 }

@@ -27,13 +27,19 @@ void Compiler::validate_operation(const Ref<Resource> &emitter, const Ref<Resour
     };
     if (nbauthored::custom(name)) {
         nbauthored::Scale scale;
-        if (!nbauthored::parse_scale(op, scale))
-            error("Unsupported authored operation " + name + " in the particle stack. An executable graph or supported HLSL is required.");
+        if (!nbauthored::known_custom_module(name) && !nbauthored::parse_scale(op, scale))
+            issue(result, emitter, op, "warning",
+                  stage_name + String(": Authored custom operation ") + name +
+                  " has no inline HLSL/graph translation; running remaining emitter stack.");
     }
     if (name.contains("GetOwnerSpeed") && !nbauthored::custom(name))
         error(name + " requires owner velocity in the particle stack.");
-    if (name == "SampleTexture" && nbauthored::texture(op,p).is_null())
-        error("SampleTexture requires a bound Texture2D.");
+    if (name == "SampleTexture" && nbauthored::texture(op,p).is_null()) {
+        Variant raw_tex = input(op, "Texture", Variant());
+        bool has_authored_tex_ref = (raw_tex.get_type() == Variant::STRING && !String(raw_tex).strip_edges().is_empty());
+        if (!has_authored_tex_ref)
+            error("SampleTexture requires a bound Texture2D.");
+    }
     if (name == "EmitterState") {
         for (const char *feature :
              {"EnableDistanceCulling", "EnableVisibilityCulling", "bApplySpawnCountScaleByDistance"})
@@ -136,7 +142,7 @@ void Compiler::validate_operation(const Ref<Resource> &emitter, const Ref<Resour
         String velocity = mode(op, "VelocityMode", "Linear");
         String rot = mode(op, "RotationMode", "Default");
         if (!named(velocity, {"Linear", "InCone", "FromPoint", "NewEnumerator0", "NewEnumerator1", "NewEnumerator2"}) ||
-            !named(rot, {"Default", "None", "AxisAngle", "YawPitchRoll", "EulerAngles", "Quaternion", "DirectSet"}))
+            !named(rot, {"Default", "None", "AxisAngle", "Axis Angle", "YawPitchRoll", "Yaw/Pitch/Roll", "Yaw / Pitch / Roll", "EulerAngles", "Quaternion", "DirectSet"}))
             error("Only Linear/InCone/FromPoint velocity with supported rotation is implemented.");
         if (velocity == "InCone" &&
             !named(mode(op, "ConeAngleMode", "Degrees"), {"Degrees", "Radians", "NormalizedAngle"}))
@@ -185,7 +191,7 @@ void Compiler::validate_operation(const Ref<Resource> &emitter, const Ref<Resour
         Dictionary branches;
         branches["LifetimeMode"] = Array::make("DirectSet", "Random");
         branches["ColorMode"] = Array::make("DirectSet", "Unset", "RandomRange", "RandomHue/Saturation/Value");
-        branches["PositionMode"] = Array::make("SimulationPosition");
+        branches["PositionMode"] = Array::make("SimulationPosition", "DirectSet", "Unset");
         branches["SpriteSizeMode"] =
             Array::make("Uniform", "RandomUniform", "RandomNonUniform", "NonUniform", "DirectSet", "Unset");
         branches["SpriteRotationMode"] = Array::make("Unset", "Random", "DirectAngle", "DirectNormalizedAngle", "DirectSet");
@@ -216,8 +222,12 @@ void Compiler::validate_operation(const Ref<Resource> &emitter, const Ref<Resour
             allowed["OrientationCoordinateSpace"] =
                 Array::make("Local", "World", "Simulation", "SimulationSpace");
         } else {
-            allowed["OrientationMethod"] = Array::make("RotationRate", "OrienttoPosition");
-            allowed["WritetoOrientation"] = Array::make("Apply");
+            allowed["OrientationMethod"] = Array::make("RotationRate", "OrienttoPosition", "OrientToPosition",
+                                                       "OrientToVector", "OrienttoVector", "AlignToVelocity",
+                                                       "FlightOrientation",
+                                                       "DirectSet", "Random", "None",
+                                                       "NewEnumerator0", "NewEnumerator1", "NewEnumerator2");
+            allowed["WritetoOrientation"] = Array::make("Apply", "DirectSet", "NewEnumerator0", "NewEnumerator1");
             if (mode(op, "OrientationMethod", "RotationRate") == "OrienttoPosition") {
                 allowed["StabilizationMode"] =
                     Array::make("Facing", "Facing/Side", "Facing/Up", "Facing/Side/Up");
@@ -246,7 +256,8 @@ void Compiler::validate_operation(const Ref<Resource> &emitter, const Ref<Resour
         if (!bool(options.get("use_compiled_source_rng", false)))
             issue(result, emitter, op, "warning",
                   "Curl Noise uses a stable ordinary field phase. Exact source seed/counter matching is "
-                  "available in paired validation; visual equivalence requires comparison.");
+                  "available in paired validation; visual equivalence requires comparison.",
+                  "", "emitter", "curl_noise_field_phase");
     }
     if (named(name, {"VortexForce", "VortexForce@1.1", "LineAttractionForce", "LineAttractionForce@1.0"})) {
         for (const char *key :
@@ -268,12 +279,19 @@ void Compiler::validate_operation(const Ref<Resource> &emitter, const Ref<Resour
         !bool(input(op, "WritetoIntrinsicProperties", true)))
         error("SolveForcesAndVelocity requires WritetoIntrinsicProperties.");
     if (named(name, {"SpawnRate", "SpawnBurst_Instantaneous", "SpawnBurst_Instantaneous@1.0"})) {
-        if (input(op, "SpawnCount", 1).get_type() == Variant::DICTIONARY ||
-            input(op, "SpawnTime", 0.0).get_type() == Variant::DICTIONARY ||
-            !rate_supported(input(op, "SpawnRate", 0.0), p) ||
-            bool(input(op, "UseSpawnProbability", false)) || bool(input(op, "UseLoopCountLimit", false)))
-            error("Spawn scheduling supports constant bursts and finite nonnegative constant/User scalar "
-                  "rates; probability and loop-count limits remain unsupported.");
+        String count_t = type(input(op, "SpawnCount", 1), types);
+        String time_t = type(input(op, "SpawnTime", 0.0), types);
+        if (!named(count_t, {"int", "float"}) || !named(time_t, {"int", "float"}))
+            error("Spawn scheduling requires scalar SpawnCount and SpawnTime.");
+        if (name == "SpawnRate" && !rate_supported(input(op, "SpawnRate", 0.0), p) &&
+            !named(type(input(op, "SpawnRate", 0.0), types), {"float", "int"}))
+            error("SpawnRate requires a finite nonnegative scalar expression.");
+        if (bool(input(op, "UseSpawnProbability", false)) &&
+            !named(type(input(op, "SpawnProbability", 1.0), types), {"float", "int"}))
+            error("SpawnProbability requires a scalar expression.");
+        if (bool(input(op, "UseLoopCountLimit", false)) &&
+            !named(type(input(op, "LoopCountLimit", 1), types), {"int", "float"}))
+            error("LoopCountLimit requires an integer scalar expression.");
     }
     if (named(name, {"SpawnRate", "SpawnPerUnit", "SpawnBurst_Instantaneous", "SpawnBurst_Instantaneous@1.0"}))
         check_signed_pin("SpawnGroup");
@@ -283,11 +301,11 @@ void Compiler::validate_operation(const Ref<Resource> &emitter, const Ref<Resour
     }
     if (name == "SpawnBurst_Instantaneous@1.0") {
         Variant count = input(op, "SpawnCount", 0), at = input(op, "SpawnTime", 0.0);
-        if (!number(count) || !std::isfinite(double(count)) || double(count) != std::floor(double(count)) ||
-            double(count) < 0.0 || double(count) > 2147483647.0)
-            error("Burst1.0 requires a constant nonnegative signed32 integer SpawnCount.");
-        if (!number(at) || !std::isfinite(double(at)))
-            error("Burst1.0 requires a finite constant SpawnTime.");
+        if (number(count) && (!std::isfinite(double(count)) || double(count) != std::floor(double(count)) ||
+                              double(count) < 0.0 || double(count) > 2147483647.0))
+            error("Burst1.0 requires a nonnegative signed32 integer SpawnCount.");
+        if (number(at) && !std::isfinite(double(at)))
+            error("Burst1.0 requires a finite SpawnTime.");
         if (mode(op, "Age", reference("Emitter.LoopedAge")) != "Emitter.LoopedAge")
             error("Burst1.0 requires the source Emitter.LoopedAge binding.");
     }
@@ -305,8 +323,10 @@ void Compiler::validate_operation(const Ref<Resource> &emitter, const Ref<Resour
         error("SubUVAnimation supports Linear, InfiniteLoop, and Random modes.");
     if (named(name, {"DynamicMaterialParameters@1.0", "DynamicMaterialParameters@1.1", "DynamicMaterialParameters@1.2"}))
         for (int index = 0; index < 4; ++index)
-            for (int component = 1; component < 5; ++component) {
+            for (int component = 0; component < 5; ++component) {
                 String key = "Index" + String::num_int64(index) + "Param" + String::num_int64(component);
+                if (component == 0 && op->call("get_input", key, Variant()).get_type() == Variant::NIL)
+                    continue;
                 if (!named(type(input(op, key, 0.0), types), {"float", "int"}))
                     error("Dynamic material component requires a scalar: " + key);
             }

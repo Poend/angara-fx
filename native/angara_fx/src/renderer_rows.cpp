@@ -43,7 +43,7 @@ NBRendererRows NBNativeRendererViews::resident_rows(Dictionary emitter, const Re
                attributes=layouts.get(renderer,Dictionary());
     if (bool(attributes.get("emitter_source",false))) { result.source.unref(); return result; }
     String enabled=config.get("enabled_name","None");
-    const bool needs_host_filter = (!enabled.is_empty() && enabled != "None") || bool(config.get("host_tag", false));
+    const bool needs_host_filter = (!enabled.is_empty() && enabled != "None") || bool(config.get("host_tag", false)) || bool(config.get("static_disabled", false));
     const bool needs_host_attrs = bool(attributes.get("host_bound", false));
     if (result.source->get_count() == 0 && result.errors.is_empty() && !needs_host_filter)
         return result;

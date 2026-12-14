@@ -1,9 +1,13 @@
 #include "module_execution.h"
 #include "attribute_values.h"
+#include "authored_operation.h"
+#include "data_interfaces.h"
 #include "module_math.h"
 #include "particle_forces.h"
 #include "runtime_operation.h"
 #include "value_evaluator.h"
+#include <godot_cpp/classes/json.hpp>
+#include <godot_cpp/classes/mesh_instance3d.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <algorithm>
 #include <cmath>
@@ -51,10 +55,13 @@ bool NBNativeParticleModules::execute(const Ref<Resource> &op, Dictionary p, Dic
             Ref<Resource> first = inputs[0];
             Variant v = NBNativeValues::evaluate(first->get("value"), ctx,
                                                  NBNativeRuntimeOperations::fast_stable_id(op) + String("/assignment"));
+            String target_name = NBNativeRuntimeOperations::fast_module_name(op);
             NBNativeAttributeValues::write_particle(
-                p, NBNativeRuntimeOperations::fast_module_name(op),
+                p, target_name,
                 NBNativeAttributeValues::type_name(op->get("target_type")), v,
                 builtins);
+            if (target_name.begins_with("Transient."))
+                ctx[target_name] = v;
         }
         return true;
     }
@@ -233,8 +240,16 @@ bool NBNativeParticleModules::execute(const Ref<Resource> &op, Dictionary p, Dic
     if (name == "ScaleColor@1.0") {
         Color color =
             NBNativeValues::color(v("ColorValueToScale", p.get("initial_color", Color(1, 1, 1, 1))));
-        if (bool(raw("ScaleRGB", true))) {
-            Vector3 rgb = NBNativeValues::vector3(v("ScaleRGB", Vector3(1, 1, 1), 1), Vector3(1, 1, 1));
+        Variant rgb0 = raw("ScaleRGB", true);
+        if (rgb0.get_type() == Variant::BOOL) {
+            if (bool(rgb0)) {
+                Vector3 rgb = NBNativeValues::vector3(v("ScaleRGB", Vector3(1, 1, 1), 1), Vector3(1, 1, 1));
+                color.r *= rgb.x;
+                color.g *= rgb.y;
+                color.b *= rgb.z;
+            }
+        } else {
+            Vector3 rgb = NBNativeValues::vector3(v("ScaleRGB", Vector3(1, 1, 1), 0), Vector3(1, 1, 1));
             color.r *= rgb.x;
             color.g *= rgb.y;
             color.b *= rgb.z;
@@ -248,10 +263,25 @@ bool NBNativeParticleModules::execute(const Ref<Resource> &op, Dictionary p, Dic
         Vector2 size, factor = p.get("size_scale_factor", Vector2(1, 1));
         if (name == "ScaleSpriteSize") {
             size = NBNativeValues::vector2(v("InitialSpriteSize", p.get("initial_size", Vector2(1, 1))));
-            Dictionary c = curve(op, "UniformCurveSpriteScale", ctx);
-            double time = v("UniformCurveIndex", ctx.get("Particles.NormalizedAge", 0.)),
-                   sample = NBNativeValues::curve_sample(c, time), scale = v("UniformCurveScale", 1.);
-            factor *= sample * scale;
+            String sm = NBNativeValues::enum_name(raw("ScaleSpriteSizeMode", "UniformCurve"));
+            if (sm == "Uniform" || sm == "NewEnumerator0") {
+                double u = double(v("UniformScaleFactor", 1.0));
+                factor *= Vector2(u, u);
+            } else if (sm == "NonUniform" || sm == "Non-Uniform" || sm == "NewEnumerator1") {
+                factor *= NBNativeValues::vector2(v("ScaleFactor", Vector2(1, 1)), Vector2(1, 1));
+            } else if (sm == "NonUniformCurve" || sm == "Non-UniformCurve" || sm == "NewEnumerator3") {
+                Dictionary cx = curve(op, "NonUniformCurveX", ctx);
+                Dictionary cy = curve(op, "NonUniformCurveY", ctx);
+                double time = v("NonUniformCurveIndex", ctx.get("Particles.NormalizedAge", 0.));
+                Vector2 sc = NBNativeValues::vector2(v("NonUniformCurveScale", Vector2(1, 1)), Vector2(1, 1));
+                factor *= Vector2(NBNativeValues::curve_sample(cx, time) * sc.x,
+                                  NBNativeValues::curve_sample(cy, time) * sc.y);
+            } else {
+                Dictionary c = curve(op, "UniformCurveSpriteScale", ctx);
+                double time = v("UniformCurveIndex", ctx.get("Particles.NormalizedAge", 0.)),
+                       sample = NBNativeValues::curve_sample(c, time), scale = v("UniformCurveScale", 1.);
+                factor *= sample * scale;
+            }
         } else {
             factor *= NBNativeValues::vector2(v("ScaleFactor", Vector2(1, 1)));
             size = NBNativeValues::vector2(v("InitialSpriteSize", p.get("initial_size", Vector2(1, 1))));
@@ -261,13 +291,427 @@ bool NBNativeParticleModules::execute(const Ref<Resource> &op, Dictionary p, Dic
         return true;
     }
     if (name == "ScaleMeshSize") {
-        Vector3 factor = Vector3(p.get("mesh_scale_factor", Vector3(1, 1, 1))) *
-                         NBNativeValues::vector3(v("ScaleFactor", Vector3(1, 1, 1)), Vector3(1, 1, 1));
+        Variant sf_raw = raw("ScaleFactor", Variant());
+        Vector3 sf = sf_raw.get_type() != Variant::NIL
+                         ? NBNativeValues::vector3(v("ScaleFactor", Vector3(1, 1, 1)), Vector3(1, 1, 1))
+                         : Vector3(1, 1, 1) * double(v("UniformScaleFactor", 1.0));
+        Vector3 factor = Vector3(p.get("mesh_scale_factor", Vector3(1, 1, 1))) * sf;
         p["mesh_scale_factor"] = factor;
         p["mesh_scale"] =
             NBNativeValues::vector3(v("InitialMeshScale", p.get("initial_mesh_scale", Vector3(1, 1, 1))),
                                     Vector3(1, 1, 1)) *
             factor;
+        return true;
+    }
+    if (name == "SystemLocation" || name == "SystemLocation@1.0") {
+        Vector3 offset = NBNativeValues::vector3(v("Offset", Vector3()));
+        p["position"] = NBNativeValues::vector3(p.get("position", Vector3())) + offset;
+        return true;
+    }
+    if (name == "MoveToNearestDistanceFieldSurface_GPU" || name == "MoveToNearestDistanceFieldSurface_GPU@1.0") {
+        if (bool(v("Active", true))) {
+            Vector3 pos = NBNativeValues::vector3(p.get("position", Vector3()));
+            Dictionary attrs = p.get("attributes", Dictionary());
+            bool df_valid = false;
+            double signed_dist = 0.0;
+            Vector3 nrm;
+            bool used_spatial_query = false;
+
+            // Optional world <-> simulation transform for local-space emitters (UE cm).
+            Transform3D world_to_sim;
+            Basis normal_world_to_sim;
+            bool has_world_to_sim = false;
+            if (ctx.has("User.DistanceFieldWorldToSim") &&
+                ctx["User.DistanceFieldWorldToSim"].get_type() == Variant::TRANSFORM3D) {
+                world_to_sim = Transform3D(ctx["User.DistanceFieldWorldToSim"]);
+                // Transform surface normals via inverse-transpose so non-uniform scale preserves orthogonality.
+                normal_world_to_sim = world_to_sim.basis.inverse().transposed();
+                has_world_to_sim = true;
+            }
+            const Vector3 query_pos = has_world_to_sim ? world_to_sim.affine_inverse().xform(pos) : pos;
+            String df_backend = "none";
+
+            // Path 1: Real spatial DF query callback at the particle's world position.
+            Variant qv = ctx.get("User.DistanceFieldQuery", ctx.get("_nb_df_query", Variant()));
+            if (qv.get_type() == Variant::CALLABLE) {
+                Callable qcb = qv;
+                if (qcb.is_valid()) {
+                    Variant qres = qcb.call(query_pos);
+                    if (qres.get_type() == Variant::DICTIONARY) {
+                        Dictionary qd = qres;
+                        used_spatial_query = true;
+                        df_backend = "spatial_query";
+                        df_valid = bool(qd.get("valid", false));
+                        if (df_valid) {
+                            double unit_scale = (String(qd.get("units", "cm")).to_lower() == "m") ? 100.0 : 1.0;
+                            signed_dist = double(qd.get("signed_distance", qd.get("distance", 0.0))) * unit_scale;
+                            nrm = NBNativeValues::vector3(qd.get("normal", Vector3()));
+                            if (has_world_to_sim)
+                                nrm = normal_world_to_sim.xform(nrm);
+                            if (nrm.length_squared() <= 1e-8)
+                                df_valid = false;
+                            else
+                                nrm = nrm.normalized();
+                        }
+                    }
+                }
+            }
+            // Path 2: Explicit pre-sampled spatial DF result (valid + signed_distance + normal + units).
+            if (!used_spatial_query && ctx.has("User.DistanceFieldSphereRadius")) {
+                double radius = ctx["User.DistanceFieldSphereRadius"];
+                Vector3 radial = query_pos - NBNativeValues::vector3(ctx.get("User.DistanceFieldSphereCenter", Vector3()));
+                used_spatial_query = true;
+                df_backend = "sphere";
+                df_valid = bool(ctx.get("User.DistanceFieldValid", true)) && radius > 0. && radial.length_squared() > 1e-12;
+                if (df_valid) {
+                    signed_dist = radial.length() - radius;
+                    nrm = radial.normalized();
+                    if (has_world_to_sim)
+                        nrm = normal_world_to_sim.xform(nrm).normalized();
+                }
+            }
+            if (!used_spatial_query && ctx.has("User.DistanceFieldValid")) {
+                used_spatial_query = true;
+                df_backend = "explicit_sample";
+                df_valid = bool(ctx["User.DistanceFieldValid"]);
+                if (df_valid) {
+                    double unit_scale =
+                        (String(ctx.get("User.DistanceFieldUnits", "cm")).to_lower() == "m") ? 100.0 : 1.0;
+                    nrm = NBNativeValues::vector3(ctx.get("User.DistanceFieldSurfaceNormal", Vector3()));
+                    if (has_world_to_sim)
+                        nrm = normal_world_to_sim.xform(nrm);
+                    if (nrm.length_squared() <= 1e-8) {
+                        df_valid = false;
+                    } else {
+                        nrm = nrm.normalized();
+                        if (ctx.has("User.DistanceFieldSignedDistance")) {
+                            signed_dist = double(ctx["User.DistanceFieldSignedDistance"]) * unit_scale;
+                        } else {
+                            double plane_off = double(ctx.get("User.DistanceFieldSurfaceOffset", 0.0)) * unit_scale;
+                            signed_dist = pos.dot(nrm) - plane_off;
+                        }
+                    }
+                }
+            }
+            // Path 2.5: Godot Plane or Node3D/MeshInstance3D scene geometry plane fallback.
+            if (!used_spatial_query && (ctx.has("User.DistanceFieldPlane") || ctx.has("User.ScenePlane") ||
+                                        ctx.has("User.DistanceFieldMesh"))) {
+                Variant pv = ctx.get("User.DistanceFieldPlane", ctx.get("User.ScenePlane", Variant()));
+                if (pv.get_type() == Variant::PLANE) {
+                    Plane pl = pv;
+                    Vector3 n_ue = NBNativeValues::godot_to_unreal(pl.normal);
+                    if (n_ue.length_squared() > 1e-8) {
+                        nrm = n_ue.normalized();
+                        if (has_world_to_sim)
+                            nrm = normal_world_to_sim.xform(nrm).normalized();
+                        double plane_off = double(pl.d) * 100.0;
+                        signed_dist = pos.dot(nrm) - plane_off;
+                        df_valid = true;
+                        used_spatial_query = true;
+                        df_backend = "scene_plane";
+                    }
+                } else if (ctx.has("User.DistanceFieldMesh") &&
+                           ctx["User.DistanceFieldMesh"].get_type() == Variant::OBJECT) {
+                    Node3D *n3 = Object::cast_to<Node3D>(ctx["User.DistanceFieldMesh"].get_validated_object());
+                    if (n3) {
+                        Transform3D xf = n3->is_inside_tree() ? n3->get_global_transform() : n3->get_transform();
+                        Vector3 n_ue = NBNativeValues::godot_to_unreal(xf.basis.get_column(1));
+                        Vector3 o_ue = NBNativeValues::godot_to_unreal(xf.origin);
+                        if (n_ue.length_squared() > 1e-8) {
+                            nrm = n_ue.normalized();
+                            if (has_world_to_sim)
+                                nrm = normal_world_to_sim.xform(nrm).normalized();
+                            signed_dist = (pos - o_ue).dot(nrm);
+                            df_valid = true;
+                            used_spatial_query = true;
+                            df_backend = "scene_mesh_plane";
+                        }
+                    }
+                }
+            }
+            // Path 3: Legacy plane fallback when neither spatial query nor explicit valid flag is provided.
+            if (!used_spatial_query) {
+                nrm = NBNativeValues::vector3(ctx.get("User.DistanceFieldSurfaceNormal", Vector3()));
+                if (has_world_to_sim)
+                    nrm = normal_world_to_sim.xform(nrm);
+                if (nrm.length_squared() > 1e-6) {
+                    nrm = nrm.normalized();
+                    double unit_scale =
+                        (String(ctx.get("User.DistanceFieldUnits", "cm")).to_lower() == "m") ? 100.0 : 1.0;
+                    double plane_off = double(ctx.get("User.DistanceFieldSurfaceOffset", 0.0)) * unit_scale;
+                    signed_dist = pos.dot(nrm) - plane_off;
+                    df_valid = true;
+                    df_backend = "legacy_plane";
+                }
+            }
+
+            attrs["Particles.DistanceFieldBackend"] = df_backend;
+            if (!df_valid) {
+                attrs["Particles.DistanceFieldValid"] = false;
+                p["attributes"] = attrs;
+                if (bool(raw("bKillWhenInvalid", false)))
+                    p["alive"] = false;
+                return true;
+            }
+            double kill_dist = double(v("KillbyDistance", 9999999.0));
+            double radius_off = bool(raw("OffsetParticleByRadius", false))
+                                    ? double(NBNativeValues::vector2(p.get("size", Vector2(0, 0))).x) * 0.5
+                                    : 0.0;
+            attrs["Particles.DistanceFieldValid"] = true;
+            attrs["Particles.SignedDistanceToSurface"] = signed_dist;
+            attrs["Particles.DistanceToSurface"] = std::abs(signed_dist - radius_off);
+            attrs["Particles.SurfaceNormal"] = nrm;
+            p["attributes"] = attrs;
+            if (bool(raw("bKillByDistance", false)) && std::abs(signed_dist) > kill_dist) {
+                p["alive"] = false;
+            } else if (bool(raw("WritetoIntrinsicProperties", true))) {
+                // Project particle onto the nearest DF surface along normal by (signedDistance - radiusOffset)
+                // from either side (above or below the surface) and project velocity onto surface tangent.
+                pos -= nrm * (signed_dist - radius_off);
+                p["position"] = pos;
+                Vector3 vel = NBNativeValues::vector3(p.get("velocity", Vector3()));
+                p["velocity"] = vel - nrm * vel.dot(nrm);
+            }
+        }
+        return true;
+    }
+    if (nbauthored::is_color_scale_module(name)) {
+        Color color = NBNativeValues::color(v("ColorValueToScale", p.get("initial_color", p.get("color", Color(1, 1, 1, 1)))));
+        if (bool(raw("ScaleRGB", true))) {
+            Variant rgb_v = v("ScaleRGB", Vector3(1, 1, 1), 1);
+            Vector3 rgb = NBNativeValues::vector3(rgb_v, Vector3(1, 1, 1));
+            color.r *= rgb.x;
+            color.g *= rgb.y;
+            color.b *= rgb.z;
+        }
+        if (bool(raw("ScaleA", true)))
+            color.a *= double(v("ScaleAlpha", 1.0));
+        p["color"] = color;
+        return true;
+    }
+    if (nbauthored::is_infinite_deactivate_module(name)) {
+        bool deactivated = (int64_t(ctx.get("Emitter.ExecutionState", 0)) != 0 ||
+                            int64_t(ctx.get("System.ExecutionState", 0)) != 0);
+        if (deactivated) {
+            double fade_dur = std::max(0.001, double(v("FadeDuration", 0.3)));
+            Color c = p.get("color", Color(1, 1, 1, 1));
+            c.a = std::max(0.0, double(c.a) - delta / fade_dur);
+            p["color"] = c;
+            if (c.a <= 0.0001)
+                p["alive"] = false;
+        }
+        return true;
+    }
+    if (nbauthored::is_global_velocity_module(name)) {
+        double red = double(v("VeloticyReduction", v("VelocityReduction", 1.0)));
+        double gvel = double(ctx.get("User.GlobalVelocity", 1.0));
+        double mult = (std::abs(red) > 1e-5) ? (gvel / red) : gvel;
+        p["velocity"] = NBNativeValues::vector3(p.get("velocity", Vector3())) * mult;
+        return true;
+    }
+    if (nbauthored::is_global_scale_module(name)) {
+        double gscale = double(ctx.get("User.GlobalScale", 1.0));
+        if (std::abs(gscale - 1.0) > 1e-6) {
+            p["size"] = NBNativeValues::vector2(p.get("size", Vector2(1, 1))) * gscale;
+            p["mesh_scale"] = NBNativeValues::vector3(p.get("mesh_scale", Vector3(1, 1, 1))) * gscale;
+        }
+        return true;
+    }
+    if (nbauthored::is_vortex_velocity_module(name)) {
+        Vector3 origin = NBNativeValues::vector3(v("VortexOrigin", ctx.get("Engine.Emitter.SimulationPosition", Vector3())));
+        Vector3 axis = NBNativeValues::vector3(v("VortexAxis", Vector3(0, 0, 1)), Vector3(0, 0, 1));
+        axis = axis.length_squared() > 1e-8 ? axis.normalized() : Vector3(0, 0, 1);
+        Vector3 diff = NBNativeValues::vector3(p.get("position", Vector3())) - origin;
+        Vector3 dir = diff.length_squared() > 1e-8 ? diff.normalized() : Vector3(1, 0, 0);
+        double amt = double(v("VelocityAmount", v("VortexVelocityAmount", v("VortexForceAmount", 200.0))));
+        double pull = double(v("OriginPullAmount", 0.0));
+        Vector3 base_vel = NBNativeValues::vector3(p.get("initial_velocity", Vector3()));
+        p["velocity"] = base_vel + (axis.cross(dir) * amt - dir * pull) * delta;
+        return true;
+    }
+    if (nbauthored::is_custom_shape_module(name)) {
+        Vector3 offset = NBNativeValues::vector3(v("Offset", v("ShapeOffset", Vector3())));
+        double rad = double(v("Radius", v("ShapeRadius", 0.0)));
+        if (rad > 0.0) {
+            double ang = double(p.get("material_random", 0.0)) * 6.283185307179586;
+            offset += Vector3(std::cos(ang) * rad, std::sin(ang) * rad, 0.0);
+        }
+        p["position"] = NBNativeValues::vector3(p.get("position", Vector3())) + offset;
+        return true;
+    }
+    if (nbauthored::is_spline_module(name)) {
+        Variant obj_v = ctx.get("User.Spline", raw("Spline", Variant()));
+        Object *spline_obj = obj_v.get_type() == Variant::OBJECT ? obj_v.get_validated_object() : nullptr;
+        double speed = std::max(0.001, double(v("Speed", 1.0)));
+        double u = std::fmod(std::max(0.0, double(p.get("normalized_age", 0.0)) * speed), 1.0);
+        if (spline_obj) {
+            Dictionary s = NBNativeDataInterfaces::sample_spline(spline_obj, u);
+            if (bool(s.get("valid", false))) {
+                p["position"] = s["position_ue"];
+                if (s.has("tangent_ue"))
+                    p["velocity"] = NBNativeValues::vector3(s["tangent_ue"]) * (speed * double(s.get("length_cm", 100.0)));
+            }
+        } else {
+            p["position"] = Vector3();
+            p["velocity"] = Vector3();
+        }
+        return true;
+    }
+    if (name == "SpriteFacingAndAlignment") {
+        if (raw("SpriteAlignment", Variant()).get_type() != Variant::NIL)
+            p["sprite_alignment"] = NBNativeValues::vector3(v("SpriteAlignment", Vector3(0, 0, 1)));
+        if (raw("SpriteFacing", Variant()).get_type() != Variant::NIL) {
+            Vector3 sf = NBNativeValues::vector3(v("SpriteFacing", Vector3(1, 0, 0)));
+            p["sprite_facing"] = sf;
+            Dictionary attrs = p.get("attributes", Dictionary());
+            attrs["Particles.SpriteFacing"] = sf;
+            p["attributes"] = attrs;
+        }
+        return true;
+    }
+    if (name == "Update/Velocity/ScaleVelocity") {
+        Vector3 vel = NBNativeValues::vector3(p.get("velocity", Vector3()));
+        Vector3 vscale = NBNativeValues::vector3(v("VelocityScale", Vector3(1, 1, 1)));
+        double factor = double(v("ScaleFactor", 1.0));
+        p["velocity"] = Vector3(vel.x * vscale.x, vel.y * vscale.y, vel.z * vscale.z) * factor;
+        return true;
+    }
+    if (name == "SampleParticlesFromOtherEmitter" || name == "SampleParticlesFromOtherEmitter@1.0") {
+        Variant reader_raw = raw("AttributeReader", Variant());
+        if (reader_raw.get_type() == Variant::STRING) {
+            String s = reader_raw;
+            if (s.begins_with("{"))
+                reader_raw = JSON::parse_string(s);
+        }
+        String src_emitter;
+        if (reader_raw.get_type() == Variant::DICTIONARY) {
+            Dictionary d = reader_raw;
+            if (d.has("EmitterBinding") && d["EmitterBinding"].get_type() == Variant::DICTIONARY)
+                src_emitter = String(Dictionary(d["EmitterBinding"]).get("emitterName", ""));
+            else if (d.has("emitterName"))
+                src_emitter = String(d.get("emitterName", ""));
+        } else if (reader_raw.get_type() == Variant::STRING) {
+            src_emitter = String(reader_raw);
+        }
+        Array src_particles;
+        Dictionary readers = ctx.get("emitter_readers", ctx.get("_emitter_readers", Dictionary()));
+        if (!src_emitter.is_empty() && readers.has(src_emitter)) {
+            Variant rv = readers[src_emitter];
+            if (rv.get_type() == Variant::ARRAY)
+                src_particles = rv;
+            else if (rv.get_type() == Variant::DICTIONARY && Dictionary(rv).has("particles"))
+                src_particles = Dictionary(rv)["particles"];
+        }
+        if (src_particles.is_empty() && ctx.has("_all_emitters") && ctx["_all_emitters"].get_type() == Variant::DICTIONARY) {
+            Dictionary all_e = ctx["_all_emitters"];
+            if (!src_emitter.is_empty() && all_e.has(src_emitter)) {
+                Variant ev = all_e[src_emitter];
+                if (ev.get_type() == Variant::ARRAY)
+                    src_particles = ev;
+                else if (ev.get_type() == Variant::DICTIONARY && Dictionary(ev).has("particles"))
+                    src_particles = Dictionary(ev)["particles"];
+            }
+        }
+        String sample_mode = NBNativeValues::enum_name(raw("EmitterSamplingMode", "Random"));
+        String pos_mode = NBNativeValues::enum_name(raw("PositionSampling", "ApplytoAttribute"));
+        String vel_mode = NBNativeValues::enum_name(raw("VelocitySampling", "Disabled"));
+        String vel_app = NBNativeValues::enum_name(raw("VelocityApplication", "Overwrite"));
+        bool apply_pos = pos_mode != "Disabled" && pos_mode != "SampleOnly" && bool(raw("SamplePosition", true));
+        bool apply_vel = (vel_mode != "Disabled" && vel_mode != "SampleOnly") || bool(raw("SampleVelocity", false));
+        bool reject_invalid = bool(raw("RejectParticleIfSampledIndexIsInvalid", true));
+        Vector3 pos_offset = NBNativeValues::vector3(v("AppliedPositionOffset", Vector3()));
+        double vel_scale = double(v("AppliedVelocityScale", 1.0));
+        String alias = op->get("alias_name");
+        if (alias.is_empty())
+            alias = "SampleParticlesFromOtherEmitter";
+        bool valid = false;
+        Vector3 sampled_pos = NBNativeValues::vector3(p.get("position", Vector3()));
+        Vector3 sampled_vel = Vector3();
+        Color sampled_col = Color(1, 1, 1, 1);
+        Vector3 sampled_scale = Vector3(1, 1, 1);
+        const int64_t n = src_particles.size();
+        if (n > 0) {
+            int64_t idx = 0;
+            if (sample_mode == "Sequential") {
+                idx = std::clamp<int64_t>(int64_t(p.get("id", 0)) % n, 0, n - 1);
+            } else {
+                uint64_t h = uint64_t(int64_t(p.get("id", 0))) * 2654435761ull ^ uint64_t(int64_t(ctx.get("tick", 0))) * 2246822519ull;
+                idx = int64_t(h % uint64_t(n));
+            }
+            if (idx >= 0 && idx < n && src_particles[idx].get_type() == Variant::DICTIONARY) {
+                Dictionary sp = src_particles[idx];
+                valid = true;
+                Vector3 cur_p = NBNativeValues::vector3(sp.get("position", Vector3()));
+                Vector3 prev_p = sp.has("previous_position") ? NBNativeValues::vector3(sp["previous_position"]) : cur_p;
+                double sp_age = double(sp.get("age", 0.0));
+                double dt_s = std::max(delta, 1e-6);
+                double sim_t = double(ctx.get("simulation_time", 0.0));
+                double birth_t = double(p.get("birth_time", sim_t));
+                double interp = std::clamp(1.0 - (sim_t - birth_t) / dt_s, 0.0, 1.0);
+                sampled_pos = (sp.has("previous_position") && sp_age >= delta) ? prev_p.lerp(cur_p, float(interp)) : cur_p;
+                sampled_vel = NBNativeValues::vector3(sp.get("velocity", Vector3()));
+                if (sp.has("color"))
+                    sampled_col = sp["color"];
+                if (sp.has("mesh_scale"))
+                    sampled_scale = NBNativeValues::vector3(sp["mesh_scale"]);
+            }
+        }
+        ctx[String("Output.") + alias + String(".SampledPosition")] = sampled_pos;
+        ctx[String("Output.") + alias + String(".SampledVelocity")] = sampled_vel;
+        ctx[String("Output.") + alias + String(".SampledColor")] = sampled_col;
+        ctx[String("Output.") + alias + String(".SampledScale")] = sampled_scale;
+        ctx["Output.SampleParticlesFromOtherEmitter.SampledPosition"] = sampled_pos;
+        ctx["Output.SampleParticlesFromOtherEmitter.SampledVelocity"] = sampled_vel;
+        if (valid) {
+            if (apply_pos)
+                p["position"] = sampled_pos + pos_offset;
+            if (apply_vel) {
+                if (vel_app == "Add")
+                    p["velocity"] = NBNativeValues::vector3(p.get("velocity", Vector3())) + sampled_vel * vel_scale;
+                else
+                    p["velocity"] = sampled_vel * vel_scale;
+            }
+        } else if (reject_invalid && !src_emitter.is_empty() && !readers.is_empty()) {
+            p["alive"] = false;
+        }
+        return true;
+    }
+    if (nbauthored::is_random_color_module(name)) {
+        double h = std::fmod(std::abs(double(p.get("material_random", 0.5))), 1.0);
+        Variant mesh_v = raw("StaticMesh002", raw("StaticMesh", ctx.get("User.StaticMesh", Variant())));
+        Ref<Mesh> sm;
+        if (mesh_v.get_type() == Variant::OBJECT) {
+            Object *mo = mesh_v.get_validated_object();
+            if (Mesh *m = Object::cast_to<Mesh>(mo))
+                sm = Ref<Mesh>(m);
+            else if (MeshInstance3D *mi = Object::cast_to<MeshInstance3D>(mo))
+                sm = mi->get_mesh();
+        }
+        if (sm.is_valid()) {
+            double u = std::fmod(std::abs(h * 1.61803398875), 1.0);
+            double v_s = std::fmod(std::abs(h * 2.61803398875 + 0.37), 1.0);
+            Dictionary sample = NBNativeDataInterfaces::sample_mesh(sm, u, v_s, h);
+            if (bool(sample.get("valid", false))) {
+                Vector2 uv = sample.has("uv") ? Vector2(sample["uv"]) : Vector2(float(u), float(v_s));
+                if (sample.has("position_ue"))
+                    p["position"] = sample["position_ue"];
+                p["dynamic"] = Color(uv.x, uv.y, uv.y, uv.y);
+                Dictionary attrs = p.get("attributes", Dictionary());
+                attrs["Particles.SampledUV"] = uv;
+                p["attributes"] = attrs;
+                return true;
+            }
+        }
+        p["dynamic"] = Color(0.0f, 0.0f, 0.0f, 0.0f);
+        return true;
+    }
+    if (name == "TimeBasedStateMachine") {
+        String alias = op->get("alias_name");
+        if (alias.is_empty())
+            alias = "TimeBasedStateMachine";
+        double dur = std::max(0.001, double(v("ActiveDuration", 1.0)));
+        double pct = std::clamp(double(p.get("normalized_age", 0.0)) / dur, 0.0, 1.0);
+        ctx["Output." + alias + ".On Off Percentage"] = pct;
         return true;
     }
     if (name == "ScaleSpriteSizeBySpeed") {
@@ -296,13 +740,122 @@ bool NBNativeParticleModules::execute(const Ref<Resource> &op, Dictionary p, Dic
             String suffix = index == 0 ? String() : slot,
                    source = index == 1 && name.ends_with("@1.0") ? String() : suffix;
             Color color = p.get(String("dynamic") + source, Color(0, 0, 0, 0));
-            for (int component = 0; component < 4; ++component)
-                if (bool(raw(String("Param") + String::num_int64(component) + String("WriteEnabled") + suffix,
-                             true)))
+            bool zero_based = raw(String("Index") + slot + String("Param0"), Variant()).get_type() != Variant::NIL;
+            for (int component = 0; component < 4; ++component) {
+                bool write_c = bool(raw(String("Index") + slot + String("Param") + String::num_int64(component) + String("Write"), true)) &&
+                               bool(raw(String("Param") + String::num_int64(component) + String("WriteEnabled") + suffix, true));
+                if (write_c)
                     color[component] = double(
-                        v(String("Index") + slot + String("Param") + String::num_int64(component + 1), 0.));
+                        v(String("Index") + slot + String("Param") + String::num_int64(zero_based ? component : component + 1), 0.));
+            }
             p[String("dynamic") + suffix] = color;
         }
+        return true;
+    }
+    if (name == "V2/MeshRotationForce" || name == "MeshRotationForce" || name == "V2/MeshRotationForce@1.0") {
+        String rate_key = raw("RotationRate", Variant()).get_type() != Variant::NIL
+                              ? "RotationRate"
+                              : (raw("RotationForce", Variant()).get_type() != Variant::NIL ? "RotationForce" : "Torque");
+        Vector3 rv = NBNativeValues::vector3(v(rate_key, Vector3())) * double(v("RotationRateScale", 1.0));
+        double sp = rv.length();
+        if (sp > 1e-5) {
+            double ar = Math::deg_to_rad(sp * delta);
+            Quaternion dq(rv / sp, ar);
+            Quaternion cur = p.get("mesh_orientation", Quaternion());
+            p["mesh_orientation"] = (dq * cur).normalized();
+            p["rotation"] = double(p.get("rotation", 0.0)) + ar;
+        }
+        return true;
+    }
+    if (name == "LinearForce") {
+        Vector3 lf = raw("LinearForce", Variant()).get_type() != Variant::NIL
+                         ? NBNativeValues::vector3(v("LinearForce", Vector3()))
+                         : NBNativeValues::vector3(v("Force", Vector3()));
+        double scale = double(v("ForceScale", 1.0));
+        p["force"] = NBNativeValues::vector3(p.get("force", Vector3())) + lf * scale;
+        return true;
+    }
+    if (name == "PointForce") {
+        Variant origin_raw = raw("ForceOrigin", Variant());
+        Vector3 pt = origin_raw.get_type() != Variant::NIL
+                         ? NBNativeValues::vector3(v("ForceOrigin", ctx.get("Engine.Emitter.SimulationPosition", Vector3())))
+                         : (raw("PointPosition", Variant()).get_type() != Variant::NIL
+                                ? NBNativeValues::vector3(v("PointPosition", Vector3()))
+                                : NBNativeValues::vector3(ctx.get("Engine.Emitter.SimulationPosition", Vector3())));
+        Vector3 d = NBNativeValues::vector3(p.get("position", Vector3())) - pt;
+        double len = d.length();
+        bool use_falloff = bool(raw("UseFalloff", true));
+        bool inv_falloff = bool(raw("InvertFalloff", false));
+        double rad = raw("ForceFalloffDistance", Variant()).get_type() != Variant::NIL
+                         ? double(v("ForceFalloffDistance", 500.0))
+                         : double(v("FalloffDistance", 500.0));
+        double str = double(v("ForceStrength", 500.0));
+        if (len > 1e-5) {
+            double w = 1.0;
+            if (use_falloff) {
+                double t = std::clamp(len / std::max(rad, 0.0001), 0.0, 1.0);
+                w = inv_falloff ? (1.0 - t) : t;
+            }
+            p["force"] = NBNativeValues::vector3(p.get("force", Vector3())) + (d / len) * (str * w);
+        }
+        return true;
+    }
+    if (name == "AerodynamicDrag") {
+        bool use_lin = bool(raw("UseLinearDrag", true));
+        bool use_rot = bool(raw("UseRotationalDrag", false));
+        double drag_val = raw("AerodynamicDrag", Variant()).get_type() != Variant::NIL
+                              ? double(v("AerodynamicDrag", 0.5))
+                              : double(v("Drag", 0.5));
+        if (use_lin) {
+            Vector3 advection = p.get("advection_velocity", Vector3());
+            Vector3 relative = NBNativeValues::vector3(p.get("velocity", Vector3())) - advection;
+            double speed = relative.length();
+            Vector3 travel = speed > 1e-6 ? relative / speed : Vector3(0, 1, 0);
+            Quaternion orientation = p.get("mesh_orientation", Quaternion());
+            Vector3 normal = orientation.xform(NBNativeValues::vector3(v("SurfaceNormalAxis", Vector3(1, 0, 0))));
+            normal = normal.length() > 1e-5 ? normal.normalized() : Vector3(1, 0, 0);
+            double facing = travel.dot(normal);
+            double angle = std::clamp(1.0 - std::acos(std::clamp(std::abs(facing), 0.0, 1.0)) * 0.63662, 0.0, 1.0);
+            auto coefficient = [&](const String &key) {
+                return std::clamp(double(NBNativeValues::curve_sample(curve(op, key, ctx), angle)), 0.0, 1.0);
+            };
+            Vector3 lift = (normal - travel * facing) * ((facing < 0.0) - (facing > 0.0));
+            lift = lift.length() > 1e-6 ? lift.normalized() : Vector3(0, 0, 1);
+            double retained = speed * (1.0 - coefficient("DragShapeCurve"));
+            Vector3 flow = travel * retained + lift * speed * coefficient("LiftShapeCurve") *
+                           std::clamp(double(v("LiftContribution", 0.0)), 0.0, 1.0);
+            p["advection_velocity"] = advection + (flow.length() > 1e-5 ? flow.normalized() : Vector3(0, 0, 1)) * retained;
+            p["drag"] = double(p.get("drag", 0.0)) + drag_val * 100.0;
+            p["drag_ignore_mass"] = v("IgnoreMass", true);
+        }
+        if (use_rot) {
+            double rot_drag = double(v("AerodynamicRotationalDrag", 0.05));
+            p["rotational_drag"] = (double(p.get("rotational_drag", 0.0)) + rot_drag * 100.0) * 0.01;
+        }
+        return true;
+    }
+    if (name == "AlignSpriteToMeshOrientation") {
+        Variant oq_v = v("OrientationQuaternion", p.get("mesh_orientation", Quaternion()));
+        Quaternion q = oq_v.get_type() == Variant::QUATERNION ? Quaternion(oq_v) : Quaternion(p.get("mesh_orientation", Quaternion()));
+        q = q.length_squared() > 1e-6 ? q.normalized() : Quaternion();
+        Dictionary attrs = p.get("attributes", Dictionary());
+        for (const char *field : {"Facing", "Alignment"}) {
+            if (!bool(v(String("Set") + field, true))) continue;
+            String pin = String("MeshOrientationRelativeSprite") + field + "Vector";
+            if (raw(pin, Variant()).get_type() == Variant::NIL) pin = String(field) + "Direction";
+            Vector3 fallback = String(field) == "Facing" ? Vector3(0,0,1) : Vector3(0,1,0);
+            Vector3 direction = q.xform(NBNativeValues::vector3(v(pin, fallback), fallback));
+            String key = String(field).to_lower();
+            p[key] = direction;
+            p["sprite_" + key] = direction;
+            attrs[String("Particles.Sprite") + field] = direction;
+        }
+        p["attributes"] = attrs;
+        return true;
+    }
+    if (name == "/NiagaraFluids/Modules/Particles/SetFluidSourceAttributes@2.0" ||
+        name == "/NiagaraFluids/Modules/Particles/SetFluidSourceAttributes@3.0" ||
+        name == "/NiagaraFluids/Modules/Particles/SetFluidSourceAttributes") {
         return true;
     }
     return execute_advanced(op, p, ctx, delta);

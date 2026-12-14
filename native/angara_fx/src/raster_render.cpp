@@ -1,4 +1,5 @@
 #include "raster_pass.h"
+#include <cstdlib>
 #include "gpu_persistent.h"
 #include <godot_cpp/classes/project_settings.hpp>
 #include "lighting_volume.h"
@@ -155,22 +156,23 @@ void NBNativeRasterPass::retire_geometry(Array &resources, bool all) {
         it = index_buffers.erase(it);
     }
 }
-RID NBNativeRasterPass::draw_sampler(RenderingDevice *rd, const String &hints) {
-    // Canonicalize only the four flags consumed by sampler().
-    int key = int(hints.contains("filter_linear")) | (int(hints.contains("mipmap")) << 1) |
+RID NBNativeRasterPass::draw_sampler(RenderingDevice *rd, const String &hints, int max_anisotropy) {
+    // A verified source view may have a different limit from the viewport.
+    max_anisotropy = hints.contains("anisotropic") ? CLAMP(max_anisotropy, 0, 16) : 0;
+    int key = (max_anisotropy << 4) | int(hints.contains("filter_linear")) | (int(hints.contains("mipmap")) << 1) |
               (int(hints.contains("repeat_enable")) << 2) | (int(hints.contains("anisotropic")) << 3);
     RID state = draw_samplers.get(key, RID());
     if (!state.is_valid()) {
-        state = sampler(rd, hints);
+        state = sampler(rd, hints, max_anisotropy);
         if (state.is_valid()) draw_samplers[key] = state;
     }
     return state;
 }
 Array NBNativeRasterPass::prepare_draws(RenderingDevice *rd, const Array &draws, const RID &framebuffer,
-                                        const RID &depth, const Vector2i &size, const Projection &projection,
-                                        const Transform3D &camera, const Dictionary &frame_values,
-                                        const Dictionary &lighting_textures, Array resources,
-                                        bool precision) {
+                                        const RID &depth, const RID &scene_color_tex, const Vector2i &size,
+                                        const Projection &projection, const Transform3D &camera,
+                                        const Dictionary &frame_values, const Dictionary &lighting_textures,
+                                        Array resources, bool precision) {
     Array prepared;
     Transform3D view_transform = camera.affine_inverse();
     for (int n = 0; n < draws.size(); ++n) {
@@ -202,24 +204,47 @@ Array NBNativeRasterPass::prepare_draws(RenderingDevice *rd, const Array &draws,
         uniforms.append(uniform(RenderingDevice::UNIFORM_TYPE_UNIFORM_BUFFER, 0, Array::make(ubo)));
         Array samplers = program["samplers"];
         Dictionary textures = draw["textures"];
+        bool uses_scene_color = false;
         for (int slot = 0; slot < samplers.size(); ++slot) {
             Dictionary description = samplers[slot];
             String name = description["name"], hints = description["hints"];
-            RID texture = name == "nb_depth_texture" ? depth : fallback;
+            RID texture = fallback;
+            if (name == "nb_depth_texture")
+                texture = depth;
+            else if (name == "nb_scene_texture") {
+                texture = scene_color_tex.is_valid() ? scene_color_tex : scene_black_fallback;
+                uses_scene_color = true;
+            }
             if (lighting_textures.has(name))
                 texture = lighting_textures[name];
             String effective_hints = hints;
+            int max_anisotropy = 0;
             if (textures.has(name)) {
                 Ref<Texture> live = textures[name];
-                texture = RenderingServer::get_singleton()->texture_get_rd_texture(
-                    live->get_rid(), hints.contains("source_color"));
+                // Use the compiled sampler view for the resolved instance. A linear
+                // R8/BC4 view with shader-side transfer has no source_color hint.
+                const bool srgb_view = hints.contains("source_color");
+                if (live.is_valid() && live->has_meta("_nb_max_anisotropy"))
+                    max_anisotropy = int(live->get_meta("_nb_max_anisotropy"));
+                texture = RenderingServer::get_singleton()->texture_get_rd_texture(live->get_rid(), srgb_view);
                 // 1D curve LUTs (height == 1, width > 1) and live 3D simulation volumes must never wrap at edges.
                 if (auto *t2d = Object::cast_to<Texture2D>(live.ptr())) {
                     if (t2d->get_height() == 1 && t2d->get_width() > 1)
                         effective_hints = effective_hints.replace("repeat_enable", "repeat_disable");
                 }
             }
-            RID state = draw_sampler(rd, effective_hints);
+            RID state = draw_sampler(rd, effective_hints, max_anisotropy);
+            static const bool trace_views = std::getenv("ANGARA_TRACE_SAMPLERS") != nullptr;
+            if (trace_views && textures.has(name)) {
+                Ref<Texture2D> view = textures[name];
+                if (view.is_valid())
+                    UtilityFunctions::print("ANGARA_VIEW ", name, " ", texture.get_id(), " ", state.get_id(),
+                        " ", view->get_size(), " base=", view->get_meta("_nb_view_level", 0),
+                        " limit=", effective_hints.contains("anisotropic")
+                            ? (max_anisotropy ? max_anisotropy : (1 << CLAMP(sampler_level, int64_t(0), int64_t(4))))
+                            : 1,
+                        " ", effective_hints);
+            }
             uniforms.append(uniform(RenderingDevice::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE,
                                     description["binding"], Array::make(state, texture)));
         }
@@ -240,6 +265,7 @@ Array NBNativeRasterPass::prepare_draws(RenderingDevice *rd, const Array &draws,
         packet["geometry"] = geometry_binding;
         packet["indices"] = indices_binding;
         packet["lit"] = program.get("requires_lighting_volume", false);
+        packet["uses_scene_color"] = uses_scene_color;
         prepared.append(packet);
     }
     return prepared;
@@ -377,10 +403,19 @@ void NBNativeRasterPass::render_frame(RenderData *data) {
         TypedArray<RID> attachments;
         attachments.append(color);
         framebuffer = rd->framebuffer_create(attachments);
-        resources.append(framebuffer);
+        if (framebuffer.is_valid()) {
+            Dictionary fb_owner;
+            fb_owner["framebuffer"] = framebuffer;
+            resources.append(fb_owner);
+        }
     } else {
         if (!distortion_framebuffer.is_valid() || distortion_size != size || distortion_precision != precision) {
-            resources.append_array(Array::make(distortion_framebuffer, distortion_offsets, distortion_color));
+            if (distortion_framebuffer.is_valid()) {
+                Dictionary fb_owner;
+                fb_owner["framebuffer"] = distortion_framebuffer;
+                resources.append(fb_owner);
+            }
+            resources.append_array(Array::make(distortion_offsets, distortion_color));
             distortion_size = size;
             distortion_precision = precision;
             distortion_offsets = texture(rd, size, precision ? RenderingDevice::DATA_FORMAT_R16G16B16A16_SFLOAT
@@ -410,6 +445,17 @@ void NBNativeRasterPass::render_frame(RenderData *data) {
         bytes.append(white.to_byte_array());
         fallback = texture(rd, Vector2i(1, 1), RenderingDevice::DATA_FORMAT_R32G32B32A32_SFLOAT,
                            RenderingDevice::TEXTURE_USAGE_SAMPLING_BIT, bytes);
+    }
+    if (!scene_black_fallback.is_valid()) {
+        PackedFloat32Array black;
+        black.append(0.f);
+        black.append(0.f);
+        black.append(0.f);
+        black.append(1.f);
+        TypedArray<PackedByteArray> bbytes;
+        bbytes.append(black.to_byte_array());
+        scene_black_fallback = texture(rd, Vector2i(1, 1), RenderingDevice::DATA_FORMAT_R32G32B32A32_SFLOAT,
+                                       RenderingDevice::TEXTURE_USAGE_SAMPLING_BIT, bbytes);
     }
     Transform3D camera = scene->get_cam_transform();
     Projection projection = scene->get_cam_projection();
@@ -450,8 +496,87 @@ void NBNativeRasterPass::render_frame(RenderData *data) {
         lighting_textures = lighting_gpu["textures"];
     }
     ++draw_generation;
-    Array prepared = prepare_draws(rd, draws, framebuffer, depth, size, projection, camera, frame_values,
-                                   lighting_textures, resources, precision);
+    bool needs_scene_color = false;
+    for (int n = 0; n < draws.size() && !needs_scene_color; ++n) {
+        Array samps = Dictionary(Dictionary(draws[n])["program"]).get("samplers", Array());
+        for (int s = 0; s < samps.size(); ++s) {
+            if (String(Dictionary(samps[s]).get("name", "")) == "nb_scene_texture") {
+                needs_scene_color = true;
+                break;
+            }
+        }
+    }
+    auto refresh_scene_copy = [&]() -> RID {
+        if (!color.is_valid())
+            return scene_black_fallback;
+        Ref<RDTextureFormat> src_fmt = rd->texture_get_format(color);
+        const bool can_copy_from =
+            src_fmt.is_valid() && (src_fmt->get_usage_bits() & RenderingDevice::TEXTURE_USAGE_CAN_COPY_FROM_BIT) != 0;
+        if (can_copy_from) {
+            RenderingDevice::DataFormat fmt = src_fmt->get_format();
+            if (!scene_copy_tex.is_valid() || scene_copy_size != size || scene_copy_format != fmt) {
+                if (scene_copy_tex.is_valid())
+                    resources.append(scene_copy_tex);
+                scene_copy_size = size;
+                scene_copy_format = fmt;
+                scene_copy_tex = texture(rd, size, fmt,
+                                         RenderingDevice::TEXTURE_USAGE_CAN_COPY_TO_BIT |
+                                             RenderingDevice::TEXTURE_USAGE_SAMPLING_BIT);
+            }
+            if (scene_copy_tex.is_valid() &&
+                rd->texture_copy(color, scene_copy_tex, Vector3(0, 0, 0), Vector3(0, 0, 0),
+                                 Vector3(float(size.x), float(size.y), 1.0f), 0, 0, 0, 0) == OK) {
+                return scene_copy_tex;
+            }
+            return scene_black_fallback;
+        }
+        static const char *kSceneCopyCompute =
+            "#version 450\n"
+            "layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;\n"
+            "layout(set = 0, binding = 0) uniform sampler2D nb_src;\n"
+            "layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D nb_dst;\n"
+            "void main() {\n"
+            "    ivec2 px = ivec2(gl_GlobalInvocationID.xy);\n"
+            "    ivec2 sz = imageSize(nb_dst);\n"
+            "    if (px.x >= sz.x || px.y >= sz.y) return;\n"
+            "    vec2 uv = (vec2(px) + 0.5) / vec2(sz);\n"
+            "    imageStore(nb_dst, px, textureLod(nb_src, uv, 0.0));\n"
+            "}\n";
+        const RenderingDevice::DataFormat fmt = RenderingDevice::DATA_FORMAT_R16G16B16A16_SFLOAT;
+        if (!scene_copy_tex.is_valid() || scene_copy_size != size || scene_copy_format != fmt) {
+            if (scene_copy_tex.is_valid())
+                resources.append(scene_copy_tex);
+            scene_copy_size = size;
+            scene_copy_format = fmt;
+            scene_copy_tex = texture(rd, size, fmt,
+                                     RenderingDevice::TEXTURE_USAGE_STORAGE_BIT |
+                                         RenderingDevice::TEXTURE_USAGE_SAMPLING_BIT);
+        }
+        String src_code = copy_source.is_empty() ? String(kSceneCopyCompute) : copy_source;
+        if (scene_copy_tex.is_valid() && compute_shader(rd, src_code, copy_shader, copy_pipeline)) {
+            RID nearest = draw_sampler(rd, "filter_nearest, repeat_disable");
+            TypedArray<RDUniform> c_uniforms;
+            c_uniforms.append(
+                uniform(RenderingDevice::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Array::make(nearest, color)));
+            c_uniforms.append(uniform(RenderingDevice::UNIFORM_TYPE_IMAGE, 1, Array::make(scene_copy_tex)));
+            RID c_set = rd->uniform_set_create(c_uniforms, copy_shader, 0);
+            if (c_set.is_valid()) {
+                Dictionary c_owner;
+                c_owner["uniform_set"] = c_set;
+                resources.push_front(c_owner);
+                int64_t clist = rd->compute_list_begin();
+                rd->compute_list_bind_compute_pipeline(clist, copy_pipeline);
+                rd->compute_list_bind_uniform_set(clist, c_set, 0);
+                rd->compute_list_dispatch(clist, (size.x + 7) / 8, (size.y + 7) / 8, 1);
+                rd->compute_list_end();
+                return scene_copy_tex;
+            }
+        }
+        return scene_black_fallback;
+    };
+    RID bound_scene_color = needs_scene_color ? refresh_scene_copy() : scene_black_fallback;
+    Array prepared = prepare_draws(rd, draws, framebuffer, depth, bound_scene_color, size, projection, camera,
+                                   frame_values, lighting_textures, resources, precision);
     retire_geometry(resources, false);
     PackedColorArray clears;
     clears.append(Color(0, 0, 0, 0));
@@ -459,13 +584,22 @@ void NBNativeRasterPass::render_frame(RenderData *data) {
                        ? rd->draw_list_begin(framebuffer)
                        : rd->draw_list_begin(framebuffer, RenderingDevice::DRAW_CLEAR_COLOR_ALL, clears);
     int64_t lit_count = 0;
+    bool drew_since_copy = false;
     for (int n = 0; n < prepared.size(); ++n) {
         Dictionary draw = prepared[n];
+        if (surface_mode && bool(draw.get("uses_scene_color", false)) && drew_since_copy &&
+            bound_scene_color.is_valid() && bound_scene_color == scene_copy_tex) {
+            rd->draw_list_end();
+            refresh_scene_copy();
+            list = rd->draw_list_begin(framebuffer);
+            drew_since_copy = false;
+        }
         rd->draw_list_bind_render_pipeline(list, draw["pipeline"]);
         rd->draw_list_bind_uniform_set(list, draw["material"], 0);
         rd->draw_list_bind_uniform_set(list, draw["geometry"], 1);
         rd->draw_list_bind_index_array(list, draw["indices"]);
         rd->draw_list_draw(list, true, 1);
+        drew_since_copy = true;
         if (bool(draw["lit"]))
             ++lit_count;
     }

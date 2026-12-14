@@ -567,8 +567,14 @@ Ref<NBNativeParticleView> NBNativeGPUParticleBuffer::get_view() const {
         });
     }
     const auto fields = attribute_fields(layout);
-    for (size_t c = 0; c < fields.size(); ++c)
+    for (size_t c = 0; c < fields.size(); ++c) {
+        if (fields[c].name == "Particles.RibbonFacing" || fields[c].name == "Particles.RibbonWidth")
+            cached_view->add_field(fields[c].name == "Particles.RibbonFacing" ? "ribbon_facing" : "ribbon_width",
+                [retained, data, width, type = fields[c].type, offset = BASE + int(c) * 4](int64_t lane) {
+                    return attribute(data + lane * width, offset, type);
+                });
         cached_view->add_attribute(fields[c].name, [retained, data, width, type = fields[c].type, offset = BASE + int(c) * 4](int64_t lane) { return attribute(data + lane * width, offset, type); });
+    }
     return cached_view;
 }
 Dictionary NBNativeGPUParticleBuffer::snapshot() const {
@@ -714,6 +720,13 @@ PackedByteArray NBNativeGPUBuffers::pack(const Array &particles, const Dictionar
         number(out, 185, p.get("spawn_execution_count", 1));
         number(out, 186, p.get("update_execution_index", 0));
         number(out, 187, p.get("update_execution_count", 1));
+        // Row 47 carries output metadata only after the dispatch. It is
+        // available for SpawnInfo on input without growing the record.
+        if (bool(p.get("gpu_needs_spawn", false)) && p.has("gpu_spawn_start")) {
+            number(out, 188, p["gpu_spawn_start"]);
+            number(out, 189, p["gpu_spawn_interval"]);
+            number(out, 190, 1.0);
+        }
         Dictionary attributes = p.get("attributes", empty_attributes);
         for (size_t c = 0; c < fields.size(); ++c) {
             const auto &field = fields[c];
@@ -800,6 +813,8 @@ bool NBNativeGPUBuffers::unpack(const PackedByteArray &bytes, const Array &parti
         for (size_t c = 0; c < fields.size(); ++c) {
             const auto &field = fields[c];
             attributes[field.name] = attribute(in, BASE + c * 4, field.type);
+            if (field.name == "Particles.RibbonFacing") p["ribbon_facing"] = attributes[field.name];
+            if (field.name == "Particles.RibbonWidth") p["ribbon_width"] = attributes[field.name];
         }
         p["attributes"] = attributes;
         p["gpu_needs_spawn"] = false;

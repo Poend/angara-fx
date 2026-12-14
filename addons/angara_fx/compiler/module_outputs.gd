@@ -7,6 +7,7 @@ const SCHEMAS: Dictionary = {
 	"TorusLocation": {"TorusVector":"vec3", "TorusTangent":"vec3", "TorusBitangent":"vec3", "TorusNormal":"vec3"},
 	"VortexForce": {"VortexForce":"vec3"},
 	"VortexForce@1.1": {"VortexForce":"vec3"},
+	"TimeBasedStateMachine": {"On Off Percentage":"float"},
 }
 
 static func names(operation: Resource) -> Dictionary:

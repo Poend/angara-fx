@@ -88,12 +88,17 @@ void NBNativeParticleModules::spawn_initialized(Dictionary emitter, double birth
     particle["spawn_execution_count"] = execution_count;
     particle["position"] = bool(plan["local_space"]) ? Vector3() : NBNativeValues::godot_to_unreal(birth_transform.origin);
     particle["rng"] = rng;
-    if (emitter.has("native_vm"))
+    if (emitter.has("native_vm") && Dictionary(emitter["native_vm"]).has("ParticleSpawn") &&
+        !bool(plan.get("vm_authored_spawn", false)))
         particle["vm_needs_spawn"] = true;
     else if (emitter.has("gpu") && !bool(emitter.get("host_volume_carrier", false))) {
         particle["gpu_needs_spawn"] = true;
         particle["gpu_seed"] = rng->get_seed();
         particle["gpu_birth_transform"] = birth_transform;
+        if (frame.has("gpu_spawn_start")) {
+            particle["gpu_spawn_start"] = frame["gpu_spawn_start"];
+            particle["gpu_spawn_interval"] = frame["gpu_spawn_interval"];
+        }
     } else {
         Dictionary layout = plan.get("attribute_layout", Dictionary()), attributes = particle["attributes"];
         Dictionary spawn_frame = frame.duplicate();
@@ -658,10 +663,13 @@ void NBNativeParticleModules::update(Dictionary emitter, double delta, double ti
                     break;
                 }
                 po.kind = POD_SCALE_COLOR;
-                po.b0 = bool(op_in(m, "ScaleRGB", true));
+                Variant rgb0 = op_in(m, "ScaleRGB", true);
+                bool has_rgb_flag = rgb0.get_type() == Variant::BOOL;
+                po.b0 = has_rgb_flag ? bool(rgb0) : true;
                 po.b1 = bool(op_in(m, "ScaleA", true));
                 if (po.b0) {
-                    if (!compile_vec3(op_in(m, "ScaleRGB", Vector3(1, 1, 1), 1), Vector3(1, 1, 1), em_ctx, po.v3_0)) {
+                    if (!compile_vec3(op_in(m, "ScaleRGB", Vector3(1, 1, 1), has_rgb_flag ? 1 : 0),
+                                      Vector3(1, 1, 1), em_ctx, po.v3_0)) {
                         can_pod = false;
                         break;
                     }
@@ -682,6 +690,11 @@ void NBNativeParticleModules::update(Dictionary emitter, double delta, double ti
                 po.kind = POD_SCALE_SPRITE;
                 po.b0 = (nm == "ScaleSpriteSize");
                 if (po.b0) {
+                    String sm = NBNativeValues::enum_name(op_in(m, "ScaleSpriteSizeMode", "UniformCurve"));
+                    if (sm != "UniformCurve" && sm != "NewEnumerator2") {
+                        can_pod = false;
+                        break;
+                    }
                     if (!is_default_age_index(op_in(m, "UniformCurveIndex", Variant()))) {
                         can_pod = false;
                         break;

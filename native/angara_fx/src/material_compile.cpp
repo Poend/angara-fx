@@ -1,5 +1,6 @@
 #include "material_compiler.h"
 #include <godot_cpp/core/class_db.hpp>
+#include <algorithm>
 #include <cmath>
 namespace godot::nbmaterial {
 Dictionary Context::run() {
@@ -21,10 +22,8 @@ Dictionary Context::run() {
             errors.append(item.duplicate(true));
     }
     Dictionary properties = property("material_properties"), roots = property("outputs");
-    String shading = text(properties, "ShadingModel", "MSM_DefaultLit"),
+    String shading = shading_model(properties),
            blend = text(properties, "BlendMode", "BLEND_Opaque");
-    if (shading.is_empty() || shading == "<null>")
-        shading = "MSM_DefaultLit";
     String domain = text(properties, "MaterialDomain", "MD_Surface");
     bool volume_domain = domain == "MD_Volume";
     bool single_layer_water = shading == "MSM_SingleLayerWater";
@@ -124,8 +123,8 @@ Dictionary Context::run() {
         vertex_scope["stage"] = "vertex";
         Dictionary offset =
             cast(root_pin("WorldPositionOffset", constant(list({0.0, 0.0, 0.0})), vertex_scope), 3);
-        body.append("VERTEX += inverse(mat3(MODEL_MATRIX)) * (vec3((" + code(offset) + ").y, (" +
-                    code(offset) + ").z, -(" + code(offset) + ").x) * 0.01);");
+        body.append("vec3 nb_wpo_ue = " + code(offset) + ";");
+        body.append("VERTEX += inverse(mat3(MODEL_MATRIX)) * (vec3(nb_wpo_ue.y, nb_wpo_ue.z, -nb_wpo_ue.x) * 0.01);");
         vertex_body.assign(body);
         body.clear();
         require("WorldPositionOffset_requires_nonsingular_model_transform");
@@ -134,29 +133,114 @@ Dictionary Context::run() {
     String pass = text(options, "render_pass", "surface");
     bool distortion = pass == "distortion", surface = pass == "native_surface",
          premultiplied = !distortion && !surface && shading == "MSM_Unlit" && blend == "BLEND_Additive";
+    String ref_method_initial = text(properties, "effective_refraction_method");
+    if (ref_method_initial.is_empty())
+        ref_method_initial = text(properties, "RefractionMethod", "RM_IndexOfRefraction");
+    bool is_2d_offset_initial = (ref_method_initial == "RM_2DOffset" || ref_method_initial == "RM_2D_OFFSET");
     bool additive_refraction = blend == "BLEND_Additive" && connected("Refraction") &&
-                               text(properties, "RefractionMethod", "RM_IndexOfRefraction") == "RM_IndexOfRefraction";
+                               (ref_method_initial == "RM_IndexOfRefraction" || is_2d_offset_initial);
     if (distortion && !connected("Refraction"))
         error("refraction_pass", "Distortion pass requires a connected refraction output.");
+    const String imported_lighting = text(options, "lighting_model", text(properties, "lighting_model", ""));
+    if (!imported_lighting.is_empty() && (shading.is_empty() || shading == "MSM_DefaultLit")) {
+        if (imported_lighting == "MSM_Unlit" || imported_lighting == "MSM_DefaultLit" ||
+            imported_lighting == "MSM_Subsurface" || imported_lighting == "MSM_ClearCoat" ||
+            imported_lighting == "MSM_SingleLayerWater")
+            shading = imported_lighting;
+    }
+    auto explicit_false_flag = [](const Dictionary &d, const char *k) -> bool {
+        if (!d.has(k))
+            return false;
+        Variant v = d[k];
+        if (v.get_type() == Variant::BOOL)
+            return !bool(v);
+        if (v.get_type() == Variant::INT)
+            return int64_t(v) == 0;
+        // "unmeasured" or NIL is distinct from false and must NOT disable direct specular.
+        return false;
+    };
+    const bool explicit_spec_off =
+        explicit_false_flag(options, "direct_specular_enabled") ||
+        explicit_false_flag(options, "direct_specular_participation") ||
+        explicit_false_flag(properties, "direct_specular_enabled") ||
+        explicit_false_flag(properties, "direct_specular_participation");
+    const bool disable_direct_specular =
+        bool(options.get("disable_direct_specular", false)) ||
+        bool(properties.get("direct_specular_disabled", false)) ||
+        bool(properties.get("bFullyRough", false)) ||
+        explicit_spec_off;
+    const bool explicit_diff_off =
+        explicit_false_flag(options, "direct_diffuse_enabled") ||
+        explicit_false_flag(properties, "direct_diffuse_enabled");
+    const bool disable_direct_diffuse =
+        bool(options.get("disable_direct_diffuse", false)) ||
+        bool(properties.get("direct_diffuse_disabled", false)) ||
+        explicit_diff_off;
+    double direct_light_scale = 1.0;
+    if (options.has("test_light_intensity") && options.has("calibration_light_intensity")) {
+        const double test_i = double(options.get("test_light_intensity", 1.0));
+        const double cal_i = double(options.get("calibration_light_intensity", 1.0));
+        if (std::isfinite(test_i) && std::isfinite(cal_i) && cal_i > 1e-9)
+            direct_light_scale = std::max(0.0, test_i / cal_i);
+    } else if (options.has("direct_light_intensity_scale")) {
+        const double sc = double(options.get("direct_light_intensity_scale", 1.0));
+        if (std::isfinite(sc) && sc >= 0.0)
+            direct_light_scale = sc;
+    } else if (properties.has("direct_light_intensity_scale")) {
+        const double sc = double(properties.get("direct_light_intensity_scale", 1.0));
+        if (std::isfinite(sc) && sc >= 0.0)
+            direct_light_scale = sc;
+    }
+    const bool disable_opacity_mask = bool(options.get("disable_opacity_mask", false));
     if (shading == "MSM_Unlit") {
         Dictionary emitted = root_pin("EmissiveColor", constant(list({0.0, 0.0, 0.0})), scope);
-        outputs.append("ALBEDO = max(" + code(cast(emitted, 3)) + ", vec3(0.0));");
+        if (blend == "BLEND_Additive")
+            outputs.append("ALBEDO = max(" + code(cast(emitted, 3)) + ", vec3(0.0));");
+        else
+            outputs.append("ALBEDO = min(max(" + code(cast(emitted, 3)) + ", vec3(0.0)), vec3(32256.0));");
     } else {
         outputs.append("ALBEDO = clamp(" +
                        code(cast(root_pin("BaseColor", constant(list({0.0, 0.0, 0.0})), scope), 3)) +
                        ", vec3(0.0), vec3(1.0));");
         const char *source[] = {"Metallic", "Specular", "Roughness", "AmbientOcclusion"},
                    *target[] = {"METALLIC", "SPECULAR", "ROUGHNESS", "AO"};
+        // Missing Specular pin defaults to 0.5 (UE5 dielectric F0 = 0.08 * Specular = 0.04, mixed with BaseColor by Metallic).
         double fallback[] = {0.0, 0.5, 0.5, 1.0};
-        for (int i = 0; i < 4; ++i)
+        for (int i = 0; i < 4; ++i) {
+            if (i == 1 && disable_direct_specular) {
+                outputs.append("SPECULAR = 0.0;");
+                continue;
+            }
+            // Match UE5 BRDF.ush analytical GGX minimum roughness floor (0.04) to prevent
+            // Godot Schlick-GGX singularity fireflies when Roughness == 0.0.
+            String lo = (i == 2) ? "0.04" : "0.0";
             outputs.append(String(target[i]) + " = clamp(" +
-                           code(cast(root_pin(source[i], constant(fallback[i]), scope), 1)) + ", 0.0, 1.0);");
-        outputs.append("EMISSION = max(" +
+                           code(cast(root_pin(source[i], constant(fallback[i]), scope), 1)) + ", " + lo + ", 1.0);");
+        }
+        outputs.append("EMISSION = min(max(" +
                        code(cast(root_pin("EmissiveColor", constant(list({0.0, 0.0, 0.0})), scope), 3)) +
-                       ", vec3(0.0));");
-        for (const char *name : {"Tangent", "SubsurfaceColor", "ClearCoat", "Anisotropy"})
-            if (connected(name) && !(volume_domain && String(name) == "SubsurfaceColor"))
-                error("material_output", String("Lit output requires a dedicated implementation: ") + name);
+                       ", vec3(0.0)), vec3(32256.0));");
+        if (connected("Anisotropy")) {
+            outputs.append("ANISOTROPY = clamp(" +
+                           code(cast(root_pin("Anisotropy", constant(0.0), scope), 1)) + ", -1.0, 1.0);");
+            require("anisotropy_output_requires_visual_comparison");
+        }
+        if (connected("Tangent")) {
+            Dictionary tan = cast(root_pin("Tangent", constant(list({1.0, 0.0, 0.0})), scope), 3);
+            outputs.append("ANISOTROPY_FLOW = normalize((" + code(tan) + ").xy + vec2(0.00001, 0.0));");
+            require("tangent_output_requires_visual_comparison");
+        }
+        if (connected("ClearCoat")) {
+            outputs.append("CLEARCOAT = clamp(" +
+                           code(cast(root_pin("ClearCoat", constant(0.0), scope), 1)) + ", 0.0, 1.0);");
+            require("clearcoat_output_requires_visual_comparison");
+        }
+        if (connected("SubsurfaceColor") && !volume_domain) {
+            outputs.append("BACKLIGHT = clamp(" +
+                           code(cast(root_pin("SubsurfaceColor", constant(list({0.0, 0.0, 0.0})), scope), 3)) +
+                           ", vec3(0.0), vec3(1.0));");
+            require("subsurface_color_approximated_via_backlight");
+        }
         require(surface ? "native_lighting_stage_requires_visual_comparison"
                         : "Godot_DefaultLit_BRDF_requires_visual_comparison");
     }
@@ -192,7 +276,8 @@ Dictionary Context::run() {
             error("opacity_mask_clip", "OpacityMaskClipValue must be a finite scalar.");
         else {
             Dictionary mask = cast(root_pin("OpacityMask", constant(1.0), scope), 1);
-            outputs.append("if ((" + code(mask) + ") - " + number(clip) + " < 0.0) { discard; }");
+            if (!disable_opacity_mask)
+                outputs.append("if ((" + code(mask) + ") - " + number(clip) + " < 0.0) { discard; }");
         }
     }
     if (!distortion && !surface) {
@@ -208,34 +293,74 @@ Dictionary Context::run() {
             require("native_output_limit_requires_final_lighting_stage;not_reproduced_by_lit_spatial_shader");
     }
     if (connected("Refraction")) {
-        String method = text(properties, "RefractionMethod", "RM_IndexOfRefraction");
+        String method = text(properties, "effective_refraction_method");
+        if (method.is_empty())
+            method = text(properties, "RefractionMethod", "RM_IndexOfRefraction");
         bool supported_shading = shading == "MSM_Unlit" || shading == "MSM_DefaultLit" || single_layer_water;
-        if ((method != "RM_PixelNormalOffset" && method != "RM_IndexOfRefraction") ||
-            !supported_shading || (blend != "BLEND_Translucent" && !additive_refraction))
-            error("refraction_mode", "Refraction supports unlit or default-lit translucent/additive "
-                                     "PixelNormalOffset or IndexOfRefraction; appearance requires paired validation.");
+        bool refraction_active = properties.has("refraction_active")
+                                     ? bool(properties["refraction_active"])
+                                     : (transparent && method != "RM_None");
+        bool is_2d_offset = (method == "RM_2DOffset" || method == "RM_2D_OFFSET");
+        if (!refraction_active || !transparent || method == "RM_None") {
+            // In Unreal Engine, Refraction is inactive on Opaque/Masked materials, RM_None, or when refraction_active=false.
+            require("refraction_pin_ignored_for_blend_or_method:" + blend + ":" + method);
+        } else if ((method != "RM_PixelNormalOffset" && method != "RM_IndexOfRefraction" && !is_2d_offset) ||
+                   !supported_shading)
+            error("refraction_mode", "Refraction supports unlit or default-lit translucent/additive/alpha-composite "
+                                     "PixelNormalOffset, IndexOfRefraction, or 2DOffset; appearance requires paired validation.");
         else {
             if (!distortion)
                 feature("pno");
             feature("depth");
-            feature("tangent_frame");
+            if (!is_2d_offset)
+                feature("tangent_frame");
             require("refraction_requires_camera_accumulation_pass_and_matching_source_render_policy");
-            Dictionary refraction = cast(root_pin("Refraction", constant(1.0), scope), 1);
-            String normal = method == "RM_PixelNormalOffset"
-                                ? "(nb_view_normal.xy - NORMAL.xy * (FRONT_FACING ? 1.0 : -1.0))"
-                                : "(NORMAL.xy * (FRONT_FACING ? 1.0 : -1.0))";
-            outputs.append("vec2 nb_pno = " + normal + " * (" + code(refraction) + " - 1.0);");
-            outputs.append(String("if (all(lessThan(abs(nb_pno),vec2(1.0)/VIEWPORT_SIZE))) { ") +
-                           (distortion ? "discard;" : "nb_pno=vec2(0.0);") + " }");
-            outputs.append("float nb_projection_x=abs(PROJECTION_MATRIX[0][0]);");
-            outputs.append("nb_pno *= VIEWPORT_SIZE * vec2(0.00023,-0.00023) * "
-                           "vec2(nb_projection_x,VIEWPORT_SIZE.x/VIEWPORT_SIZE.y*nb_projection_x);");
-            String bias = number(-double(properties.get("RefractionDepthBias", 0.0)));
-            outputs.append(
-                "float "
-                "nb_depth_delta=(nb_view_depth(SCREEN_UV+nb_pno,INV_PROJECTION_MATRIX)+VERTEX.z)*100.0;");
-            outputs.append("nb_pno *= clamp(nb_depth_delta / max(1.0,clamp(abs(" + bias +
-                           "*0.5),0.0,50.0))+" + bias + ",0.0,1.0);");
+            String active_check;
+            auto apply_projection = [&]() {
+                outputs.append("float nb_projection_x=abs(PROJECTION_MATRIX[0][0]);");
+                outputs.append("nb_pno *= VIEWPORT_SIZE * vec2(0.00023,-0.00023) * "
+                               "vec2(nb_projection_x,VIEWPORT_SIZE.x/VIEWPORT_SIZE.y*nb_projection_x);");
+            };
+            if (is_2d_offset) {
+                // FHLSLMaterialTranslator uses MFCF_ExactMatch without
+                // ReplicateValue for MP_Refraction. A scalar supplies X only.
+                Dictionary offset = root_pin("Refraction", constant(list({0.0, 0.0})), scope);
+                Dictionary refraction = width(offset) == 1 ? expression("vec2(" + code(offset) + ", 0.0)", 2)
+                                                           : cast(offset, 2);
+                String unit = text(properties, "refraction_offset_unit", "uv").to_lower();
+                if (unit == "pixels" || unit == "px")
+                    outputs.append("vec2 nb_pno = (" + code(refraction) + ") / max(VIEWPORT_SIZE, vec2(1.0));");
+                else
+                    outputs.append("vec2 nb_pno = " + code(refraction) + ";");
+                outputs.append(String("if (all(lessThan(abs(nb_pno),vec2(1.0)/max(VIEWPORT_SIZE, vec2(1.0))))) { ") +
+                               (distortion ? "discard;" : "nb_pno=vec2(0.0);") + " }");
+                // DistortionCommon.ush applies the same viewport and FOV
+                // correction to every refraction mode, after subpixel clipping.
+                apply_projection();
+                String bias = number(-double(properties.get("RefractionDepthBias", 0.0)));
+                outputs.append(
+                    "float nb_depth_delta=(nb_view_depth(clamp(SCREEN_UV+nb_pno,vec2(0.0),vec2(1.0)),"
+                    "INV_PROJECTION_MATRIX)+VERTEX.z)*100.0;");
+                outputs.append("nb_pno *= clamp(nb_depth_delta / max(1.0,clamp(abs(" + bias +
+                               "*0.5),0.0,50.0))+" + bias + ",0.0,1.0);");
+                active_check = "any(greaterThan(abs(nb_pno), vec2(0.000001)))";
+            } else {
+                Dictionary refraction = cast(root_pin("Refraction", constant(1.0), scope), 1);
+                String normal = method == "RM_PixelNormalOffset"
+                                    ? "(nb_view_normal.xy - NORMAL.xy * (FRONT_FACING ? 1.0 : -1.0))"
+                                    : "(NORMAL.xy * (FRONT_FACING ? 1.0 : -1.0))";
+                outputs.append("vec2 nb_pno = " + normal + " * (" + code(refraction) + " - 1.0);");
+                outputs.append(String("if (all(lessThan(abs(nb_pno),vec2(1.0)/VIEWPORT_SIZE))) { ") +
+                               (distortion ? "discard;" : "nb_pno=vec2(0.0);") + " }");
+                apply_projection();
+                String bias = number(-double(properties.get("RefractionDepthBias", 0.0)));
+                outputs.append(
+                    "float "
+                    "nb_depth_delta=(nb_view_depth(SCREEN_UV+nb_pno,INV_PROJECTION_MATRIX)+VERTEX.z)*100.0;");
+                outputs.append("nb_pno *= clamp(nb_depth_delta / max(1.0,clamp(abs(" + bias +
+                               "*0.5),0.0,50.0))+" + bias + ",0.0,1.0);");
+                active_check = "abs(" + code(refraction) + "-1.0)>0.000001";
+            }
             if (distortion)
                 outputs.append(
                     "vec4 nb_packed_offset=vec4(max(nb_pno*4.0,vec2(0.0)),max(-nb_pno*4.0,vec2(0.0))); "
@@ -244,19 +369,22 @@ Dictionary Context::run() {
                 outputs.append("vec2 nb_refracted_uv=SCREEN_UV+nb_pno;");
                 outputs.append("if (any(lessThan(nb_refracted_uv,vec2(0.0))) || "
                                "any(greaterThan(nb_refracted_uv,vec2(1.0)))) { nb_refracted_uv=SCREEN_UV; }");
+                const bool inline_surface = surface && bool(options.get("batch", false)) &&
+                    features.has("scene_color_direct") && blend == "BLEND_Translucent";
+                const String refrac_gate = inline_surface ? "true" : "!nb_deferred_refraction";
                 if (!surface && additive_refraction)
-                    outputs.append("if (!nb_deferred_refraction && any(notEqual(nb_refracted_uv, SCREEN_UV))) { "
+                    outputs.append("if (" + refrac_gate + " && any(notEqual(nb_refracted_uv, SCREEN_UV))) { "
                                    "ALBEDO = textureLod(nb_scene_texture,nb_refracted_uv,0.0).rgb + ALBEDO * ALPHA; "
                                    "PREMUL_ALPHA_FACTOR = 1.0; ALPHA = 1.0; "
                                    "} else { PREMUL_ALPHA_FACTOR = ALPHA; ALPHA = 0.0; }");
-                else if (!surface && shading == "MSM_Unlit")
-                    outputs.append("if (!nb_deferred_refraction && abs(" + code(refraction) +
-                                   "-1.0)>0.000001 && any(notEqual(nb_refracted_uv, SCREEN_UV))) { "
+                else if ((!surface || inline_surface) && shading == "MSM_Unlit")
+                    outputs.append("if (" + refrac_gate + " && " + active_check +
+                                   " && any(notEqual(nb_refracted_uv, SCREEN_UV))) { "
                                    "ALBEDO=ALBEDO*ALPHA+textureLod(nb_scene_texture,nb_refracted_uv,0.0).rgb*"
                                    "(1.0-ALPHA); ALPHA=1.0; }");
                 else if (!surface)
-                    outputs.append("if (!nb_deferred_refraction && abs(" + code(refraction) +
-                                   "-1.0)>0.000001 && any(notEqual(nb_refracted_uv, SCREEN_UV))) { "
+                    outputs.append("if (" + refrac_gate + " && " + active_check +
+                                   " && any(notEqual(nb_refracted_uv, SCREEN_UV))) { "
                                    "ALBEDO *= ALPHA; "
                                    "EMISSION = EMISSION * ALPHA + textureLod(nb_scene_texture,nb_refracted_uv,0.0).rgb * "
                                    "(1.0 - ALPHA); ALPHA = 1.0; }");
@@ -273,6 +401,10 @@ Dictionary Context::run() {
             Dictionary offset = cast(root_pin("PixelDepthOffset", constant(0.0), scope), 1);
             feature("pixel_depth_offset");
             require("PixelDepthOffset_shadow_and_lighting_parity_requires_source_comparison");
+            // An opaque depth-only prepass omits the fragment function.
+            // Unit-alpha scissor forces the same custom depth in both passes.
+            if (domain == "MD_Surface" && blend == "BLEND_Opaque" && !transparent && !bool(options.get("batch", false)))
+                outputs.append("ALPHA = 1.0; ALPHA_SCISSOR_THRESHOLD = 0.5;");
             outputs.append("float nb_pdo = " + code(offset) + " * 0.01;");
             outputs.append(
                 "float nb_axial_depth = -VERTEX.z; bool nb_ortho = PROJECTION_MATRIX[3][3] == 1.0;");
@@ -297,9 +429,13 @@ Dictionary Context::run() {
     if (!errors.is_empty())
         return result;
     TypedArray<String> modes;
-    modes.append(bool(properties.get("TwoSided", false)) ? "cull_disabled" : "cull_back");
+    bool two_sided = bool(properties.get("TwoSided", false)) || bool(properties.get("bTwoSided", false)) ||
+                     bool(properties.get("two_sided", false));
+    modes.append(two_sided ? "cull_disabled" : "cull_back");
     if (shading == "MSM_Unlit")
         modes.append("unshaded");
+    else if (disable_direct_specular)
+        modes.append("specular_disabled");
     if (alpha_composite) {
         modes.append("blend_premul_alpha");
         if (!surface && !distortion)
@@ -312,9 +448,37 @@ Dictionary Context::run() {
         modes.append("depth_draw_never");
     if (bool(properties.get("bDisableDepthTest", false)))
         modes.append("depth_test_disabled");
+    if (features.has("pixel_world_normal")) {
+        // MaterialTemplate.ush evaluates MP_Normal before the remaining pixel inputs.
+        // Keep the original uniform traversal order for saved imports. The isolated
+        // normal scope shares the bound textures, but cannot reuse later locals.
+        TypedArray<String> remaining = body;
+        body = TypedArray<String>();
+        Dictionary normal_scope = scope.duplicate();
+        normal_scope["id"] = "surface_normal";
+        options["_normal_pass"] = true;
+        Dictionary normal = root_pin("Normal", constant(list({0.0, 0.0, 1.0})), normal_scope);
+        options.erase("_normal_pass");
+        String v = width(normal) == 2 ? "vec3(" + code(normal) + ", 0.0)" : code(cast(normal, 3));
+        if (bool(properties.get("bTangentSpaceNormal", true))) {
+            feature("tangent_frame");
+            body.append("vec3 nb_pixel_world_normal = normalize(mat3(INV_VIEW_MATRIX) * "
+                        "(nb_view_tangent * (" + v + ").x + nb_view_binormal * (" + v +
+                        ").y + nb_view_normal * (" + v + ").z));");
+        } else {
+            feature("world");
+            body.append("vec3 nb_pixel_world_normal = normalize(nb_to_godot_direction(" + v + "));");
+        }
+        body.append_array(remaining);
+    }
+    if (!bool(options.get("batch", false))) {
+        options["_prune_varyings"] = true;
+        options["_frag_refs"] = join(body, "\n") + "\n" + join(outputs, "\n");
+        options["_vert_refs"] = join(vertex_body, "\n");
+    }
     Dictionary generated = shader_support();
     String light;
-    if ((shading == "MSM_DefaultLit" || single_layer_water) && transparent && !surface) {
+    if ((shading == "MSM_DefaultLit" || single_layer_water) && transparent && !surface && !distortion) {
         String lighting = text(properties, "TranslucencyLightingMode", "TLM_VolumetricNonDirectional");
         require("source_translucency_lighting_volume_sampling_not_reproduced:" + lighting);
         if (lighting == "TLM_VolumetricNonDirectional" ||
@@ -322,7 +486,7 @@ Dictionary Context::run() {
             modes.append("specular_disabled");
             light = "\nvoid light() { DIFFUSE_LIGHT += LIGHT_COLOR * ATTENUATION * (0.25 / PI); }\n";
         } else if (lighting == "TLM_VolumetricDirectional" ||
-                   lighting == "TLM_VolumetricPerVertexDirectional" || lighting == "TLM_Surface") {
+                   lighting == "TLM_VolumetricPerVertexDirectional") {
             modes.append("specular_disabled");
             require("directional_translucency_analytic_per_light_SH_requires_volume_for_multi_light_color_"
                     "compression_and_spatial_variation");
@@ -335,7 +499,206 @@ Dictionary Context::run() {
                     intensity +
                     " * nb_directional_reconstruction;\n\tDIFFUSE_LIGHT += nb_incident * "
                     "max(nb_transfer,0.0);\n}\n";
+        } else if (lighting == "TLM_Surface") {
+            // UE5 BasePassPixelShader.usf:1480-1503: TLM_Surface evaluates direct GGX specular
+            // along surface NORMAL (do NOT force specular_disabled unless explicitly disabled).
+            declarations.append(String("uniform float nb_direct_light_scale = ") + number(direct_light_scale) + String(";"));
+            if (disable_direct_specular) {
+                light = "\nvoid light() {\n"
+                        "\tfloat nb_nol = max(dot(NORMAL, LIGHT), 0.0);\n"
+                        "\tDIFFUSE_LIGHT += LIGHT_COLOR * ATTENUATION * (nb_nol * (1.0 - METALLIC) / PI);\n"
+                        "}\n";
+            } else {
+                const String spec_varying = "nb_mat_specular";
+                declarations.append(String("varying float ") + spec_varying + String(";"));
+                outputs.append(spec_varying + String(" = SPECULAR;"));
+                light = String("\nvoid light() {\n"
+                        "\tfloat nb_nol = max(dot(NORMAL, LIGHT), 0.0);\n"
+                        "\tvec3 nb_incident = LIGHT_COLOR * ATTENUATION;\n"
+                        "\tDIFFUSE_LIGHT += nb_incident * (nb_nol * (1.0 - METALLIC) / PI);\n"
+                        "\tfloat nb_light_spec = max(SPECULAR_AMOUNT, 0.0);\n"
+                        "\tfloat nb_light_norm = max(nb_direct_light_scale, 0.0);\n"
+                        "\tif (nb_nol > 0.0 && nb_light_spec > 0.0 && nb_light_norm > 0.0) {\n"
+                        "\t\tfloat nb_nov = max(abs(dot(NORMAL, VIEW)), 0.00001);\n"
+                        "\t\tvec3 nb_h = normalize(VIEW + LIGHT);\n"
+                        "\t\tfloat nb_noh = clamp(dot(NORMAL, nb_h), 0.0, 1.0);\n"
+                        "\t\tfloat nb_voh = clamp(dot(VIEW, nb_h), 0.0, 1.0);\n"
+                        "\t\tfloat nb_r = max(ROUGHNESS, 0.04);\n"
+                        "\t\tfloat nb_a = max(nb_r * nb_r, 0.001);\n"
+                        "\t\tfloat nb_a2 = nb_a * nb_a;\n"
+                        "\t\tfloat nb_enorm = nb_a / (nb_a + 0.5 * 0.004675);\n"
+                        "\t\tnb_enorm *= nb_enorm;\n"
+                        "\t\tfloat nb_denom = (nb_noh * nb_noh) * (nb_a2 - 1.0) + 1.0;\n"
+                        "\t\tfloat nb_d = (nb_a2 * nb_enorm) / (PI * nb_denom * nb_denom);\n"
+                        "\t\tfloat nb_vis_v = nb_nol * (nb_nov * (1.0 - nb_a) + nb_a);\n"
+                        "\t\tfloat nb_vis_l = nb_nov * (nb_nol * (1.0 - nb_a) + nb_a);\n"
+                        "\t\tfloat nb_vis = 0.5 / max(nb_vis_v + nb_vis_l, 0.00001);\n"
+                        "\t\tfloat nb_mat_spec = clamp(") + spec_varying + String(", 0.0, 1.0);\n"
+                        "\t\tvec3 nb_f0 = mix(vec3(0.08 * nb_mat_spec), ALBEDO, METALLIC);\n"
+                        "\t\tfloat nb_fc = pow(1.0 - nb_voh, 5.0);\n"
+                        "\t\tvec3 nb_f = clamp(50.0 * nb_f0.g, 0.0, 1.0) * nb_fc + (1.0 - nb_fc) * nb_f0;\n"
+                        "\t\tSPECULAR_LIGHT += nb_incident * nb_nol * (nb_d * nb_vis) * nb_f * (nb_light_spec * nb_light_norm);\n"
+                        "\t}\n"
+                        "}\n");
+            }
         }
+    } else if (shading == "MSM_DefaultLit" && !transparent && !surface && !distortion) {
+        // Match UE5.8 DefaultLitBxDF (ShadingModels.ush:129-191, 223-288):
+        // Directional source angle is the full angular diameter in degrees.
+        // - UE BRDF.ush clamps the roughness axes after applying signed anisotropy.
+        // - ComputeEnergyPreservation (diffuse *= 1 - EnvBRDF) & ComputeEnergyConservation (multiscatter)
+        // - F0 = mix(0.08 * materialSpecular, BaseColor, Metallic) with decoupled light SPECULAR_AMOUNT
+        declarations.append(String("uniform float nb_direct_light_scale = ") + number(direct_light_scale) + String(";"));
+        const double source_angle = double(options.get("source_angle_degrees", properties.get("source_angle_degrees", 0.0)));
+        declarations.append(String("uniform float nb_source_angle_degrees = ") +
+                            number(std::isfinite(source_angle) ? std::clamp(source_angle, 0.0, 180.0) : 0.0) + ";");
+        declarations.append("uniform vec4 nb_directional_extent[8];");
+        declarations.append("vec2 nb_env_brdf_approx(float r, float nov) {\n"
+                            "\tconst vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);\n"
+                            "\tconst vec4 c1 = vec4(1.0, 0.0425, 1.04, -0.04);\n"
+                            "\tvec4 br = r * c0 + c1;\n"
+                            "\tfloat a004 = min(br.x * br.x, exp2(-9.28 * nov)) * br.x + br.y;\n"
+                            "\treturn vec2(-1.04, 1.04) * a004 + br.zw;\n"
+                            "}");
+        declarations.append("float nb_sphere_max_noh(float nov, float nol, float vol, float sin_a) {\n"
+                            "\tfloat rol = 2.0 * nol * nov - vol;\n"
+                            "\tfloat cos_a = sqrt(max(1.0 - sin_a * sin_a, 0.0));\n"
+                            "\tif (rol >= cos_a) return 1.0;\n"
+                            "\tfloat r_inv_len_t = sin_a * inversesqrt(max(1.0 - rol * rol, 0.000001));\n"
+                            "\tfloat no_tr = r_inv_len_t * (nov - rol * nol);\n"
+                            "\tfloat vo_tr = r_inv_len_t * (2.0 * nov * nov - 1.0 - rol * vol);\n"
+                            "\tfloat nx_lov = sqrt(clamp(1.0 - nol * nol - nov * nov - vol * vol + 2.0 * nol * nov * vol, 0.0, 1.0));\n"
+                            "\tfloat no_br = r_inv_len_t * nx_lov;\n"
+                            "\tfloat vo_br = r_inv_len_t * nx_lov * 2.0 * nov;\n"
+                            "\tfloat no_lv_tr = nol * cos_a + nov + no_tr;\n"
+                            "\tfloat vo_lv_tr = vol * cos_a + 1.0 + vo_tr;\n"
+                            "\tfloat p = no_br * vo_lv_tr;\n"
+                            "\tfloat q = no_lv_tr * vo_lv_tr;\n"
+                            "\tfloat s = vo_br * no_lv_tr;\n"
+                            "\tfloat x_num = q * (-0.5 * p + 0.25 * vo_br * no_lv_tr);\n"
+                            "\tfloat x_den = p * p + s * (s - 2.0 * p) + no_lv_tr * ((nol * cos_a + nov) * vo_lv_tr * vo_lv_tr + q * (-0.5 * (vo_lv_tr + vol * cos_a) - 0.5));\n"
+                            "\tfloat two_x1 = 2.0 * x_num / max(x_den * x_den + x_num * x_num, 0.000001);\n"
+                            "\tfloat sin_t = two_x1 * x_den;\n"
+                            "\tfloat cos_t = 1.0 - two_x1 * x_num;\n"
+                            "\tno_tr = cos_t * no_tr + sin_t * no_br;\n"
+                            "\tvo_tr = cos_t * vo_tr + sin_t * vo_br;\n"
+                            "\tfloat nl = nol * cos_a + no_tr;\n"
+                            "\tfloat vl = vol * cos_a + vo_tr;\n"
+                            "\tfloat noh2 = (nl + nov) * (nl + nov) / max(2.0 + 2.0 * vl, 0.000001);\n"
+                            "\treturn sqrt(clamp(noh2, 0.0, 1.0));\n"
+                            "}");
+        if (disable_direct_specular) {
+            if (disable_direct_diffuse) {
+                light = "\nvoid light() {\n}\n";
+            } else {
+                light = "\nvoid light() {\n"
+                        "\tfloat nb_nol = max(dot(NORMAL, LIGHT), 0.0);\n"
+                        "\tDIFFUSE_LIGHT += LIGHT_COLOR * ATTENUATION * (nb_nol * (1.0 - METALLIC) / PI);\n"
+                        "}\n";
+            }
+        } else {
+            const String spec_varying = "nb_mat_specular";
+            declarations.append(String("varying float ") + spec_varying + String(";"));
+            outputs.append(spec_varying + String(" = SPECULAR;"));
+            const bool has_aniso = connected("Anisotropy");
+            if (has_aniso) {
+                declarations.append("varying float nb_mat_anisotropy;");
+                declarations.append("varying vec3 nb_mat_tangent;");
+                outputs.append("nb_mat_anisotropy = ANISOTROPY;");
+                outputs.append("nb_mat_tangent = TANGENT;");
+                outputs.append("if (nb_renderer_kind == 3) { nb_mat_tangent = nb_view_tangent; }");
+            }
+            String diff_stmt = disable_direct_diffuse
+                                   ? String("")
+                                   : String("\tvec3 nb_diff_preserve = clamp(vec3(1.0) - (nb_f0 * nb_ab.x + vec3(nb_ab.y)), vec3(0.0), vec3(1.0));\n"
+                                            "\tDIFFUSE_LIGHT += nb_incident * (nb_nol * (1.0 - METALLIC) / PI) * nb_diff_preserve;\n");
+            String aniso_block = has_aniso
+                                     ? String("\t\tfloat nb_aniso = clamp(nb_mat_anisotropy, -1.0, 1.0);\n"
+                                              "\t\tif (nb_aniso != 0.0) {\n"
+                                              "\t\t\tfloat nb_ax = max(nb_a * (1.0 + nb_aniso), 0.001);\n"
+                                              "\t\t\tfloat nb_ay = max(nb_a * (1.0 - nb_aniso), 0.001);\n"
+                                              "\t\t\tvec3 nb_t_raw = nb_mat_tangent - NORMAL * dot(NORMAL, nb_mat_tangent);\n"
+                                              "\t\t\tvec3 nb_t = dot(nb_t_raw, nb_t_raw) > 0.00000001 ? normalize(nb_t_raw) : normalize(cross(abs(NORMAL.z) < 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0), NORMAL));\n"
+                                              "\t\t\tvec3 nb_b = cross(NORMAL, nb_t);\n"
+                                              "\t\t\tfloat nb_xoh = dot(nb_t, nb_h), nb_yoh = dot(nb_b, nb_h);\n"
+                                              "\t\t\tfloat nb_xov = dot(nb_t, VIEW), nb_yov = dot(nb_b, VIEW);\n"
+                                              "\t\t\tfloat nb_xol = dot(nb_t, LIGHT), nb_yol = dot(nb_b, LIGHT);\n"
+                                              "\t\t\tfloat nb_ad = (nb_xoh * nb_xoh) / (nb_ax * nb_ax) + (nb_yoh * nb_yoh) / (nb_ay * nb_ay) + nb_noh_raw * nb_noh_raw;\n"
+                                              "\t\t\tnb_d = 1.0 / (PI * nb_ax * nb_ay * nb_ad * nb_ad);\n"
+                                              "\t\t\tfloat nb_lv = nb_nol * length(vec3(nb_ax * nb_xov, nb_ay * nb_yov, nb_nov));\n"
+                                              "\t\t\tfloat nb_ll = nb_nov * length(vec3(nb_ax * nb_xol, nb_ay * nb_yol, nb_nol));\n"
+                                              "\t\t\tnb_vis = 0.5 / max(nb_lv + nb_ll, 0.00001);\n"
+                                              "\t\t}\n")
+                                     : String("");
+            light = String("\nvoid light() {\n"
+                    "\tfloat nb_nol = max(dot(NORMAL, LIGHT), 0.0);\n"
+                    "\tvec3 nb_incident = LIGHT_COLOR * ATTENUATION;\n"
+                    "\tfloat nb_nov = max(abs(dot(NORMAL, VIEW)), 0.00001);\n"
+                    "\tfloat nb_r = max(ROUGHNESS, 0.04);\n"
+                    "\tfloat nb_mat_spec = clamp(") + spec_varying + String(", 0.0, 1.0);\n"
+                    "\tvec3 nb_f0 = mix(vec3(0.08 * nb_mat_spec), ALBEDO, METALLIC);\n"
+                    "\tvec2 nb_ab = nb_env_brdf_approx(nb_r, nb_nov);\n") +
+                    diff_stmt +
+                    String("\tfloat nb_light_spec = max(SPECULAR_AMOUNT, 0.0);\n"
+                    "\tfloat nb_light_norm = max(nb_direct_light_scale, 0.0);\n"
+                    "\tif (nb_nol > 0.0 && nb_light_spec > 0.0 && nb_light_norm > 0.0) {\n"
+                    "\t\tvec3 nb_h = normalize(VIEW + LIGHT);\n"
+                    "\t\tfloat nb_noh_raw = clamp(dot(NORMAL, nb_h), 0.0, 1.0);\n"
+                    "\t\tfloat nb_voh = clamp(dot(VIEW, nb_h), 0.0, 1.0);\n"
+                    "\t\tfloat nb_a = max(nb_r * nb_r, 0.001);\n"
+                    "\t\tfloat nb_a2 = nb_a * nb_a;\n"
+                    "\t\tfloat nb_sin_a = 0.0; if (LIGHT_IS_DIRECTIONAL) { nb_sin_a = sin(radians(nb_source_angle_degrees) * 0.5); vec3 world_light = mat3(INV_VIEW_MATRIX) * LIGHT; float closest = 0.9999; for (int i = 0; i < 8; i++) { vec4 extent = nb_directional_extent[i]; float alignment = dot(world_light,extent.xyz); if (alignment > closest) { closest = alignment; nb_sin_a = extent.w; } } }\n"
+                    "\t\tfloat nb_new_a2 = nb_a2 + 0.25 * nb_sin_a * (3.0 * nb_a + nb_sin_a) / (nb_voh + 0.001);\n"
+                    "\t\tfloat nb_enorm = nb_a2 / nb_new_a2;\n"
+                    "\t\tfloat nb_noh = nb_sin_a > 0.0 ? nb_sphere_max_noh(nb_nov, nb_nol, dot(VIEW, LIGHT), nb_sin_a) : nb_noh_raw;\n"
+                    "\t\tfloat nb_denom = (nb_noh * nb_noh) * (nb_a2 - 1.0) + 1.0;\n"
+                    "\t\tfloat nb_d = (nb_a2 * nb_enorm) / (PI * nb_denom * nb_denom);\n"
+                    "\t\tfloat nb_vis_v = nb_nol * (nb_nov * (1.0 - nb_a) + nb_a);\n"
+                    "\t\tfloat nb_vis_l = nb_nov * (nb_nol * (1.0 - nb_a) + nb_a);\n"
+                    "\t\tfloat nb_vis = 0.5 / max(nb_vis_v + nb_vis_l, 0.00001);\n") +
+                    aniso_block +
+                    String("\t\tfloat nb_fc = pow(1.0 - nb_voh, 5.0);\n"
+                    "\t\tvec3 nb_f = clamp(50.0 * nb_f0.g, 0.0, 1.0) * nb_fc + (1.0 - nb_fc) * nb_f0;\n"
+                    "\t\tvec3 nb_ec = vec3(1.0) + nb_f0 * (1.0 / max(nb_ab.x + nb_ab.y, 0.0001) - 1.0);\n"
+                    "\t\tSPECULAR_LIGHT += nb_incident * nb_nol * (nb_d * nb_vis) * nb_f * nb_ec * (nb_light_spec * nb_light_norm);\n"
+                    "\t}\n"
+                    "}\n");
+        }
+    }
+    if (features.has("scene_color_direct"))
+        declarations.append("const bool nb_scene_color_direct = true;");
+    if (features.has("scene_world_normal")) {
+        declarations.append("#if CURRENT_RENDERER == RENDERER_FORWARD_PLUS\n"
+                            "uniform sampler2D nb_scene_normals : hint_normal_roughness_texture, repeat_disable, filter_nearest;\n"
+                            "#endif");
+        declarations.append("vec3 nb_reconstruct_scene_world_normal(vec2 uv, mat4 inv_projection, mat4 inv_view) {\n"
+                            "\tfloat raw_d = textureLod(nb_depth_texture, uv, 0.0).r;\n"
+                            // PPI_WorldNormal uses GetScreenSpaceData(UV, false). A cleared
+                            // reverse-Z pixel has zero packed channels. Near depth 1 is valid.
+                            "\tif (raw_d == 0.0) return vec3(-1.0);\n"
+                            "#if CURRENT_RENDERER == RENDERER_FORWARD_PLUS\n"
+                            "\tvec3 n = textureLod(nb_scene_normals, uv, 0.0).xyz * 2.0 - 1.0;\n"
+                            "\treturn nb_to_ue_direction(normalize(mat3(inv_view) * n));\n"
+                            "#else\n"
+                            "\tvec3 ndc = vec3(uv * 2.0 - 1.0, raw_d);\n"
+                            "#if CURRENT_RENDERER == RENDERER_COMPATIBILITY\n"
+                            "\tndc.z = raw_d * 2.0 - 1.0;\n"
+                            "#endif\n"
+                            "\tvec4 vp = inv_projection * vec4(ndc, 1.0);\n"
+                            "\tvec3 view_pos = abs(vp.w) > 0.000001 ? (vp.xyz / vp.w) : vec3(0.0);\n"
+                            "\tvec3 wpos = (inv_view * vec4(view_pos, 1.0)).xyz;\n"
+                            "\tvec3 gn = cross(dFdy(wpos), dFdx(wpos));\n"
+                            "\tfloat len2 = dot(gn, gn);\n"
+                            "\tif (len2 <= 0.000000000001) {\n"
+                            "\t\treturn vec3(0.0);\n"
+                            "\t}\n"
+                            "\tgn *= inversesqrt(len2);\n"
+                            "\tif (dot(gn, inv_view[3].xyz - wpos) < 0.0) {\n"
+                            "\t\tgn = -gn;\n"
+                            "\t}\n"
+                            "\treturn nb_to_ue_direction(gn);\n"
+                            "#endif\n"
+                            "}");
     }
     TypedArray<String> fragment;
     fragment.append_array(body);
@@ -343,6 +706,12 @@ Dictionary Context::run() {
     Array vertex = Array(generated["vertex"]).duplicate();
     vertex.append_array(vertex_body);
     result["parts"] = dict({{"source_blend", blend},
+                            {"lighting_model", shading},
+                            {"direct_specular_enabled",
+                             shading != "MSM_Unlit" && !disable_direct_specular && !modes.has("specular_disabled")},
+                            {"direct_diffuse_enabled", shading != "MSM_Unlit" && !disable_direct_diffuse},
+                            {"direct_light_intensity_scale", direct_light_scale},
+                            {"opacity_mask_disabled", disable_opacity_mask},
                             {"native_premultiplied_additive", premultiplied},
                             {"render_modes", modes.duplicate()},
                             {"features", features.duplicate()},
@@ -370,6 +739,95 @@ Dictionary Context::run() {
 }
 } // namespace godot::nbmaterial
 namespace godot {
+// Sealed graphs and freshly generated materials use the same proxy integration.
+String NBNativeMaterialCompiler::integrate_volume(const String &code, const String &legacy_sampler) {
+    const String position = "(INV_VIEW_MATRIX * vec4(VERTEX,1.0)).xyz";
+    const int start = code.find("void fragment() {");
+    const int end = code.find("ALPHA = clamp(1.0 - exp(-max(nb_vol_ext");
+    if (start >= 0 && end > start && code.contains(position) && code.contains("uniform sampler3D ") &&
+        code.contains("render_mode cull_back, blend_add, depth_draw_never, specular_disabled;")) {
+        String head = code.substr(0, start).replace(
+            "render_mode cull_back, blend_add, depth_draw_never, specular_disabled;",
+            "render_mode cull_front, blend_mix, depth_draw_never, depth_test_disabled, ambient_light_disabled, specular_disabled;");
+        String body = code.substr(start + 17, end - start - 17).replace(position, "nb_world_sample")
+            .replace("EMISSION =", "vec3 nb_emit =")
+            .replace("ALBEDO =", "vec3 nb_scatter =");
+        // The ray/box intersection needs safe division even if static folding
+        // removed every graph node that requested the regular math helpers.
+        if (!head.contains("vec3 nb_safe_divisor(")) {
+            head += R"VOL(
+vec3 nb_safe_divisor(vec3 d) {
+    vec3 eps = mix(vec3(0.00001),vec3(-0.00001),lessThan(d,vec3(0.0)));
+    return mix(d,eps,lessThan(abs(d),vec3(0.00001)));
+}
+)VOL";
+        }
+        // Older sealed graphs have already folded UseLegacyVolumeSample.
+        // Adapt only the VolumeTex read, never ramps or other volume inputs.
+        if (!legacy_sampler.is_empty() && head.contains("uniform sampler3D " + legacy_sampler + " ")) {
+            head += R"VOL(
+uniform bool nb_paired_rg = false;
+vec4 nb_legacy_volume_read(sampler3D volume_map, vec3 coord) {
+    vec4 value = texture(volume_map, coord);
+    if (nb_paired_rg) value.b = value.g;
+    return value;
+}
+)VOL";
+            body = body.replace("texture(" + legacy_sampler + ",", "nb_legacy_volume_read(" + legacy_sampler + ",");
+        }
+        return head + R"VOL(
+uniform sampler2D nb_volume_depth : hint_depth_texture, repeat_disable, filter_nearest;
+uniform mat4 nb_volume_world_to_box;
+uniform bool nb_volume_has_box = false;
+void fragment() {
+    vec3 eye = INV_VIEW_MATRIX[3].xyz;
+    vec3 exit_point = (INV_VIEW_MATRIX * vec4(VERTEX,1.0)).xyz;
+    vec3 ray = normalize(exit_point - eye);
+    mat4 world_to_box = nb_volume_has_box ? nb_volume_world_to_box : inverse(MODEL_MATRIX);
+    vec3 origin = (world_to_box * vec4(eye,1.0)).xyz;
+    vec3 dir = mat3(world_to_box) * ray;
+    vec3 invdir = 1.0 / nb_safe_divisor(dir);
+    vec3 lo = (-vec3(0.5)-origin)*invdir;
+    vec3 hi = (vec3(0.5)-origin)*invdir;
+    vec3 bounds_min = min(lo,hi);
+    vec3 bounds_max = max(lo,hi);
+    float near_t = max(0.0,max(bounds_min.x,max(bounds_min.y,bounds_min.z)));
+    float far_t = min(bounds_max.x,min(bounds_max.y,bounds_max.z));
+    // The exit face can be occluded while the near part of the medium is visible.
+    float device_z = textureLod(nb_volume_depth, SCREEN_UV, 0.0).r;
+    if (device_z > 0.0) {
+        vec4 hit = INV_PROJECTION_MATRIX * vec4(SCREEN_UV * 2.0 - 1.0, device_z, 1.0);
+        if (hit.w > 0.0) far_t = min(far_t, length(hit.xyz / hit.w));
+    }
+    if (far_t <= near_t) discard;
+    float step_m = (far_t-near_t)/96.0;
+    // Local ray distances for Niagara's volume graph are in centimeters.
+    float step_cm = step_m * 100.0;
+    vec3 tr = vec3(1.0);
+    vec3 scatter = vec3(0.0);
+    vec3 radiance = vec3(0.0);
+    for (int i=0;i<96;i++) {
+        vec3 nb_world_sample = eye + ray*(near_t+(float(i)+0.5)*step_m);
+)VOL" + body + R"VOL(
+        vec3 attenuation = exp(-nb_vol_ext * step_cm);
+        radiance += tr * nb_emit * step_cm;
+        scatter += tr * (vec3(1.0) - attenuation) * nb_scatter;
+        tr *= attenuation;
+    }
+    float coverage = max(1.0-dot(tr,vec3(1.0/3.0)),0.00001);
+    ALPHA = coverage;
+    EMISSION = radiance / coverage;
+    ALBEDO = scatter / coverage;
+}
+void light() {
+    // Isotropic phase function. Surface normals do not affect in-scattering.
+    DIFFUSE_LIGHT += LIGHT_COLOR * ATTENUATION / (4.0 * PI);
+}
+)VOL";
+    }
+    return String();
+}
+
 Dictionary NBNativeMaterialCompiler::compile(const Ref<Resource> &graph, const Dictionary &textures,
                                              const Dictionary &options, Dictionary trace) {
     nbmaterial::Context context(graph, textures, options);
@@ -382,6 +840,19 @@ Dictionary NBNativeMaterialCompiler::support_for_features(const Dictionary &feat
     nbmaterial::Context context;
     context.features = features.duplicate();
     context.options = nbdocument::dict({{"batch", batch}});
+    Dictionary support = context.shader_support();
+    support["uniforms"] = context.uniforms.duplicate();
+    return support;
+}
+Dictionary NBNativeMaterialCompiler::support_for_features_pruned(const Dictionary &features, bool batch,
+                                                                 const String &frag_refs,
+                                                                 const String &vert_refs) {
+    nbmaterial::Context context;
+    context.features = features.duplicate();
+    context.options = nbdocument::dict({{"batch", batch},
+                                        {"_prune_varyings", true},
+                                        {"_frag_refs", frag_refs},
+                                        {"_vert_refs", vert_refs}});
     Dictionary support = context.shader_support();
     support["uniforms"] = context.uniforms.duplicate();
     return support;

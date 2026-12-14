@@ -83,8 +83,16 @@ Dictionary curve_sample(const Dictionary &c, const String &target, const Array &
                expected = curve_identifier(calls[0]);
         if (owner != expected && !(owner.begins_with(expected) && owner.trim_prefix(expected).is_valid_int()))
             return Dictionary();
-        if (!arguments.is_empty())
-            return curve_sample(c, owner + "." + String(arguments[0]), arguments.slice(1), calls.slice(1));
+        if (!arguments.is_empty()) {
+            String arg = String(arguments[0]);
+            Dictionary sub = curve_sample(c, owner + "." + arg, arguments.slice(1), calls.slice(1));
+            if (sub.is_empty()) {
+                // Built-in Niagara HLSL math dynamic inputs (e.g. Multiply_VectorByFloat) expose
+                // typed pin names like VECTOR_VAR / FLOAT_VAR rather than Vector / Float.
+                sub = curve_sample(c, owner + "." + arg.to_upper() + "_VAR", arguments.slice(1), calls.slice(1));
+            }
+            return sub;
+        }
         Array samples = c.get("curve_samples", Array()), matches;
         for (int i = 0; i < samples.size(); ++i) {
             Dictionary sample = samples[i];
@@ -203,8 +211,17 @@ Dictionary bind_curves(const Array &operations, const Dictionary &c, const Strin
         if (alias.is_empty())
             alias = module.get_slice("@", 0).get_file();
         Array direct;
-        if (module == "ScaleSpriteSize")
-            direct.append("UniformCurveSpriteScale");
+        if (module == "ScaleSpriteSize") {
+            // Niagara statically removes the unselected curve inputs. Requiring
+            // a pruned LUT invalidates even the independent spawn RNG bindings.
+            const String mode = NBNativeValues::enum_name(Compiler::input(op, "ScaleSpriteSizeMode", "UniformCurve"));
+            if (named(mode, {"NonUniformCurve", "Non-UniformCurve", "NewEnumerator3"})) {
+                direct.append("NonUniformCurveX");
+                direct.append("NonUniformCurveY");
+            } else if (!named(mode, {"Uniform", "NonUniform", "Non-Uniform", "NewEnumerator0", "NewEnumerator1"})) {
+                direct.append("UniformCurveSpriteScale");
+            }
+        }
         if (module == "ScaleSpriteSizeBySpeed" &&
             bool(Compiler::input(op, "SampleScaleFactorByCurve", false)))
             direct.append("ScaleFactorCurve");
@@ -219,10 +236,15 @@ Dictionary bind_curves(const Array &operations, const Dictionary &c, const Strin
                 bindings[id + "/" + input + "/0"] = curve;
         }
         Array inputs = op->get("inputs");
+        bool assignment = equal(op->get("operation_kind"), String("assignment"));
+        Dictionary occurrences;
         for (int n = 0; n < inputs.size(); ++n) {
             Ref<Resource> input = inputs[n];
             String key = input->get("input_name");
-            Array leaves = curve_leaves(input->get("value"), id + "/" + key + "/0");
+            int occurrence = occurrences.get(key, 0);
+            occurrences[key] = occurrence + 1;
+            String root_path = assignment ? id + "/assignment" : id + "/" + key + "/" + String::num_int64(occurrence);
+            Array leaves = curve_leaves(input->get("value"), root_path);
             for (int l = 0; l < leaves.size(); ++l) {
                 Dictionary leaf = leaves[l], value = leaf["value"];
                 String curve_input = leaf["input"];
@@ -231,9 +253,11 @@ Dictionary bind_curves(const Array &operations, const Dictionary &c, const Strin
                 if (authored.get_type() == Variant::DICTIONARY &&
                     equal(Dictionary(authored).get("kind", Variant()), String("reference")))
                     continue;
-                String target = alias + "." + key;
+                String target = assignment ? module : alias + "." + key;
                 Array path = leaf["argument_path"];
                 Dictionary sample = curve_sample(c, target, path, leaf["call_path"]);
+                if (sample.is_empty() && alias == "ScaleColor" && key == "ScaleRGB")
+                    sample = curve_sample(c, "NMS_Color_Core.ScaleRGB", path, leaf["call_path"]);
                 if (sample.is_empty()) {
                     String joined;
                     for (int p = 0; p < path.size(); ++p) {

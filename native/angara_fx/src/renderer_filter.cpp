@@ -66,6 +66,9 @@ Dictionary NBNativeRendererFilter::configuration(const Ref<Resource> &r, const D
     TypedArray<String> errors;
     c["errors"] = errors;
     c["enabled_name"] = binding_reference(r, "RendererEnabled", "RendererEnabledBinding", "None");
+    c["static_disabled"] =
+        (r.is_valid() && r->has_meta("source_compiled_static_enabled") &&
+         !bool(r->get_meta("source_compiled_static_enabled")));
     c["tag_name"] = "None";
     c["tag"] = 0;
     c["particle_tag"] = false;
@@ -128,9 +131,29 @@ Dictionary NBNativeRendererFilter::apply(const Dictionary &config, const Array &
     errors.append_array(config.get("errors", Array()));
     if (!errors.is_empty())
         return r;
+    if (bool(config.get("static_disabled", false)))
+        return r;
+    auto lookup_param = [&](const String &key, Variant &out_val) -> bool {
+        if (parameters.has(key)) {
+            out_val = parameters[key];
+            return true;
+        }
+        int dot = key.find(".");
+        if (dot > 0 && !key.begins_with("User.") && !key.begins_with("System.") &&
+            !key.begins_with("Engine.")) {
+            String alias = "Emitter." + key.substr(dot + 1);
+            if (parameters.has(alias)) {
+                out_val = parameters[alias];
+                return true;
+            }
+        }
+        return false;
+    };
     String name = config.get("enabled_name", "None");
-    if (!name.is_empty() && name != "None" && parameters.has(name)) {
-        Variant v = parameters[name];
+    if (!name.is_empty() && name != "None") {
+        Variant v;
+        if (!lookup_param(name, v))
+            return r;
         if (v.get_type() != Variant::BOOL && !int32(v)) {
             errors.append("RendererEnabled value must be bool/int32: " + name);
             return r;
@@ -139,14 +162,16 @@ Dictionary NBNativeRendererFilter::apply(const Dictionary &config, const Array &
             return r;
     }
     name = config.get("tag_name", "None");
-    if (bool(config.get("host_tag", false)) && parameters.has(name)) {
-        Variant v = parameters[name];
-        if (!int32(v)) {
-            errors.append("Renderer visibility host value must be int32: " + name);
-            return r;
+    if (bool(config.get("host_tag", false))) {
+        Variant v;
+        if (lookup_param(name, v)) {
+            if (!int32(v)) {
+                errors.append("Renderer visibility host value must be int32: " + name);
+                return r;
+            }
+            if (int64_t(v) != int64_t(config.get("tag", 0)))
+                return r;
         }
-        if (int64_t(v) != int64_t(config.get("tag", 0)))
-            return r;
     }
     if (!bool(config.get("particle_tag", false))) {
         r["particles"] = particles;

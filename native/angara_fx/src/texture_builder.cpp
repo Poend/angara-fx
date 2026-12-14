@@ -21,6 +21,16 @@ bool format(const String &name, Format &out) {
         out = {Image::FORMAT_R8, 1, 1};
     else if (name == "PF_B8G8R8A8" || name == "PF_R8G8B8A8")
         out = {Image::FORMAT_RGBA8, 4, 1};
+    else if (name == "PF_FloatRGBA")
+        out = {Image::FORMAT_RGBAH, 8, 1};
+    else if (name == "PF_A32B32G32R32F")
+        out = {Image::FORMAT_RGBAF, 16, 1};
+    else if (name == "PF_R16F")
+        out = {Image::FORMAT_RH, 2, 1};
+    else if (name == "PF_G16R16F")
+        out = {Image::FORMAT_RGH, 4, 1};
+    else if (name == "PF_FloatRGB")
+        out = {Image::FORMAT_RGBH, 6, 1};
     else
         return false;
     return true;
@@ -202,8 +212,9 @@ Dictionary NBNativeTextureBuilder::index_sources(const PackedStringArray &paths,
             Dictionary descriptor = descriptors[source];
             String package_hash = Variant(descriptor.get("package_sha256", "")).stringify(),
                    file = project_path(Variant(descriptor.get("file", "")).stringify());
+            String desc_class = Variant(descriptor.get("class", "")).stringify();
             if (descriptor.get("object_path", Variant()) != Variant(source) ||
-                descriptor.get("class", Variant()) != Variant("Texture2D") ||
+                (desc_class != "Texture2D" && desc_class != "CurveLinearColorAtlas") ||
                 descriptor.get("status", Variant()) != Variant("exported") || file.is_empty() ||
                 !FileAccess::file_exists(file) ||
                 Variant(FileAccess::get_sha256(file)) != descriptor.get("sha256", "")) {
@@ -249,6 +260,14 @@ Dictionary NBNativeTextureBuilder::index_sources(const PackedStringArray &paths,
                                     {"payload", payload},
                                     {"capture_evidence", evidence}});
             hashes[payload] = checksum;
+            String encoded_file = project_path(Variant(entry.get("encoded_file", "")).stringify());
+            String encoded_sha = Variant(entry.get("encoded_sha256", "")).stringify();
+            if (!encoded_file.is_empty() && valid_sha(encoded_sha)) {
+                if (!FileAccess::file_exists(encoded_file) || FileAccess::get_sha256(encoded_file) != encoded_sha)
+                    error(result, "Native raw_mip_stream_v1 encoded_file/SHA256 validation failed.", source);
+                else
+                    hashes[encoded_file] = encoded_sha;
+            }
         }
     }
     return result;

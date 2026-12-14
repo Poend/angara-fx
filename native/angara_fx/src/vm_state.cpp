@@ -6,6 +6,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 using namespace godot;
 static bool uint_word(const Variant &v) {
     if (v.get_type() != Variant::INT && v.get_type() != Variant::FLOAT)
@@ -28,7 +34,10 @@ void NBNativeVMRandom::_bind_methods() {
                  "get_counters");
 }
 bool NBNativeVMRandom::configure(const Array &initial, const Array &counts) {
+    // Never expose a previous dispatch after a malformed replacement.
     ready = false;
+    words.fill(0);
+    counters.fill(0);
     if (initial.size() != 20 || counts.size() != 4)
         return false;
     for (int i = 0; i < 20; i++)
@@ -60,6 +69,14 @@ bool NBNativeVMRandom::initialize_from_entropy(const Array &cycles, int64_t seco
     return ready = true;
 }
 namespace {
+uint64_t vm_cycles() {
+#ifdef _WIN32
+    LARGE_INTEGER ticks;
+    if (QueryPerformanceCounter(&ticks))
+        return uint64_t(ticks.QuadPart);
+#endif
+    return uint64_t(std::chrono::steady_clock::now().time_since_epoch().count());
+}
 std::atomic<uint64_t> g_vm_random_nonce{1};
 bool deterministic_seed_enabled() {
     static const bool enabled = []() {
@@ -86,9 +103,17 @@ uint64_t NBNativeVMRandom::next_runtime_nonce() {
 }
 void NBNativeVMRandom::initialize_runtime_pod_with_nonce(std::array<uint32_t, 20> &out_words,
                                                          std::array<uint32_t, 4> &out_counters, uint64_t n) {
-    const uint64_t tick = deterministic_seed_enabled()
-                              ? (UINT64_C(0x123456789abcdef0) + n * UINT64_C(0x9e3779b97f4a7c15))
-                              : uint64_t(std::chrono::steady_clock::now().time_since_epoch().count());
+    // VectorVMRuntime.cpp initializes a batch with two independent Cycles64
+    // reads and the low bits of its address. The instance seed is unrelated.
+    if (!deterministic_seed_enabled()) {
+        const uint64_t tick = vm_cycles();
+        const uintptr_t batch = reinterpret_cast<uintptr_t>(out_words.data());
+        const uint32_t second = uint32_t(vm_cycles());
+        init_words_from_raw(out_words, out_counters, uint32_t(tick), uint32_t(tick >> 32), second,
+                            uint32_t(batch));
+        return;
+    }
+    const uint64_t tick = UINT64_C(0x123456789abcdef0) + n * UINT64_C(0x9e3779b97f4a7c15);
     init_words_from_raw(out_words, out_counters, uint32_t(tick), uint32_t(tick >> 32),
                         uint32_t(tick ^ n), uint32_t(n * 0x9e3779b9) & 0xfffffff0);
 }
@@ -116,20 +141,7 @@ bool NBNativeVMRandom::initialize_runtime() {
     return ready = true;
 }
 bool NBNativeVMRandom::next(std::array<uint32_t, 4> &result) {
-    if (!ready)
-        return false;
-    for (int lane = 0; lane < 4; lane++) {
-        uint32_t t = words[16 + lane], s = words[lane];
-        for (int i = 4; i > 0; i--)
-            words[i * 4 + lane] = words[(i - 1) * 4 + lane];
-        t ^= t >> 2;
-        t ^= t << 1;
-        t ^= s << 4;
-        words[lane] = t;
-        counters[lane] += 362437;
-        result[lane] = t + counters[lane];
-    }
-    return true;
+    return ready && next_pod(words, counters, result);
 }
 PackedInt64Array NBNativeVMRandom::next_uint4() {
     std::array<uint32_t, 4> values{};

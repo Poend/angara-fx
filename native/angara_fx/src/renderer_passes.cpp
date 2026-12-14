@@ -244,7 +244,12 @@ void NBNativeRendererGeometry::synchronize_surface(Node3D *host, Camera3D *camer
     errors.assign(selected->call("prepare_player_view", camera));
     Ref<ShaderMaterial> material = composite->get("material");
     Variant deferred = material->get_shader_parameter("nb_deferred_refraction");
-    if (deferred.get_type() != Variant::NIL) {
+    // The native ribbon program samples the pre-draw copy inline, including
+    // its displaced lookup. Mixed deferred batches still need a later pass.
+    const bool inline_scene = deferred.get_type() != Variant::NIL && !bool(deferred) &&
+        material->get_shader().is_valid() &&
+        material->get_shader()->get_code().contains("const bool nb_inline_scene_ribbon = true;");
+    if (deferred.get_type() != Variant::NIL && !inline_scene) {
         Array passes = camera_passes(camera);
         Ref<RefCounted> distortion = referenced(host, "_refraction_pass");
         if (distortion.is_null() || passes.find(distortion) < passes.find(selected) || !bool(deferred))

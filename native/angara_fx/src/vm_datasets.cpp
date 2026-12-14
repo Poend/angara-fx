@@ -711,6 +711,56 @@ bool NBNativeVMDataset::read_spawn_event_raw(const NBRawPodColumns &raw, int32_t
     out_group = int(int32_t(i1[size_t(lane)]));
     return true;
 }
+bool NBNativeVMDataset::write_spawn_event_raw(NBRawPodColumns &raw, int32_t slot_idx, int count,
+                                              double start_dt, double interval, int group, int lane) const {
+    if (slot_idx < 0 || size_t(slot_idx) >= compiled_variables.size())
+        return false;
+    const VariableSlot &slot = compiled_variables[size_t(slot_idx)];
+    if (slot.float32_components != 2 || slot.int32_components != 2 || slot.type != "NiagaraSpawnInfo")
+        return false;
+    if (lane < 0 || size_t(slot.float32_start + 1) >= raw.floats.size() ||
+        size_t(slot.int32_start + 1) >= raw.ints.size())
+        return false;
+    auto &f0 = raw.floats[size_t(slot.float32_start)];
+    auto &f1 = raw.floats[size_t(slot.float32_start + 1)];
+    auto &i0 = raw.ints[size_t(slot.int32_start)];
+    auto &i1 = raw.ints[size_t(slot.int32_start + 1)];
+    if (size_t(lane) >= f0.size() || size_t(lane) >= f1.size() || size_t(lane) >= i0.size() ||
+        size_t(lane) >= i1.size())
+        return false;
+    float sf0 = float(start_dt), sf1 = float(interval);
+    uint32_t uf0 = 0, uf1 = 0;
+    std::memcpy(&uf0, &sf0, sizeof(float));
+    std::memcpy(&uf1, &sf1, sizeof(float));
+    f0[size_t(lane)] = uf0;
+    f1[size_t(lane)] = uf1;
+    i0[size_t(lane)] = uint32_t(int32_t(std::max(count, 0)));
+    i1[size_t(lane)] = uint32_t(int32_t(group));
+    return true;
+}
+bool NBNativeVMDataset::write_spawn_event_pod(Array floats, Array ints, int32_t slot_idx, int count,
+                                              double start_dt, double interval, int group, int lane) const {
+    if (slot_idx < 0 || size_t(slot_idx) >= compiled_variables.size())
+        return false;
+    const VariableSlot &slot = compiled_variables[size_t(slot_idx)];
+    if (slot.float32_components != 2 || slot.int32_components != 2 || slot.type != "NiagaraSpawnInfo")
+        return false;
+    if (lane < 0 || slot.float32_start + 1 >= floats.size() || slot.int32_start + 1 >= ints.size())
+        return false;
+    PackedFloat32Array f0 = floats[slot.float32_start], f1 = floats[slot.float32_start + 1];
+    PackedInt32Array i0 = ints[slot.int32_start], i1 = ints[slot.int32_start + 1];
+    if (lane >= f0.size() || lane >= f1.size() || lane >= i0.size() || lane >= i1.size())
+        return false;
+    f0[lane] = float(start_dt);
+    f1[lane] = float(interval);
+    i0[lane] = int32_t(std::max(count, 0));
+    i1[lane] = int32_t(group);
+    floats[slot.float32_start] = f0;
+    floats[slot.float32_start + 1] = f1;
+    ints[slot.int32_start] = i0;
+    ints[slot.int32_start + 1] = i1;
+    return true;
+}
 Variant NBNativeVMDataset::value(const Dictionary &raw) {
     Array floats = raw.get("float32", Array()), ints = raw.get("int32", Array());
     if (ints.is_empty())
@@ -1610,6 +1660,113 @@ Dictionary NBNativeVMParticles::run(const Array &particles, const Dictionary &cu
                            Ref<NBNativeParticleBuffer>());
 }
 Dictionary NBNativeVMParticles::import_buffer(const Array &particles) {
+    for (int i = 0; i < particles.size(); ++i) {
+        Dictionary p = particles[i];
+        if (p.has("_vm_fields") && !Dictionary(p["_vm_fields"]).is_empty())
+            continue;
+        Dictionary vm_fields;
+        Dictionary attrs = p.get("attributes", Dictionary());
+        for (int v = 0; v < variables.size(); ++v) {
+            Dictionary row = variables[v];
+            String name = row["name"];
+            String attr_key = "Particles." + name;
+            int f_count = iv(row, "float32_components");
+            int i_count = iv(row, "int32_components");
+            Variant val;
+            bool found = false;
+            for (auto item : FIELDS) {
+                if (name == item.attribute) {
+                    if (name == "UVScale") {
+                        val = Vector2(double(p.get("uv_flip", 1.0)), double(p.get("uv_flip_y", 1.0)));
+                        found = true;
+                    } else if (name == "SpriteRotation" && p.has(item.view)) {
+                        val = double(p[item.view]) * (180.0 / 3.14159265358979323846);
+                        found = true;
+                    } else if (name.begins_with("DynamicMaterialParameter") && p.has(item.view)) {
+                        Color c = p[item.view];
+                        val = Vector4(c.r, c.g, c.b, c.a);
+                        found = true;
+                    } else if (p.has(item.view)) {
+                        val = p[item.view];
+                        found = true;
+                    }
+                    break;
+                }
+            }
+            if (!found) {
+                for (auto item : EXTRA) {
+                    if (name == item.attribute && p.has(item.view) && p[item.view].get_type() != Variant::NIL) {
+                        val = p[item.view];
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if (!found && attrs.has(attr_key) && attrs[attr_key].get_type() != Variant::NIL) {
+                val = attrs[attr_key];
+                found = true;
+            }
+            if (!found) {
+                if (name == "UniqueID") {
+                    val = int64_t(p.get("id", 0));
+                    found = true;
+                } else if (name == "ID") {
+                    Dictionary id_raw = raw_components();
+                    Array ints = id_raw["int32"];
+                    ints.append(int64_t(p.get("id", 0)));
+                    ints.append(int64_t(0));
+                    vm_fields[name] = id_raw;
+                    continue;
+                } else if (name == "Alive") {
+                    val = bool(p.get("alive", true));
+                    found = true;
+                } else if (name == "Initial.Velocity" || name == "Previous.Velocity") {
+                    val = p.get("velocity", Vector3());
+                    found = true;
+                } else if (name == "Initial.Color") {
+                    val = p.get("color", Color(1, 1, 1, 1));
+                    found = true;
+                } else if (name == "Initial.Scale") {
+                    val = p.get("mesh_scale", Vector3(1, 1, 1));
+                    found = true;
+                } else if (name == "Initial.SpriteSize") {
+                    val = p.get("size", Vector2(10, 10));
+                    found = true;
+                } else if (name == "Initial.MeshOrientation") {
+                    val = p.get("mesh_orientation", Quaternion());
+                    found = true;
+                } else if (name == "Initial.Position") {
+                    val = p.get("position", Vector3());
+                    found = true;
+                } else if (name == "Initial.SpriteRotation") {
+                    val = double(p.get("rotation", 0.0)) * (180.0 / 3.14159265358979323846);
+                    found = true;
+                }
+            }
+            Dictionary raw = raw_components();
+            Array floats = raw["float32"], ints = raw["int32"];
+            if (found) {
+                if (val.get_type() == Variant::DICTIONARY && Dictionary(val).has("float32") &&
+                    Dictionary(val).has("int32")) {
+                    raw = val;
+                } else {
+                    Dictionary comps = NBNativeVMDataset::components(val, row);
+                    if (Array(comps.get("errors", Array())).is_empty()) {
+                        raw["float32"] = comps["float32"];
+                        raw["int32"] = comps["int32"];
+                    }
+                }
+            }
+            floats = raw["float32"];
+            ints = raw["int32"];
+            while (floats.size() < f_count)
+                floats.append(0.0);
+            while (ints.size() < i_count)
+                ints.append(int64_t(0));
+            vm_fields[name] = raw;
+        }
+        p["_vm_fields"] = vm_fields;
+    }
     Dictionary result = pack(particles, true);
     if (!Array(result["errors"]).is_empty())
         return result;
@@ -1617,6 +1774,60 @@ Dictionary NBNativeVMParticles::import_buffer(const Array &particles) {
     buffer.instantiate();
     Array sets = result["datasets"];
     buffer->initialize(Ref<NBNativeVMParticles>(this), sets[0], particles, true);
+    result["buffer"] = buffer;
+    return result;
+}
+Dictionary NBNativeVMParticles::import_full_buffer(const Array &particles) {
+    if (!ready)
+        return failure("Configure a valid particle VM adapter first.", "datasets");
+    // Ensure _vm_fields is populated from authored particle dictionaries.
+    import_buffer(particles);
+    Dictionary dataset = raw_components();
+    for (const char *type_c : {"float32", "int32"}) {
+        String type(type_c);
+        Dictionary col_map = columns.get(type, Dictionary());
+        Array indices = col_map.keys();
+        int max_idx = -1;
+        for (int i = 0; i < indices.size(); ++i)
+            max_idx = std::max(max_idx, int(int64_t(indices[i])));
+        Array output;
+        output.resize(max_idx + 1);
+        for (int i = 0; i < indices.size(); ++i) {
+            int index = int(int64_t(indices[i]));
+            Dictionary layout = col_map[indices[i]];
+            String name = layout["name"];
+            int component = iv(layout, "component");
+            if (type == "float32") {
+                PackedFloat32Array col;
+                col.resize(particles.size());
+                float *ptr = col.ptrw();
+                for (int lane = 0; lane < particles.size(); ++lane) {
+                    Dictionary p = particles[lane];
+                    Dictionary raw = Dictionary(p.get("_vm_fields", Dictionary())).get(name, Dictionary());
+                    Array vals = raw.get("float32", Array());
+                    ptr[lane] = (component < vals.size()) ? float(double(vals[component])) : 0.0f;
+                }
+                output[index] = col;
+            } else {
+                PackedInt32Array col;
+                col.resize(particles.size());
+                int32_t *ptr = col.ptrw();
+                for (int lane = 0; lane < particles.size(); ++lane) {
+                    Dictionary p = particles[lane];
+                    Dictionary raw = Dictionary(p.get("_vm_fields", Dictionary())).get(name, Dictionary());
+                    Array vals = raw.get("int32", Array());
+                    ptr[lane] = (component < vals.size()) ? int32_t(int64_t(vals[component])) : 0;
+                }
+                output[index] = col;
+            }
+        }
+        dataset[type] = output;
+    }
+    Ref<NBNativeParticleBuffer> buffer;
+    buffer.instantiate();
+    buffer->initialize(Ref<NBNativeVMParticles>(this), dataset, particles, false);
+    Dictionary result;
+    result["errors"] = TypedArray<String>();
     result["buffer"] = buffer;
     return result;
 }

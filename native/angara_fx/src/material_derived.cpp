@@ -69,7 +69,7 @@ Dictionary NBNativeMaterialDerived::surface(const Ref<ShaderMaterial> &material,
         Dictionary sealed = source->get_meta("angara_fx_material_program");
         Ref<Resource> graph = sealed["graph"];
         Dictionary properties = graph->get("material_properties");
-        String shading = text(properties, "ShadingModel", "MSM_DefaultLit");
+        String shading = shading_model(properties);
         if (shading == "MSM_DefaultLit" || shading == "MSM_SingleLayerWater") {
             String mode = text(properties, "TranslucencyLightingMode", "TLM_VolumetricNonDirectional");
             PackedStringArray supported =
@@ -94,11 +94,29 @@ Dictionary NBNativeMaterialDerived::surface(const Ref<ShaderMaterial> &material,
                     ? "vec4 nb_lit_a=nb_tlv_vertex_ambient; vec3 nb_lit_d=nb_tlv_vertex_directional;"
                     : "vec4 nb_lit_a; vec3 nb_lit_d; "
                       "nb_tlv_sample((INV_VIEW_MATRIX*vec4(VERTEX,1.0)).xyz,vec3(0.0),nb_lit_a,nb_lit_d);";
+            String surf_spec = (mode == "TLM_Surface")
+                                   ? String(" vec3 nb_ws_n=normalize(mat3(INV_VIEW_MATRIX)*NORMAL)*(FRONT_FACING ? 1.0 : -1.0);"
+                                            " vec3 nb_ws_v=normalize(INV_VIEW_MATRIX[3].xyz-(INV_VIEW_MATRIX*vec4(VERTEX,1.0)).xyz);"
+                                            " vec3 nb_ws_l=length(nb_lit_d)>0.0001 ? normalize(nb_lit_d) : vec3(0.0,1.0,0.0);"
+                                            " float nb_s_nol=max(dot(nb_ws_n,nb_ws_l),0.0);"
+                                            " float nb_s_nov=max(abs(dot(nb_ws_n,nb_ws_v)),0.00001);"
+                                            " vec3 nb_s_h=normalize(nb_ws_v+nb_ws_l);"
+                                            " float nb_s_noh=clamp(dot(nb_ws_n,nb_s_h),0.0,1.0);"
+                                            " float nb_s_voh=clamp(dot(nb_ws_v,nb_s_h),0.0,1.0);"
+                                            " float nb_s_r=max(ROUGHNESS,0.04); float nb_s_a=max(nb_s_r*nb_s_r,0.001); float nb_s_a2=nb_s_a*nb_s_a;"
+                                            " float nb_s_den=(nb_s_noh*nb_s_noh)*(nb_s_a2-1.0)+1.0;"
+                                            " float nb_s_d=nb_s_a2/(3.141592653589793*nb_s_den*nb_s_den);"
+                                            " float nb_s_vis=0.5/max(nb_s_nol*(nb_s_nov*(1.0-nb_s_a)+nb_s_a)+nb_s_nov*(nb_s_nol*(1.0-nb_s_a)+nb_s_a),0.00001);"
+                                            " vec3 nb_s_f0=mix(vec3(0.08*clamp(SPECULAR,0.0,1.0)),ALBEDO,METALLIC);"
+                                            " float nb_s_fc=pow(1.0-nb_s_voh,5.0);"
+                                            " vec3 nb_s_f=clamp(50.0*nb_s_f0.g,0.0,1.0)*nb_s_fc+(1.0-nb_s_fc)*nb_s_f0;"
+                                            " ALBEDO+=max(nb_lit_a.rgb,vec3(0.0))*nb_s_nol*(nb_s_d*nb_s_vis)*nb_s_f;")
+                                   : String("");
             lighting_cases.append("if (" + condition + ") { " + sample +
                                   " ALBEDO=EMISSION+ALBEDO*(1.0-METALLIC)*nb_tlv_diffuse(nb_lit_a,nb_lit_d,"
                                   "normalize(mat3(INV_VIEW_MATRIX)*NORMAL)*(FRONT_FACING ? 1.0 : -1.0)," +
                                   Variant(intensity).stringify() + "," +
-                                  String(directional ? "true" : "false") + "); }");
+                                  String(directional ? "true" : "false") + ");" + surf_spec + " }");
             if (per_vertex)
                 lighting_vertex += "if (" + condition +
                                    ") { "

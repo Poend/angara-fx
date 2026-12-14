@@ -14,6 +14,51 @@
 #include <vector>
 #include <chrono>
 namespace godot {
+// FNiagaraEmitterInstanceImpl::HandleCompletion / Tick reset the data set,
+// including its unprojected rows. InactiveClear (2) is a one-shot state.
+// Keep the lifetime spawn counter and layout configuration across the clear.
+// A CPU emitter draining its final particle becomes Complete on the
+// following system update. Downstream handlers can still see that last
+// update dataset on this transition (before the next frame swaps it).
+static void handle_event_transition(Object *events, Dictionary emitter, int64_t state) {
+    auto *buffers = Object::cast_to<NBNativeVMEvents>(events);
+    if (!buffers)
+        return;
+    const int64_t prior = emitter.get("event_source_state", 0);
+    emitter["event_source_state"] = state;
+    if (prior == 1 && state == 3 && NBNativeParticleView::particle_count(emitter) == 0) {
+        Ref<Resource> source = Dictionary(emitter["plan"])["source"];
+        buffers->retain_inactive(source->get("display_name"));
+    }
+}
+static void reset_emitter_dataset(Dictionary emitter, int64_t state = 3,
+                                  NBNativeEffectRevision::CachedLCWords *lc = nullptr) {
+    NBNativeParticleView::clear_particles(emitter);
+    emitter.erase("vm_buffer");
+    if (emitter.has("gpu_buffer")) {
+        Ref<NBNativeGPUBackend> backend = emitter.get("gpu", Variant());
+        if (backend.is_valid()) backend->reset_persistent();
+        emitter.erase("gpu_buffer");
+    }
+    emitter["particle_projection_pending"] = false;
+    emitter["bounds_post_tick_completed"] = false;
+    if (state == 2) {
+        Dictionary lifecycle = emitter["lifecycle"];
+        lifecycle["ExecutionState"] = 1;
+        if (lc && lc->valid && lc->has_word[6]) lc->words[6] = 1;
+    }
+    if (lc) {
+        lc->hot_vm_buffer.unref();
+        lc->hot_projection_pending = false;
+        lc->hot_vm_births_only = false;
+        lc->hot_bounds_post_tick = false;
+        lc->hot_particle_count = 0;
+        lc->hot_particle_count_valid = true;
+        lc->hot_pod_spawns.clear();
+        lc->hot_spawn_batches.clear();
+    }
+}
+
 void NBNativeEffectController::_bind_methods() {
     ClassDB::bind_static_method("NBNativeEffectController", D_METHOD("bake_fluid_mesh", "faces"), &NBNativeEffectController::bake_fluid_mesh);
     ClassDB::bind_static_method("NBNativeEffectController", D_METHOD("stationary_fluid_shapes_match", "previous", "to_player"),
@@ -133,7 +178,7 @@ void NBNativeEffectController::simulate(Node *player, double delta) {
             for (int n = 0; n < emitters.size(); ++n) {
                 Dictionary emitter = emitters[n];
                 Array particles = emitter["particles"];
-                NBNativeParticleView::clear_particles(emitter);
+                reset_emitter_dataset(emitter);
             }
             return;
         }
@@ -158,7 +203,7 @@ void NBNativeEffectController::simulate(Node *player, double delta) {
                 Dictionary emitter = emitters[n];
                 NBNativeLifecycle::change(emitter["lifecycle"], COMPLETE, COMPLETION);
                 Array particles = emitter["particles"];
-                NBNativeParticleView::clear_particles(emitter);
+                reset_emitter_dataset(emitter);
             }
             return;
         }
@@ -259,11 +304,12 @@ void NBNativeEffectController::simulate(Node *player, double delta) {
         if (bool(emitter.get("gpu_failed", false)) || bool(emitter.get("vm_failed", false)) ||
             bool(emitter.get("curve_parameters_invalid", false)))
             continue;
+        if (!order.is_empty())
+            handle_event_transition(events, emitter, Dictionary(emitter["lifecycle"])["ExecutionState"]);
         Object *current_native_system = player->get("_native_system");
         if (current_native_system &&
-            int64_t(Dictionary(emitter["lifecycle"])["ExecutionState"]) >= COMPLETE) {
-            Array particles = emitter["particles"];
-            NBNativeParticleView::clear_particles(emitter);
+            int64_t(Dictionary(emitter["lifecycle"])["ExecutionState"]) >= 2) {
+            reset_emitter_dataset(emitter, int64_t(Dictionary(emitter["lifecycle"])["ExecutionState"]));
             continue;
         }
         Dictionary plan = emitter["plan"];
@@ -286,9 +332,8 @@ void NBNativeEffectController::simulate(Node *player, double delta) {
         else
             player->call("_schedule_spawn", emitter, delta);
         mark("spawn_schedule");
-        if (int64_t(Dictionary(emitter["lifecycle"])["ExecutionState"]) >= COMPLETE) {
-            Array current = emitter["particles"];
-            NBNativeParticleView::clear_particles(emitter);
+        if (int64_t(Dictionary(emitter["lifecycle"])["ExecutionState"]) >= 2) {
+            reset_emitter_dataset(emitter, int64_t(Dictionary(emitter["lifecycle"])["ExecutionState"]));
             continue;
         }
         if (emitter.has("gpu")) {
@@ -443,7 +488,7 @@ void NBNativeEffectController::simulate_collect_pods(Node *player, double delta,
         seed_step_cache_system(player);
         if (int64_t(system.get("ExecutionState", ACTIVE)) >= COMPLETE) {
             for (int n = 0; n < emitters.size(); ++n)
-                NBNativeParticleView::clear_particles(emitters[n]);
+                reset_emitter_dataset(emitters[n]);
             return;
         }
     } else {
@@ -461,7 +506,7 @@ void NBNativeEffectController::simulate_collect_pods(Node *player, double delta,
             system = player->get("_system_state");
             if (int64_t(system["ExecutionState"]) >= COMPLETE) {
                 for (int n = 0; n < emitters.size(); ++n)
-                    NBNativeParticleView::clear_particles(emitters[n]);
+                    reset_emitter_dataset(emitters[n]);
                 return;
             }
         } else if (lifecycle_delta >= 0.) {
@@ -484,7 +529,7 @@ void NBNativeEffectController::simulate_collect_pods(Node *player, double delta,
                 for (int n = 0; n < emitters.size(); ++n) {
                     Dictionary emitter = emitters[n];
                     NBNativeLifecycle::change(emitter["lifecycle"], COMPLETE, COMPLETION);
-                    NBNativeParticleView::clear_particles(emitter);
+                    reset_emitter_dataset(emitter);
                 }
                 return;
             }
@@ -567,16 +612,16 @@ void NBNativeEffectController::simulate_collect_pods(Node *player, double delta,
         if (bool(emitter.get("gpu_failed", false)) || bool(emitter.get("vm_failed", false)) ||
             bool(emitter.get("curve_parameters_invalid", false)))
             continue;
+        if (has_event_order)
+            handle_event_transition(events, emitter,
+                (lc && lc->valid && lc->has_word[6]) ? int64_t(int32_t(lc->words[6]))
+                    : int64_t(Dictionary(emitter["lifecycle"])["ExecutionState"]));
         if (native_system) {
             const int64_t exec_st =
                 (lc && lc->valid && lc->has_word[6]) ? int64_t(int32_t(lc->words[6]))
                                                      : int64_t(Dictionary(emitter["lifecycle"])["ExecutionState"]);
-            if (exec_st >= COMPLETE) {
-                NBNativeParticleView::clear_particles(emitter);
-                if (lc) {
-                    lc->hot_particle_count = 0;
-                    lc->hot_particle_count_valid = true;
-                }
+            if (exec_st >= 2) {
+                reset_emitter_dataset(emitter, exec_st, lc);
                 continue;
             }
         }
@@ -649,20 +694,23 @@ void NBNativeEffectController::simulate_collect_pods(Node *player, double delta,
             const int64_t exec_st =
                 (lc && lc->valid && lc->has_word[6]) ? int64_t(int32_t(lc->words[6]))
                                                      : int64_t(Dictionary(emitter["lifecycle"])["ExecutionState"]);
-            if (exec_st >= COMPLETE) {
-                NBNativeParticleView::clear_particles(emitter);
-                if (lc) {
-                    lc->hot_particle_count = 0;
-                    lc->hot_particle_count_valid = true;
-                }
+            if (exec_st >= 2) {
+                reset_emitter_dataset(emitter, exec_st, lc);
                 continue;
+            }
+            if (exec_st == 1 && has_event_order && count == 0 &&
+                NBNativeParticleView::particle_count(emitter) == 0) {
+                if (auto *buffers = Object::cast_to<NBNativeVMEvents>(events)) {
+                    Ref<Resource> source = Dictionary(emitter["plan"])["source"];
+                    buffers->retain_inactive(source->get("display_name"));
+                }
             }
         }
         if (hot_vm_fast) {
             Ref<NBNativeParticleBuffer> vbuf = lc->hot_vm_buffer;
             const int64_t existing_n = vbuf.is_valid() ? vbuf->get_count() : 0;
             if (existing_n == 0 && lc->hot_pod_spawns.empty() && lc->hot_spawn_batches.is_empty() && !has_readers &&
-                count == 0) {
+                count == 0 && Array(emitter.get("particles", Array())).is_empty()) {
                 lc->hot_particle_count = 0;
                 lc->hot_particle_count_valid = true;
                 ++n_skip;

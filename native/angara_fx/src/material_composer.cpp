@@ -98,7 +98,7 @@ Dictionary NBNativeMaterialComposer::build(const TypedArray<Dictionary> &context
         return result;
     }
     TypedArray<Dictionary> aliases, compiled;
-    bool refractive = false;
+    bool refractive = false, has_refractive_ribbon = false, all_inline = true;
     if (contexts.is_empty() || contexts.size() > 64) {
         errors.append("System composition requires between1 and64 renderer contexts.");
         return result;
@@ -106,6 +106,7 @@ Dictionary NBNativeMaterialComposer::build(const TypedArray<Dictionary> &context
     Dictionary features = dict({{"particle", true}}), blend_modes, uniforms,
                sampler_states = dict({{"filter_nearest, repeat_disable", true}}), global_values;
     Array modes, first_culling, lighting_modes;
+    bool mixed_depth = false;
     bool mixed_culling = false, light_present = false, lit_seen = false, unlit_seen = false,
          native_premultiplied = false;
     TypedArray<String> declarations, requirements;
@@ -144,15 +145,113 @@ Dictionary NBNativeMaterialComposer::build(const TypedArray<Dictionary> &context
         refractive |= has_refraction;
         String component_pass =
             render_pass == "distortion" && !has_refraction ? String("surface") : render_pass;
+        Dictionary comp_opts = dict({{"embedded", true},
+                                     {"batch", true},
+                                     {"symbol_prefix", prefix},
+                                     {"values", values},
+                                     {"native_texture_formats", program["native_texture_formats"]},
+                                     {"render_pass", component_pass}});
+        comp_opts["native_refractive_ribbon"] = kind == 2 && has_refraction && component_pass == "native_surface";
+        Dictionary vr_map;
+        auto merge_dict_residency = [&](const Dictionary &src) {
+            Array ks = src.keys();
+            for (int64_t ki = 0; ki < ks.size(); ++ki) {
+                String k = String(ks[ki]);
+                if (k.ends_with("verified_residency") && src[ks[ki]].get_type() == Variant::DICTIONARY)
+                    vr_map.merge(Dictionary(src[ks[ki]]), true);
+            }
+        };
+        auto merge_obj_residency = [&](const Ref<Resource> &res) {
+            if (res.is_null())
+                return;
+            TypedArray<StringName> mlist = res->get_meta_list();
+            for (int64_t mi = 0; mi < mlist.size(); ++mi) {
+                if (String(mlist[mi]).ends_with("verified_residency")) {
+                    Variant mv = res->get_meta(mlist[mi]);
+                    if (mv.get_type() == Variant::DICTIONARY)
+                        vr_map.merge(Dictionary(mv), true);
+                }
+            }
+        };
+        merge_dict_residency(program);
+        merge_obj_residency(material);
+        merge_obj_residency(graph);
+        merge_dict_residency(context);
+        // Also inspect bound Texture2D resources on the material for attached verified residency metadata
+        Array val_keys = values.keys();
+        for (int64_t vi = 0; vi < val_keys.size(); ++vi) {
+            Variant vv = values[val_keys[vi]];
+            if (vv.get_type() != Variant::OBJECT)
+                continue;
+            Ref<Resource> tres = vv;
+            if (tres.is_null())
+                continue;
+            Variant tvr;
+            TypedArray<StringName> tmlist = tres->get_meta_list();
+            for (int64_t mi = 0; mi < tmlist.size(); ++mi) {
+                if (String(tmlist[mi]).ends_with("verified_residency")) {
+                    tvr = tres->get_meta(tmlist[mi]);
+                    break;
+                }
+            }
+            if (tvr.get_type() == Variant::DICTIONARY && !Dictionary(tvr).is_empty()) {
+                Dictionary tvd = tvr;
+                String tpath = String(tvd.get("texture_path", tvd.get("path", "")));
+                String psha = String(tvd.get("source_package_sha256", ""));
+                if (!tpath.is_empty())
+                    vr_map[tpath] = tvd;
+                if (!psha.is_empty()) {
+                    vr_map[psha] = tvd;
+                    if (!tpath.is_empty())
+                        vr_map[tpath + "|" + psha] = tvd;
+                }
+                vr_map[String(val_keys[vi])] = tvd;
+            }
+        }
+        if (!vr_map.is_empty())
+            comp_opts["verified_residency"] = vr_map;
+        auto is_explicit_false = [](const Variant &v) -> bool {
+            if (v.get_type() == Variant::BOOL)
+                return !bool(v);
+            if (v.get_type() == Variant::INT)
+                return int64_t(v) == 0;
+            return false;
+        };
+        const int64_t mat_slot = int64_t(context.get("material_slot", index));
+        comp_opts["material_slot"] = mat_slot;
+        comp_opts["geometry_uvs"] = kind == 2 || kind == 3;
+        Dictionary sec_contract;
+        if (context.get("section_contract", Variant()).get_type() == Variant::DICTIONARY)
+            sec_contract = Dictionary(context["section_contract"]);
+        else if (material->has_meta("section_contract") &&
+                 material->get_meta("section_contract").get_type() == Variant::DICTIONARY)
+            sec_contract = Dictionary(material->get_meta("section_contract"));
+        if (sec_contract.has(mat_slot) && sec_contract[mat_slot].get_type() == Variant::DICTIONARY)
+            sec_contract = Dictionary(sec_contract[mat_slot]);
+        else if (sec_contract.has(String::num_int64(mat_slot)) &&
+                 sec_contract[String::num_int64(mat_slot)].get_type() == Variant::DICTIONARY)
+            sec_contract = Dictionary(sec_contract[String::num_int64(mat_slot)]);
+        if (bool(context.get("disable_direct_specular", false)) ||
+            bool(sec_contract.get("disable_direct_specular", false)) ||
+            (material->has_meta("disable_direct_specular") && bool(material->get_meta("disable_direct_specular"))) ||
+            (context.has("direct_specular_enabled") && is_explicit_false(context["direct_specular_enabled"])) ||
+            (sec_contract.has("direct_specular_enabled") && is_explicit_false(sec_contract["direct_specular_enabled"])) ||
+            (material->has_meta("direct_specular_enabled") &&
+             is_explicit_false(material->get_meta("direct_specular_enabled"))) ||
+            (context.has("direct_specular_participation") &&
+             is_explicit_false(context["direct_specular_participation"])) ||
+            (sec_contract.has("direct_specular_participation") &&
+             is_explicit_false(sec_contract["direct_specular_participation"])) ||
+            (material->has_meta("direct_specular_participation") &&
+             is_explicit_false(material->get_meta("direct_specular_participation"))))
+            comp_opts["disable_direct_specular"] = true;
+        String sec_lighting = String(context.get("lighting_model", sec_contract.get("lighting_model", "")));
+        if (sec_lighting.is_empty() && material->has_meta("lighting_model"))
+            sec_lighting = String(material->get_meta("lighting_model"));
+        if (!sec_lighting.is_empty())
+            comp_opts["lighting_model"] = sec_lighting;
         Dictionary trace, component = NBNativeMaterialCompiler::compile(
-                              graph, Dictionary(),
-                              dict({{"embedded", true},
-                                    {"batch", true},
-                                    {"symbol_prefix", prefix},
-                                    {"values", values},
-                                    {"native_texture_formats", program["native_texture_formats"]},
-                                    {"render_pass", component_pass}}),
-                              trace);
+                              graph, Dictionary(), comp_opts, trace);
         Array diagnostics = component["diagnostics"];
         for (int64_t i = 0; i < diagnostics.size(); ++i) {
             Dictionary diagnostic = diagnostics[i];
@@ -177,34 +276,98 @@ Dictionary NBNativeMaterialComposer::build(const TypedArray<Dictionary> &context
         blend_modes[blending] = true;
         native_premultiplied |= bool(parts["native_premultiplied_additive"]);
         Array component_modes = parts["render_modes"];
+        // NiagaraRendererRibbons applies the shape's backface override at mesh
+        // submission, independently of whether the material is two-sided.
+        if (kind == 2 && bool(context.get("disable_ribbon_culling", false))) {
+            component_modes = filter(component_modes, "cull_", false);
+            component_modes.push_front("cull_disabled");
+            parts["render_modes"] = component_modes;
+        }
         if (index == 0) {
             modes = component_modes.duplicate();
             first_culling = filter(modes, "cull_", true);
-        } else if (common_modes(component_modes) != common_modes(modes))
-            errors.append(context_label(index) +
-                          "incompatible render modes cannot share one ordered surface.");
+        } else if (common_modes(component_modes) != common_modes(modes)) {
+            Array lhs = common_modes(component_modes), rhs = common_modes(modes);
+            lhs.erase("depth_test_disabled");
+            rhs.erase("depth_test_disabled");
+            if (render_pass != "distortion" && lhs == rhs)
+                mixed_depth = true;
+            else
+                errors.append(context_label(index) +
+                              "incompatible render modes cannot share one ordered surface.");
+        }
         if (render_pass == "surface") {
             if (component_modes.has("unshaded"))
                 unlit_seen = true;
             else {
                 Array current_lit = lit_modes(component_modes);
                 bool current_light = !text(parts, "light").is_empty();
-                if (lit_seen && (current_lit != lighting_modes || current_light != light_present))
-                    errors.append(context_label(index) +
-                                  "incompatible lit paths (default/custom lighting or specular modes) "
-                                  "require an explicit common implementation.");
-                lit_seen = true;
-                lighting_modes = current_lit;
-                light_present = current_light;
+                if (lit_seen) {
+                    if (current_light != light_present)
+                        errors.append(context_label(index) +
+                                      "incompatible lit paths (default/custom lighting) "
+                                      "require an explicit common implementation.");
+                    // Allow mixed per-section direct specular: only keep shader-wide specular_disabled
+                    // when every lit section disables direct specular; otherwise suppress per-slot via SPECULAR = 0.0.
+                    if (current_lit != lighting_modes) {
+                        lighting_modes = Array();
+                        modes = filter(modes, "specular_disabled", false);
+                    }
+                } else {
+                    lit_seen = true;
+                    lighting_modes = current_lit;
+                    light_present = current_light;
+                }
             }
         }
         if (filter(component_modes, "cull_", true) != first_culling)
             mixed_culling = true;
+        // Direct SceneColor reads in this pass share the pre-translucency snapshot.
+        // A single deferred context requires a deferred pass for the batch.
+        has_refractive_ribbon |= has_refraction && kind == 2;
+        if (has_refraction && (source_blend != "BLEND_Translucent" ||
+                               text(parts, "lighting_model") != "MSM_Unlit" ||
+                               !Dictionary(parts["features"]).has("scene_color_direct")))
+            all_inline = false;
         features.merge(parts["features"], true);
-        declarations.append_array(parts["declarations"]);
         Array component_declarations = parts["declarations"];
         for (int64_t i = 0; i < component_declarations.size(); ++i) {
             String declaration = component_declarations[i];
+            const bool is_surface_light_decl =
+                declaration == "varying float nb_mat_specular;" ||
+                declaration == "varying float nb_mat_anisotropy;" ||
+                declaration.begins_with("vec2 nb_env_brdf_approx(") ||
+                declaration.begins_with("uniform float nb_direct_light_scale");
+            if (is_surface_light_decl && render_pass != "surface")
+                continue;
+            // These declarations are shared by all scene-normal readers.
+            // Compare the whole guarded sampler block or helper definition.
+            if ((declaration.contains("uniform sampler2D nb_scene_normals :") ||
+                 declaration.begins_with("vec3 nb_reconstruct_scene_world_normal(") ||
+                 declaration == "const bool nb_scene_color_direct = true;" ||
+                 declaration.begins_with("varying vec4 nb_vi_pack_") ||
+                 declaration == "varying float nb_mat_specular;" ||
+                 declaration == "varying float nb_mat_anisotropy;" ||
+                 declaration.begins_with("vec2 nb_env_brdf_approx(")) &&
+                declarations.has(declaration))
+                continue;
+            if ((declaration == "uniform vec4 nb_directional_extent[8];" || declaration == "const bool nb_scene_color_direct = true;") && declarations.has(declaration))
+                continue;
+            if (declaration.begins_with("uniform float nb_source_angle_degrees") &&
+                declarations.has(declaration))
+                continue;
+            if (declaration.begins_with("uniform float nb_direct_light_scale")) {
+                bool has_dls = false;
+                for (int64_t di = 0; di < declarations.size(); ++di) {
+                    if (String(declarations[di]).begins_with("uniform float nb_direct_light_scale")) {
+                        has_dls = true;
+                        break;
+                    }
+                }
+                if (has_dls)
+                    continue;
+            }
+            declarations.append(declaration);
             if (declaration.begins_with("uniform sampler")) {
                 ++texture_count;
                 sampler_states[declaration.get_slice(":", 1).strip_edges()] = true;
@@ -268,9 +431,18 @@ Dictionary NBNativeMaterialComposer::build(const TypedArray<Dictionary> &context
         requirements.append("mixed_lighting_requires_active_view_emission_normalization");
     }
     result["mixed_lighting"] = mixed_lighting;
+    if (has_refractive_ribbon && all_inline && render_pass == "surface")
+        declarations.append("const bool nb_inline_scene_ribbon = true;");
+    // One hardware depth state cannot represent a mixed translucent queue.
+    // Compare reverse-Z scene depth in the branches that actually test depth.
+    if (mixed_depth) {
+        if (!modes.has("depth_test_disabled"))
+            modes.append("depth_test_disabled");
+        features["depth"] = true;
+    }
     if (features.has("depth"))
         ++texture_count;
-    if (features.has("pno")) {
+    if (features.has("pno") || features.has("scene_color_direct")) {
         ++texture_count;
         sampler_states["filter_linear, repeat_disable"] = true;
     }
@@ -294,7 +466,19 @@ Dictionary NBNativeMaterialComposer::build(const TypedArray<Dictionary> &context
             return result;
     } else
         requirements.append("rendering_device_limits_require_validation_when_a_device_is_available");
-    Dictionary support = NBNativeMaterialCompiler::support_for_features(features, true);
+    TypedArray<String> composed_frag_refs, composed_vert_refs;
+    for (int64_t index = 0; index < compiled.size(); ++index) {
+        Dictionary component = compiled[index], parts = component["parts"];
+        composed_frag_refs.append(join(parts["fragment"], "\n"));
+        String ltext = text(parts, "light");
+        if (!ltext.is_empty())
+            composed_frag_refs.append(ltext);
+        composed_vert_refs.append(join(parts["vertex"], "\n"));
+    }
+    if (mixed_depth)
+        composed_frag_refs.append("nb_depth_texture");
+    Dictionary support = NBNativeMaterialCompiler::support_for_features_pruned(
+        features, true, join(composed_frag_refs, "\n"), join(composed_vert_refs, "\n"));
     uniforms.merge(support["uniforms"], true);
     uniforms.merge(global_values, true);
     bool gpu_quad_mode = false;
@@ -356,12 +540,12 @@ Dictionary NBNativeMaterialComposer::build(const TypedArray<Dictionary> &context
     } else {
         vertex.append("nb_context_slot = int(CUSTOM1.x);");
     }
-    vertex.append("nb_subimage_size = vec2(1.0); nb_dynamic_parameter_valid_mask = 0; nb_subimage_blend_flag "
+    vertex.append("nb_subimage_size = vec3(1.0, 1.0, 0.0); nb_dynamic_parameter_valid_mask = 0; nb_subimage_blend_flag "
                   "= 0; nb_renderer_kind = -1;");
     for (int64_t index = 0; index < contexts.size(); ++index) {
         String i = String::num_int64(index), c = "nb_c" + i;
         vertex.append(String(index == 0 ? "if" : "else if") + " (nb_context_slot == " + i +
-                      ") { nb_subimage_size = " + c + "_grid; nb_dynamic_parameter_valid_mask = " + c +
+                      ") { nb_subimage_size.xy = " + c + "_grid; nb_dynamic_parameter_valid_mask = " + c +
                       "_mask; nb_subimage_blend_flag = " + c + "_blend; nb_renderer_kind = " + c +
                       "_kind; }");
     }
@@ -383,6 +567,8 @@ Dictionary NBNativeMaterialComposer::build(const TypedArray<Dictionary> &context
                           "\n}");
     }
     fragment.append("ALBEDO = vec3(0.0); EMISSION = vec3(0.0); ALPHA = 0.0;");
+    if (render_pass == "surface" && declarations.has("varying float nb_mat_specular;"))
+        fragment.append("nb_mat_specular = 0.5;");
     for (int64_t index = 0; index < compiled.size(); ++index) {
         Dictionary component = compiled[index], parts = component["parts"];
         Array component_modes = parts["render_modes"];
@@ -390,16 +576,24 @@ Dictionary NBNativeMaterialComposer::build(const TypedArray<Dictionary> &context
         if (mixed_lighting && component_modes.has("unshaded"))
             lighting = "\nEMISSION = ALBEDO * nb_unlit_emission_scale; ALBEDO = vec3(0.0); SPECULAR = 0.0; "
                        "METALLIC = 0.0; ROUGHNESS = 1.0; AO = 1.0;";
+        else if (!component_modes.has("unshaded") && component_modes.has("specular_disabled") &&
+                 !modes.has("specular_disabled"))
+            lighting = "\nSPECULAR = 0.0;";
         if (premultiplied_surface && !bool(parts["native_premultiplied_additive"]) &&
             parts["source_blend"] != Variant("BLEND_AlphaComposite"))
-            blending = String("\nPREMUL_ALPHA_FACTOR = ALPHA;") +
+            blending = String("\nPREMUL_ALPHA_FACTOR = ALPHA; EMISSION *= ALPHA;") +
                        (parts["source_blend"] == Variant("BLEND_Additive") ? " ALPHA = 0.0;" : "");
+        else if (premultiplied_surface && bool(parts["native_premultiplied_additive"]) && mixed_lighting &&
+                 component_modes.has("unshaded"))
+            blending = "\nEMISSION *= PREMUL_ALPHA_FACTOR;";
         if (mixed_culling) {
             if (component_modes.has("cull_back"))
                 culling = "if (!FRONT_FACING) { discard; }\n";
             else if (component_modes.has("cull_front"))
                 culling = "if (FRONT_FACING) { discard; }\n";
         }
+        if (mixed_depth && !component_modes.has("depth_test_disabled"))
+            culling += "if (FRAGCOORD.z < textureLod(nb_depth_texture, SCREEN_UV, 0.0).r) discard;\n";
         String condition = String(index == 0 ? "if" : "else if") +
                            " (nb_context_slot == " + String::num_int64(index) + ") {\n";
         fragment.append(condition + culling + join(parts["fragment"], "\n") + lighting + blending + "\n}");
@@ -415,6 +609,7 @@ Dictionary NBNativeMaterialComposer::build(const TypedArray<Dictionary> &context
                             {"declarations", declarations},
                             {"vertex", vertex},
                             {"fragment", fragment},
+                            {"light", light_present ? join(light, "\n") : String()},
                             {"render_modes", modes}});
     result["uniforms"] = uniforms;
     result["shader_code"] = shader_code;

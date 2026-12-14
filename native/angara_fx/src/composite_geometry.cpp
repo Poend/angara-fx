@@ -1,4 +1,5 @@
 #include "renderer_geometry.h"
+#include "renderer_filter.h"
 #include "ribbon_geometry.h"
 #include "value_evaluator.h"
 #include "attribute_values.h"
@@ -99,6 +100,22 @@ NBGeometryPacket NBNativeRendererGeometry::composite_packet_native(
                         subimage = rows.source->field_handle(k_subimage_index),
                         random = rows.source->field_handle(k_material_random),
                         age = rows.source->field_handle(k_normalized_age);
+                if (kind == 3 && source.is_valid()) {
+                    auto resolve_comp_mesh = [&](int64_t &dst_handle, const char *key, const char *prop, const char *fallback_name) {
+                        String ref = NBNativeRendererFilter::binding_reference(source, key, prop, fallback_name);
+                        if (!ref.is_empty() && ref != String(fallback_name)) {
+                            int64_t bh = rows.source->binding_handle(ref, builtins);
+                            if (bh >= 0)
+                                dst_handle = bh;
+                        }
+                    };
+                    resolve_comp_mesh(position, "Position", "PositionBinding", "Particles.Position");
+                    resolve_comp_mesh(velocity, "Velocity", "VelocityBinding", "Particles.Velocity");
+                    resolve_comp_mesh(scale, "Scale", "ScaleBinding", "Particles.Scale");
+                    resolve_comp_mesh(orientation, "MeshOrientation", "MeshOrientationBinding", "Particles.MeshOrientation");
+                    resolve_comp_mesh(color, "Color", "ColorBinding", "Particles.Color");
+                    resolve_comp_mesh(subimage, "SubImageIndex", "SubImageIndexBinding", "Particles.SubImageIndex");
+                }
                 int64_t dynamic[4] = {
                     rows.source->field_handle(k_dynamic),
                     rows.source->field_handle(k_dynamic1),
@@ -231,6 +248,7 @@ NBGeometryPacket NBNativeRendererGeometry::composite_packet_native(
                 record.geometry_colors = true;
                 record.context_slot = state["context_slot"];
                 record.relative_times = geometry["relative_times"];
+                record.material_randoms = geometry["material_randoms"];
                 records.push_back(std::move(record));
             }
             mark("ribbon_geometry");
@@ -254,6 +272,15 @@ NBGeometryPacket NBNativeRendererGeometry::composite_packet_native(
         }
         NBSpriteFrame sprite_frame;
         if (kind != 3) sprite_frame = prepare_sprite_frame(renderer, camera, space);
+        String custom_color_ref, custom_scale_ref, custom_orient_ref;
+        if (kind == 3 && source.is_valid()) {
+            String cr = NBNativeRendererFilter::binding_reference(source, "Color", "ColorBinding", "Particles.Color");
+            if (!cr.is_empty() && cr != "Particles.Color") custom_color_ref = cr;
+            String sr = NBNativeRendererFilter::binding_reference(source, "Scale", "ScaleBinding", "Particles.Scale");
+            if (!sr.is_empty() && sr != "Particles.Scale") custom_scale_ref = sr;
+            String orr = NBNativeRendererFilter::binding_reference(source, "MeshOrientation", "MeshOrientationBinding", "Particles.MeshOrientation");
+            if (!orr.is_empty() && orr != "Particles.MeshOrientation") custom_orient_ref = orr;
+        }
         for (int index = 0; index < particles.size(); ++index) {
             Dictionary p = particles[index];
             if (kind == 3 && !mesh_selected(renderer, p))
@@ -264,7 +291,19 @@ NBGeometryPacket NBNativeRendererGeometry::composite_packet_native(
             Transform3D transform;
             Color color = p["color"], attributes;
             if (kind == 3) {
-                transform = mesh_transform(entry, p, local, owner, camera, offset,
+                Dictionary attrs = p.get("attributes", Dictionary());
+                if (!custom_color_ref.is_empty() && attrs.has(custom_color_ref))
+                    color = NBNativeValues::color(attrs[custom_color_ref], color);
+                Dictionary pm = p;
+                if ((!custom_scale_ref.is_empty() && attrs.has(custom_scale_ref)) ||
+                    (!custom_orient_ref.is_empty() && attrs.has(custom_orient_ref))) {
+                    pm = p.duplicate(false);
+                    if (!custom_scale_ref.is_empty() && attrs.has(custom_scale_ref))
+                        pm["mesh_scale"] = NBNativeValues::vector3(attrs[custom_scale_ref], Vector3(1, 1, 1));
+                    if (!custom_orient_ref.is_empty() && attrs.has(custom_orient_ref))
+                        pm["mesh_orientation"] = attrs[custom_orient_ref];
+                }
+                transform = mesh_transform(entry, pm, local, owner, camera, offset,
                                            binding.get("facing", Dictionary()));
                 attributes = Color(p["subimage_index"], p["material_random"], 1, 1);
             } else {
@@ -319,6 +358,7 @@ Array NBNativeRendererGeometry::packet_records(const std::vector<NBGeometryRecor
             row["attributes"] = record.attributes;
             row["color"] = record.color;
             row["relative_times"] = record.relative_times;
+            row["material_randoms"] = record.material_randoms;
         } else {
             row["transform"] = record.transform;
             row["color"] = record.color;

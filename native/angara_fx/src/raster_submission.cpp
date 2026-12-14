@@ -9,7 +9,10 @@
 #include "material_derived.h"
 #include "raster_material_program.h"
 #include <godot_cpp/classes/rendering_server.hpp>
+#include <godot_cpp/classes/project_settings.hpp>
 #include <godot_cpp/classes/world3d.hpp>
+#include <godot_cpp/classes/scene_tree.hpp>
+#include <godot_cpp/classes/window.hpp>
 #include <godot_cpp/classes/multi_mesh_instance3d.hpp>
 #include <godot_cpp/classes/multi_mesh.hpp>
 #include <godot_cpp/classes/array_mesh.hpp>
@@ -192,6 +195,49 @@ TypedArray<String> NBNativeRasterPass::prepare_player_view(Camera3D *camera) {
     errors.append_array(set_height_fog(fog));
 
     Dictionary config = NBNativeLightingVolume::configuration(context);
+    if (context.is_null() && camera && camera->get_tree() && camera->get_tree()->get_root()) {
+        static const bool physical = bool(ProjectSettings::get_singleton()->get_setting_with_override(
+            "rendering/lights_and_shadows/use_physical_light_units"));
+        Ref<World3D> target_world = camera->get_world_3d();
+        Array scene_lights = config.get("lights", Array());
+        Array stack;
+        stack.append(camera->get_tree()->get_root());
+        while (!stack.is_empty()) {
+            Node *node = Object::cast_to<Node>(stack.pop_back());
+            if (!node)
+                continue;
+            if (node->is_class("DirectionalLight3D")) {
+                Node3D *dir = Object::cast_to<Node3D>(node);
+                if (dir && dir->is_visible_in_tree() &&
+                    (target_world.is_null() || dir->get_world_3d() == target_world)) {
+                    Vector3 fwd = (-dir->get_global_transform().basis.get_column(2)).normalized();
+                    Vector3 dir_ue = NBNativeLightingVolume::ue(fwd);
+                    Color lin = Color(dir->get("light_color")).srgb_to_linear();
+                    // Godot nonphysical directional energy represents lux / pi.
+                    // The volume injection shader already divides irradiance by
+                    // pi, as in TranslucentLightInjectionShaders.usf.
+                    const double energy = double(dir->get("light_energy")) *
+                                          (physical ? double(dir->get("light_intensity_lux")) : 3.141592653589793);
+                    if (std::isfinite(energy) && energy > 0.0) {
+                        Dictionary entry;
+                        entry["class"] = "DirectionalLightComponent";
+                        entry["position_ue_cm"] = Array::make(0.0, 0.0, 0.0);
+                        entry["direction_ue"] = Array::make(dir_ue.x, dir_ue.y, dir_ue.z);
+                        entry["renderer_color_linear"] =
+                            Array::make(lin.r * energy, lin.g * energy, lin.b * energy);
+                        entry["attenuation_radius_cm"] = 0.0;
+                        entry["inverse_squared"] = false;
+                        entry["falloff_exponent"] = 0.0;
+                        scene_lights.append(entry);
+                    }
+                }
+            }
+            int child_count = node->get_child_count();
+            for (int c = 0; c < child_count; ++c)
+                stack.append(node->get_child(c));
+        }
+        config["lights"] = scene_lights;
+    }
     {
         std::lock_guard<std::mutex> guard(lock);
         lighting_config = config;
@@ -213,6 +259,18 @@ TypedArray<String> NBNativeRasterPass::submit_surface(Node *owner, MeshInstance3
         if (errors.is_empty())
             errors.append("Native raster submission requires a live owner and mesh surface.");
         return errors;
+    }
+    bool needs_cold_prep = false;
+    {
+        std::lock_guard<std::mutex> guard(lock);
+        needs_cold_prep = lighting_config.is_empty() ||
+                          (bool(lighting_config.get("standalone", false)) &&
+                           Array(lighting_config.get("lights", Array())).is_empty());
+    }
+    if (needs_cold_prep && owner->get_viewport()) {
+        Camera3D *cam = owner->get_viewport()->get_camera_3d();
+        if (cam)
+            prepare_player_view(cam);
     }
     Array draws;
     Ref<Mesh> mesh = instance->get_mesh();
@@ -357,19 +415,24 @@ TypedArray<String> NBNativeRasterPass::submit_player_particle_lights(Node *owner
     }
     Dictionary config = NBNativeLightingVolume::configuration(settings["source_scene_context"]);
     errors.append_array(config["errors"]);
+    bool standalone_context = Ref<Resource>(settings["source_scene_context"]).is_null();
     bool needs_exposure = false;
     for (int n = 0; n < records.size(); ++n)
         needs_exposure |= double(Dictionary(records[n]).get("inverse_exposure_blend", 0.)) != 0.;
-    if (needs_exposure && (!bool(settings["source_eye_adaptation_exposure_observed"]) ||
-                           !std::isfinite(double(settings["source_eye_adaptation_exposure"]))))
+    if (needs_exposure && !standalone_context &&
+        (!bool(settings["source_eye_adaptation_exposure_observed"]) ||
+         !std::isfinite(double(settings["source_eye_adaptation_exposure"]))))
         errors.append("Particle lights with inverse exposure require an observed source eye-adaptation "
                       "exposure; view pre-exposure is a separate input.");
     if (!errors.is_empty()) {
         remove_particle_lights(owner);
         return errors;
     }
-    return submit_particle_lights(owner, records,
-                                  needs_exposure ? double(settings["source_eye_adaptation_exposure"]) : 1.);
+    double exposure = (needs_exposure && bool(settings["source_eye_adaptation_exposure_observed"]) &&
+                       std::isfinite(double(settings["source_eye_adaptation_exposure"])))
+                          ? double(settings["source_eye_adaptation_exposure"])
+                          : 1.;
+    return submit_particle_lights(owner, records, exposure);
 }
 void NBNativeRasterPass::remove_particle_lights(Node *owner) {
     if (owner) {
@@ -452,6 +515,19 @@ void NBNativeRasterPass::submit_player(Node *owner, const Array &instances) {
             static const StringName sn_refrac("nb_deferred_refraction");
             if (material.is_null() || material->get_shader().is_null())
                 continue;
+            auto needs_distortion_pass = [&]() {
+                if (cached_shader_param(material, sn_refrac).get_type() == Variant::NIL)
+                    return false;
+                // A SceneColor lookup does not cancel lit IOR distortion (DistortAccumulatePS.usf).
+                // Keep the inline scene-copy path for unlit screen effects only.
+                const String shader_code = material->get_shader()->get_code();
+                if (shader_code.contains("const bool nb_scene_color_direct = true;") &&
+                    shader_code.get_slice("\n", 1).contains("unshaded")) {
+                    set_refraction_flag(material, false);
+                    return false;
+                }
+                return true;
+            };
             bool has_refrac_param = false;
             if (auto *rev_r = NBNativeEffectRevision::current_revision) {
                 const uint64_t rkey =
@@ -460,11 +536,11 @@ void NBNativeRasterPass::submit_player(Node *owner, const Array &instances) {
                 if (rit != rev_r->saved_has_refraction.end()) {
                     has_refrac_param = rit->second;
                 } else {
-                    has_refrac_param = (cached_shader_param(material, sn_refrac).get_type() != Variant::NIL);
+                    has_refrac_param = needs_distortion_pass();
                     rev_r->saved_has_refraction.emplace(rkey, has_refrac_param);
                 }
             } else {
-                has_refrac_param = (cached_shader_param(material, sn_refrac).get_type() != Variant::NIL);
+                has_refrac_param = needs_distortion_pass();
             }
             if (!has_refrac_param)
                 continue;

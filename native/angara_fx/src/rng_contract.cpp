@@ -99,12 +99,22 @@ Dictionary NBNativeRNGContract::extract(const String &hlsl, const String &entry_
             const String alias = String(stack[1]).trim_suffix("_Emitter_Func");
             outer = outer.replace("." + alias + ".VectorScale", ".UnitVector.VectorScale");
             auto generated = regex("(CalculateRandom(?:UnitVector|RangeFloat|Range))_[A-Z0-9]+_Func");
-            if (NBNativeLegacyRNGShape::signature(generated->sub(outer,"$1_Func",true)) ==
-                    "c154279684336f84cbde98ef801dd69e32e0bf2c4e138b9424bf7bdfcc0f95dc" &&
+            auto circle_output = regex(R"(\bfloat2\s+(\w+_FuncOutput_UnitVector2D\d*)\s*;)")->search(outer);
+            bool unused_circle = false;
+            if (circle_output.is_valid()) {
+                String variable = circle_output->get_string(1);
+                // Exactly the declaration and the out-argument: no downstream read.
+                unused_circle = regex("\\b" + variable + "\\b")->search_all(outer).size() == 2 &&
+                    regex(",\\s*" + variable + ",\\s*Context\\s*\\)")->search(outer).is_valid();
+            }
+            if ((unused_circle || NBNativeLegacyRNGShape::signature(generated->sub(outer,"$1_Func",true)) ==
+                    "c154279684336f84cbde98ef801dd69e32e0bf2c4e138b9424bf7bdfcc0f95dc") &&
                 NBNativeLegacyRNGShape::signature(generated->sub(unit,"$1_Func",true)) ==
                     "ad54beb5143df33a3d331c1a7c7b6e4221f0df00365f7d5a30319acfa904fdab") {
                 if (String(stack[3]).begins_with("CalculateRandomRangeFloat_") && targets.is_empty() &&
-                    call.get("random_mode","") == Variant("seeded"))
+                    (call.get("random_mode","") == Variant("seeded") ||
+                     (call.get("random_mode","") == Variant("unseeded") &&
+                      call.get("primitive","") == Variant("rand_float") && int64_t(call["components"]) == 1)))
                     call["unused_circle_draw"] = true;
                 else if (String(stack[3]).begins_with("CalculateRandomRange_") && int64_t(call["components"]) == 2)
                     call["unit_sphere_draw"] = true;

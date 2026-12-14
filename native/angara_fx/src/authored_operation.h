@@ -8,6 +8,45 @@ inline bool custom(const String &name) {
     return name == "CustomHLSL" || name.contains("ScratchPad") ||
             name.begins_with("/Game/");
 }
+inline String custom_basename(const String &name) {
+    String base = name.get_file();
+    int at = base.find("@");
+    if (at >= 0) base = base.substr(0, at);
+    return base;
+}
+inline bool is_color_scale_module(const String &name) {
+    String b = custom_basename(name);
+    return b == "NMS_Color_Core" || b == "NMS_MyColorScale" || b.ends_with("ColorScale");
+}
+inline bool is_infinite_deactivate_module(const String &name) {
+    return custom_basename(name) == "NMS_infiniteDeactivate";
+}
+inline bool is_custom_shape_module(const String &name) {
+    return custom_basename(name) == "NS_Custom_Shape_Module";
+}
+inline bool is_global_velocity_module(const String &name) {
+    return custom_basename(name) == "NMS_GlobalVelocity";
+}
+inline bool is_global_scale_module(const String &name) {
+    return custom_basename(name) == "NMS_GlobalScale";
+}
+inline bool is_vortex_velocity_module(const String &name) {
+    String b = custom_basename(name);
+    return b == "NMS_VortexVelocity" || b.ends_with("VortexVelocity");
+}
+inline bool is_spline_module(const String &name) {
+    return custom_basename(name) == "NM_Spline";
+}
+inline bool is_random_color_module(const String &name) {
+    String b = custom_basename(name);
+    return b.ends_with("Random_Color") || b.ends_with("RandomColor");
+}
+inline bool known_custom_module(const String &name) {
+    return is_color_scale_module(name) || is_infinite_deactivate_module(name) ||
+           is_custom_shape_module(name) || is_global_velocity_module(name) ||
+           is_global_scale_module(name) || is_vortex_velocity_module(name) ||
+           is_spline_module(name) || is_random_color_module(name);
+}
 // The stack interpreter and GPU builder share this grammar. Native VectorVM runs its own bytecode.
 struct Scale {
     String field;
@@ -50,4 +89,5 @@ inline Ref<Texture2D> texture(const Ref<Resource> &op, const Dictionary &params)
 }
 constexpr const char *sampled_color = "Particles.SampleTexture.SampledColor";
 constexpr const char *sampled_uv = "Particles.StaticMeshLocation.SampledUV";
+constexpr const char *sampled_normal = "Particles.StaticMeshLocation.SampledNormal";
 } // namespace godot::nbauthored

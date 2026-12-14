@@ -1,7 +1,10 @@
 #pragma once
 
 namespace godot::nbfluid {
+inline constexpr char source_module_v2[] = "/NiagaraFluids/Modules/Particles/SetFluidSourceAttributes@2.0";
 inline constexpr char source_module[] = "/NiagaraFluids/Modules/Particles/SetFluidSourceAttributes@3.0";
+inline constexpr char source_module_v4[] = "/NiagaraFluids/Modules/Particles/SetFluidSourceAttributes@4.0";
+inline constexpr char colored_smoke_spin[] = "/NiagaraFluids/Decompiled/Templates/Gas/3D/Systems/Scripts/Grid3D_Gas_ColoredSmoke_SpinPosition";
 struct Field {
     const char *name;
     const char *type;

@@ -29,6 +29,31 @@ Dictionary Context::pin(const Dictionary &value, const Dictionary &scope, const 
     int output = int64_t(value.get("output", 0));
     Dictionary result = node(n, scope, output);
     Array mask = value.get("mask", Array());
+    if (mask.is_empty()) {
+        // Check producer-supplied source_pins metadata (N2 contract) before falling back to static output_mask.
+        Dictionary mp = property("material_properties");
+        Dictionary source_pins = mp.get("_source_pins", Dictionary());
+        Dictionary exprs = source_pins.get("expressions", Dictionary());
+        if (exprs.has(id) && exprs[id].get_type() == Variant::DICTIONARY) {
+            Array outs = Dictionary(exprs[id]).get("outputs", Array());
+            for (int64_t oi = 0; oi < outs.size(); ++oi) {
+                if (outs[oi].get_type() != Variant::DICTIONARY) continue;
+                Dictionary orec = outs[oi];
+                if (int64_t(orec.get("output_index", -1)) != output) continue;
+                if (bool(orec.get("mask_enabled", false))) {
+                    Array comps = orec.get("components", Array());
+                    for (int64_t ci = 0; ci < comps.size(); ++ci) {
+                        String c = Variant(comps[ci]).stringify().to_lower();
+                        if (c == "r" || c == "x" || c == "0") mask.append(0);
+                        else if (c == "g" || c == "y" || c == "1") mask.append(1);
+                        else if (c == "b" || c == "z" || c == "2") mask.append(2);
+                        else if (c == "a" || c == "w" || c == "3") mask.append(3);
+                    }
+                }
+                break;
+            }
+        }
+    }
     if (mask.is_empty())
         mask = output_mask(text(n, "op"), output);
     return mask.is_empty() ? result : swizzle(result, mask);
@@ -59,7 +84,7 @@ Dictionary Context::node(const Dictionary &n, const Dictionary &scope, int outpu
     uniform_stack.push_back(true);
     if (!used_ops.has(op))
         used_ops.append(op);
-    PackedStringArray fragment_only = String("DepthFade,SceneDepth,SceneColor,ScreenPosition,ViewProperty,"
+    PackedStringArray fragment_only = String("DepthFade,SceneDepth,SceneColor,SceneTexture,ScreenPosition,ViewProperty,"
                                              "ParticleSubUV,TextureSampleParameterSubUV,TwoSidedSign")
                                           .split(",");
     if (scope.get("stage", Variant()) == Variant("vertex") && fragment_only.has(op))
@@ -88,11 +113,18 @@ Dictionary Context::node(const Dictionary &n, const Dictionary &scope, int outpu
         Variant initial = scalars.get(name, p.get("DefaultValue", Variant(1.0)));
         value = parameter("scalar", name, initial, 1);
     } else if (op == "ParticleColor") {
-        value = expression(bool(options.get("batch", false)) ? "nb_particle_color" : "COLOR", 4);
+        value = expression("nb_particle_color", 4);
         feature("particle");
-        require("ParticleColor_uses_COLOR_requires_white_mesh_vertex_colors");
-    } else if (op == "VertexColor" || op == "DecalColor") {
+        feature("particle_color");
+    } else if (op == "VertexColor") {
         value = expression("COLOR", 4);
+    } else if (op == "DecalColor") {
+        if (text(property("material_properties"), "MaterialDomain", "") == "MD_DeferredDecal") {
+            feature("decal_color");
+            value = expression("nb_decal_color", 4);
+        } else {
+            value = expression("COLOR", 4);
+        }
     } else if (op == "ParticleRelativeTime") {
         value = expression("nb_particle_relative_time", 1);
         feature("particle");
@@ -108,7 +140,9 @@ Dictionary Context::node(const Dictionary &n, const Dictionary &scope, int outpu
         Dictionary switches = parameters["static_switch"];
         bool choose =
             op == "StaticSwitchParameter"
-                ? bool(switches.get(text(p, "ParameterName", "Param"), p.get("DefaultValue", false)))
+                ? bool(Dictionary(options.get("renderer_switches", Dictionary())).get(
+                      text(p, "ParameterName", "Param"),
+                      switches.get(text(p, "ParameterName", "Param"), p.get("DefaultValue", false))))
                 : bool(p.get("DefaultValue", false));
         if (op == "StaticSwitch" && inputs.has("Value")) {
             Dictionary condition =
@@ -128,7 +162,14 @@ Dictionary Context::node(const Dictionary &n, const Dictionary &scope, int outpu
         Dictionary bound = scope["bindings"];
         if (bound.has(input_id)) {
             Dictionary binding = bound[input_id];
-            value = pin(binding["pin"], binding["scope"], constant(0.0));
+            Dictionary bind_scope = binding["scope"];
+            if (scope.get("stage", Variant()) == Variant("vertex") &&
+                bind_scope.get("stage", Variant()) != Variant("vertex")) {
+                bind_scope = bind_scope.duplicate();
+                bind_scope["stage"] = "vertex";
+                bind_scope["id"] = text(bind_scope, "id") + ":v";
+            }
+            value = pin(binding["pin"], bind_scope, constant(0.0));
         } else if (bool(p.get("bUsePreviewValueAsDefault", false))) {
             Dictionary dimensions = dict({{"FunctionInput_Scalar", 1},
                                           {"FunctionInput_Vector2", 2},
@@ -176,6 +217,74 @@ Dictionary Context::node(const Dictionary &n, const Dictionary &scope, int outpu
                                                                  : p.get("Texture", "")},
                       {"parameter", op == "TextureObjectParameter" ? name : String()},
                       {"sampler_type", text(p, "SamplerType", "SAMPLERTYPE_Color")}});
+    } else if (op == "TextureProperty") {
+        Dictionary tex_obj = input(n, "TextureObject", scope, constant(0.0));
+        if (width(tex_obj) != -1) {
+            error("texture_property_input", "TextureProperty requires a TextureObject input.");
+            value = constant(list({1.0, 1.0}));
+        } else {
+            Dictionary sample = dict(
+                {{"op", "TextureSample"},
+                 {"raw_sampler", true},
+                 {"inputs", Dictionary()},
+                 {"properties", dict({{"SamplerType", tex_obj.get("sampler_type", "SAMPLERTYPE_LinearColor")}})}});
+            Dictionary sampler_ref = texture(sample, scope, tex_obj);
+            String sampler_name = code(sampler_ref);
+            bool is_3d = text(sampler_ref, "texture_type") == "Texture3D";
+            int dims = is_3d ? 3 : 2;
+            String vtype = is_3d ? "vec3" : "vec2";
+            String prop_name = text(p, "Property", "TMTM_TextureSize").trim_prefix("EMaterialExposedTextureProperty::");
+            if (prop_name == "TMTM_TexelSize" || prop_name == "1") {
+                value = expression("(" + vtype + "(1.0) / max(" + vtype + "(textureSize(" + sampler_name +
+                                       ", 0)), " + vtype + "(1.0)))",
+                                   dims);
+            } else {
+                value = expression(vtype + "(textureSize(" + sampler_name + ", 0))", dims);
+            }
+        }
+    } else if (op == "VertexInterpolator") {
+        if (scope.get("stage", Variant()) == Variant("vertex")) {
+            value = input(n, "Input", scope, constant(0.0));
+        } else {
+            Dictionary vscope = scope.duplicate();
+            vscope["stage"] = "vertex";
+            vscope["id"] = text(scope, "id") == "root" ? String("vertex") : (text(scope, "id") + ":vi");
+            TypedArray<String> saved_body;
+            saved_body.assign(body);
+            body.clear();
+            Dictionary vval = input(n, "Input", vscope, constant(0.0));
+            for (int64_t bi = 0; bi < body.size(); ++bi)
+                vertex_body.append(body[bi]);
+            body.assign(saved_body);
+            if (vval.has("constant")) {
+                value = vval;
+            } else {
+                int ch = CLAMP(width(vval), 1, 4);
+                int slot = -1;
+                int offset = 0;
+                for (int s = 0; s < int(vi_pack_used.size()); ++s) {
+                    if (vi_pack_used[s] + ch <= 4) {
+                        slot = s;
+                        offset = vi_pack_used[s];
+                        vi_pack_used[s] += ch;
+                        break;
+                    }
+                }
+                if (slot < 0) {
+                    slot = int(vi_pack_used.size());
+                    vi_pack_used.push_back(ch);
+                    offset = 0;
+                    String pack_name = "nb_vi_pack_" + String::num_int64(slot);
+                    declarations.append("varying vec4 " + pack_name + ";");
+                    vertex_body.append(pack_name + " = vec4(0.0);");
+                }
+                String pack_name = "nb_vi_pack_" + String::num_int64(slot);
+                String swiz = String("xyzw").substr(offset, ch);
+                String ref = pack_name + "." + swiz;
+                vertex_body.append(ref + " = " + code(cast(vval, ch)) + ";");
+                value = expression(ref, ch);
+            }
+        }
     } else if (op == "DynamicParameter") {
         int index = int64_t(p.get("ParameterIndex", 0));
         if (index < 0 || index > 3)
@@ -190,7 +299,8 @@ Dictionary Context::node(const Dictionary &n, const Dictionary &scope, int outpu
                            4);
     } else if (op == "Custom")
         value = custom(n, scope, output);
-    else if (op == "TextureSample" || op == "TextureSampleParameter2D" || op == "TextureSampleParameterVolume" || op == "ParticleSubUV" ||
+    else if (op == "TextureSample" || op == "TextureSampleParameter2D" || op == "TextureSampleParameterVolume" ||
+             op == "TextureSampleParameterCube" || op == "ParticleSubUV" ||
              op == "TextureSampleParameterSubUV")
         value = texture(n, scope);
     else if (op == "Convert") {
@@ -263,8 +373,8 @@ Dictionary Context::node(const Dictionary &n, const Dictionary &scope, int outpu
         String(
             "Time,PixelDepth,ScreenPosition,ViewProperty,TextureCoordinate,TextureSample,"
             "TextureSampleParameter2D,TextureSampleParameterVolume,TextureSampleParameterCube,ParticleSubUV,TextureSampleParameterSubUV,ParticleColor,VertexColor,DecalColor,DecalLifetimeOpacity,"
-            "ParticleRelativeTime,ParticleRandom,CurveAtlasRowParameter,DynamicParameter,WorldPosition,LocalPosition,ObjectPositionWS,ActorPositionWS,ObjectOrientation,ParticlePositionWS,CameraPositionWS,SceneDepth,SceneColor,SceneTexture,BumpOffset,VertexNormalWS,TwoSidedSign,IsOrthographic,CameraVectorWS,Fresnel,DDX,DDY,Noise,"
-            "Transform,TransformPosition,Custom,DepthFade,EyeAdaptation,EyeAdaptationInverse")
+            "ParticleRelativeTime,ParticleRandom,CurveAtlasRowParameter,DynamicParameter,WorldPosition,LocalPosition,ObjectPositionWS,ActorPositionWS,ObjectOrientation,ParticlePositionWS,CameraPositionWS,SceneDepth,SceneColor,SceneTexture,BumpOffset,VertexNormalWS,VertexTangentWS,TwoSidedSign,IsOrthographic,CameraVectorWS,Fresnel,DDX,DDY,Noise,"
+            "Transform,TransformPosition,Custom,DepthFade,EyeAdaptation,EyeAdaptationInverse,VertexInterpolator,PerInstanceRandom")
             .split(",");
     if (varying.has(op))
         uniform = false;

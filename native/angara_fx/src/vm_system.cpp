@@ -24,6 +24,63 @@ bool rows(const Dictionary &d, const char *name) {
             return false;
     return true;
 }
+bool is_determinism_column(const String &cname) {
+    return cname == "User.Emitter.RandomSeed" || cname == "Emitter.RandomSeed" ||
+           cname == "Engine.System.TickCount" || cname.ends_with(".RandomSeed") ||
+           cname.ends_with(".InstanceSeed") || cname.ends_with(".TickCount");
+}
+bool resolve_determinism_input(const String &cname, const Dictionary &parameters,
+                               const Dictionary &seed_bindings, Variant &out_val) {
+    if (parameters.has(cname)) {
+        out_val = parameters[cname];
+        return true;
+    }
+    if (seed_bindings.has(cname)) {
+        Variant b = seed_bindings[cname];
+        if (b.get_type() == Variant::STRING || b.get_type() == Variant::STRING_NAME) {
+            String key = String(b);
+            if (parameters.has(key)) {
+                out_val = parameters[key];
+                return true;
+            }
+        } else if (b.get_type() == Variant::INT || b.get_type() == Variant::FLOAT) {
+            out_val = int64_t(b);
+            return true;
+        }
+    }
+    // InputDataInt(1, ...) for User.* is an instance data-set column.
+    // Without an explicit binding, retain its exported allocation/default word.
+    // A matching suffix alone does not bind an engine or emitter constant.
+    if (cname.begins_with("User."))
+        return false;
+    if (!is_determinism_column(cname))
+        return false;
+    if (cname == "Engine.System.TickCount" || cname.ends_with(".TickCount")) {
+        out_val = parameters.get("Engine.System.TickCount", int64_t(0));
+        return true;
+    }
+    if (cname.ends_with(".InstanceSeed")) {
+        if (parameters.has("Engine.Emitter.InstanceSeed")) {
+            out_val = parameters["Engine.Emitter.InstanceSeed"];
+            return true;
+        }
+        out_val = parameters.get("Engine.System.RandomSeed", int64_t(0));
+        return true;
+    }
+    if (cname == "User.Emitter.RandomSeed" || cname == "Emitter.RandomSeed" || cname.ends_with(".RandomSeed")) {
+        if (parameters.has("Emitter.RandomSeed")) {
+            out_val = parameters["Emitter.RandomSeed"];
+            return true;
+        }
+        if (parameters.has("Engine.System.RandomSeed")) {
+            out_val = parameters["Engine.System.RandomSeed"];
+            return true;
+        }
+        out_val = int64_t(0);
+        return true;
+    }
+    return false;
+}
 } // namespace
 void NBNativeVMSystem::_bind_methods() {
     ClassDB::bind_method(D_METHOD("get_interface_state"), &NBNativeVMSystem::get_interface_state);
@@ -141,16 +198,31 @@ TypedArray<String> NBNativeVMSystem::configure(const Dictionary &contracts, cons
                 !base_inputs.has(row["name"]))
                 base_inputs[row["name"]] = row["value"];
         }
+        Dictionary seed_bindings = program.get("determinism_seed_bindings",
+                                               contract.get("determinism_seed_bindings", Dictionary()));
         Array input_layout = contract["instance_input_layout"];
         for (int n = 0; n < input_layout.size(); n++) {
             Dictionary row = input_layout[n];
-            if (base_inputs.has(row.get("name", "")))
+            String cname = row.get("name", "");
+            if (base_inputs.has(cname))
                 continue;
             if (row.get("parameter_store_bound", Variant()) == Variant(false) &&
                 row.get("constant_buffer_bound", Variant()) == Variant(false) &&
                 iv(row, "int32_components") == 1 && iv(row, "float32_components") == 0 &&
-                row.has("fresh_allocation_int32"))
-                base_inputs[row["name"]] = int64_t(row["fresh_allocation_int32"]);
+                row.has("fresh_allocation_int32")) {
+                base_inputs[cname] = int64_t(row["fresh_allocation_int32"]);
+            } else if (iv(row, "int32_components") == 1 && iv(row, "float32_components") == 0 &&
+                       (is_determinism_column(cname) || seed_bindings.has(cname))) {
+                Variant def_val = int64_t(0);
+                if (seed_bindings.has(cname) &&
+                    (seed_bindings[cname].get_type() == Variant::INT ||
+                     seed_bindings[cname].get_type() == Variant::FLOAT)) {
+                    def_val = int64_t(seed_bindings[cname]);
+                } else if (row.has("fresh_allocation_int32")) {
+                    def_val = int64_t(row["fresh_allocation_int32"]);
+                }
+                base_inputs[cname] = def_val;
+            }
         }
         Dictionary stage;
         stage["executor"] = executor;
@@ -160,6 +232,7 @@ TypedArray<String> NBNativeVMSystem::configure(const Dictionary &contracts, cons
             NBNativeEffectRevision::current_revision != nullptr ? contract : contract.duplicate(true);
         stage["defaults"] = defaults;
         stage["base_inputs"] = base_inputs;
+        stage["determinism_seed_bindings"] = seed_bindings;
         stages[name] = stage;
     }
     if (errors.is_empty() && stages.size() == 2) {
@@ -333,6 +406,8 @@ bool NBNativeVMSystem::prepare_update_pod(NBVMPodJob &out_job, const Dictionary 
         out_error = String(curve_errs[0]);
         return false;
     }
+    Dictionary seed_bindings;
+    bool loaded_seed_bindings = false;
     std::vector<uint32_t> ds1_words(update_executor->inputs.size(), 0);
     for (const auto &entry : update_ds1_plan) {
         Variant val;
@@ -342,6 +417,14 @@ bool NBNativeVMSystem::prepare_update_pod(NBVMPodJob &out_job, const Dictionary 
             found = true;
         } else if (entry.is_user) {
             found = NBNativeUserParameters::lookup_user_parameter(parameters, entry.name, val);
+        }
+        if (!found && entry.integer && entry.expected_comps == 1) {
+            if (!loaded_seed_bindings) {
+                if (stages.has("SystemUpdate"))
+                    seed_bindings = Dictionary(stages["SystemUpdate"]).get("determinism_seed_bindings", Dictionary());
+                loaded_seed_bindings = true;
+            }
+            found = resolve_determinism_input(entry.name, parameters, seed_bindings, val);
         }
         if (found) {
             uint32_t w = 0;
@@ -441,6 +524,19 @@ Dictionary NBNativeVMSystem::run_for_step(const String &name, const Dictionary &
     if (input_count > 1) {
         inputs = Dictionary(stage["base_inputs"]).duplicate();
         NBNativeUserParameters::merge_user_parameters(inputs, instance_inputs);
+        Ref<NBNativeVMDataset> input_ds = stage["input"];
+        Dictionary stage_seed_bindings = stage.get("determinism_seed_bindings", Dictionary());
+        if (input_ds.is_valid()) {
+            Array var_names = input_ds->get_variables().keys();
+            for (int vi = 0; vi < var_names.size(); ++vi) {
+                String cname = var_names[vi];
+                if (instance_inputs.has(cname))
+                    continue;
+                Variant resolved;
+                if (resolve_determinism_input(cname, parameters, stage_seed_bindings, resolved))
+                    inputs[cname] = resolved;
+            }
+        }
     }
     Array sets;
     Ref<NBNativeVMDataset> layout = stage["layout"], input = stage["input"];

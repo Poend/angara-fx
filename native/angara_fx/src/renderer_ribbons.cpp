@@ -1,4 +1,5 @@
 #include "renderer_geometry.h"
+#include "material_programs.h"
 #include "player_runtime_state.h"
 #include "renderer_filter.h"
 #include "ribbon_geometry.h"
@@ -9,6 +10,7 @@
 #include <godot_cpp/classes/json.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
 #include <algorithm>
+#include <cstring>
 namespace godot {
 Ref<ImageTexture> NBNativeRendererGeometry::vertex_colors(const Ref<ImageTexture> &texture,
                                                           const PackedColorArray &colors) {
@@ -77,6 +79,23 @@ void synchronize_ribbon_impl(Node3D *host, Dictionary emitter, Dictionary render
         Ref<ShaderMaterial> shader_material = material;
         if (shader_material.is_valid()) {
             Ref<Shader> shader = shader_material->get_shader();
+            // Only upgrade the sealed import on this ribbon's private clone.
+            if (shader.is_valid() && shader_material->has_meta("angara_fx_material_program")) {
+                Dictionary program = shader_material->get_meta("angara_fx_material_program");
+                const String legacy = " = clamp(nb_attributes.y, 0.0, 1.0);";
+                const String code = shader->get_code();
+                if (code.contains(legacy) && program.get("shader_sha256", Variant()) ==
+                                                 Variant(NBNativeMaterialPrograms::shader_code_sha256(shader))) {
+                    Ref<Shader> revised;
+                    revised.instantiate();
+                    revised->set_code(code.replace(legacy, " = nb_attributes.y;"));
+                    shader_material->set_shader(revised);
+                    program = program.duplicate();
+                    program["shader_sha256"] = NBNativeMaterialPrograms::shader_code_sha256(revised);
+                    shader_material->set_meta("angara_fx_material_program", program);
+                    shader = revised;
+                }
+            }
             if (shader.is_valid()) {
                 TypedArray<Dictionary> uniforms = shader->get_shader_uniform_list();
                 for (int n = 0; n < uniforms.size(); ++n) {
@@ -138,8 +157,100 @@ void synchronize_ribbon_impl(Node3D *host, Dictionary emitter, Dictionary render
         instance->set_mesh(Ref<Mesh>());
         return;
     }
-    if (bool(renderer.get("relative_time_supported", false)))
+    if (bool(renderer.get("relative_time_supported", false))) {
         host->call("_sync_ribbon_relative_times", renderer, geometry["relative_times"]);
+    }
+    // Build a dedicated per-vertex nb_particle_attributes buffer (stride = 6, vertex_count records)
+    // WITHOUT overwriting renderer["relative_time_image"] / renderer["relative_time_texture"]:
+    //   field 0 = (subimage_index, material_random, 1, 1)
+    //   field 1..3 = dynamic1..3 (CUSTOM1..3)
+    //   field 4 = (relative_times[v], 0, 0, 0)  [ParticleRelativeTime along full ribbon length]
+    //   field 5 = vertex_color[v]
+    {
+        double sub_idx = 0.0;
+        double mat_rand = 0.0;
+        if (resident_rows && resident_rows->source.is_valid() && !resident_rows->rows.empty()) {
+            const int64_t lane = resident_rows->rows[0].lane;
+            int64_t sub_h = resident_rows->source->attribute_handle("Particles.SubImageIndex");
+            int64_t rnd_h = resident_rows->source->attribute_handle("Particles.MaterialRandom");
+            if (sub_h >= 0) sub_idx = resident_rows->source->read_native_or<double>(sub_h, lane, 0.0);
+            if (rnd_h >= 0) mat_rand = resident_rows->source->read_native_or<double>(rnd_h, lane, 0.0);
+        } else if (!particles.is_empty()) {
+            Dictionary p0 = particles[0];
+            sub_idx = double(p0.get("subimage_index", 0.0));
+            mat_rand = double(p0.get("material_random", 0.0));
+        }
+        if (!std::isfinite(mat_rand))
+            mat_rand = 0.5;
+        PackedVector3Array verts = arrays[Mesh::ARRAY_VERTEX];
+        const int64_t vcount = std::max<int64_t>(1, verts.size());
+        PackedFloat32Array randoms = geometry.get("material_randoms", PackedFloat32Array());
+        PackedFloat32Array rel_times = geometry.get("relative_times", PackedFloat32Array());
+        PackedColorArray vcols = arrays[Mesh::ARRAY_COLOR];
+        PackedFloat32Array c1 = arrays[Mesh::ARRAY_CUSTOM1].get_type() == Variant::PACKED_FLOAT32_ARRAY
+                                    ? PackedFloat32Array(arrays[Mesh::ARRAY_CUSTOM1])
+                                    : PackedFloat32Array();
+        PackedFloat32Array c2 = arrays[Mesh::ARRAY_CUSTOM2].get_type() == Variant::PACKED_FLOAT32_ARRAY
+                                    ? PackedFloat32Array(arrays[Mesh::ARRAY_CUSTOM2])
+                                    : PackedFloat32Array();
+        PackedFloat32Array c3 = arrays[Mesh::ARRAY_CUSTOM3].get_type() == Variant::PACKED_FLOAT32_ARRAY
+                                    ? PackedFloat32Array(arrays[Mesh::ARRAY_CUSTOM3])
+                                    : PackedFloat32Array();
+        constexpr int64_t stride = 6;
+        const int64_t total_texels = vcount * stride;
+        const int64_t width = std::min<int64_t>(total_texels, 4092);
+        const int64_t height = (total_texels + width - 1) / width;
+        PackedByteArray raw;
+        raw.resize(width * height * 16);
+        float *dst = reinterpret_cast<float *>(raw.ptrw());
+        std::memset(dst, 0, size_t(width * height) * 4 * sizeof(float));
+        for (int64_t v = 0; v < vcount; ++v) {
+            float *rec = dst + (v * stride) * 4;
+            // field 0: SubImageIndex, MaterialRandom, 1, 1
+            rec[0] = float(sub_idx);
+            rec[1] = v < randoms.size() ? randoms[v] : float(mat_rand);
+            rec[2] = 1.0f;
+            rec[3] = 1.0f;
+            // field 1..3: dynamic1..3
+            if ((v + 1) * 4 <= c1.size()) {
+                rec[4] = c1[v * 4 + 0]; rec[5] = c1[v * 4 + 1]; rec[6] = c1[v * 4 + 2]; rec[7] = c1[v * 4 + 3];
+            }
+            if ((v + 1) * 4 <= c2.size()) {
+                rec[8] = c2[v * 4 + 0]; rec[9] = c2[v * 4 + 1]; rec[10] = c2[v * 4 + 2]; rec[11] = c2[v * 4 + 3];
+            }
+            if ((v + 1) * 4 <= c3.size()) {
+                rec[12] = c3[v * 4 + 0]; rec[13] = c3[v * 4 + 1]; rec[14] = c3[v * 4 + 2]; rec[15] = c3[v * 4 + 3];
+            }
+            // field 4: ParticleRelativeTime
+            rec[16] = (v < rel_times.size()) ? rel_times[v] : 0.0f;
+            // field 5: vertex color
+            Color vc = (v < vcols.size()) ? vcols[v] : Color(1, 1, 1, 1);
+            rec[20] = vc.r; rec[21] = vc.g; rec[22] = vc.b; rec[23] = vc.a;
+        }
+        Ref<Image> attr_img = Image::create_from_data(int(width), int(height), false, Image::FORMAT_RGBAF, raw);
+        Ref<ImageTexture> attr_tex = renderer.get("ribbon_attr_texture", Variant());
+        if (attr_tex.is_null() || attr_tex->get_width() != int(width) || attr_tex->get_height() != int(height)) {
+            attr_tex = ImageTexture::create_from_image(attr_img);
+            renderer["ribbon_attr_texture"] = attr_tex;
+        } else {
+            attr_tex->update(attr_img);
+        }
+        renderer["ribbon_attr_image"] = attr_img;
+        for (int n = 0; n < materials.size(); ++n) {
+            Ref<ShaderMaterial> material = materials[n];
+            if (material.is_null())
+                continue;
+            material->set_shader_parameter("nb_particle_attributes", attr_tex);
+            material->set_shader_parameter("nb_particle_attributes_enabled", true);
+            material->set_shader_parameter("nb_particle_attribute_stride", int(stride));
+            material->set_shader_parameter("nb_particle_relative_time_record", 4);
+        }
+    }
+    if (arrays.size() > Mesh::ARRAY_TEX_UV2 &&
+        arrays[Mesh::ARRAY_TEX_UV2].get_type() == Variant::NIL &&
+        arrays[Mesh::ARRAY_TEX_UV].get_type() == Variant::PACKED_VECTOR2_ARRAY) {
+        arrays[Mesh::ARRAY_TEX_UV2] = arrays[Mesh::ARRAY_TEX_UV];
+    }
     if (bool(renderer.get("float_vertex_colors", false))) {
         Ref<ImageTexture> texture = NBNativeRendererGeometry::vertex_colors(
             renderer.get("vertex_colors_texture", Variant()), arrays[Mesh::ARRAY_COLOR]);

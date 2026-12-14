@@ -222,12 +222,32 @@ void initialize(const Ref<Resource> &op, Dictionary p, Dictionary ctx) {
     if (ribbon_facing_mode == "DirectSet" || ribbon_facing_mode == "Custom")
         p["ribbon_facing"] = NBNativeValues::vector3(v("RibbonFacing", Vector3(0, 0, 1)), Vector3(0, 0, 1));
 }
-Vector3 shape_position(const Ref<Resource> &op, const Ref<RandomNumberGenerator> &rng, Dictionary ctx) {
+Dictionary sample_torus(const Ref<Resource> &op, Dictionary p, Dictionary ctx);
+Vector3 shape_position(const Ref<Resource> &op, const Ref<RandomNumberGenerator> &rng, Dictionary p, Dictionary ctx) {
     if (rng.is_null())
         return Vector3();
     auto f = NBNativeCPUMath::f32;
     auto v = [&](const String &key, const Variant &fallback) { return value(op, key, fallback, ctx); };
-    if (NBNativeValues::enum_name(raw(op, "ShapePrimitive", "Sphere")) == "Sphere") {
+    String primitive = NBNativeValues::enum_name(raw(op, "ShapePrimitive", "Sphere"));
+    if (primitive == "Torus")
+        return sample_torus(op, p, ctx)["vector"];
+    if (primitive == "Ring/Disc" || primitive == "Ring" || primitive == "Disc") {
+        const double radius = double(v("RingRadius", v("DiscRadius", v("LargeRadius", 100.))));
+        const String mode = NBNativeValues::enum_name(raw(op, "Ring/DiscDistributionMode",
+            raw(op, "RingDistribution", raw(op, "UPosition", Variant()).get_type() == Variant::NIL ? "Random" : "Direct")));
+        double radial, turn;
+        if (mode == "Direct") {
+            const double inner = std::clamp(double(v("DiscInnerRadius", 0.)), 0., std::abs(radius));
+            radial = Math::lerp(inner, std::abs(radius), std::clamp(double(v("RadiusPosition", 1.)), 0., 1.));
+            turn = double(v("UPosition", 0.)) * std::clamp(double(v("DiscCoverage", 1.)), 0., 1.);
+        } else {
+            const double min_radius = std::clamp(1. - double(v("DiscCoverage", 1.)), 0., 999.);
+            radial = radius * std::sqrt(double(random_range(op, "ShapeRing/0", min_radius, 1., ctx)));
+            turn = random_range(op, "ShapeRing/1", std::clamp(double(v("UDistribution", 0.)), 0., 1.), 1., ctx);
+        }
+        return Vector3(std::cos(turn * TAU) * radial, std::sin(turn * TAU) * radial, 0.);
+    }
+    if (primitive == "Sphere") {
         double radius = std::max(std::abs(double(v("SphereRadius", 100.))), .00001),
                distribution = std::max(double(v("SphereSurfaceDistribution", 0.)), 0.);
         double radial = distribution == 1.
@@ -249,6 +269,13 @@ Vector3 shape_position(const Ref<Resource> &op, const Ref<RandomNumberGenerator>
     }
     double radius = v("CylinderRadius", 100.), height = v("CylinderHeight", 100.),
            midpoint = v("CylinderHeightMidpoint", .5);
+    if (NBNativeValues::enum_name(raw(op, "CylinderDistribution", "Random")) == "Direct") {
+        double u_pos = double(v("UPosition", 0.));
+        double v_pos = double(v("VPosition", 0.));
+        double ang = u_pos * TAU;
+        return Vector3(UtilityFunctions::cos(ang) * radius, UtilityFunctions::sin(ang) * radius,
+                       (v_pos - midpoint) * height);
+    }
     double x = rng->randf(), y = rng->randf(), z = rng->randf();
     Vector3 sample(x, y, z);
     double band = rng->randf();
@@ -349,7 +376,7 @@ static Ref<RandomNumberGenerator> nb_seeded_rng(const Ref<Resource> &op, const D
     rng->set_seed(mixed);
     return rng;
 }
-void torus_location(const Ref<Resource> &op, Dictionary p, Dictionary ctx) {
+Dictionary sample_torus(const Ref<Resource> &op, Dictionary p, Dictionary ctx) {
     auto v = [&](const String &key, const Variant &fallback) { return value(op, key, fallback, ctx); };
     double radius, u, w;
     if (NBNativeValues::enum_name(raw(op, "TorusDistributionMode", "Random")) == "Direct") {
@@ -371,9 +398,13 @@ void torus_location(const Ref<Resource> &op, Dictionary p, Dictionary ctx) {
            loops = v("KnotRingLoops", 5);
     bool tube = raw(op, "EnableTorusKnotRadius", false);
     double tube_radius = v("TorusKnotTubeRadius", 10.);
-    Dictionary result =
+    return
         NBNativeTorusGeometry::sample(NBNativeValues::enum_name(raw(op, "TorusMode", "Torus")), radius, u, w,
                                       major, minor, q, loops, tube, tube_radius);
+}
+void torus_location(const Ref<Resource> &op, Dictionary p, Dictionary ctx) {
+    auto v = [&](const String &key, const Variant &fallback) { return value(op, key, fallback, ctx); };
+    Dictionary result = sample_torus(op, p, ctx);
     if (bool(raw(op, "EnableScale", false))) {
         Vector3 scale = NBNativeValues::vector3(v("NonUniformScale", Vector3(1, 1, 1)));
         result["vector"] = Vector3(result["vector"]) * scale;
@@ -486,11 +517,21 @@ bool NBNativeParticleModules::execute_advanced(const Ref<Resource> &op, Dictiona
             return true;
         Vector3 origin = NBNativeValues::vector3(value(op, "ShapeOrigin", p["position"], ctx));
         Ref<RandomNumberGenerator> rng = nb_seeded_rng(op, p, ctx);
-        Vector3 vector = shape_position(op, rng, ctx);
+        Vector3 vector = shape_position(op, rng, p, ctx);
         vector *=
             NBNativeValues::vector3(value(op, "NonUniformScale", Vector3(1, 1, 1), ctx), Vector3(1, 1, 1));
+        String rotation_mode = NBNativeValues::enum_name(raw(op, "RotationMode", "None"));
+        if (rotation_mode == "Axis Angle" || rotation_mode == "AxisAngle") {
+            Vector3 up(0, 0, 1);
+            Vector3 axis = NBNativeValues::vector3(value(op, "RotationAxis", up, ctx));
+            axis = axis.length() > 1e-5 ? axis.normalized() : up;
+            String units = NBNativeValues::enum_name(raw(op, "RotationAngleType", "NormalizedAngle"));
+            double angle = double(value(op, "RotationAngle", 0.0, ctx));
+            angle *= units == "Radians" ? 1.0 : units == "Degrees" ? 0.017453292519943295 : 6.283185307179586;
+            vector = (Quaternion(up, axis) * Quaternion(up, angle)).xform(vector);
+        }
         Vector3 shape_vector = transform(vector, "Local", ctx, true);
-        if (NBNativeValues::enum_name(raw(op, "OffsetMode", "None")) == "Default")
+        if (NBNativeValues::enum_name(raw(op, "OffsetMode", "Default")) == "Default")
             shape_vector += transform(NBNativeValues::vector3(value(op, "Offset", Vector3(), ctx)),
                                       NBNativeValues::enum_name(raw(op, "OffsetCoordinateSpace", "Local")), ctx, false);
         p["position"] = origin + shape_vector;
@@ -536,12 +577,12 @@ bool NBNativeParticleModules::execute_advanced(const Ref<Resource> &op, Dictiona
             double scale = value(op, "VelocitySpeedScale", 1., ctx);
             velocity *= scale;
         }
-        if (rmode == "AxisAngle") {
+        if (rmode == "AxisAngle" || rmode == "Axis Angle") {
             Vector3 axis = NBNativeValues::vector3(value(op, "RotationAxis", Vector3(0, 0, 1), ctx)).normalized();
             double angle = double(value(op, "RotationAngle", 0., ctx)) * (3.14159265358979323846 / 180.0);
             if (!axis.is_zero_approx())
                 velocity = Basis(axis, angle).xform(velocity);
-        } else if (rmode == "YawPitchRoll" || rmode == "EulerAngles") {
+        } else if (rmode == "YawPitchRoll" || rmode == "Yaw/Pitch/Roll" || rmode == "Yaw / Pitch / Roll" || rmode == "EulerAngles") {
             Vector3 ypr = NBNativeValues::vector3(value(op, "RotationYawPitchRoll", value(op, "Rotation", Vector3(), ctx), ctx));
             Basis rot = Basis::from_euler(Vector3(ypr.y, ypr.z, ypr.x) * (3.14159265358979323846 / 180.0));
             velocity = rot.xform(velocity);
@@ -775,10 +816,20 @@ bool NBNativeParticleModules::execute_advanced(const Ref<Resource> &op, Dictiona
         return true;
     }
     if (name == "V3/UpdateMeshOrientation" || name == "V3/UpdateMeshOrientation@1.0") {
-        if (name == "V3/UpdateMeshOrientation" &&
-            mode("OrientationMethod", "RotationRate") == "OrienttoPosition") {
-            update_mesh_facing(op, p, ctx);
-            return true;
+        if (name == "V3/UpdateMeshOrientation") {
+            String om = mode("OrientationMethod", "RotationRate");
+            if (om == "OrienttoPosition") {
+                update_mesh_facing(op, p, ctx);
+                return true;
+            }
+            if (om == "FlightOrientation" || om == "AlignToVelocity") {
+                Vector3 vel = NBNativeValues::vector3(p.get("velocity", Vector3()));
+                if (vel.length_squared() > 1e-8) {
+                    p["mesh_orientation"] =
+                        NBNativeMeshOrientation::find_between_raw(Vector3(1, 0, 0), vel.normalized());
+                }
+                return true;
+            }
         }
         String space = mode("RotationCoordinateSpace", "Mesh");
         bool mesh = space == "Mesh";
@@ -951,9 +1002,11 @@ bool NBNativeParticleModules::execute_advanced(const Ref<Resource> &op, Dictiona
     }
     if (name == "ScaleVelocity") {
         Vector3 vscale = NBNativeValues::vector3(v("VelocityScale", Vector3(1, 1, 1)), Vector3(1, 1, 1));
-        double factor = double(v("ScaleFactor", 1.));
+        const Variant factor = v("ScaleFactor", 1.);
+        // Older Bridge imports broadcast the scalar pin with VectorFromFloat.
+        vscale *= factor.get_type() == Variant::VECTOR3 ? Vector3(factor) : Vector3(1, 1, 1) * double(factor);
         Vector3 vel = NBNativeValues::vector3(p.get("velocity", Vector3()));
-        p["velocity"] = Vector3(vel.x * vscale.x * factor, vel.y * vscale.y * factor, vel.z * vscale.z * factor);
+        p["velocity"] = vel * vscale;
         return true;
     }
     if (name == "RotateAroundPoint") {
@@ -1100,7 +1153,7 @@ bool NBNativeParticleModules::execute_advanced(const Ref<Resource> &op, Dictiona
         }
         return true;
     }
-    if (name == "StaticMeshLocation") {
+    if (name == "StaticMeshLocation" || name == "StaticMeshLocation@1.1") {
         Variant skel_v = ctx.get("User.SkeletalMesh", Variant());
         Node *skel_mi = skel_v.get_type() == Variant::OBJECT ? Object::cast_to<Node>(skel_v.get_validated_object()) : nullptr;
         if (skel_mi) {
@@ -1119,6 +1172,7 @@ bool NBNativeParticleModules::execute_advanced(const Ref<Resource> &op, Dictiona
                 p["position"] = pos_ue;
                 Dictionary attrs = p.get("attributes", Dictionary());
                 attrs[nbauthored::sampled_uv] = Vector2(s.get("uv", Vector2(0.5, 0.5)));
+                attrs[nbauthored::sampled_normal] = nrm_ue;
                 p["attributes"] = attrs;
                 if (bool(raw(op, "WriteNormalToVelocity", false))) {
                     double nstr = double(v("NormalVelocityStrength", 100.));
@@ -1142,12 +1196,13 @@ bool NBNativeParticleModules::execute_advanced(const Ref<Resource> &op, Dictiona
                 Vector3 off = NBNativeValues::vector3(v("Offset", Vector3()));
                 Vector3 pt = Vector3(s["position_ue"]) * sc + off;
                 String space = mode("CoordinateSpace", "Local");
+                Vector3 nrm = transform(Vector3(s["normal_ue"]), space, ctx, false).normalized();
                 p["position"] = NBNativeValues::vector3(p.get("position", Vector3())) + transform(pt, space, ctx, true);
                 Dictionary attrs = p.get("attributes", Dictionary());
                 attrs[nbauthored::sampled_uv] = Vector2(s.get("uv", Vector2(0.5, 0.5)));
+                attrs[nbauthored::sampled_normal] = nrm;
                 p["attributes"] = attrs;
                 if (bool(raw(op, "WriteNormalToVelocity", false))) {
-                    Vector3 nrm = transform(Vector3(s["normal_ue"]), space, ctx, false).normalized();
                     double nstr = double(v("NormalVelocityStrength", 100.));
                     p["velocity"] = Vector3(p.get("velocity", Vector3())) + nrm * nstr;
                 }

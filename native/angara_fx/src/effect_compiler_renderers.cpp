@@ -36,9 +36,10 @@ void Compiler::renderer(const Ref<Resource> &effect, const Ref<Resource> &emitte
         errors(reasons);
         if (reasons.is_empty() && !NBNativeParticleLights::proves_empty(lighting)) {
             Array unsupported = NBNativeParticleLights::translucency_configuration_errors(lighting);
-            errors(unsupported);
+            for (int i = 0; i < unsupported.size(); ++i)
+                issue(result, emitter, Ref<Resource>(), "warning", unsupported[i]);
+            lighting["backend"] = unsupported.is_empty() ? "native_translucency" : "native_fallback_light";
             if (unsupported.is_empty()) {
-                lighting["backend"] = "native_translucency";
                 issue(result, emitter, Ref<Resource>(), "warning",
                       "Active LightRenderer currently illuminates native translucent receivers. Opaque "
                       "surfaces and volumetric fog remain unsupported; a native scene/view context is "
@@ -50,7 +51,8 @@ void Compiler::renderer(const Ref<Resource> &effect, const Ref<Resource> &emitte
         renderers.append(source);
         return;
     }
-    if (kind == "DecalRenderer" || kind == "ComponentRenderer") {
+    if (kind == "DecalRenderer" || kind == "ComponentRenderer" || kind == "VolumeRenderer" ||
+        kind == "VolumeTextureRenderer") {
         renderers.append(source);
         return;
     }
@@ -96,12 +98,15 @@ void Compiler::renderer(const Ref<Resource> &effect, const Ref<Resource> &emitte
             error("Ribbon material override must be a Material resource: " + parameter);
         errors(external("ribbons", "errors", Array::make(source)));
         if (named(backend, {"GPU", "GPUComputeSim"}))
-            error("Ribbon native GPU attribute/topology execution is not implemented; source GPU emitters "
-                  "remain blocked.");
+            issue(result, emitter, Ref<Resource>(), "warning",
+                  "GPU ribbon renderer uses resident readback rows and per-ribbon history for topology and "
+                  "previous-position attributes.",
+                  "", "renderer", "gpu_ribbon_readback_history");
         issue(result, emitter, Ref<Resource>(), "warning",
               "Ribbon Plane/Screen uses source spline/UV equations. Source view LOD factor, CVar overrides, "
               "previous motion vectors and Unreal RNG/interpolation remain unverified; geometry is generated "
-              "for the active viewport camera.");
+              "for the active viewport camera.",
+              "", "renderer", "ribbon_geometry_fidelity_limit");
     }
     if (kind == "MeshRenderer") {
         Dictionary binding = mesh_renderer(source, p, result, emitter);
@@ -140,7 +145,8 @@ void Compiler::renderer(const Ref<Resource> &effect, const Ref<Resource> &emitte
         input(source, "MaterialTranslucent").get_type() == Variant::NIL && shader_material.is_valid())
         issue(result, emitter, Ref<Resource>(), "warning",
               "Shader material translucency is unknown; sorting remains enabled. Supply MaterialTranslucent "
-              "metadata to honor SortOnlyWhenTranslucent.");
+              "metadata to honor SortOnlyWhenTranslucent.",
+              "material_translucency_unknown", "renderer", "material_translucency_unknown");
     if (!named(sort, {"None", "ViewDepth", "ViewDistance", "CustomAscending", "CustomDecending",
                       "CustomDescending"}))
         error("Unsupported renderer sort mode: " + sort);

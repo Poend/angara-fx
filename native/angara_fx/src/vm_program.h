@@ -97,6 +97,7 @@ class NBNativeVMProgram : public Resource {
 class NBNativeVMReaders : public RefCounted {
     GDCLASS(NBNativeVMReaders, RefCounted)
     Dictionary current, previous;
+    int64_t frame_generation = 0;
     String phase = "system";
     bool raw_fields_needed = false;
     bool any_readers_registered = false;
@@ -116,6 +117,7 @@ class NBNativeVMReaders : public RefCounted {
     bool has_readers() const {
         return any_readers_registered;
     }
+    void publish_gpu(const String &name, const Array &particles, Dictionary emitter);
     void publish(const String &name, const Array &particles, const Ref<NBNativeVMIDs> &ids,
                  int spawned_count);
     void publish_buffer(const String &name, const Ref<NBNativeParticleBuffer> &buffer,
@@ -370,6 +372,7 @@ class NBNativeVMExecutor : public RefCounted {
                                      const std::vector<uint8_t> *baked_has_default,
                                      const std::shared_ptr<NBRawPodColumns> *raw_ds0 = nullptr,
                                      uint64_t pre_rng_nonce = UINT64_MAX) const;
+    static bool bind_batch_state(NBVMPodJob &job, const Dictionary &record);
     static void run_pod_job(NBVMPodJob &job);
     static Dictionary build_pod_output_dataset(const std::vector<std::vector<uint32_t>> &floats,
                                                const std::vector<std::vector<uint32_t>> &ints);

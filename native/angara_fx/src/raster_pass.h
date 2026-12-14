@@ -49,9 +49,11 @@ class NBNativeRasterPass : public CompositorEffect {
     void retire_geometry(Array &resources, bool all);
     RID geometry_set(RenderingDevice *rd, const PackedByteArray &bytes, const RID &shader);
     RID index_array(RenderingDevice *rd, const PackedInt32Array &indices);
-    RID draw_sampler(RenderingDevice *rd, const String &hints);
+    RID draw_sampler(RenderingDevice *rd, const String &hints, int max_anisotropy = 0);
 
-    RID fallback, apply_shader, apply_pipeline, copy_shader, copy_pipeline;
+    RID fallback, scene_black_fallback, scene_copy_tex, apply_shader, apply_pipeline, copy_shader, copy_pipeline;
+    Vector2i scene_copy_size;
+    RenderingDevice::DataFormat scene_copy_format = RenderingDevice::DATA_FORMAT_MAX;
     String copy_source, apply_source, lighting_key;
     void fail(const String &message);
     Array collect_lights(); // lock held
@@ -59,9 +61,9 @@ class NBNativeRasterPass : public CompositorEffect {
     Dictionary gpu_program(RenderingDevice *rd, const Dictionary &draw, const RID &framebuffer,
                            bool precision);
     Array prepare_draws(RenderingDevice *rd, const Array &draws, const RID &framebuffer, const RID &depth,
-                        const Vector2i &size, const Projection &projection, const Transform3D &camera,
-                        const Dictionary &frame_values, const Dictionary &lighting_textures, Array resources,
-                        bool precision);
+                        const RID &scene_color_tex, const Vector2i &size, const Projection &projection,
+                        const Transform3D &camera, const Dictionary &frame_values,
+                        const Dictionary &lighting_textures, Array resources, bool precision);
     bool compute_shader(RenderingDevice *rd, const String &source, RID &shader, RID &pipeline);
     void release_gpu(RenderingDevice *rd);
 
@@ -108,7 +110,7 @@ class NBNativeRasterPass : public CompositorEffect {
     static Ref<RDUniform> uniform(int64_t type, int64_t binding, const Array &ids);
     static RID texture(RenderingDevice *rd, const Vector2i &size, int64_t format, int64_t usage,
                        const TypedArray<PackedByteArray> &data = TypedArray<PackedByteArray>());
-    static RID sampler(RenderingDevice *rd, const String &hints);
+    static RID sampler(RenderingDevice *rd, const String &hints, int max_anisotropy = 0);
     static void release(RenderingDevice *rd, const Array &resources);
     static void release_all(RenderingDevice *rd, Array retired, Dictionary programs, const Array &persistent);
 };

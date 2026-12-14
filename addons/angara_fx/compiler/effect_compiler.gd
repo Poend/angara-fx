@@ -19,7 +19,12 @@ const RendererFilter = preload("res://addons/angara_fx/runtime/renderer_filter.g
 const RendererAttributes=preload("res://addons/angara_fx/runtime/renderer_attributes.gd")
 
 const MODULE_STAGES: Dictionary = {
+	"/NiagaraFluids/Decompiled/Templates/Gas/3D/Systems/Scripts/Grid3D_Gas_ColoredSmoke_SpinPosition": ["ParticleUpdate"],
+	"CalculateAccurateVelocity": ["ParticleUpdate"],
+	"/NiagaraFluids/Modules/Particles/SetFluidSourceAttributes@4.0": ["ParticleUpdate","ParticleSpawn"],
 	"/NiagaraFluids/Modules/Particles/SetFluidSourceAttributes@3.0": ["ParticleUpdate", "ParticleSpawn"],
+	"/NiagaraFluids/Modules/Particles/SetFluidSourceAttributes@2.0": ["ParticleUpdate", "ParticleSpawn"],
+	"/NiagaraFluids/Modules/Particles/SetFluidSourceAttributes": ["ParticleUpdate", "ParticleSpawn"],
 	"SystemState": ["SystemUpdate"],
 	"EmitterState": ["EmitterUpdate"],
 	"SpawnBurst_Instantaneous": ["EmitterUpdate"],
@@ -35,7 +40,20 @@ const MODULE_STAGES: Dictionary = {
 	"CylinderLocation": ["ParticleSpawn"],
 	"GridLocation": ["ParticleSpawn"],
 	"StaticMeshLocation": ["ParticleSpawn"],
+	"StaticMeshLocation@1.1": ["ParticleSpawn"],
+	"SystemLocation": ["ParticleSpawn"],
+	"SystemLocation@1.0": ["ParticleSpawn"],
+	"MoveToNearestDistanceFieldSurface_GPU": ["ParticleSpawn", "ParticleUpdate"],
+	"MoveToNearestDistanceFieldSurface_GPU@1.0": ["ParticleSpawn", "ParticleUpdate"],
 	"SplineLocation": ["ParticleSpawn", "ParticleUpdate"],
+	"NM_Spline": ["ParticleSpawn", "ParticleUpdate"],
+	"NMS_Color_Core": ["ParticleSpawn", "ParticleUpdate"],
+	"NMS_MyColorScale": ["ParticleSpawn", "ParticleUpdate"],
+	"NMS_infiniteDeactivate": ["ParticleUpdate"],
+	"NS_Custom_Shape_Module": ["ParticleSpawn"],
+	"NMS_GlobalVelocity": ["ParticleSpawn", "ParticleUpdate"],
+	"NMS_GlobalScale": ["ParticleSpawn", "ParticleUpdate"],
+	"NMS_VortexVelocity": ["ParticleSpawn", "ParticleUpdate"],
 	"SkeletalMeshLocation": ["ParticleSpawn"],
 	"BeamSetup": ["ParticleSpawn", "ParticleUpdate"],
 	"KillParticlesInVolume": ["ParticleUpdate"],
@@ -56,15 +74,19 @@ const MODULE_STAGES: Dictionary = {
 	"CameraQuery": ["ParticleSpawn", "ParticleUpdate"],
 	"AudioSpectrum": ["ParticleSpawn", "ParticleUpdate"],
 	"Grid2DWrite": ["ParticleSpawn", "ParticleUpdate"],
-	"VortexForce": ["ParticleUpdate"],
-	"VortexForce@1.1": ["ParticleUpdate"],
+	"VortexForce": ["ParticleSpawn", "ParticleUpdate"],
+	"VortexForce@1.1": ["ParticleSpawn", "ParticleUpdate"],
 	"LineAttractionForce": ["ParticleUpdate"],
 	"LineAttractionForce@1.0": ["ParticleUpdate"],
-	"PointAttractionForce": ["ParticleUpdate"],
+	"PointAttractionForce": ["ParticleSpawn", "ParticleUpdate"],
+	"PointForce": ["ParticleSpawn", "ParticleUpdate"],
+	"LinearForce": ["ParticleSpawn", "ParticleUpdate"],
+	"AerodynamicDrag": ["ParticleUpdate"],
+	"AlignSpriteToMeshOrientation": ["ParticleSpawn", "ParticleUpdate"],
 	"AccelerationForce": ["ParticleUpdate"],
 	"SpringForce": ["ParticleUpdate"],
 	"Location/RotateAroundPoint": ["ParticleUpdate"],
-	"ScaleVelocity": ["ParticleUpdate"],
+	"ScaleVelocity": ["ParticleSpawn", "ParticleUpdate"],
 	"RotateAroundPoint": ["ParticleUpdate"],
 	"ScaleRibbonWidth": ["ParticleUpdate"],
 	"ScaleMeshSizeBySpeed": ["ParticleUpdate"],
@@ -92,8 +114,15 @@ const MODULE_STAGES: Dictionary = {
 	"Drag@1.0": ["ParticleUpdate"],
 	"Drag": ["ParticleUpdate"],
 	"Drag@1.1": ["ParticleUpdate"],
-	"V2/SubUVAnimation": ["ParticleUpdate"],
-	"V2/SubUVAnimation@1.0": ["ParticleUpdate"],
+	"V2/SubUVAnimation": ["ParticleSpawn", "ParticleUpdate"],
+	"V2/SubUVAnimation@1.0": ["ParticleSpawn", "ParticleUpdate"],
+	"V2/SubUVAnimation@1.1": ["ParticleSpawn", "ParticleUpdate"],
+	"SpriteFacingAndAlignment": ["ParticleSpawn", "ParticleUpdate"],
+	"Update/Velocity/ScaleVelocity": ["ParticleUpdate"],
+	"TimeBasedStateMachine": ["ParticleSpawn", "ParticleUpdate"],
+	"SpawnParticlesFromOtherEmitter": ["EmitterUpdate"],
+	"SampleParticlesFromOtherEmitter": ["ParticleSpawn", "ParticleUpdate"],
+	"SampleParticlesFromOtherEmitter@1.0": ["ParticleSpawn", "ParticleUpdate"],
 	"ScaleSpriteSize": ["ParticleUpdate"],
 	"ScaleSpriteSize@1.0": ["ParticleUpdate"],
 	"ScaleMeshSize": ["ParticleUpdate"],
@@ -109,11 +138,11 @@ const MODULE_STAGES: Dictionary = {
 	"DynamicMaterialParameters@1.1": ["ParticleSpawn", "ParticleUpdate"],
 	"DynamicMaterialParameters@1.0": ["ParticleSpawn", "ParticleUpdate"],
 }
-const DYNAMIC_CALLS: Array[String] = ["RandomRangeFloat", "RandomRangeVector", "RandomRangeVector2D", "RandomRangeInt", "FloatFromCurve", "ColorFromCurve", "Vector2DFromCurve", "VectorFromCurve", "ReturnNormalizedExecIndex", "VectorFromFloat", "Vector2DFromFloat", "Add_Float", "Multiply_Float", "Multiply_FloatByInt", "MakeVector", "MakeVector2D", "MakeFloatFromVector2d", "MakeFloatFromVector", "MakeVectorFromLinearColorRGB", "Multiply_Vector", "Multiply_VectorByFloat", "Add_Vector", "AddVectorToPosition", "TransformVector", "Lerp_Float", "Subtract_Float", "Divide_Float", "Multiply_Vector2D_ByFloat", "InvertBool", "Round_Float", "ClampFloat", "MakeCustomFloatFromBool", "LerpLinearColors", "HueShiftLinearColor", "HueShiftLinearColor@1.0", "DistanceBetweenPositions", "SelectLinearColorFromArray"]
+const DYNAMIC_CALLS: Array[String] = ["ModuloFloat", "RandomRangeFloat", "RandomRangeVector", "RandomRangeVector2D", "RandomRangeInt", "RandomRangeLinearColor", "FloatFromCurve", "ColorFromCurve", "Vector2DFromCurve", "VectorFromCurve", "ReturnNormalizedExecIndex", "VectorFromFloat", "Vector2DFromFloat", "Add_Float", "Multiply_Float", "Multiply_FloatByInt", "MakeVector", "MakeVector2D", "MakeFloatFromVector2d", "MakeFloatFromVector", "MakeVectorFromLinearColorRGB", "Multiply_Vector", "Multiply_VectorByFloat", "Add_Vector", "AddVectorToPosition", "TransformVector", "CrossProduct", "Lerp_Float", "Subtract_Float", "Divide_Float", "Multiply_Vector2D_ByFloat", "Multiply_Vector2D", "InvertBool", "Round_Float", "ClampFloat", "MakeCustomFloatFromBool", "LerpLinearColors", "HueShiftLinearColor", "HueShiftLinearColor@1.0", "DistanceBetweenPositions", "SelectLinearColorFromArray", "NormalizeDistanceRange", "ConvertVectorToPosition", "ConvertPositionToVector", "Sine", "Cosine", "MakeIntFromFloat", "MakeFloatFromInt", "Boolean_OrOperation", "Boolean_AndOperation", "Boolean_NotOperation", "Boolean_XorOperation", "v2/SetBoolByFloatComparison", "SetBoolByFloatComparison", "MakeQuatFromAxisAngle", "SimulationPosition"]
 ## Controls currently lowered as authored constants, never evaluated per particle.
 ## Ordinary numeric inputs sharing a name (ScaleRGB occurrence1) are excluded.
 const CONSTANT_BOOL_INPUTS: Array[String]=["EnableDistanceCulling","EnableVisibilityCulling","bApplySpawnCountScaleByDistance","ScaleSpawnCount","UseLoopDelay","UseVelDistribution","UseConeFalloff","OverrideSeed","SurfaceOnly","UseSphereOrientation","HemisphereX","HemisphereY","HemisphereZ","MaskSpawnGroup","WritetoIntrinsicVariables","KillParticlesWhenLifetimeHasElapsed","LetInfinitelyLivedParticlesDieWhenEmitterDeactivates","LoopParticlesLifetime","OverrideQuat","ClampVelocity","LimitAcceleration","ManuallyEnableRotationalSolver","WritetoIntrinsicProperties","UseSpawnProbability","UseLoopCountLimit","SampleScaleFactorByCurve","WriteParameterIndex0","WriteParameterIndex1","WriteParameterIndex2","WriteParameterIndex3","UseOwnerScale","HemicircleX","HemicircleY","EnableLatheProfile","UseEndcapsInSurfaceOnlyMode","UseNonUniformScale","UseOffset","UseLinearDrag","IgnoreMass","UseRotationalDrag","ScaleRGB","ScaleA","UseRotationVector","WritetoPresolveProperties","Param0WriteEnabled","Param1WriteEnabled","Param2WriteEnabled","Param3WriteEnabled","AdjustHue","AdjustSaturation","AdjustValue","AdjustAlpha","UsePositionOffset","WriteMaterialRandom","TransformFacingOrigin","TransformFacingPosition","FacingInterpolation","TransformSide","TransformUp"]
-const REFERENCES: Array[String] = ["Particles.SpawnGroup", "Particles.Age", "Particles.Lifetime", "Particles.NormalizedAge", "Particles.Position", "Particles.Velocity", "Particles.Previous.Velocity", "Particles.SpriteAlignment", "Particles.SpriteSize", "Particles.Initial.SpriteSize", "Particles.Color", "Particles.Initial.Color", "Particles.Mass", "Particles.SubImageIndex", "Particles.MaterialRandom", "Particles.UVScale", "Particles.Scale", "Particles.MeshOrientation", "Particles.MeshIndex", "Particles.OwnerSpeed", "Particles.Initial.OwnerSpeed", "Particles.SampleTexture.SampledColor", "Particles.StaticMeshLocation.SampledUV", "Particles.CylinderLocation.CylinderNormal", "Transient.PhysicsForce", "Transient.PhysicsDrag", "Transient.PhysicsDeltaTime", "Transient.PhysicsVelocity", "Transient.PhysicsPosition", "Transient.DragIgnoreMass", "Transient.AdvectionVelocity", "Transient.SpriteSizeScaleFactor", "Particles.Presolve.Position", "Particles.Presolve.Velocity", "Particles.Presolve.PhysicsForce", "Engine.DeltaTime", "Engine.Owner.Velocity", "Engine.Owner.Position", "Engine.Owner.Scale", "Engine.Owner.Rotation", "Engine.Owner.SystemXAxis", "Engine.Owner.SystemYAxis", "Engine.Owner.SystemZAxis", "Emitter.LoopedAge", "Emitter.Age", "System.Age"]
+const REFERENCES: Array[String] = ["Particles.UniqueID", "Particles.SpawnGroup", "Particles.Age", "Particles.Lifetime", "Particles.NormalizedAge", "Particles.Position", "Particles.Velocity", "Particles.Initial.Velocity", "Particles.Previous.Velocity", "Particles.SpriteAlignment", "Particles.SpriteSize", "Particles.Initial.SpriteSize", "Particles.Color", "Particles.Initial.Color", "Particles.Mass", "Particles.SubImageIndex", "Particles.MaterialRandom", "Particles.UVScale", "Particles.Scale", "Particles.MeshOrientation", "Particles.MeshIndex", "Particles.OwnerSpeed", "Particles.Initial.OwnerSpeed", "Particles.SampleTexture.SampledColor", "Particles.StaticMeshLocation.SampledUV", "Particles.StaticMeshLocation.SampledNormal", "Particles.CylinderLocation.CylinderNormal", "StackContext.ShapeLocation.ShapeTangent", "StackContext.ShapeLocation.ShapeNormal", "StackContext.ShapeLocation.ShapePosition", "Particles.ShapeLocation.ShapeTangent", "Particles.ShapeLocation.ShapeNormal", "Particles.ShapeLocation.ShapePosition", "Particles.RotationalInertia", "Particles.RotationalVelocity", "Transient.PhysicsRotationalForce", "Transient.PhysicsForce", "Transient.PhysicsDrag", "Transient.PhysicsDeltaTime", "Transient.PhysicsVelocity", "Transient.PhysicsPosition", "Transient.DragIgnoreMass", "Transient.AdvectionVelocity", "Transient.SpriteSizeScaleFactor", "Particles.Presolve.Position", "Particles.Presolve.Velocity", "Particles.Presolve.PhysicsForce", "Engine.DeltaTime", "Engine.System.Age", "Engine.Owner.Velocity", "Engine.Owner.Position", "Engine.Owner.Scale", "Engine.Owner.Rotation", "Engine.Owner.SystemXAxis", "Engine.Owner.SystemYAxis", "Engine.Owner.SystemZAxis", "Particles.Previous.Position", "Engine.InverseDeltaTime", "Emitter.LoopedAge", "Emitter.Age", "System.Age"]
 
 ## Plan construction and validation execute in C++; the remaining generators are explicit seams.
 const NATIVE_DEPENDENCIES = {

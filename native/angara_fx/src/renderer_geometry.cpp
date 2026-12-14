@@ -376,6 +376,8 @@ NBSpriteFrame NBNativeRendererGeometry::prepare_sprite_frame(const Dictionary &r
     if (config.is_empty()) config = NBNativeSpriteFacing::configuration(source, Dictionary());
     NBSpriteFrame result = facing_frame(config, camera, space);
     result.pivot = NBNativeValues::vector2(input(source, "PivotInUVSpace", Vector2(.5, .5)));
+    const Vector2 grid = NBNativeValues::vector2(input(source, "SubImageSize", Vector2(1, 1)));
+    result.discrete_atlas = grid.x * grid.y > 1 && !bool(input(source, "bSubImageBlend", false));
     result.attributes_supported = renderer["attributes_supported"];
     return result;
 }
@@ -592,13 +594,14 @@ Array NBNativeRendererGeometry::sorted_particles(const Array &particles, const R
 }
 void NBNativeRendererGeometry::write_attributes(const Ref<Image> &image, int64_t index,
                                                 const Dictionary &particle, const Color &attributes) {
-    if (image.is_null() || index < 0 || index >= (int64_t(image->get_width()) * image->get_height()) / 5)
+    if (image.is_null() || index < 0 || index >= (int64_t(image->get_width()) * image->get_height()) / 6)
         return;
     int width = image->get_width();
-    for (int field = 0; field < 5; ++field) {
-        int64_t offset = index * 5 + field;
+    for (int field = 0; field < 6; ++field) {
+        int64_t offset = index * 6 + field;
         Color value = field == 0   ? attributes
                       : field == 4 ? Color(particle["normalized_age"], 0, 0, 0)
+                      : field == 5 ? Color(particle.get("color", Color(1, 1, 1, 1)))
                                    : Color(particle[String("dynamic") + String::num_int64(field)]);
         image->set_pixel(offset % width, offset / width, value);
     }
@@ -679,7 +682,8 @@ void NBNativeRendererGeometry::synchronize(Dictionary renderer, Dictionary emitt
             transform = sprite_transform_row(sprite_frame, row, offset, footprint.size_ratio);
             color *= footprint.color_scale;
             Vector2 size = row.size;
-            attributes = Color(p["subimage_index"], p["material_random"],
+            const double frame_index = p["subimage_index"];
+            attributes = Color(sprite_frame.atlas_coordinate(frame_index), p["material_random"],
                                row.uv_x * (size.x < 0 ? -1. : 1.),
                                row.uv_y * (size.y < 0 ? -1. : 1.));
         }

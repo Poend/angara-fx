@@ -1,6 +1,7 @@
 #include "scene_context.h"
 #include <godot_cpp/classes/json.hpp>
 #include <godot_cpp/core/class_db.hpp>
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -169,6 +170,27 @@ Dictionary NBNativeSceneContext::from_packet(const Variant &raw, const Ref<Scrip
         Vector3 color = vector(source, "renderer_color_linear", errors);
         if (MIN(color.x, MIN(color.y, color.z)) < 0)
             errors.append("Source light color must be nonnegative.");
+        // Match UE5 UDirectionalLightComponent::SetLightColor(..., false): quantize linear [0,1]
+        // via ToFColor(false) and decode sRGB via FLinearColor(FColor) (preserving HDR scale > 1).
+        String lclass = String(source.get("class", ""));
+        if (lclass.contains("DirectionalLight") && bool(source.get("ue_fcolor_parity", true))) {
+            auto ue_fcolor_srgb_decode = [](float c) -> float {
+                int u8 = std::clamp(int(std::lround(std::clamp(c, 0.0f, 1.0f) * 255.0f)), 0, 255);
+                float s = float(u8) / 255.0f;
+                return (s <= 0.04045f) ? (s / 12.92f) : std::pow((s + 0.055f) / 1.055f, 2.4f);
+            };
+            float max_c = std::max({1.0f, color.x, color.y, color.z});
+            Vector3 decoded(ue_fcolor_srgb_decode(color.x / max_c) * max_c,
+                            ue_fcolor_srgb_decode(color.y / max_c) * max_c,
+                            ue_fcolor_srgb_decode(color.z / max_c) * max_c);
+            Array decoded_arr;
+            decoded_arr.append(double(decoded.x));
+            decoded_arr.append(double(decoded.y));
+            decoded_arr.append(double(decoded.z));
+            light["renderer_color_linear_raw"] = source.get("renderer_color_linear", Array());
+            light["renderer_color_linear_ue_fcolor"] = decoded_arr;
+            light["renderer_color_linear"] = decoded_arr;
+        }
         for (const char *flag : {"affects_translucency", "cast_shadows", "light_function", "ies_profile"})
             boolean(source, flag, errors);
         if (source.get("class", Variant()).get_type() != Variant::STRING ||

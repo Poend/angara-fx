@@ -1,11 +1,15 @@
 #include "renderer_geometry.h"
+#include "material_programs.h"
+#include "material_compiler.h"
 #include "renderer_filter.h"
 #include "value_evaluator.h"
 #include <godot_cpp/classes/node3d.hpp>
+#include <godot_cpp/classes/viewport.hpp>
 #include <godot_cpp/classes/mesh_instance3d.hpp>
 #include <godot_cpp/classes/multi_mesh_instance3d.hpp>
 #include <godot_cpp/classes/multi_mesh.hpp>
 #include <godot_cpp/classes/quad_mesh.hpp>
+#include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/classes/shader_material.hpp>
 #include <godot_cpp/classes/shader.hpp>
 #include <godot_cpp/classes/image_texture.hpp>
@@ -18,6 +22,174 @@
 #include <algorithm>
 namespace godot {
 namespace {
+// Upgrade only compiler-generated surface clones from older sealed imports.
+// The prepass must execute the offset even when no pixels are alpha-tested.
+void bind_opaque_depth(const Ref<ShaderMaterial> &material) {
+    if (!material->has_meta("angara_fx_material_program"))
+        return;
+    Ref<Shader> source = material->get_shader();
+    if (source.is_null())
+        return;
+    String code = source->get_code();
+    const String marker = "float nb_pdo = ";
+    if (!code.contains(marker) || code.contains("ALPHA_SCISSOR_THRESHOLD") || code.contains("ALPHA ="))
+        return;
+    Dictionary program = material->get_meta("angara_fx_material_program");
+    Ref<Resource> graph = program.get("graph", Variant());
+    if (graph.is_null() || program.get("shader_sha256", Variant()) != Variant(NBNativeMaterialPrograms::shader_code_sha256(source)))
+        return;
+    Dictionary properties = graph->get("material_properties");
+    if (String(properties.get("BlendMode", "BLEND_Opaque")) != "BLEND_Opaque" ||
+        String(properties.get("MaterialDomain", "MD_Surface")) != "MD_Surface")
+        return;
+    code = code.replace(marker, "ALPHA = 1.0; ALPHA_SCISSOR_THRESHOLD = 0.5;\n\tfloat nb_pdo = ");
+    Ref<Shader> revised;
+    revised.instantiate();
+    revised->set_code(code);
+    material->set_shader(revised);
+    program = program.duplicate();
+    program["shader_sha256"] = code.sha256_text();
+    material->set_meta("angara_fx_material_program", program);
+}
+
+// NiagaraMeshVertexFactory.ush uses ParticleToWorldNoScale for the whole
+// tangent frame. The compositor already does this in particle_rotation().
+// Specialize the sealed spatial material clone here, where the renderer kind
+// is known, so existing imports and newly compiled graphs use the same basis.
+void bind_mesh_frame(Node3D *host, const Ref<ShaderMaterial> &material) {
+    if (material.is_null() || !material->has_meta("angara_fx_material_program"))
+        return;
+    Ref<Shader> source = material->get_shader();
+    if (source.is_null())
+        return;
+    Dictionary program = material->get_meta("angara_fx_material_program");
+    Ref<Resource> graph = program.get("graph", Variant());
+    if (graph.is_null() || program.get("shader_sha256", Variant()) != Variant(NBNativeMaterialPrograms::shader_code_sha256(source)))
+        return;
+    const String blend = Dictionary(graph->get("material_properties")).get("BlendMode", "BLEND_Opaque");
+    String code = source->get_code();
+    // Existing sealed mesh draws carry the previously emitted Transform
+    // basis. Only patch the generated expression, never the normal map path.
+    const String original = code;
+    code = code.replace("mat3(nb_view_tangent, nb_view_binormal, nb_view_normal)",
+                        "mat3(nb_view_tangent, (nb_renderer_kind == 3 ? -nb_view_binormal : nb_view_binormal), nb_view_normal)");
+    // Legacy sealed mesh programs normalized the interpolated cross product.
+    // UE assembles the signed basis first, then normalizes the transformed vector.
+    code = code.replace("#define nb_view_binormal nb_reconstruct_binormal(nb_view_normal, nb_view_tangent_packed)",
+                        "#define nb_view_binormal (cross(nb_view_normal, nb_view_tangent_packed.xyz) * nb_view_tangent_packed.w)");
+    // Apply the same per-vertex projection as CalculateTangentToLocal on
+    // legacy mesh programs. A newly compiled program already projects X.
+    code = code.replace("nb_view_tangent_packed = vec4(nb_vt, nb_vb_sign);",
+                        "nb_view_tangent_packed = vec4(cross(cross(nb_view_normal, nb_vt), nb_view_normal), nb_vb_sign);");
+    // Upgrade the exact generated helper on sealed imports only.
+    if (code.contains("vec3 nb_reconstruct_scene_world_normal(")) {
+        const String legacy = "\tif (raw_d <= 0.000001 || raw_d >= 0.999999) {\n\t\treturn vec3(0.0);\n\t}\n";
+        if (code.contains(legacy)) {
+            code = code.replace(legacy, "\tif (raw_d == 0.0) return vec3(-1.0);\n");
+        }
+    }
+    if (code != original) {
+        Ref<Shader> revised;
+        revised.instantiate();
+        revised->set_code(code);
+        material->set_shader(revised);
+        program = program.duplicate();
+        program["shader_sha256"] = code.sha256_text();
+        material->set_meta("angara_fx_material_program", program);
+    }
+    if (blend != "BLEND_Masked" && blend != "BLEND_Opaque")
+        return;
+    // Recompile legacy sealed cube programs using their bound resources. Avoid
+    // rewriting user shaders or mutating the shared import.
+    if (code.contains("uniform samplerCube ")) {
+        Dictionary opts;
+        opts["embedded"] = true;
+        opts["implicit_fresnel_pixel_normal"] = true;
+        opts["batch"] = false;
+        if (host->is_inside_tree() && host->get_viewport())
+            opts["spatial_anisotropy"] = 1 << int(host->get_viewport()->get_anisotropic_filtering_level());
+        opts["values"] = NBNativeMaterialPrograms::current_values(material);
+        opts["native_texture_formats"] = program.get("native_texture_formats", Dictionary());
+        Dictionary rebuilt = NBNativeMaterialCompiler::compile(graph, Dictionary(), opts, Dictionary());
+        String candidate = rebuilt.get("shader_code", "");
+        if (!candidate.is_empty() && Array(rebuilt.get("diagnostics", Array())).is_empty())
+            code = candidate;
+    }
+    const String start = "void vertex() {";
+    if (!code.contains(start))
+        return;
+    // UE's tangent Y is the negative of the imported Godot binormal.
+    // BumpOffset already handles the sign on its own view-space projection.
+    String updated = code.replace("+ nb_view_binormal * (", "- nb_view_binormal * (")
+                         .replace("MODEL_NORMAL_MATRIX * NORMAL", "nb_mesh_rotation * NORMAL")
+                         .replace("MODELVIEW_NORMAL_MATRIX * NORMAL", "nb_mesh_view_rotation * NORMAL")
+                         .replace("(MODELVIEW_MATRIX * vec4(TANGENT,0.0)).xyz", "nb_mesh_view_rotation * TANGENT")
+                         .replace("(MODELVIEW_MATRIX * vec4(BINORMAL,0.0)).xyz", "nb_mesh_view_rotation * BINORMAL");
+    // Sealed mesh graphs predate the full signed range in GetAnisotropicRoughness.
+    // Match the freshly generated light function and its scale-free tangent.
+    if (updated.contains("varying float nb_mat_anisotropy;") && updated.contains("#define nb_view_tangent ")) {
+        updated = updated.replace("clamp(nb_mat_anisotropy, -0.99, 0.99)", "clamp(nb_mat_anisotropy, -1.0, 1.0)")
+                          .replace("abs(nb_aniso) > 0.0001", "nb_aniso != 0.0");
+        if (!updated.contains("nb_mat_tangent = nb_view_tangent;"))
+            updated = updated.replace("nb_mat_tangent = TANGENT;", "nb_mat_tangent = TANGENT; if (nb_renderer_kind == 3) { nb_mat_tangent = nb_view_tangent; }");
+    }
+    // MaterialTemplate.ush applies TwoSidedSign to the transformed world normal.
+    // Our explicit tangent frame bypasses the spatial shader's default backface normal.
+    if (code.contains("cull_disabled"))
+        updated = updated.replace("NORMAL = normalize(nb_view_tangent *",
+                                  "NORMAL = (FRONT_FACING ? 1.0 : -1.0) * normalize(nb_view_tangent *");
+    // Only sealed lit materials with a connected pixel normal use the camera
+    // pass. AO belongs on base-pass emission, before direct lighting.
+    const bool screen_ao = updated.contains("vec3 nb_pixel_world_normal =") &&
+                           updated.contains("EMISSION = ") && updated.contains("void light()") &&
+                           host->has_method("_bind_masked_occlusion");
+    // Spatial samplers inherit the viewport limit. For a material asking for
+    // twice that limit, split only the elongated part of the normal footprint.
+    // Evaluate gradients before branching so both normal passes see helper lanes.
+    if (updated.contains("nb_split_normal_sample(")) {
+        updated = updated.replace(start, String(R"NB(
+vec4 nb_split_normal_sample(sampler2D src, vec2 coords, float limit) {
+    vec2 dims = vec2(textureSize(src, 0));
+    vec2 dx = dFdx(coords), dy = dFdy(coords);
+    vec2 a = dx * dims, b = dy * dims;
+    float xx = dot(a,a), xy = dot(a,b), yy = dot(b,b);
+    float major2 = 0.5 * (xx + yy + length(vec2(xx-yy, 2.0*xy)));
+    float area = abs(a.x*b.y - a.y*b.x);
+    if (major2 <= limit * max(sqrt(major2), area)) {
+        return textureGrad(src, coords, dx, dy);
+    }
+    vec2 axis = normalize(xx >= yy ? vec2(major2-yy,xy) : vec2(xy,major2-xx));
+    vec2 along = dx * axis.x + dy * axis.y;
+    vec2 across = dy * axis.x - dx * axis.y;
+    return 0.5 * (textureGrad(src, coords - along * 0.25, along * 0.5, across) +
+                  textureGrad(src, coords + along * 0.25, along * 0.5, across));
+}
+)NB") + start);
+    }
+    if (screen_ao) {
+        updated = updated.replace(start, "uniform sampler2D nb_base_ao : hint_default_white, filter_nearest, repeat_disable;\n" + start)
+                         .replace("EMISSION = ", "EMISSION = textureLod(nb_base_ao, SCREEN_UV, 0.0).r * ");
+    }
+    if (updated == source->get_code())
+        return;
+    updated = updated.replace(start, start + String(R"NB(
+    mat3 nb_mesh_rotation = mat3(MODEL_MATRIX);
+    for (int axis = 0; axis < 3; ++axis) {
+        vec3 basis_axis = nb_mesh_rotation[axis];
+        nb_mesh_rotation[axis] = basis_axis * inversesqrt(max(dot(basis_axis, basis_axis), 1e-30));
+    }
+    mat3 nb_mesh_view_rotation = mat3(VIEW_MATRIX) * nb_mesh_rotation;)NB"));
+    Ref<Shader> shader;
+    shader.instantiate();
+    shader->set_code(updated);
+    material->set_shader(shader);
+    if (screen_ao)
+        host->call("_bind_masked_occlusion", material);
+    Dictionary local = program.duplicate();
+    local["shader_sha256"] = updated.sha256_text();
+    material->set_meta("angara_fx_material_program", local);
+}
+
 static inline uint64_t make_edge_key(int32_t a, int32_t b) {
     const uint32_t lo = static_cast<uint32_t>(a < b ? a : b);
     const uint32_t hi = static_cast<uint32_t>(a < b ? b : a);
@@ -470,6 +642,89 @@ Dictionary NBNativeRendererGeometry::create_renderer(Node3D *host, const Ref<Res
         mesh = quad;
         materials.append(material_copy(renderer->get("material")));
     }
+    // A compiled volume material describes a point inside the medium.
+    // Keep its graph and uniforms and integrate it on the exit faces of a unit box.
+    if (kind == "VolumeRenderer" && materials.size() == 1) {
+        Ref<ShaderMaterial> mat = materials[0];
+        Ref<Shader> original = mat.is_valid() ? mat->get_shader() : Ref<Shader>();
+        String code = original.is_valid() ? original->get_code() : String();
+        String legacy_sampler;
+        Dictionary selected_uniforms;
+        if (mat.is_valid() && mat->has_meta("angara_fx_material_program")) {
+            Dictionary program = mat->get_meta("angara_fx_material_program");
+            Ref<Resource> graph = program.get("graph", Variant());
+            if (graph.is_valid()) {
+                Dictionary params = graph->get("parameters");
+                Dictionary switches = params.get("static_switch", Dictionary());
+                Dictionary selected = renderer->get_meta("source_material_static_switches", Dictionary());
+                if (host && selected.is_empty() && !renderer->has_meta("source_material_static_conflicts")) {
+                    const Dictionary profile = host->get_meta("_nb_execution_profile", Dictionary());
+                    if (bool(profile.get("verified", false))) {
+                        const Dictionary by_renderer = profile.get("volume_renderer_switches", Dictionary());
+                        selected = by_renderer.get(int64_t(renderer->get_instance_id()), Dictionary());
+                    }
+                }
+                if (!selected.is_empty()) {
+                    Dictionary values = NBNativeMaterialPrograms::current_values(mat);
+                    Dictionary volumes;
+                    for (const Variant &raw : Array(program.get("bindings", Array()))) {
+                        Dictionary slot = raw;
+                        if (String(slot.get("kind", "")) != "volume_texture") continue;
+                        String path = slot.get("source_path", "");
+                        Variant texture = values.get(slot["uniform"], Variant());
+                        volumes[path + String(":") + String(slot.get("parameter", ""))] = texture;
+                        if (path.contains("DefaultVolumeTexture") || path.contains("VolumeToRender"))
+                            volumes[path] = texture;
+                    }
+                    Dictionary opts;
+                    opts["embedded"] = true;
+                    opts["values"] = values;
+                    opts["renderer_volumes"] = volumes;
+                    opts["renderer_switches"] = selected;
+                    opts["native_texture_formats"] = program.get("native_texture_formats", Dictionary());
+                    Dictionary rebuilt = NBNativeMaterialCompiler::compile(graph, Dictionary(), opts, Dictionary());
+                    String candidate = rebuilt.get("shader_code", "");
+                    if (!candidate.is_empty() && Array(rebuilt.get("diagnostics", Array())).is_empty()) {
+                        code = candidate;
+                        switches = switches.duplicate();
+                        switches.merge(selected, true);
+                        selected_uniforms = rebuilt["uniforms"];
+                        program = program.duplicate();
+                        program["bindings"] = rebuilt["parameter_bindings"];
+                        program["defaults"] = selected_uniforms;
+                        mat->set_meta("angara_fx_material_program", program);
+                        mat->set_meta("_nb_volume_switches", selected);
+                    } else {
+                        mat->set_meta("_nb_volume_compile_diagnostics", rebuilt["diagnostics"]);
+                    }
+                }
+                if (bool(switches.get("UseLegacyVolumeSample", false))) {
+                    Array bindings = program.get("bindings", Array());
+                    for (int i = 0; i < bindings.size(); ++i) {
+                        Dictionary binding = bindings[i];
+                        if (String(binding.get("kind", "")) == "volume_texture" &&
+                            String(binding.get("parameter", "")) == "VolumeTex")
+                            legacy_sampler = binding.get("uniform", "");
+                    }
+                }
+            }
+        }
+        String integrated = NBNativeMaterialCompiler::integrate_volume(code, legacy_sampler);
+        if (!integrated.is_empty()) {
+            Ref<Shader> shader;
+            shader.instantiate();
+            shader->set_code(integrated);
+            mat->set_shader(shader);
+            for (const Variant &key : selected_uniforms.keys())
+                mat->set_shader_parameter(String(key), selected_uniforms[key]);
+            mat->set_meta("_nb_grid_box", true);
+            if (integrated.contains("uniform bool nb_paired_rg"))
+                mat->set_meta("_nb_legacy_volume_sample", true);
+            mesh = ClassDB::instantiate("BoxMesh");
+            mesh->set("size", Vector3(1,1,1));
+            use_mesh_override = true;
+        }
+    }
     mesh->set_meta("angara_fx_immutable_geometry", true);
     Ref<MultiMesh> multimesh;
     multimesh.instantiate();
@@ -492,14 +747,18 @@ Dictionary NBNativeRendererGeometry::create_renderer(Node3D *host, const Ref<Res
     host->add_child(instance);
     instance->set_as_top_level(true);
     instance->set_global_transform(Transform3D());
-    Ref<Image> image = Image::create_empty(5, 1, false, Image::FORMAT_RGBAF);
+    Ref<Image> image = Image::create_empty(6, 1, false, Image::FORMAT_RGBAF);
     image->fill(Color(0, 0, 1, 1));
+    image->set_pixel(5, 0, Color(1, 1, 1, 1));
     Ref<ImageTexture> texture = ImageTexture::create_from_image(image);
     bool supported = false;
     for (int n = 0; n < materials.size(); ++n) {
         Ref<ShaderMaterial> material = materials[n];
         if (material.is_null())
             continue;
+        if (kind == "MeshRenderer")
+            bind_mesh_frame(host, material);
+        bind_opaque_depth(material);
         material->set_shader_parameter("nb_renderer_kind", kind == "SpriteRenderer" ? 1
                                                            : kind == "MeshRenderer" ? 3
                                                                                     : 0);
@@ -517,7 +776,7 @@ Dictionary NBNativeRendererGeometry::create_renderer(Node3D *host, const Ref<Res
         supported = true;
         material->set_shader_parameter("nb_particle_attributes", texture);
         material->set_shader_parameter("nb_particle_attributes_enabled", true);
-        material->set_shader_parameter("nb_particle_attribute_stride", 5);
+        material->set_shader_parameter("nb_particle_attribute_stride", 6);
         material->set_shader_parameter(
             "nb_subimage_size",
             NBNativeValues::vector2(NBNativeRendererFilter::input(renderer, "SubImageSize", Vector2(1, 1))));
@@ -531,7 +790,12 @@ Dictionary NBNativeRendererGeometry::create_renderer(Node3D *host, const Ref<Res
             material->set_shader_parameter("nb_motion_vector_texture", mv_tex);
     }
     result["source"] = renderer;
+    result["index"] = index;
     result["instance"] = instance;
+    // Recreated per-player materials need the current texture views even if the
+    // caller restarts at the same frame and residency does not change.
+    if (host->has_meta("_nb_instance_view_sig"))
+        host->remove_meta("_nb_instance_view_sig");
     result["materials"] = materials;
     result["dynamic_mask"] = dynamic_mask;
     result["mesh_binding"] = binding;

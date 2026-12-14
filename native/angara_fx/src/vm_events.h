@@ -13,6 +13,7 @@ class NBNativeVMEvents : public RefCounted {
   public:
     static Dictionary graph(const Array &plans);
     void begin_frame();
+    void retain_inactive(const String &source);
     Dictionary read(const String &receiver, const Dictionary &settings) const;
     TypedArray<String> publish(const String &emitter, const Dictionary &events);
     Dictionary get_current() const {

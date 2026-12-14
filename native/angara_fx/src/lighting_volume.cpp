@@ -41,7 +41,19 @@ Dictionary NBNativeLightingVolume::configuration(const Ref<Resource> &context) {
     result["settings"] = settings;
     result["lights"] = lights;
     if (context.is_null()) {
-        errors.append("Native lit surfaces require an exported scene lighting context.");
+        // Standalone Godot scene without an exported UE scene lighting context:
+        // provide standard UE TranslucencyLightingVolume defaults so particle lights work cleanly.
+        settings["enabled"] = 1.0;
+        settings["dimension"] = 64.0;
+        settings["inner_cm"] = 1500.0;
+        settings["outer_cm"] = 5000.0;
+        settings["blur"] = 1.0;
+        settings["temporal"] = 0.0;
+        settings["min_fov"] = 45.0;
+        settings["fov_snap"] = 10.0;
+        settings["adapt"] = 0.0;
+        settings["random_radius"] = 0.0;
+        result["standalone"] = true;
         return result;
     }
     const char *suffixes[] = {

@@ -59,6 +59,8 @@ String ExternalBinding::bind_volume(const Dictionary &info, const Dictionary &si
     if (inputs == 4 && width == 1 &&
         ((grid && function == "SetNumCells") || (!grid && function == "SetRenderTargetSize")))
         return "";
+    if (!grid && function == "SetRenderTargetFormat" && (inputs == 2 || inputs == 3) && width == 1)
+        return "";
     if (!grid || inputs != 1 || width != 1)
         return "Invalid native volume function signature: " + function;
     String type;
@@ -124,6 +126,11 @@ void ExternalBinding::control_volume(const ExternalInputs &in, Dictionary &state
         Vector3i cells = state.get(key, metadata["initial"]);
         for (int i = 0; i < 3; ++i)
             out[i] = cells[i];
+        return;
+    }
+    if (function == "SetRenderTargetFormat") {
+        state[key + String(".format")] = signed_word(in[1]);
+        out[0] = truth(true);
         return;
     }
     const bool grid = function == "SetNumCells";

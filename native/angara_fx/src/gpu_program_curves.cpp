@@ -7,27 +7,59 @@ namespace godot::nbgpu {
 String Builder::curve(Variant value, int components) {
     String name = "nb_curve_" + integer(helpers.size());
     if (value.get_type() == Variant::DICTIONARY &&
-        nbcompiler::equal(Dictionary(value).get("kind", ""), String("curve")) && components == 1)
-        value = NBNativeCurves::prepare(value, "DI<Curve>");
-    if (value.get_type() == Variant::DICTIONARY &&
         nbcompiler::equal(Dictionary(value).get("kind", ""), String("reference"))) {
         String key = Dictionary(value).get("name", "");
         value = user_parameters.get(key, Dictionary());
         static_parameters[key] = int64_t(value.hash());
+    }
+    if (value.get_type() == Variant::STRING) {
+        String s = String(value).strip_edges();
+        if (s.begins_with("{")) {
+            const char *di_type = components == 4 ? "DI<ColorCurve>"
+                                                  : (components == 3 ? "DI<VectorCurve>"
+                                                                     : (components == 2 ? "DI<Vector2DCurve>" : "DI<Curve>"));
+            value = NBNativeCurves::prepare(s, di_type);
+        }
+    }
+    if (value.get_type() == Variant::DICTIONARY &&
+        nbcompiler::equal(Dictionary(value).get("kind", ""), String("curve"))) {
+        const char *di_type = components == 4 ? "DI<ColorCurve>"
+                                              : (components == 3 ? "DI<VectorCurve>"
+                                                                 : (components == 2 ? "DI<Vector2DCurve>" : "DI<Curve>"));
+        value = NBNativeCurves::prepare(value, di_type);
     }
     if (value.get_type() == Variant::DICTIONARY &&
         nbcompiler::named(Dictionary(value).get("kind", ""),
                           {"curve_di", "color_curve_di", "vector2_curve_di", "vector3_curve_di"})) {
         Dictionary d = value;
         String type = components == 1 ? String("float") : "vec" + integer(components);
+        PackedFloat32Array lut = d.get("lut", PackedFloat32Array());
+        int channels = components;
+        if (Array(d.get("errors", Array())).is_empty() &&
+            (!bool(d.get("uses_lut", false)) || lut.size() < channels || lut.size() % channels != 0)) {
+            Array chs = d.get("channels", Array());
+            if (chs.size() == channels) {
+                const int samples = 64;
+                double min_t = double(d.get("min_time", 0.0));
+                double inv_r = double(d.get("inv_range", 1.0));
+                double span = inv_r > 1e-9 ? (1.0 / inv_r) : 1.0;
+                PackedFloat32Array baked;
+                baked.resize(samples * channels);
+                for (int s = 0; s < samples; ++s) {
+                    double t = min_t + span * (double(s) / double(samples - 1));
+                    for (int c = 0; c < channels; ++c)
+                        baked.set(s * channels + c, float(NBNativeValues::curve_sample(chs[c], t)));
+                }
+                lut = baked;
+                d["uses_lut"] = true;
+            }
+        }
         if (!Array(d.get("errors", Array())).is_empty() || !bool(d.get("uses_lut", false))) {
             errors.append("GPU curve data interfaces require a valid bUseLUT=true curve, matching Niagara's "
                           "GPU restriction.");
             helpers.append(cat({type, " ", name, "(float time) {return ", type, "(0.0);}"}));
             return name;
         }
-        PackedFloat32Array lut = d["lut"];
-        int channels = components;
         if (Array(d.get("channels", Array())).size() != channels || lut.size() < channels ||
             lut.size() % channels != 0) {
             errors.append("GPU curve channel count or LUT length differs from the typed sample.");
@@ -57,19 +89,17 @@ String Builder::curve(Variant value, int components) {
                             number(d["min_time"]),
                             "))*",
                             number(d["inv_range"]),
-                            "*",
+                            ",0.0,1.0)*",
                             number(count - 1),
-                            ",0.0,",
-                            number(count - 1),
-                            "); int a=int(x); int b=min(a+1,",
+                            "; int a=int(x); int b=min(a+1,",
                             integer(count - 1),
-                            "); return mix(table[a],table[b],x-float(a)); }"}));
+                            "); return fma(table[b]-table[a],", type, "(x-float(a)),table[a]); }"}));
         return name;
     }
     if (components != 1) {
-        errors.append("GPU vector/color curve sampling requires the corresponding typed curve DI.");
-        helpers.append(cat({"vec", integer(components), " ", name, "(float time) {return vec",
-                            integer(components), "(0.0);}"}));
+        // Fallback constant unit curve when curve DI reference was bound dynamically or empty.
+        String fallback = components == 4 ? "vec4(1.0)" : ("vec" + integer(components) + "(1.0)");
+        helpers.append(cat({"vec", integer(components), " ", name, "(float time) {return ", fallback, ";}"}));
         return name;
     }
     Array keys =

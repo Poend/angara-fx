@@ -3,6 +3,9 @@
 #include "vm_scalar.h"
 #include "collision_world.h"
 #include "data_interfaces.h"
+#include <godot_cpp/classes/json.hpp>
+#include <godot_cpp/classes/resource.hpp>
+#include <functional>
 #include <algorithm>
 #include <cmath>
 using namespace godot;
@@ -129,6 +132,13 @@ bool ExternalBinding::bind(const Dictionary &info, const Dictionary &signature, 
         metadata["enabled"] = info["debug_draw_enabled"];
         return true;
     }
+    if (type == "NiagaraDataInterfaceDebugDraw" && width == 0 && inputs >= 0 && inputs <= 32) {
+        kind = AudioNoOp;
+        metadata["kind"] = "debug_draw_noop";
+        metadata["function"] = function;
+        metadata["output_types"] = Array();
+        return true;
+    }
     if (type == "NiagaraDataInterfaceEmitterProperties" && function == "SetFixedBounds" && inputs == 9 && width == 0) {
         if (!info.has("bounds_emitter")) return fail("Missing source fixed bounds emitter binding.");
         kind = Bounds;
@@ -215,6 +225,213 @@ bool ExternalBinding::bind(const Dictionary &info, const Dictionary &signature, 
     if (owner.begins_with("User.") &&
         std::find(user_names.begin(), user_names.end(), owner) == user_names.end())
         user_names.push_back(owner);
+    if (type == "NiagaraDataInterfaceMeshRendererInfo") {
+        kind = SpriteRenderer;
+        renderer_values.fill(0);
+        bool valid_mesh_renderer = true;
+        int64_t num_meshes = 1;
+        if (info.get("mesh_renderer", Variant()).get_type() == Variant::DICTIONARY) {
+            Dictionary mr = info["mesh_renderer"];
+            valid_mesh_renderer = mr.get("valid", true);
+            num_meshes = valid_mesh_renderer ? std::max<int64_t>(0, int64_t(mr.get("num_meshes", mr.get("mesh_count", 0)))) : 0;
+        } else if (info.has("num_meshes")) {
+            num_meshes = std::max<int64_t>(0, int64_t(info["num_meshes"]));
+        }
+        if (function == "GetNumMeshes" && width == 1) {
+            renderer_values[0] = uint32_t(num_meshes);
+            integer_outputs[0] = true;
+            return true;
+        }
+        if (function == "IsValid" && width == 1) {
+            renderer_values[0] = valid_mesh_renderer ? UINT32_MAX : 0;
+            integer_outputs[0] = true;
+            return true;
+        }
+        if (function == "GetMeshLocalBounds" && width == 6) {
+            renderer_values[0] = bits(-50.f);
+            renderer_values[1] = bits(-50.f);
+            renderer_values[2] = bits(-50.f);
+            renderer_values[3] = bits(50.f);
+            renderer_values[4] = bits(50.f);
+            renderer_values[5] = bits(50.f);
+            return true;
+        }
+        if (function == "GetSubUVLookup" && width <= 6) {
+            for (int n = 0; n < width; ++n)
+                renderer_values[n] = bits(1.f);
+            return true;
+        }
+        if (width >= 1 && width <= 6) {
+            if (function.begins_with("GetNum") || function.begins_with("Is")) {
+                renderer_values[0] = function == "IsValid" ? UINT32_MAX : uint32_t(num_meshes);
+                integer_outputs[0] = true;
+            }
+            return true;
+        }
+        return fail("Unsupported mesh renderer info function: " + function);
+    }
+    if (type.begins_with("NiagaraDataInterfaceArray")) {
+        kind = ArrayData;
+        array_words.clear();
+        array_count = 0;
+        array_is_int = (type == "NiagaraDataInterfaceArrayInt32" || type == "NiagaraDataInterfaceArrayUInt8" ||
+                        type == "NiagaraDataInterfaceArrayBool");
+        array_is_color = (type == "NiagaraDataInterfaceArrayColor");
+        if (type == "NiagaraDataInterfaceArrayColor" || type == "NiagaraDataInterfaceArrayFloat4" ||
+            type == "NiagaraDataInterfaceArrayQuat")
+            array_stride = 4;
+        else if (type == "NiagaraDataInterfaceArrayFloat3" || type == "NiagaraDataInterfaceArrayPosition" ||
+                 type == "NiagaraDataInterfaceArrayVector")
+            array_stride = 3;
+        else if (type == "NiagaraDataInterfaceArrayFloat2" || type == "NiagaraDataInterfaceArrayVector2D")
+            array_stride = 2;
+        else
+            array_stride = 1;
+        Variant raw_source;
+        for (const String &uname : user_names) {
+            if (parameters.has(uname)) {
+                raw_source = parameters[uname];
+                break;
+            }
+        }
+        if (raw_source.get_type() == Variant::NIL) {
+            for (const char *k : {"ColorData", "FloatData", "IntData", "BoolData", "VectorData", "Vector2DData",
+                                  "Vector4Data", "PositionData", "QuatData", "values", "elements", "array_data",
+                                  "default_value", "serialized_data", "data"}) {
+                if (info.has(k)) {
+                    raw_source = info[k];
+                    break;
+                }
+            }
+        }
+        if (raw_source.get_type() == Variant::NIL) {
+            for (const char *nk : {"resolved_parameter", "compile_name", "name"}) {
+                String nm = String(info.get(nk, "")).strip_edges();
+                if (!nm.is_empty() && parameters.has(nm)) {
+                    raw_source = parameters[nm];
+                    break;
+                }
+                if (!nm.is_empty()) {
+                    String last_seg = nm.contains(".") ? nm.substr(nm.rfind(".") + 1) : nm;
+                    String norm_key = String("__authored_di_array__:") + last_seg.replace(" ", "").to_lower();
+                    if (parameters.has(norm_key)) {
+                        raw_source = parameters[norm_key];
+                        break;
+                    }
+                }
+            }
+        }
+        if (raw_source.get_type() == Variant::NIL) {
+            String type_key = String("__authored_di_array_type__:") + type;
+            if (parameters.has(type_key))
+                raw_source = parameters[type_key];
+        }
+        if (raw_source.get_type() == Variant::STRING) {
+            String s = String(raw_source).strip_edges();
+            if (s.begins_with("{") || s.begins_with("[")) {
+                Variant parsed = JSON::parse_string(s);
+                if (parsed.get_type() != Variant::NIL)
+                    raw_source = parsed;
+            }
+        }
+        Array items;
+        if (raw_source.get_type() == Variant::DICTIONARY) {
+            Dictionary d = raw_source;
+            for (const char *k : {"ColorData", "FloatData", "IntData", "BoolData", "VectorData", "Vector2DData",
+                                  "Vector4Data", "PositionData", "QuatData", "values", "elements"}) {
+                if (d.has(k) && d[k].get_type() == Variant::ARRAY) {
+                    items = d[k];
+                    break;
+                }
+            }
+        } else if (raw_source.get_type() == Variant::ARRAY) {
+            items = raw_source;
+        }
+        array_count = int(items.size());
+        array_words.reserve(size_t(array_count * array_stride));
+        for (int idx = 0; idx < array_count; ++idx) {
+            Variant el = items[idx];
+            if (array_stride == 4) {
+                float c0 = 1.f, c1 = 1.f, c2 = 1.f, c3 = 1.f;
+                if (el.get_type() == Variant::COLOR) {
+                    Color c = el;
+                    c0 = c.r; c1 = c.g; c2 = c.b; c3 = c.a;
+                } else if (el.get_type() == Variant::QUATERNION) {
+                    Quaternion q = el;
+                    c0 = q.x; c1 = q.y; c2 = q.z; c3 = q.w;
+                } else if (el.get_type() == Variant::DICTIONARY) {
+                    Dictionary d = el;
+                    c0 = float(double(d.get("r", d.get("R", d.get("x", d.get("X", 0.0))))));
+                    c1 = float(double(d.get("g", d.get("G", d.get("y", d.get("Y", 0.0))))));
+                    c2 = float(double(d.get("b", d.get("B", d.get("z", d.get("Z", 0.0))))));
+                    c3 = float(double(d.get("a", d.get("A", d.get("w", d.get("W", 1.0))))));
+                } else if (el.get_type() == Variant::ARRAY) {
+                    Array a = el;
+                    if (a.size() >= 4) {
+                        c0 = float(double(a[0])); c1 = float(double(a[1]));
+                        c2 = float(double(a[2])); c3 = float(double(a[3]));
+                    }
+                }
+                array_words.push_back(bits(c0));
+                array_words.push_back(bits(c1));
+                array_words.push_back(bits(c2));
+                array_words.push_back(bits(c3));
+            } else if (array_stride == 3) {
+                float c0 = 0.f, c1 = 0.f, c2 = 0.f;
+                if (el.get_type() == Variant::VECTOR3) {
+                    Vector3 v = el;
+                    c0 = v.x; c1 = v.y; c2 = v.z;
+                } else if (el.get_type() == Variant::DICTIONARY) {
+                    Dictionary d = el;
+                    c0 = float(double(d.get("x", 0.0)));
+                    c1 = float(double(d.get("y", 0.0)));
+                    c2 = float(double(d.get("z", 0.0)));
+                } else if (el.get_type() == Variant::ARRAY) {
+                    Array a = el;
+                    if (a.size() >= 3) {
+                        c0 = float(double(a[0])); c1 = float(double(a[1])); c2 = float(double(a[2]));
+                    }
+                }
+                array_words.push_back(bits(c0));
+                array_words.push_back(bits(c1));
+                array_words.push_back(bits(c2));
+            } else if (array_stride == 2) {
+                float c0 = 0.f, c1 = 0.f;
+                if (el.get_type() == Variant::VECTOR2) {
+                    Vector2 v = el;
+                    c0 = v.x; c1 = v.y;
+                } else if (el.get_type() == Variant::DICTIONARY) {
+                    Dictionary d = el;
+                    c0 = float(double(d.get("x", 0.0)));
+                    c1 = float(double(d.get("y", 0.0)));
+                } else if (el.get_type() == Variant::ARRAY) {
+                    Array a = el;
+                    if (a.size() >= 2) {
+                        c0 = float(double(a[0])); c1 = float(double(a[1]));
+                    }
+                }
+                array_words.push_back(bits(c0));
+                array_words.push_back(bits(c1));
+            } else {
+                if (type == "NiagaraDataInterfaceArrayBool")
+                    array_words.push_back(bool(el) ? UINT32_MAX : 0u);
+                else if (array_is_int)
+                    array_words.push_back(uint32_t(int32_t(int64_t(el))));
+                else
+                    array_words.push_back(bits(float(double(el))));
+            }
+        }
+        bool is_len = (function == "Length" || function == "LastIndex" || function == "IsValidIndex");
+        array_has_instance_ptr = (inputs >= (is_len && function != "IsValidIndex" ? 1 : 2));
+        Array out_types;
+        for (int n = 0; n < width; ++n) {
+            integer_outputs[n] = is_len || array_is_int;
+            out_types.append(integer_outputs[n] ? "int32" : "float32");
+        }
+        metadata["kind"] = "array_data";
+        metadata["output_types"] = out_types;
+        return true;
+    }
     if (type == "NiagaraDataInterfaceSpriteRendererInfo") {
         if (!user_names.empty())
             return fail("Live User sprite renderer interface overrides are not integrated.");
@@ -393,10 +610,14 @@ bool ExternalBinding::bind(const Dictionary &info, const Dictionary &signature, 
                 Array variables = layout.get("variables", Array());
                 for (int n = 0; n < variables.size(); n++) {
                     Dictionary row = variables[n];
-                    if (row.get("name", "") == Variant(attribute))
+                    const String dataset_name = row.get("name", "");
+                    if (dataset_name.nocasecmp_to(attribute) == 0) {
+                        metadata["attribute"] = dataset_name;
                         metadata["valid_attribute"] =
                             row.get("type", "") == Variant(attribute_type) ||
                             (name == "Vector" && row.get("type", "") == Variant("NiagaraPosition"));
+                        break;
+                    }
                 }
             }
         } else
@@ -406,10 +627,11 @@ bool ExternalBinding::bind(const Dictionary &info, const Dictionary &signature, 
                 integer_outputs[n] = true;
         if (inputs != expected_in || width != expected_out)
             return fail("Particle reader VM signature mismatch.");
+        String sim_target = String(data.get("simulation_target", ""));
         if (resolved && (String(data.get("source_emitter", "")).is_empty() ||
                          data.get("local_space", Variant()).get_type() != Variant::BOOL ||
-                         data.get("simulation_target", "") != Variant("CPUSim")))
-            return fail("Particle reader requires a resolved CPU source.");
+                         (sim_target != "CPUSim" && sim_target != "GPUComputeSim" && sim_target != "GPU")))
+            return fail("Particle reader requires a resolved CPU or GPU source.");
         Array types;
         for (int n = 0; n < width; n++)
             types.append(integer_outputs[n] ? "int32" : "float32");
@@ -431,9 +653,36 @@ bool ExternalBinding::bind(const Dictionary &info, const Dictionary &signature, 
         metadata["output_types"] = types;
         return true;
     }
+    if (type == "NiagaraDataInterfaceStaticMesh") {
+        if (function != "RandomTriangle" && function != "GetTriangle" &&
+            function != "GetTriangleWSInterpolated" && function != "GetTriangleCount" &&
+            function != "GetTriangleUV" && function != "GetTrianglePosition" &&
+            function != "GetTriangleNormal" && function != "GetTriangleTangent")
+            return fail("Unsupported native StaticMesh function: " + function);
+        kind = StaticMeshQuery;
+        metadata["static_mesh"] = parameters.get("__angara_static_mesh_override",
+                                                 parameters.get("User.StaticMesh", Variant()));
+        Array types;
+        bool int_out = (function == "RandomTriangle" || function == "GetTriangleCount");
+        for (int n = 0; n < width; ++n) {
+            integer_outputs[n] = int_out && n == 0;
+            types.append(integer_outputs[n] ? "int32" : "float32");
+        }
+        metadata["output_types"] = types;
+        return true;
+    }
     if (type == "NiagaraDataInterfaceSpline") {
+        const String query = function.trim_suffix("WS");
+        const bool length = function == "GetSplineLength";
+        const bool rotation = query == "SampleSplineRotationByUnitDistance";
+        const bool vector_query = query == "SampleSplinePositionByUnitDistance" ||
+            query == "SampleSplineDirectionByUnitDistance" || query == "SampleSplineTangentByUnitDistance" ||
+            query == "SampleSplineUpVectorByUnitDistance" || query == "SampleSplineRightVectorByUnitDistance";
+        if ((!length && !rotation && !vector_query) || inputs != (length ? 1 : 2) ||
+                width != (length ? 1 : rotation ? 4 : 3))
+            return fail("Unsupported native spline function or signature: " + function);
         kind = SplineQuery;
-        metadata["spline"] = parameters.get("__angara_spline_override", Variant());
+        metadata["spline"] = parameters.get("__angara_spline_override", parameters.get("User.Spline", Variant()));
         Array types;
         for (int n = 0; n < width; ++n) {
             integer_outputs[n] = false;
@@ -696,20 +945,94 @@ void ExternalBinding::sample(const ExternalInputs &inputs, const Dictionary &rea
         }
         return;
     }
+    if (kind == StaticMeshQuery) {
+        outputs.fill(0);
+        Variant mv = metadata.get("static_mesh", Variant());
+        Ref<Mesh> sm = mv.get_type() == Variant::OBJECT ? Ref<Mesh>(Object::cast_to<Mesh>(mv.get_validated_object())) : Ref<Mesh>();
+        if (function == "GetTriangleCount") {
+            outputs[0] = uint32_t(NBNativeDataInterfaces::mesh_triangle_count(sm));
+            return;
+        }
+        if (sm.is_valid()) {
+            double u = std::clamp(std::fmod(std::abs(double(number(inputs[1]))), 1.0), 0.0, 1.0);
+            double v_s = std::clamp(std::fmod(std::abs(double(number(inputs[2]))), 1.0), 0.0, 1.0);
+            double r = std::clamp(std::fmod(std::abs(double(number(inputs[3]))), 1.0), 0.0, 1.0);
+            Dictionary res = NBNativeDataInterfaces::sample_mesh(sm, u, v_s, r);
+            if (bool(res.get("valid", false))) {
+                if (function == "RandomTriangle") {
+                    outputs[0] = uint32_t(int32_t(int64_t(res.get("triangle", 0))));
+                    if (width >= 4) {
+                        Vector3 bary = res.get("barycentric", Vector3(1, 0, 0));
+                        outputs[1] = bits(float(bary.x));
+                        outputs[2] = bits(float(bary.y));
+                        outputs[3] = bits(float(bary.z));
+                    }
+                } else if (function == "GetTriangleUV" && width >= 2) {
+                    Vector2 uv = res.get("uv", Vector2());
+                    outputs[0] = bits(float(uv.x));
+                    outputs[1] = bits(float(uv.y));
+                } else {
+                    Vector3 pos = res.get("position_ue", Vector3());
+                    Vector3 nrm = res.get("normal_ue", Vector3(0, 0, 1));
+                    Vector3 tan = res.get("tangent_ue", Vector3(1, 0, 0));
+                    Vector3 vec = function == "GetTriangleNormal" ? nrm : (function == "GetTriangleTangent" ? tan : pos);
+                    if (width >= 3) {
+                        outputs[0] = bits(float(vec.x));
+                        outputs[1] = bits(float(vec.y));
+                        outputs[2] = bits(float(vec.z));
+                    }
+                    if (function == "GetTriangleWSInterpolated" && width >= 6) {
+                        outputs[3] = bits(float(nrm.x));
+                        outputs[4] = bits(float(nrm.y));
+                        outputs[5] = bits(float(nrm.z));
+                    }
+                }
+            }
+        }
+        return;
+    }
     if (kind == SplineQuery) {
         Object *spl = Object::cast_to<Object>(metadata.get("spline", Variant()));
-        if (!spl)
+        outputs.fill(0);
+        const bool world_space = function.ends_with("WS");
+        const String query = function.trim_suffix("WS");
+        const double u = query == "GetSplineLength" ? 0.0 : double(number(inputs[1]));
+        const Dictionary sample = NBNativeDataInterfaces::sample_spline(spl, u);
+        if (query == "GetSplineLength") {
+            outputs[0] = bits(float(double(sample.get("length_cm", 0.0))));
             return;
-        double u = std::clamp(double(number(inputs[1])), 0.0, 1.0);
-        Dictionary res = NBNativeDataInterfaces::sample_spline(spl, u);
-        if (bool(res.get("valid", false)) && width >= 3) {
-            Vector3 vec = function.contains("Tangent") ? Vector3(res.get("tangent", Vector3(1, 0, 0)))
-                        : function.contains("Up")      ? Vector3(res.get("up", Vector3(0, 0, 1)))
-                                                       : Vector3(res.get("position", Vector3()));
-            outputs[0] = bits(float(vec.x));
-            outputs[1] = bits(float(vec.y));
-            outputs[2] = bits(float(vec.z));
         }
+        const bool valid = sample.get("valid", false);
+        const Vector3 derivative = sample.get(world_space ? "world_derivative_ue" : "local_derivative_ue", Vector3());
+        const Vector3 up = sample.get(world_space ? "up_ue" : "local_up_ue", Vector3(0, 0, 1));
+        const Vector3 direction = valid ? derivative.normalized() : Vector3(0, 1, 0);
+        Vector3 value;
+        if (query == "SampleSplinePositionByUnitDistance")
+            value = sample.get(world_space ? "position_ue" : "local_position_ue", Vector3());
+        else if (query == "SampleSplineTangentByUnitDistance")
+            value = derivative;
+        else if (query == "SampleSplineDirectionByUnitDistance")
+            value = direction;
+        else if (query == "SampleSplineUpVectorByUnitDistance")
+            value = up;
+        else if (query == "SampleSplineRightVectorByUnitDistance")
+            value = valid ? up.cross(direction).normalized() : Vector3(-1, 0, 0);
+        else if (query == "SampleSplineRotationByUnitDistance") {
+            Quaternion rot;
+            if (valid && !direction.is_zero_approx()) {
+                const Vector3 right = up.cross(direction).normalized();
+                if (!right.is_zero_approx())
+                    rot = Basis(direction, right, direction.cross(right)).get_rotation_quaternion();
+            }
+            outputs[0] = bits(rot.x);
+            outputs[1] = bits(rot.y);
+            outputs[2] = bits(rot.z);
+            outputs[3] = bits(rot.w);
+            return;
+        }
+        outputs[0] = bits(value.x);
+        outputs[1] = bits(value.y);
+        outputs[2] = bits(value.z);
         return;
     }
     if (kind == HeightfieldQuery) {
@@ -735,6 +1058,32 @@ void ExternalBinding::sample(const ExternalInputs &inputs, const Dictionary &rea
     }
     if (kind == SpriteRenderer) {
         std::copy_n(renderer_values.begin(), width, outputs.begin());
+        return;
+    }
+    if (kind == ArrayData) {
+        outputs.fill(0);
+        if (function == "Length") {
+            outputs[0] = uint32_t(array_count);
+            return;
+        }
+        if (function == "LastIndex") {
+            outputs[0] = uint32_t(std::max(0, array_count - 1));
+            return;
+        }
+        const int idx_slot = array_has_instance_ptr ? 1 : 0;
+        int32_t idx = signed_word(inputs[idx_slot]);
+        if (function == "IsValidIndex") {
+            outputs[0] = (idx >= 0 && idx < array_count) ? UINT32_MAX : 0u;
+            return;
+        }
+        if (array_count > 0 && array_stride > 0) {
+            int32_t clamped = std::clamp<int32_t>(idx, 0, array_count - 1);
+            int copy_n = std::min(width, array_stride);
+            for (int c = 0; c < copy_n; ++c)
+                outputs[c] = array_words[size_t(clamped * array_stride + c)];
+        } else if (array_is_color && width >= 4) {
+            outputs[0] = outputs[1] = outputs[2] = outputs[3] = bits(1.f);
+        }
         return;
     }
     if (kind == Curve) {
@@ -819,7 +1168,7 @@ void ExternalBinding::sample(const ExternalInputs &inputs, const Dictionary &rea
         return;
     }
     if (function == "Get Num Particles") {
-        outputs[0] = uint32_t(particles.size());
+        outputs[0] = resolved ? uint32_t(int64_t(reader_data.get("gpu_estimate", particles.size()))) : 0;
         return;
     }
     if (function == "Get Num Spawned Particles") {
@@ -874,6 +1223,32 @@ void ExternalBinding::sample_pod(const ExternalInputs &inputs, const float *came
                                  int camera_props_len, ExternalOutputs &outputs) const {
     if (kind == SpriteRenderer) {
         std::copy_n(renderer_values.begin(), width, outputs.begin());
+        return;
+    }
+    if (kind == ArrayData) {
+        outputs.fill(0);
+        if (function == "Length") {
+            outputs[0] = uint32_t(array_count);
+            return;
+        }
+        if (function == "LastIndex") {
+            outputs[0] = uint32_t(std::max(0, array_count - 1));
+            return;
+        }
+        const int idx_slot = array_has_instance_ptr ? 1 : 0;
+        int32_t idx = signed_word(inputs[idx_slot]);
+        if (function == "IsValidIndex") {
+            outputs[0] = (idx >= 0 && idx < array_count) ? UINT32_MAX : 0u;
+            return;
+        }
+        if (array_count > 0 && array_stride > 0) {
+            int32_t clamped = std::clamp<int32_t>(idx, 0, array_count - 1);
+            int copy_n = std::min(width, array_stride);
+            for (int c = 0; c < copy_n; ++c)
+                outputs[c] = array_words[size_t(clamped * array_stride + c)];
+        } else if (array_is_color && width >= 4) {
+            outputs[0] = outputs[1] = outputs[2] = outputs[3] = bits(1.f);
+        }
         return;
     }
     if (kind == Curve) {
@@ -1017,6 +1392,75 @@ void ExternalBinding::sample_pod(const ExternalInputs &inputs, const float *came
             outputs[n] = bits(float(lerp(lerp(v00, v10, weight[1]), lerp(v01, v11, weight[1]), weight[2])));
         }
         return;
+    }
+}
+
+void inject_authored_array_di_defaults(const godot::Ref<godot::Resource> &emitter, godot::Dictionary &parameters) {
+    if (emitter.is_null())
+        return;
+    std::function<void(const String &, const Variant &)> scan = [&](const String &name, const Variant &val) {
+        if (val.get_type() == Variant::STRING) {
+            String s = String(val).strip_edges();
+            if (s.begins_with("{") &&
+                (s.contains("\"ColorData\"") || s.contains("\"FloatData\"") || s.contains("\"IntData\"") ||
+                 s.contains("\"BoolData\"") || s.contains("\"VectorData\"") || s.contains("\"Vector2DData\"") ||
+                 s.contains("\"Vector4Data\"") || s.contains("\"PositionData\"") || s.contains("\"QuatData\""))) {
+                if (!name.is_empty()) {
+                    String norm = String("__authored_di_array__:") + name.replace(" ", "").to_lower();
+                    if (!parameters.has(norm))
+                        parameters[norm] = s;
+                }
+                if (s.contains("\"ColorData\"") && !parameters.has("__authored_di_array_type__:NiagaraDataInterfaceArrayColor"))
+                    parameters["__authored_di_array_type__:NiagaraDataInterfaceArrayColor"] = s;
+                else if (s.contains("\"FloatData\"") && !parameters.has("__authored_di_array_type__:NiagaraDataInterfaceArrayFloat"))
+                    parameters["__authored_di_array_type__:NiagaraDataInterfaceArrayFloat"] = s;
+                else if (s.contains("\"IntData\"") && !parameters.has("__authored_di_array_type__:NiagaraDataInterfaceArrayInt32"))
+                    parameters["__authored_di_array_type__:NiagaraDataInterfaceArrayInt32"] = s;
+                else if (s.contains("\"VectorData\"") && !parameters.has("__authored_di_array_type__:NiagaraDataInterfaceArrayFloat3"))
+                    parameters["__authored_di_array_type__:NiagaraDataInterfaceArrayFloat3"] = s;
+            }
+            return;
+        }
+        if (val.get_type() == Variant::DICTIONARY) {
+            Dictionary d = val;
+            if (d.has("arguments") && d["arguments"].get_type() == Variant::ARRAY) {
+                Array args = d["arguments"];
+                for (int i = 0; i < args.size(); ++i) {
+                    if (args[i].get_type() == Variant::DICTIONARY) {
+                        Dictionary a = args[i];
+                        scan(String(a.get("name", "")), a.get("value", Variant()));
+                    }
+                }
+            }
+        }
+    };
+    Variant stages_v = emitter->get("stages");
+    if (stages_v.get_type() != Variant::ARRAY)
+        return;
+    Array stages = stages_v;
+    for (int s = 0; s < stages.size(); ++s) {
+        Ref<Resource> st = stages[s];
+        if (st.is_null())
+            continue;
+        Variant ops_v = st->get("operations");
+        if (ops_v.get_type() != Variant::ARRAY)
+            continue;
+        Array ops = ops_v;
+        for (int o = 0; o < ops.size(); ++o) {
+            Ref<Resource> op = ops[o];
+            if (op.is_null())
+                continue;
+            Variant ins_v = op->get("inputs");
+            if (ins_v.get_type() != Variant::ARRAY)
+                continue;
+            Array ins = ins_v;
+            for (int i = 0; i < ins.size(); ++i) {
+                Ref<Resource> inp = ins[i];
+                if (inp.is_null())
+                    continue;
+                scan(String(inp->get("input_name")), inp->get("value"));
+            }
+        }
     }
 }
 } // namespace nbvm

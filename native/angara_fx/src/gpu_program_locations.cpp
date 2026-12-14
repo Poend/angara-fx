@@ -46,7 +46,10 @@ String Builder::shape() {
                {"vec3 shape_scale=", input("NonUniformScale", Array::make(1, 1, 1), "vec3"), "; vec3 v;\n"}),
            id = operation->get("stable_id");
     String prim = mode("ShapePrimitive", "Sphere");
-    if (prim == "Sphere") {
+    ring_frame = false;
+    if (prim == "Torus") {
+        code += "{\n" + torus_sample() + "v=position;\n}\n";
+    } else if (prim == "Sphere") {
         code += cat({"float radius=max(abs(", input("SphereRadius", 100.0),
                      "),0.00001); float distribution=max(", input("SphereSurfaceDistribution", 0.0),
                      ",0.0); float radial=distribution==1.0?1.0:pow(nb_range(p,distribution,1.0),0.333333); "
@@ -62,18 +65,54 @@ String Builder::shape() {
                          native_range(id + "/$ShapeSphere/2", {"0.0", "6.283185307179586"}, "float"),
                          "; v=(vec3(cos(phi)*s,sin(phi)*s,c)*radial)*radius;\n"});
     } else if (prim == "Ring/Disc" || prim == "Ring" || prim == "Disc") {
-        String r_pin = operation->call("get_input", "DiscRadius", Variant()).get_type() != Variant::NIL
-                           ? "DiscRadius"
-                           : "RingRadius";
-        code += cat({"float disc_r=max(abs(", input(r_pin, 100.0),
-                     "),0.00001); float inner_r=clamp(", input("DiscInnerRadius", 0.0), ",0.0,disc_r);"
-                     "float u_rad=nb_range(p,0.0,1.0); float rr=sqrt(mix(inner_r*inner_r,disc_r*disc_r,u_rad));"
-                     "float ang=nb_range(p,0.0,6.283185307179586)*clamp(", input("DiscCoverage", 1.0), ",0.0,1.0);"
-                     "v=vec3(cos(ang)*rr,sin(ang)*rr,0.0);\n"});
+        String r_pin = operation->call("get_input", "RingRadius", Variant()).get_type() != Variant::NIL
+                           ? "RingRadius"
+                           : (operation->call("get_input", "DiscRadius", Variant()).get_type() != Variant::NIL
+                                  ? "DiscRadius"
+                                  : "LargeRadius");
+        bool direct_ring = mode("Ring/DiscDistributionMode", mode("RingDistribution",
+            operation->call("get_input", "UPosition", Variant()).get_type() == Variant::NIL ? "Random" : "Direct")) == "Direct";
+        if (direct_ring) {
+            code += cat({"float disc_r=max(abs(", input(r_pin, 100.0),
+                         "),0.00001); float inner_r=clamp(", input("DiscInnerRadius", 0.0), ",0.0,disc_r);"
+                         "float rr=mix(inner_r,disc_r,clamp(", input("RadiusPosition", 1.0), ",0.0,1.0));"
+                         "float ang=", input("UPosition", 0.0), "*6.283185307179586*clamp(",
+                         input("DiscCoverage", 1.0), ",0.0,1.0);"
+                         "v=vec3(cos(ang)*rr,sin(ang)*rr,0.0);\n"});
+        } else {
+            String radial_min = "clamp(1.0-" + input("DiscCoverage", 1.0) + ",0.0,999.0)";
+            String angle_min = "clamp(" + input("UDistribution", 0.0) + ",0.0,1.0)";
+            code += cat({"float rr=sqrt(",
+                source_rng.is_empty() ? "nb_range(p," + radial_min + ",1.0)" :
+                    native_range(id + "/$ShapeRing/0", {radial_min, "1.0"}, "float"),
+                ")*",input(r_pin,100.0),"; float ang=6.283185307179586*",
+                source_rng.is_empty() ? "nb_range(p," + angle_min + ",1.0)" :
+                    native_range(id + "/$ShapeRing/1", {angle_min,"1.0"}, "float"),
+                "; v=vec3(cos(ang)*rr,sin(ang)*rr,0.0);\n"});
+        }
     } else if (prim == "Box/Plane" || prim == "Box" || prim == "Plane") {
         code += cat({"vec3 bsz=", input("BoxSize", Array::make(100, 100, 100), "vec3"),
-                     "; v=(vec3(nb_random(p),nb_random(p),nb_random(p))-0.5)*bsz;\n"});
+                     "; v=(",
+                     source_rng.is_empty() ? String("vec3(nb_random(p),nb_random(p),nb_random(p))")
+                                           : native_range(id + "/$ShapeBox/0", {"vec3(0.0)", "vec3(1.0)"}, "vec3"),
+                     "-0.5)*bsz;\n"});
+    } else if (mode("CylinderDistribution", "Random") == "Direct") {
+        code += cat({"float radius=", input("CylinderRadius", 100.0),
+                     "; float height=", input("CylinderHeight", 100.0),
+                     "; float u_pos=", input("UPosition", 0.0),
+                     "; float v_pos=", input("VPosition", 0.0),
+                     "; float ang=u_pos*6.283185307179586;"
+                     " v=vec3(cos(ang)*radius,sin(ang)*radius,(v_pos-",
+                     input("CylinderHeightMidpoint", .5), ")*height);\n"});
+        if (flag("EnableLatheProfile", false)) {
+            Variant lp_raw = operation->call("get_input", "LatheProfile", Variant());
+            if (lp_raw.get_type() != Variant::NIL) {
+                String lp_fn = curve(source_curve(cat({id, "/LatheProfile/0"}), lp_raw));
+                code += cat({"v.xy*=", lp_fn, "(clamp(v_pos,0.0,1.0));\n"});
+            }
+        }
     } else {
+        bool surface_only = flag("SurfaceOnly", false);
         code += cat({"float radius=", input("CylinderRadius", 100.0),
                      "; float height=", input("CylinderHeight", 100.0),
                      "; vec3 random_point=vec3(nb_random(p),nb_random(p),nb_random(p)); float "
@@ -86,23 +125,118 @@ String Builder::shape() {
                  "; top=", native_range(id + "/$CylinderTop", {"0.0", "1.0"}, "float", true),
                  "!=0.0; surface_random=", native_range(id + "/$CylinderSurface", {"0.0", "2.0"}, "float"),
                  ";\n"});
-        if (flag("UseEndcapsInSurfaceOnlyMode", true))
+        if (surface_only && flag("UseEndcapsInSurfaceOnlyMode", true))
             code += "vec3 scale=abs(shape_scale); float "
                     "lateral=3.141592653589793*max(radius,0.0)*(scale.x+scale.y)*max(height,0.0)*scale.z; "
                     "float caps=6.283185307179586*max(radius,0.0)*max(radius,0.0)*scale.x*scale.y; "
                     "cap=lateral>=caps&&lateral>0.0?caps/lateral>surface_random:(caps>0.0?lateral/"
                     "caps<surface_random:false);\n";
-        code += cat({"float radial=cap?sqrt(random_point.x):1.0; float "
-                     "z=cap?(top?floor(random_point.z):ceil(random_point.z)):random_point.z; "
-                     "v=vec3(cos(random_point.y*6.283185307179586)*radial,sin(random_point.y*6."
-                     "283185307179586)*radial,z); v=(v-vec3(0,0,0.5))*(1.0-band_random*clamp(",
-                     input("SurfaceOnlyBandThickness", 0.0), ",0.0,1.0))+vec3(0,0,0.5); v.z-=",
-                     input("CylinderHeightMidpoint", .5), "; v*=vec3(radius,radius,height);\n"});
+        String radial_expr = surface_only ? "cap?sqrt(max(random_point.x,0.0)):1.0" : "sqrt(max(random_point.x,0.0))";
+        String z_expr = surface_only ? "cap?(top?floor(random_point.z):ceil(random_point.z)):random_point.z" : "random_point.z";
+        code += cat({"float radial=", radial_expr, "; float z=", z_expr,
+                     "; v=vec3(cos(random_point.y*6.283185307179586)*radial,sin(random_point.y*6."
+                     "283185307179586)*radial,z);\n"});
+        if (surface_only)
+            code += cat({"v=(v-vec3(0,0,0.5))*(1.0-band_random*clamp(",
+                         input("SurfaceOnlyBandThickness", 0.0), ",0.0,1.0))+vec3(0,0,0.5);\n"});
+        if (flag("EnableLatheProfile", false)) {
+            Variant lp_raw = operation->call("get_input", "LatheProfile", Variant());
+            if (lp_raw.get_type() != Variant::NIL) {
+                String lp_fn = curve(source_curve(cat({id, "/LatheProfile/0"}), lp_raw));
+                code += cat({"v.xy*=", lp_fn, "(clamp(v.z,0.0,1.0));\n"});
+            }
+        }
+        code += cat({"v.z-=", input("CylinderHeightMidpoint", .5), "; v*=vec3(radius,radius,height);\n"});
     }
-    code += "vec3 shape_vector=nb_transform(v*shape_scale,1,true,p,spawning);\n";
-    if (mode("OffsetMode", "None") == "Default")
-        code += cat({"shape_vector+=nb_transform(", input("Offset", Array::make(0, 0, 0), "vec3"), ",",
-                     space("OffsetCoordinateSpace", "Local"), ",false,p,spawning);\n"});
+    auto has_in = [&](const String &k) {
+        return operation->call("get_input", k, Variant()).get_type() != Variant::NIL;
+    };
+    String rot_mode = mode("RotationMode", "None");
+    String angle_type = mode("RotationAngleType", "NormalizedAngle");
+    String rad_scale = (angle_type == "Degrees") ? "0.017453292519943295"
+                       : (angle_type == "Radians") ? "1.0"
+                                                   : "6.283185307179586";
+    String rot_quat_code;
+    if (rot_mode == "Yaw / Pitch / Roll" || rot_mode == "YawPitchRoll" || rot_mode == "Yaw/Pitch/Roll" ||
+        rot_mode == "EulerAngles") {
+        String ypr_pin = has_in("YawPitchRoll") ? "YawPitchRoll"
+                         : (has_in("Yaw / Pitch / Roll") ? "Yaw / Pitch / Roll"
+                            : (has_in("RotationYawPitchRoll") ? "RotationYawPitchRoll" : "Rotation"));
+        String ypr_expr = input(ypr_pin, Array::make(0, 0, 0), "vec3");
+        if (has_in("AdditionalYawPitchRoll"))
+            ypr_expr = cat({"(", ypr_expr, "+", input("AdditionalYawPitchRoll", Array::make(0, 0, 0), "vec3"), ")"});
+        else if (has_in("Additional Yaw / Pitch / Roll"))
+            ypr_expr = cat({"(", ypr_expr, "+", input("Additional Yaw / Pitch / Roll", Array::make(0, 0, 0), "vec3"), ")"});
+        rot_quat_code = cat({"vec3 _ypr_rad=", ypr_expr, "*", rad_scale, "*0.5; "
+                             "vec4 _qx=vec4(sin(_ypr_rad.x),0.0,0.0,cos(_ypr_rad.x)); "
+                             "vec4 _qy=vec4(0.0,sin(_ypr_rad.y),0.0,cos(_ypr_rad.y)); "
+                             "vec4 _qz=vec4(0.0,0.0,sin(_ypr_rad.z),cos(_ypr_rad.z)); "
+                             "vec4 _rq=normalize(nb_quat_mul(_qz,nb_quat_mul(_qy,_qx)));\n"});
+    } else if (rot_mode == "AxisAngle" || rot_mode == "Axis Angle") {
+        rot_quat_code = cat({"vec3 _axis=", input("RotationAxis", Array::make(0, 0, 1), "vec3"),
+                             ";_axis=length(_axis)>1e-5?normalize(_axis):vec3(0,0,1);",
+                             "float _half_angle=", input("RotationAngle", 0.0), "*", rad_scale, "*0.5;",
+                             "vec4 _rq=nb_quat_mul(nb_find_between(vec3(0,0,1),_axis),",
+                             "vec4(0,0,sin(_half_angle),cos(_half_angle)));\n"});
+    } else if (rot_mode == "Quaternion" || rot_mode == "DirectSet") {
+        String q_pin = has_in("RotationQuaternion") ? "RotationQuaternion" : "Quaternion";
+        rot_quat_code = cat({"vec4 _rq=", input(q_pin, Array::make(0, 0, 0, 1), "vec4"),
+                             "; float _rq_len=length(_rq); _rq=_rq_len>1e-6?(_rq/_rq_len):vec4(0.0,0.0,0.0,1.0);\n"});
+    }
+    String rot_space = space("RotationCoordinateSpace", "Local");
+    String t_order = mode("TransformOrder", "Scale/Rotate/Offset");
+    bool offset_before_rotate = (t_order == "Scale/Offset/Rotate" || t_order == "Scale / Offset / Rotate");
+    bool do_offset = (mode("OffsetMode", "Default") == "Default");
+    if (offset_before_rotate) {
+        code += "vec3 shape_vector=nb_transform(v*shape_scale,1,true,p,spawning);\n";
+        if (do_offset)
+            code += cat({"shape_vector+=nb_transform(", input("Offset", Array::make(0, 0, 0), "vec3"), ",",
+                         space("OffsetCoordinateSpace", "Local"), ",false,p,spawning);\n"});
+        if (!rot_quat_code.is_empty()) {
+            code += rot_quat_code;
+            code += cat({"if(", rot_space, "!=0){shape_vector=nb_transform_between(shape_vector,0,", rot_space,
+                         ",false,false,p,spawning);}\n"
+                         "vec3 _qt=2.0*cross(_rq.xyz,shape_vector); shape_vector=shape_vector+_rq.w*_qt+cross(_rq.xyz,_qt);\n"
+                         "if(", rot_space, "!=0){shape_vector=nb_transform_between(shape_vector,", rot_space,
+                         ",0,false,false,p,spawning);}\n"});
+        }
+    } else {
+        if (!rot_quat_code.is_empty()) {
+            code += rot_quat_code;
+            code += cat({"vec3 shape_vector=v*shape_scale;\n"
+                         "if(", rot_space, "==1){\n"
+                         "vec3 _qt=2.0*cross(_rq.xyz,shape_vector); shape_vector=shape_vector+_rq.w*_qt+cross(_rq.xyz,_qt);\n"
+                         "shape_vector=nb_transform(shape_vector,1,true,p,spawning);\n"
+                         "}else{\n"
+                         "shape_vector=nb_transform(shape_vector,1,true,p,spawning);\n"
+                         "if(", rot_space, "!=0){shape_vector=nb_transform_between(shape_vector,0,", rot_space,
+                         ",false,false,p,spawning);}\n"
+                         "vec3 _qt=2.0*cross(_rq.xyz,shape_vector); shape_vector=shape_vector+_rq.w*_qt+cross(_rq.xyz,_qt);\n"
+                         "if(", rot_space, "!=0){shape_vector=nb_transform_between(shape_vector,", rot_space,
+                         ",0,false,false,p,spawning);}\n"
+                         "}\n"});
+        } else {
+            code += "vec3 shape_vector=nb_transform(v*shape_scale,1,true,p,spawning);\n";
+        }
+        if (do_offset)
+            code += cat({"shape_vector+=nb_transform(", input("Offset", Array::make(0, 0, 0), "vec3"), ",",
+                         space("OffsetCoordinateSpace", "Local"), ",false,p,spawning);\n"});
+    }
+    if (prim == "Ring/Disc" || prim == "Ring" || prim == "Disc") {
+        // Niagara's RingTangent is radial. The azimuthal direction is its
+        // bitangent. Neither depends on the translated particle position.
+        ring_frame = true;
+        code += "nb_ring_tangent=length(v)>1e-6?normalize(v):vec3(1,0,0);nb_ring_normal=vec3(0,0,1);\n";
+        for (const char *axis : {"nb_ring_tangent", "nb_ring_normal"}) {
+            String dir = axis;
+            if (!rot_quat_code.is_empty())
+                code += cat({"{ vec3 d=nb_transform_between(", dir, ",1,", rot_space, ",false,false,p,spawning);",
+                             "vec3 t=2.0*cross(_rq.xyz,d);d+=_rq.w*t+cross(_rq.xyz,t);", dir,
+                             "=nb_transform_between(d,", rot_space, ",0,false,false,p,spawning);}\n"});
+            else
+                code += cat({dir, "=nb_transform(", dir, ",1,false,p,spawning);\n"});
+        }
+    }
     return code + cat({"p.position=", input("ShapeOrigin", reference("Particles.Position"), "vec3"), "+shape_vector;"});
 }
 String Builder::sphere() {
@@ -123,7 +257,11 @@ String Builder::sphere() {
                                   {"vec3(0,-1,lower_cube)", "vec3(6.283185307179586,1,upper_cube)"}, "vec3"),
                      ";float phi=sphere_random.x;float c=sphere_random.y;float "
                      "r=pow(max(0.0,sphere_random.z),0.333333);\n"});
-    code += "vec3 v=vec3(cos(phi)*sqrt(max(1.0-c*c,0.0)),sin(phi)*sqrt(max(1.0-c*c,0.0)),c)*r;\n";
+    // The radial term is common to the two equatorial coordinates in DXIL.
+    // Rounding the unit direction before applying r changes subsequent curl UVs.
+    code += "precise float equator=sqrt(max(fma(-c,c,1.0),0.0))*r;"
+            "precise vec3 sphere_vector=vec3(vec2(cos(phi),sin(phi))*equator,c*r);"
+            "vec3 v=sphere_vector;\n";
     Array axes = Array::make("HemisphereX", "HemisphereY", "HemisphereZ");
     for (int i = 0; i < 3; ++i)
         if (flag(axes[i], false))
@@ -152,16 +290,19 @@ String Builder::point_velocity() {
                  "-origin; vec2 random_direction=", sample, ";\n"});
     if (source_rng.is_empty())
         code += "nb_random(p);\n";
-    code += "float distance=0.0; if(dot(v,v)<1e-10){float "
+    code += "precise float length_sq=fma(v.z,v.z,fma(v.y,v.y,v.x*v.x));"
+            "float distance=0.0; if(length_sq<1e-10){float "
             "s=sqrt(max(0.0,1.0-random_direction.y*random_direction.y));v=vec3(cos(random_direction.x)*s,sin("
             "random_direction.x)*s,random_direction.y);}else{float "
-            "reciprocal_length=inversesqrt(dot(v,v));v*=reciprocal_length;distance=1.0/reciprocal_length;}\n";
+            "reciprocal_length=inversesqrt(length_sq);v*=reciprocal_length;distance=1.0/reciprocal_length;}\n";
     code += cat({"float falloff_distance=", input("VelocityFalloffDistance", 100.0),
                  ";float normalized=min(distance,falloff_distance)/max(falloff_distance,0.0001);if(",
                  input("InvertVelocityFalloff", true, "bool"), "){normalized=1.0-normalized;}\n"});
-    return code + cat({"float strength=", input("VelocityStrength", 100.0), ";if(",
+    bool has_vspeed = operation->call("get_input", "VelocitySpeed", Variant()).get_type() != Variant::NIL;
+    String speed_expr = has_vspeed ? input("VelocitySpeed", 100.0) : input("VelocityStrength", 100.0);
+    return code + cat({"float strength=", speed_expr, ";if(",
                        input("UseFalloffDistance", false, "bool"),
-                       "){strength*=normalized;}p.velocity+=v*strength;"});
+                       "){strength*=normalized;}precise vec3 radial_velocity=v*strength;p.velocity+=radial_velocity;"});
 }
 String Builder::velocity() {
     String vmode = mode("VelocityMode", "Linear");

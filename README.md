@@ -99,7 +99,7 @@ godot --resolution 960x540 --fixed-fps 60 --script res://tests/core_smoke.gd
 python tools/generate_curl_fields.py --check
 ```
 
-The [smoke test](tests/core_smoke.gd) edits, saves, and reopens an effect, compares CPU and GPU particle positions at three curl-field resolutions, and checks that Embers draws visible particles. Look for `failures 0` on the final line. The [field generator](tools/generate_curl_fields.py) verifies the checked-in text resources. These fields are original to Angara FX, so trajectories can differ from effects authored with Niagara’s baked noise.
+The [smoke test](tests/core_smoke.gd) edits, saves, and reopens an effect, compares CPU and GPU particle positions at three curl-field resolutions, and checks that Embers draws visible particles. Look for `failures 0` on the final line. The [field checker](tools/generate_curl_fields.py) verifies the bounds, dimensions and XYZ samples of all three resources against Niagara's baked curl fields.
 
 ## License
 

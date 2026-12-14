@@ -71,8 +71,65 @@ Variant NBNativeCurves::prepare(const Variant &value, const String &type) {
     if (!has(type, {"DI<Curve>", "DI<ColorCurve>", "DI<Vector2DCurve>", "DI<VectorCurve>"}))
         return value;
     if (value.get_type() == Variant::DICTIONARY &&
-        has(text(value, "kind"), {"curve_di", "color_curve_di", "vector2_curve_di", "vector3_curve_di"}))
-        return value;
+        has(text(value, "kind"), {"curve_di", "color_curve_di", "vector2_curve_di", "vector3_curve_di"})) {
+        Dictionary data = value;
+        if (data.get("channels", Variant()).get_type() != Variant::ARRAY || Array(data["channels"]).is_empty())
+            return value;
+        Array raw_channels = data["channels"];
+        bool uses_lut = bool(data.get("uses_lut", false));
+        Array key_parts;
+        key_parts.append(text(data, "kind"));
+        key_parts.append(uses_lut);
+        key_parts.append(raw_channels);
+        String key = type + String(":di:") + UtilityFunctions::var_to_str(key_parts);
+        std::string cache_key = key.utf8().get_data();
+        auto found = prepared.find(cache_key);
+        if (found != prepared.end())
+            return found->second;
+        Dictionary result = data.duplicate(false);
+        Array channels, errors;
+        for (int n = 0; n < raw_channels.size(); ++n)
+            channels.append(normalize_channel(raw_channels[n], errors));
+        result["channels"] = channels;
+        result["errors"] = errors;
+        if (errors.is_empty()) {
+            bool initialized = false;
+            double first = 0, last = 1;
+            for (int n = 0; n < channels.size(); ++n) {
+                Dictionary channel = channels[n];
+                Array keys = channel["keys"];
+                if (keys.is_empty())
+                    continue;
+                double a = number(keys[0], "time"), b = number(keys[keys.size() - 1], "time");
+                first = initialized ? std::min(first, a) : a;
+                last = initialized ? std::max(last, b) : b;
+                initialized = true;
+            }
+            result["min_time"] = first;
+            result["max_time"] = last;
+            result["inv_range"] = first != last ? f32(1 / (last - first)) : 0.;
+            if (uses_lut) {
+                PackedFloat32Array full = build_lut(result, 128);
+                result["lut"] = full;
+                double threshold =
+                    f32(bool(data.get("bOverrideOptimizeThreshold", false))
+                            ? numeric(data.get("OptimizeThreshold", .01), errors, "OptimizeThreshold")
+                            : .01);
+                if (bool(data.get("bOptimizeLUT", true)) && threshold > 0)
+                    for (int count = 1; count < 128; ++count) {
+                        auto candidate = build_lut(result, count);
+                        if (passes_threshold(full, candidate, channels.size(), threshold)) {
+                            result["lut"] = candidate;
+                            break;
+                        }
+                    }
+            }
+        }
+        if (prepared.size() >= 64)
+            prepared.erase(prepared.begin());
+        prepared[cache_key] = result;
+        return result;
+    }
     String key = type + String(":") +
                  (value.get_type() == Variant::STRING ? String(value) : UtilityFunctions::var_to_str(value));
     std::string cache_key = key.utf8().get_data();

@@ -20,7 +20,9 @@ class NBNativeDataInterfaces : public RefCounted {
     static void _bind_methods();
 
   public:
+    static int64_t mesh_triangle_count(const Ref<Mesh> &mesh);
     static Dictionary sample_mesh(const Ref<Mesh> &mesh, double u, double v, double tri_u);
+    static PackedFloat32Array spline_packet(Object *host);
     static Dictionary sample_spline(Object *spline_obj, double u);
     static Dictionary sample_skeletal_mesh(Node *mesh_inst_node, double u, double v, double tri_u);
     static Dictionary sample_skeletal_triangle(Node *mesh_instance, int surface, int triangle, const Vector3 &barycentric);

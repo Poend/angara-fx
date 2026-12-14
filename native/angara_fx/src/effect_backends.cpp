@@ -1,5 +1,7 @@
 #include <godot_cpp/classes/script.hpp>
+#include <godot_cpp/classes/array_mesh.hpp>
 #include <godot_cpp/classes/camera3d.hpp>
+#include <godot_cpp/classes/mesh_instance3d.hpp>
 #include <godot_cpp/classes/texture2d.hpp>
 #include <godot_cpp/classes/viewport.hpp>
 #include <godot_cpp/classes/world3d.hpp>
@@ -15,6 +17,7 @@
 #include "gpu_particle_reader.h"
 #include "gpu_buffers.h"
 #include "module_execution.h"
+#include "data_interfaces.h"
 #include "world_clock.h"
 #include "value_evaluator.h"
 #include "vm_datasets.h"
@@ -152,6 +155,14 @@ Dictionary collect_fluid_scene_lights(Node3D *player, const Dictionary &plan) {
 double lod_distance_cm(Node *player) {
     if (player && bool(player->get("_shared_master_role")))
         return 0.;
+    // FNiagaraWorldManager::GetLODDistance uses cached player views. The
+    // commandlet world has no players. Its SceneCapture camera still supplies
+    // CameraProperties, but must not scale simulation spawn rates or bursts.
+    if (player && bool(player->get("_authoring_preview")) && player->has_meta("_nb_execution_profile")) {
+        Dictionary selected = player->get_meta("_nb_execution_profile");
+        if (selected.get("verified", Variant()) == Variant(true))
+            return 0.;
+    }
     auto *owner = Object::cast_to<Node3D>(player);
     auto *camera = NBNativeRendererGeometry::render_camera(owner);
     return camera ? owner->get_global_position().distance_to(camera->get_global_position()) * 100. : 0.;
@@ -394,6 +405,8 @@ Dictionary NBNativeEffectController::frame(Node *player, Dictionary emitter, dou
     Dictionary plan = emitter["plan"];
     Ref<Resource> source = plan["source"];
     auto get_random_seed = [&]() -> Variant {
+        if (emitter.has("source_profile_seed"))
+            return emitter["source_profile_seed"];
         Dictionary rng = plan.get("source_rng", Dictionary());
         if (rng.get("seed_mode", "") == Variant("transient_deterministic") && rng.has("seed"))
             return rng["seed"];
@@ -422,6 +435,7 @@ Dictionary NBNativeEffectController::frame(Node *player, Dictionary emitter, dou
             base["source_transform"] = source_end;
             base["Engine.DeltaTime"] = delta;
             base["System.Age"] = time;
+            base["Engine.System.Age"] = time;
             base["Engine.System.TickCount"] = ctx_frame.get("tick", 0);
             base.merge(NBNativeLifecycle::context(ctx_frame.get("system", Dictionary()), "System"), true);
             Dictionary inst_params = ctx_frame.get("parameters", Dictionary());
@@ -802,7 +816,7 @@ void finish_system_state(Node *player, const Ref<NBNativeVMSystem> &system, cons
                     const bool changed = first_sys || !rev_lc->cached_sys_lc_has[i] || rev_lc->cached_sys_lc_words[i] != raw_w;
                     rev_lc->cached_sys_lc_words[i] = raw_w;
                     rev_lc->cached_sys_lc_has[i] = true;
-                    if (first_sys || (i == 6 && changed)) {
+                    if (changed) {
                         if (is_int_lc) {
                             state[LC_FIELD_STRS[i]] = int64_t(int32_t(raw_w));
                         } else {
@@ -839,7 +853,6 @@ void finish_system_state(Node *player, const Ref<NBNativeVMSystem> &system, cons
         if (rev_lc && direct_raw) {
             auto &prev_lc = rev_lc->cached_emitter_lc_words[size_t(n)];
             if (prev_lc.slots_ready && prev_lc.vars_sys_only_latched) {
-                const bool skip_age_dict_writes = prev_lc.pod_meta_ready && prev_lc.has_native_vm && prev_lc.valid;
                 Dictionary emitter;
                 Dictionary lifecycle;
                 auto ensure_lc_dict = [&]() {
@@ -858,7 +871,7 @@ void finish_system_state(Node *player, const Ref<NBNativeVMSystem> &system, cons
                         const bool changed = !prev_lc.valid || !prev_lc.has_word[i] || prev_lc.words[i] != raw_w;
                         prev_lc.words[i] = raw_w;
                         prev_lc.has_word[i] = true;
-                        if (changed && (!skip_age_dict_writes || i == 6)) {
+                        if (changed) {
                             ensure_lc_dict();
                             if (is_int_lc) {
                                 lifecycle[LC_FIELD_STRS[i]] = int64_t(int32_t(raw_w));
@@ -1179,6 +1192,41 @@ void NBNativeEffectController::run_vm(Node *player, Dictionary emitter, double d
         }
     }
     Dictionary plan = emitter["plan"];
+    if (bool(plan.get("vm_authored_update", false))) {
+        Array existing_particles = emitter.get("particles", Array());
+        Array batches = emitter.get("vm_spawn_batches", Array());
+        if (!batches.is_empty()) {
+            Dictionary spawn_state = emitter.duplicate(false);
+            spawn_state["particles"] = Array();
+            spawn_state["vm_buffer"] = Variant();
+            spawn_state["vm_births_only"] = false;
+            spawn_state["defer_particle_projection"] = false;
+            Dictionary current = stock_vm_frame ? frame(player, emitter, delta, time)
+                                                : Dictionary(player->call("_native_vm_frame", emitter, delta, time));
+            Dictionary previous = emitter["vm_previous_parameters"];
+            if (previous.is_empty())
+                previous = current;
+            Ref<NBNativeVMReaders> readers = player->get("_particle_readers");
+            Ref<NBNativeVMEvents> events = player->get("_native_events");
+            Dictionary executed = NBNativeVMParticleStep::run(spawn_state, current, previous, Array(), readers,
+                                                              events, player->get("_tick"));
+            Array errors = executed["errors"];
+            if (!errors.is_empty()) {
+                player->call("_native_vm_failure", emitter, errors);
+                return;
+            }
+            Array born_particles = executed["particles"];
+            for (int bi = 0; bi < born_particles.size(); ++bi)
+                existing_particles.append(born_particles[bi]);
+            emitter["vm_previous_parameters"] = executed["previous_parameters"];
+            batches.clear();
+        }
+        emitter["particles"] = existing_particles;
+        emitter["particle_projection_pending"] = false;
+        emitter.erase("vm_births_only");
+        player->call("_update_curated", emitter, delta);
+        return;
+    }
     Array event_handlers;
     auto *revision = NBNativeEffectRevision::current_revision;
     if (revision) {
@@ -1204,6 +1252,11 @@ void NBNativeEffectController::run_vm(Node *player, Dictionary emitter, double d
         int64_t count = payload["count"], maximum = settings["max_events_per_frame"];
         if (maximum > 0)
             count = std::min(count, maximum);
+        // FNiagaraEmitterInstanceImpl::CalculateEventSpawnCount gates new
+        // births on Active, even when a source still publishes events. Drain
+        // the input and keep updating live particles during inactivity.
+        if (int64_t(Dictionary(emitter.get("lifecycle", Dictionary())).get("ExecutionState", 0)) != 0)
+            continue;
         for (int64_t index = 0; index < count; ++index) {
             int64_t number = settings["spawn_number"], minimum = settings["min_spawn_number"];
             if (bool(settings["random_spawn_number"]) && minimum < number) {
@@ -1224,6 +1277,8 @@ void NBNativeEffectController::run_vm(Node *player, Dictionary emitter, double d
     // Fast path: skip duplicating full system context when an empty VM emitter has 0 particles & 0 births
     // and is either Inactive/Complete or stationary with previous parameters already recorded.
     if (stock_host && stock_vm_frame && event_handlers.is_empty() &&
+        !bool(plan.get("vm_authored_spawn", false)) &&
+        Dictionary(emitter.get("native_vm", Dictionary())).has("ParticleSpawn") &&
         Array(emitter.get("vm_spawn_batches", Array())).is_empty()) {
         const int64_t lc_state = int64_t(Dictionary(emitter["lifecycle"]).get("ExecutionState", 0));
         const bool stationary_ready = emitter.has("vm_previous_parameters") &&
@@ -1295,6 +1350,10 @@ bool NBNativeEffectController::try_prepare_vm_pod(Node *player, Dictionary emitt
         stock_run_vm = stock_host || NBNativeParticleView::stock_player_method(player, "_run_native_vm");
     }
     if (!stock_host || !stock_vm_frame || !stock_view || !stock_run_vm)
+        return false;
+    Dictionary check_plan = emitter.get("plan", Dictionary());
+    if (bool(check_plan.get("vm_authored_spawn", false)) || bool(check_plan.get("vm_authored_update", false)) ||
+        !Dictionary(emitter.get("native_vm", Dictionary())).has("ParticleSpawn"))
         return false;
     auto *revision = NBNativeEffectRevision::current_revision;
     NBNativeEffectRevision::CachedLCWords *lc_fast =
@@ -1560,11 +1619,20 @@ bool NBNativeEffectController::try_prepare_vm_pod(Node *player, Dictionary emitt
                 }
                 duration = double(plan["duration"]);
                 local_space = bool(plan["local_space"]);
+                const String cur_prof_key = String(emitter.get("source_profile_key", ""));
+                if (emitter.get("_cached_random_seed_profile", Variant("")) != Variant(cur_prof_key)) {
+                    emitter.erase("_cached_random_seed");
+                    emitter["_cached_random_seed_profile"] = cur_prof_key;
+                    if (lc_cache)
+                        lc_cache->meta_ready = false;
+                }
                 if (emitter.has("_cached_random_seed")) {
                     rseed = int64_t(emitter["_cached_random_seed"]);
                 } else {
                     Dictionary rng = plan.get("source_rng", Dictionary());
-                    if (rng.get("seed_mode", "") == Variant("transient_deterministic") && rng.has("seed"))
+                    if (emitter.has("source_profile_seed"))
+                        rseed = int64_t(emitter["source_profile_seed"]);
+                    else if (rng.get("seed_mode", "") == Variant("transient_deterministic") && rng.has("seed"))
                         rseed = int64_t(rng["seed"]);
                     else if (revision) {
                         uint64_t sid = source->get_instance_id();
@@ -1675,6 +1743,120 @@ void NBNativeEffectController::run_gpu(Node *player, Dictionary emitter, double 
     if (plan.has("lifecycle")) {
         parameters["Emitter.Age"] = double(emitter.get("source_particle_age", 0.));
         parameters["_NB.PreviousEmitterAge"] = double(emitter.get("source_previous_particle_age", 0.));
+    }
+    // Static mesh DI reads local positions and UV0 from the same indexed triangle.
+    if (auto *backend = Object::cast_to<NBNativeGPUBackend>(initial_gpu); backend && backend->needs_mesh_packet()) {
+        Ref<Mesh> bound_mesh;
+        Transform3D mesh_xform = Transform3D();
+        if (parameters.has("User.StaticMesh")) {
+            Variant sm_v = parameters["User.StaticMesh"];
+            if (sm_v.get_type() == Variant::OBJECT) {
+                Object *obj = sm_v.get_validated_object();
+                if (auto *m = Object::cast_to<Mesh>(obj))
+                    bound_mesh = Ref<Mesh>(m);
+                else if (auto *mi = Object::cast_to<MeshInstance3D>(obj)) {
+                    bound_mesh = mi->get_mesh();
+                    mesh_xform = mi->get_transform();
+                }
+            }
+        }
+        if (bound_mesh.is_null() && player) {
+            if (auto *parent_mi = Object::cast_to<MeshInstance3D>(player->get_parent())) {
+                bound_mesh = parent_mi->get_mesh();
+                mesh_xform = Transform3D(Basis::from_scale(parent_mi->get_scale()), Vector3());
+            }
+        }
+        if (bound_mesh.is_valid()) {
+            const int surfaces = bound_mesh->get_surface_count();
+            PackedFloat32Array packet;
+            packet.resize(4 * (1 + surfaces));
+            packet.fill(0);
+            int sections = 0;
+            for (int surface = 0; surface < surfaces; ++surface) {
+                if (auto *array = Object::cast_to<ArrayMesh>(bound_mesh.ptr());
+                    array && array->surface_get_primitive_type(surface) != Mesh::PRIMITIVE_TRIANGLES)
+                    continue;
+                const Array data = bound_mesh->surface_get_arrays(surface);
+                if (data.size() < Mesh::ARRAY_MAX)
+                    continue;
+                const PackedVector3Array positions = data[Mesh::ARRAY_VERTEX];
+                const PackedVector2Array uv = data[Mesh::ARRAY_TEX_UV];
+                const PackedInt32Array indices = data[Mesh::ARRAY_INDEX];
+                const int count = indices.is_empty() ? positions.size() : indices.size();
+                int start = packet.size();
+                for (int i = 0; i + 2 < count; i += 3) {
+                    // Undo winding conversion made by the static mesh importer.
+                    int ids[] = {i, i + 2, i + 1};
+                    bool valid = true;
+                    for (int &id : ids) {
+                        if (!indices.is_empty())
+                            id = indices[id];
+                        valid &= id >= 0 && id < positions.size();
+                    }
+                    if (!valid)
+                        continue;
+                    for (int id : ids) {
+                        const Vector3 pos = NBNativeValues::godot_to_unreal(mesh_xform.xform(positions[id]));
+                        packet.push_back(pos.x);
+                        packet.push_back(pos.y);
+                        packet.push_back(pos.z);
+                        packet.push_back(id < uv.size() ? uv[id].x : 0);
+                    }
+                    for (int id : ids)
+                        packet.push_back(id < uv.size() ? uv[id].y : 0);
+                    packet.push_back(0);
+                }
+                if (start == packet.size())
+                    continue;
+                // FNDISectionInfo for LODs without an area-weighted sampler.
+                int h = 4 * (1 + sections);
+                packet.set(h, start / 4);
+                packet.set(h + 1, (packet.size() - start) / 16);
+                packet.set(h + 2, 1.0f);
+                packet.set(h + 3, sections);
+                ++sections;
+            }
+            if (sections) {
+                packet.set(0, sections);
+                // The exporter stores UE's LOD0 alias tables in source section
+                // order. Reject the complete table if the topology changed.
+                Dictionary attrs = bound_mesh->get_meta("source_render_attributes", Dictionary());
+                Array tables = attrs.get("gpu_uniform_samplers", Array());
+                if (sections == surfaces && tables.size() == sections) {
+                    PackedFloat32Array aliases;
+                    bool valid = true;
+                    for (int section = 0; section < sections && valid; ++section) {
+                        Dictionary table = tables[section];
+                        const int count = int(packet[4 * (1 + section) + 1]);
+                        Array pairs = table.get("triangle_prob_alias", Array());
+                        double probability = table.get("probability", -1.);
+                        double alias = table.get("alias", -1.);
+                        auto entry_valid = [](double p, double index, int limit) {
+                            return p >= 0. && p <= 1. && index >= 0. && index < limit && index == std::floor(index);
+                        };
+                        valid = pairs.size() == count * 2 && entry_valid(probability, alias, sections);
+                        for (int tri = 0; tri < count && valid; ++tri) {
+                            double prob = pairs[2 * tri], target = pairs[2 * tri + 1];
+                            valid = entry_valid(prob, target, count);
+                            aliases.push_back(prob);
+                            aliases.push_back(target);
+                            aliases.push_back(0);
+                            aliases.push_back(0);
+                        }
+                    }
+                    if (valid) {
+                        for (int section = 0; section < sections; ++section) {
+                            Dictionary table = tables[section];
+                            packet.set(4 * (1 + section) + 2, double(table["probability"]));
+                            packet.set(4 * (1 + section) + 3, double(table["alias"]));
+                        }
+                        packet.set(1, packet.size() / 4);
+                        packet.append_array(aliases);
+                    }
+                }
+                parameters["_NB.StaticMeshData"] = packet.to_byte_array();
+            }
+        }
     }
     Object *gpu = emitter["gpu"];
     auto *native = Object::cast_to<NBNativeGPUBackend>(gpu);
@@ -1796,6 +1978,7 @@ void NBNativeEffectController::run_gpu(Node *player, Dictionary emitter, double 
                     if (errors.is_empty()) {
                         if (births.is_empty() && native->get_persistent_alive_count() == 0 &&
                             native->get_persistent_generation() == 0) {
+                            if (delta > 0.) native->reserve_source_dispatches(1);
                             succeeded = true;
                         } else {
                             succeeded = native->step_persistent(birth_bytes, births.size(), delta, time,
@@ -1928,19 +2111,56 @@ void NBNativeEffectController::run_gpu(Node *player, Dictionary emitter, double 
         }
         if (succeeded) {
             bool rebind_vol = native->consume_volumes_dirty();
+            if (native->has_meta("_nb_trace_grid_publication") && bool(native->get_meta("_nb_trace_grid_publication")))
+                native->set_meta("_nb_grid_rebind", rebind_vol);
             Dictionary vols = rebind_vol ? native->get_volume_textures() : Dictionary();
-            Dictionary mat_params = parameters;
-            Dictionary grid_prog = plan.get("grid_stages", Dictionary());
-            Dictionary curves = grid_prog.get("render_curves", Dictionary());
-            if (!curves.is_empty()) {
-                mat_params = parameters.duplicate();
-                mat_params.merge(curves, true);
-            }
             Array renderers = emitter.get("renderers", Array());
+            bool any_bindings = false;
+            for (int r = 0; r < renderers.size(); ++r) {
+                Dictionary rd = renderers[r];
+                if (!rd.has("_cached_mat_param_bindings") || !Array(rd["_cached_mat_param_bindings"]).is_empty()) {
+                    any_bindings = true;
+                    break;
+                }
+            }
+            Dictionary mat_params = parameters;
+            if (any_bindings) {
+                Dictionary grid_prog = plan.get("grid_stages", Dictionary());
+                Dictionary curves = grid_prog.get("render_curves", Dictionary());
+                Dictionary em_vars = emitter.get("variables", Dictionary());
+                Dictionary em_cache = emitter.get("variable_cache", Dictionary());
+                Dictionary sys_flat;
+                Array sys_aliases;
+                if (bool(emitter.get("_vars_from_system_only", false))) {
+                    Ref<NBNativeVMSystem> sys_ref = emitter.get("_system_ref", Variant());
+                    if (sys_ref.is_valid()) {
+                        sys_flat = sys_ref->flat_values_cached();
+                        sys_aliases = emitter.get("system_variable_aliases", Array());
+                    }
+                }
+                if (!curves.is_empty() || !sys_flat.is_empty() || !em_vars.is_empty() || !em_cache.is_empty()) {
+                    mat_params = parameters.duplicate();
+                    if (!sys_flat.is_empty()) {
+                        mat_params.merge(sys_flat, true);
+                        for (int i = 0; i + 1 < sys_aliases.size(); i += 2) {
+                            const Variant &src_key = sys_aliases[i];
+                            if (sys_flat.has(src_key))
+                                mat_params[sys_aliases[i + 1]] = sys_flat[src_key];
+                        }
+                    }
+                    if (!em_vars.is_empty())
+                        mat_params.merge(em_vars, true);
+                    if (!em_cache.is_empty())
+                        mat_params.merge(em_cache, true);
+                    if (!curves.is_empty())
+                        mat_params.merge(curves, true);
+                }
+            }
             for (int r = 0; r < renderers.size(); ++r) {
                 if (rebind_vol && !vols.is_empty())
                     NBNativeRendererGeometry::bind_renderer_volumes(renderers[r], vols);
-                NBNativeRendererGeometry::bind_renderer_material_parameters(renderers[r], mat_params);
+                if (any_bindings)
+                    NBNativeRendererGeometry::bind_renderer_material_parameters(renderers[r], mat_params);
             }
         }
     }
@@ -1960,7 +2180,18 @@ void NBNativeEffectController::run_gpu(Node *player, Dictionary emitter, double 
         NBNativeParticleView::clear_particles(emitter);
         return;
     }
-    if(resident_only) return;
+    if(resident_only) {
+        Ref<NBNativeVMReaders> readers = player->get("_particle_readers");
+        if (readers.is_valid() && readers->has_readers()) {
+            Ref<NBNativeGPUParticleBuffer> gbuf = emitter.get("gpu_buffer", Variant());
+            if (gbuf.is_valid()) {
+                Dictionary snap = gbuf->snapshot();
+                Array pts = snap.get("particles", Array());
+                readers->publish_gpu(emitter_name(emitter), pts, emitter);
+            }
+        }
+        return;
+    }
     Array particles = emitter["particles"];
     std::vector<Dictionary> rows;
     for (int n = 0; n < particles.size(); ++n) {
@@ -1975,5 +2206,8 @@ void NBNativeEffectController::run_gpu(Node *player, Dictionary emitter, double 
     for (auto &row : rows)
         survivors.append(row);
     emitter["particles"] = survivors;
+    Ref<NBNativeVMReaders> readers = player->get("_particle_readers");
+    if (readers.is_valid() && readers->has_readers())
+        readers->publish_gpu(emitter_name(emitter), survivors, emitter);
 }
 } // namespace godot

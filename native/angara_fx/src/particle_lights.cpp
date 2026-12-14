@@ -18,6 +18,20 @@ const char *BINDINGS[][3] = {{"position", "PositionBinding", "position"},
 Variant input(const Ref<Resource> &renderer, const String &key) {
     return NBNativeRendererFilter::input(renderer, key);
 }
+bool normalize_niagara_bool(const Variant &v, bool &out) {
+    if (v.get_type() == Variant::BOOL) {
+        out = bool(v);
+        return true;
+    }
+    if (v.get_type() == Variant::INT) {
+        int64_t iv = int64_t(v);
+        if (iv == 0 || iv == -1 || iv == 1) {
+            out = (iv != 0);
+            return true;
+        }
+    }
+    return false;
+}
 } // namespace
 void NBNativeParticleLights::_bind_methods() {
     ClassDB::bind_static_method("NBNativeParticleLights", D_METHOD("_number", "value"),
@@ -242,16 +256,21 @@ Dictionary NBNativeParticleLights::generate(const Dictionary &c, const Array &pa
     String parameter = c["renderer_enabled_parameter"];
     Variant enabled =
         parameter != "" && parameter != "None" ? parameters.get(parameter, true) : Variant(true);
-    if (enabled.get_type() != Variant::BOOL) {
+    bool enabled_flag = true;
+    if (!normalize_niagara_bool(enabled, enabled_flag)) {
         errors.append("Light renderer enable parameter must be boolean.");
         return result;
     }
-    if (!bool(enabled))
+    if (!enabled_flag)
         return result;
     Dictionary defaults = Dictionary(c["defaults"]).duplicate(), bindings = c["bindings"];
     for (auto &pair : BINDINGS) {
         Dictionary binding = bindings[pair[0]];
-        defaults[pair[0]] = parameters.get(binding["parameter"], defaults[pair[0]]);
+        Variant val = parameters.get(binding["parameter"], defaults[pair[0]]);
+        bool bval = false;
+        if (String(binding["type"]) == "bool" && normalize_niagara_bool(val, bval))
+            val = bval;
+        defaults[pair[0]] = val;
         if (!typed(defaults[pair[0]], binding["type"]))
             errors.append(String("Invalid renderer-bound light parameter: ") + String(binding["parameter"]));
     }
@@ -335,11 +354,12 @@ Dictionary NBNativeParticleLights::generate_resident(const Dictionary &c,
     String parameter = c["renderer_enabled_parameter"];
     Variant enabled =
         parameter != "" && parameter != "None" ? parameters.get(parameter, true) : Variant(true);
-    if (enabled.get_type() != Variant::BOOL) {
+    bool enabled_flag = true;
+    if (!normalize_niagara_bool(enabled, enabled_flag)) {
         errors.append("Light renderer enable parameter must be boolean.");
         return result;
     }
-    if (!bool(enabled))
+    if (!enabled_flag)
         return result;
     Dictionary defaults = c["defaults"], bindings = c["bindings"];
     struct BoundSlot {
@@ -354,7 +374,11 @@ Dictionary NBNativeParticleLights::generate_resident(const Dictionary &c,
         const auto &pair = BINDINGS[k];
         Dictionary binding = bindings[pair[0]];
         slots[k].type = binding["type"];
-        slots[k].default_value = parameters.get(binding["parameter"], defaults[pair[0]]);
+        Variant val = parameters.get(binding["parameter"], defaults[pair[0]]);
+        bool bval = false;
+        if (slots[k].type == "bool" && normalize_niagara_bool(val, bval))
+            val = bval;
+        slots[k].default_value = val;
         if (!typed(slots[k].default_value, slots[k].type))
             errors.append(String("Invalid renderer-bound light parameter: ") + String(binding["parameter"]));
         slots[k].from_particle = bool(binding["particle"]) && bool(binding["exists"]);

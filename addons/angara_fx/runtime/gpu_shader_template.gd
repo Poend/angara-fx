@@ -22,7 +22,8 @@ struct Particle {
  vec3 mesh_scale; vec3 initial_mesh_scale; vec3 mesh_scale_factor; float mesh_index;
  vec4 mesh_orientation; vec4 initial_mesh_orientation; vec4 initial_rotation;
  vec3 initial_position; vec3 birth_origin; bool first_frame;
- bool spawned_this_dispatch;
+ bool spawned_this_dispatch; bool aero_pivot_enabled; vec3 aero_pivot;
+ vec3 spawn_info;
  vec2 spawn_execution; vec2 update_execution; vec2 execution;
  vec4 cache[16];
  /*NB_ATTRIBUTE_FIELDS*/
@@ -74,6 +75,7 @@ vec3 nb_ue_cone(float cosine_sample,float azimuth,vec3 axis,float speed) {
  return rotated*speed;
 }
 vec3 nb_unit(vec3 v) { float s=length(v); return s>0.0 ? v/s : vec3(0.0); }
+float nb_wave_phase(float angle, float period) { return abs(period)>0.000001 ? angle*(6.28318530718/period) : 0.0; }
 float nb_age(Particle p) { return p.normalized_age; }
 vec3 nb_owner_scale(Particle p,bool spawning) {
  mat3 linear=spawning ? p.birth_linear : mat3(params.data[1].xyz,params.data[2].xyz,params.data[3].xyz);
@@ -153,7 +155,7 @@ vec3 nb_cone(inout Particle p,float angle,float inner_angle,vec3 axis,float spee
  return direction*speed;
 }
 Particle nb_load(uint base) {
- Particle p;
+ Particle p; p.aero_pivot_enabled=false; p.aero_pivot=vec3(0);
  p.position=particles.data[base].xyz; p.age=particles.data[base].w;
  p.velocity=particles.data[base+1].xyz; p.lifetime=particles.data[base+1].w;
  p.alignment=particles.data[base+2].xyz; p.rotation=particles.data[base+2].w;
@@ -219,10 +221,15 @@ void main() {
  uint base=index*/*NB_STRIDE*/; Particle p=nb_load(base);
  bool newborn=p.alive<0.0;
  p.spawned_this_dispatch=newborn;
+ p.spawn_info=newborn?particles.data[base+47].xyz:vec3(0);
  if(newborn) { p.alive=1.0; nb_spawn(p,0.0,p.birth_time); p.initial_mesh_scale=p.mesh_scale; p.initial_mesh_orientation=p.mesh_orientation; p.initial_position=p.position; p.initial_color=p.color; p.initial_size=p.size; /*NB_ATTRIBUTE_INITIAL*/ }
  float frame_delta=params.data[0].x; float time=params.data[0].y;
  if(frame_delta>0.0 /*NB_BIRTH_UPDATE*/) {
-  float dt=clamp(time-p.birth_time,0.0,frame_delta);
+  float dt=frame_delta;
+  if(newborn) {
+   float spawn_time=p.spawn_info.x+p.spawn_info.y*p.spawn_execution.x;
+   dt=p.spawn_info.z==1.0?frame_delta-spawn_time:clamp(time-p.birth_time,0.0,frame_delta);
+  }
   p.force=vec3(0); p.drag=0.0; p.rotational_drag=0.0;
   p.ignore_mass=true; p.advection=vec3(0); p.size_factor=vec2(1); p.mesh_scale_factor=vec3(1);
   p.execution=newborn?p.spawn_execution:p.update_execution;

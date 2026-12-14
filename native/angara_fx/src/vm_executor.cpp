@@ -2514,6 +2514,24 @@ bool NBNativeVMExecutor::prepare_pod_job_pure_worker(
     return true;
 }
 
+// Only prepared CPU comparison jobs may replace the local initial state.
+bool NBNativeVMExecutor::bind_batch_state(NBVMPodJob &job, const Dictionary &record) {
+    if (!job.use_inline_random || job.count <= 0 || job.capacity <= 0 ||
+        record.get("instances", Variant()) != Variant(job.count) ||
+        record.get("max_instances_per_chunk", Variant()) != Variant(job.capacity) ||
+        record.get("words", Variant()).get_type() != Variant::ARRAY ||
+        record.get("counters", Variant()).get_type() != Variant::ARRAY)
+        return false;
+    Ref<NBNativeVMRandom> captured;
+    captured.instantiate();
+    if (!captured->configure(record["words"], record["counters"]))
+        return false;
+    job.retained_random = captured;
+    job.random = captured.ptr();
+    job.use_inline_random = false;
+    return true;
+}
+
 void NBNativeVMExecutor::run_pod_job(NBVMPodJob &job) {
     const NBNativeVMExecutor &exec = *job.executor;
     const int count = job.count;

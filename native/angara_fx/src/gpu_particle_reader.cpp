@@ -17,7 +17,7 @@ Dictionary lower(const String &body, const String &map, const String &alias) {
     const auto declaration = pattern("^(int|bool|float3|float) (\\w+)(?: = (.+))?$");
     const auto assignment = pattern("^([\\w.]+) = (.+)$");
     const auto fetch =
-        pattern("^GetVectorByIndex_(\\w+)_Attribute(Position|Velocity)\\(([\\w.]+), (\\w+), (\\w+)\\)$");
+        pattern("^GetVectorByIndex_(\\w+)_Attribute(Position|Velocity|SampledVelocity|SampledPosition|Scale)\\(([\\w.]+), (\\w+), (\\w+)\\)$");
     const auto token =
         pattern("[A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)*|(?:[0-9]*\\.)?[0-9]+(?:[eE][+-]?[0-9]+)?|[,+*/()-]");
     Dictionary locals, types, pins, row, integer_literals;
@@ -32,10 +32,12 @@ Dictionary lower(const String &body, const String &map, const String &alias) {
             return String(locals[base]) + tail;
         }
         const String context = "Context." + map + ".";
-        if (name == context + String("Particles.Position"))
+        if (name == context + String("Particles.Position") || name == context + String("Particles.SampledPosition"))
             return "p.position";
-        if (name == context + String("Particles.Velocity"))
+        if (name == context + String("Particles.Velocity") || name == context + String("Particles.SampledVelocity"))
             return "p.velocity";
+        if (name == context + String("Particles.Scale"))
+            return "p.mesh_scale";
         const String prefix = context + alias + ".";
         if (!target && name.begins_with(prefix)) {
             String pin = name.trim_prefix(prefix);
@@ -193,20 +195,34 @@ String pack(const Array &columns, const Array &emitters, PackedByteArray &packet
     for (int i = 0; i < columns.size(); ++i) {
         Dictionary column = columns[i];
         String source = column["source"], attr = column["attribute"];
+        bool emitter_found = false;
         if (!views.has(source)) {
             for (int n = 0; n < emitters.size(); ++n) {
                 Dictionary emitter = emitters[n];
                 Ref<Resource> asset = Dictionary(emitter["plan"])["source"];
                 if (asset->get("display_name") == Variant(source)) {
+                    emitter_found = true;
                     views[source] = NBNativeParticleView::for_emitter(emitter);
                     break;
                 }
             }
+        } else {
+            emitter_found = true;
         }
         Ref<NBNativeParticleView> view = views.get(source, Variant());
-        if (view.is_null() || !view->get_errors().is_empty())
+        if (view.is_null()) {
+            if (!emitter_found)
+                return "Missing particle reader source: " + source;
+            int32_t offset = int32_t(packet.size() / 16);
+            int32_t header[4] = {offset, 0, 0, 0};
+            std::memcpy(packet.ptrw() + i * 16, header, sizeof(header));
+            continue;
+        }
+        if (!view->get_errors().is_empty())
             return "Missing particle reader source: " + source;
-        int64_t handle = bool(column["has_attribute"]) ? view->field_handle(attr.to_lower()) : -1;
+        String field_key = attr == "Previous.Position" ? String("presolve_position") : attr.to_lower();
+        int64_t handle = bool(column["has_attribute"]) ? view->field_handle(field_key) : -1;
+        int64_t age_handle = (attr == "Position") ? view->field_handle("age") : -1;
         int64_t count = handle < 0 ? 0 : view->get_count(), offset = packet.size() / 16, first = 0;
         if (column.has("fixed_index")) {
             int64_t index = column["fixed_index"];
@@ -220,7 +236,8 @@ String pack(const Array &columns, const Array &emitters, PackedByteArray &packet
         auto *data = packet.ptrw() + offset * 16;
         for (int64_t j = 0; j < count; ++j) {
             Vector3 v = view->read_native<Vector3>(handle, first + j);
-            float value[4] = {v.x, v.y, v.z, 0.f};
+            float age_val = age_handle >= 0 ? float(view->read_native<double>(age_handle, first + j)) : 0.f;
+            float value[4] = {v.x, v.y, v.z, age_val};
             std::memcpy(data + j * 16, value, sizeof(value));
         }
     }

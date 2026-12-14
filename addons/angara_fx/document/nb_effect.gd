@@ -32,6 +32,14 @@ extends "res://addons/angara_fx/document/source_backed_resource.gd"
 	set(value): _set_source_field(&"source_baseline", value)
 @export var unknown_source: Array[Dictionary] = []
 
+var _edit_revision: int = 0
+
+func _init() -> void:
+	changed.connect(_bump_edit_revision)
+
+func _bump_edit_revision() -> void:
+	_edit_revision += 1
+
 func get_stage(key: String) -> Resource:
 	return NBNativeDocument.find(stages,"stage_name",key)
 

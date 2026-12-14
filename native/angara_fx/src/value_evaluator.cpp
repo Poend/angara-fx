@@ -1,6 +1,8 @@
 #include "value_evaluator.h"
 #include "curve_evaluator.h"
+#include "module_math.h"
 #include "user_parameters.h"
+#include <godot_cpp/classes/json.hpp>
 #include <godot_cpp/classes/random_number_generator.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
@@ -91,6 +93,7 @@ double NBNativeSourceRandom::range(double lo, double hi, double r) {
 Variant NBNativeSourceRandom::sample(const Dictionary &call, const Variant &minimum, const Variant &maximum,
                                      int64_t unique, int64_t seed, bool integer,
                                      const Dictionary &parameters) {
+    const int64_t emitter_seed = seed;
     if (bool(call.get("verified_seed1_emitter", false))) unique = seed;
     seed = call.get("verified_seed3_constant", seed);
     if (bool(call.get("verified_instance_seed", false)))
@@ -105,6 +108,8 @@ Variant NBNativeSourceRandom::sample(const Dictionary &call, const Variant &mini
             s2 = call.get("verified_seed2_constant", call.get("call_id", Variant()).get_type() != Variant::NIL
                                                          ? call["call_id"]
                                                          : Variant(0));
+    if (bool(call.get("verified_seed2_emitter", false)))
+        s2 = emitter_seed;
     if (bool(call.get("verified_tick_seed", false)))
         s2 = parameters.get("Engine.System.TickCount", 0);
     return sample_seeded(minimum, maximum, Vector3i(int32_t(s1), int32_t(s2), int32_t(seed)),
@@ -250,8 +255,26 @@ Dictionary NBNativeValues::resolve_curve(Variant value, const Dictionary &contex
         Dictionary d = value;
         if (d.get("kind", "") == Variant("reference")) {
             Variant resolved;
-            value = NBNativeUserParameters::lookup_user_parameter(context, name_of(d), resolved) ? resolved : Variant();
+            String ref_name = name_of(d);
+            if (NBNativeUserParameters::lookup_user_parameter(context, ref_name, resolved))
+                value = resolved;
+            else if (context.has(ref_name))
+                value = context[ref_name];
+            else
+                value = Variant();
         }
+    }
+    if (value.get_type() == Variant::STRING) {
+        String s = String(value).strip_edges();
+        if (s.begins_with("{")) {
+            String di_type = (s.contains("RedCurve") || s.contains("GreenCurve") || s.contains("BlueCurve"))
+                                 ? "DI<ColorCurve>"
+                                 : "DI<Curve>";
+            Variant prep = NBNativeCurves::prepare(s, di_type);
+            if (prep.get_type() == Variant::DICTIONARY)
+                return prep;
+        }
+        return Dictionary();
     }
     if (value.get_type() != Variant::DICTIONARY)
         return Dictionary();
@@ -367,6 +390,18 @@ Variant NBNativeValues::evaluate_depth(const Variant &value, const Dictionary &c
         Variant resolved;
         if (NBNativeUserParameters::lookup_user_parameter(context, name, resolved))
             return resolved;
+        if (name == "Engine.System.Age" && context.has("System.Age"))
+            return context["System.Age"];
+        if (name == "Particles.RotationalInertia")
+            return 1.0;
+        if (name == "Particles.RotationalVelocity" || name == "Transient.PhysicsRotationalForce")
+            return Vector3();
+        if (name == "Particles.ShapeLocation.ShapePosition" || name == "StackContext.ShapeLocation.ShapePosition")
+            return context.get("Particles.Position", Vector3());
+        if (name == "Particles.Initial.Velocity")
+            return context.get("Particles.Velocity", Vector3());
+        if (name == "Output.SampleParticlesFromOtherEmitter.SampledVelocity")
+            return context.get(name, context.get("Particles.Velocity", Vector3()));
         return name;
     }
     if (kind == "curve")
@@ -473,10 +508,56 @@ Variant NBNativeValues::evaluate_depth(const Variant &value, const Dictionary &c
         return NBNativeCurves::sample_vector3(curve, time) *
                vector3(eval("ScaleCurve", Vector3(1, 1, 1), "/scale"));
     }
+    if (name == "SelectLinearColorFromArray") {
+        Variant raw_arr = argument("ColorSelectionArray");
+        Array color_data;
+        if (raw_arr.get_type() == Variant::STRING) {
+            Variant parsed = JSON::parse_string(String(raw_arr));
+            if (parsed.get_type() == Variant::DICTIONARY)
+                color_data = Dictionary(parsed).get("ColorData", Array());
+        } else if (raw_arr.get_type() == Variant::DICTIONARY) {
+            color_data = Dictionary(raw_arr).get("ColorData", Array());
+        } else if (raw_arr.get_type() == Variant::ARRAY) {
+            color_data = raw_arr;
+        }
+        int n = int(color_data.size());
+        if (n <= 0)
+            return Color(1, 1, 1, 1);
+        auto get_col = [&](int idx) -> Color {
+            idx = std::clamp(idx, 0, n - 1);
+            Variant item = color_data[idx];
+            if (item.get_type() == Variant::DICTIONARY) {
+                Dictionary cd = item;
+                return Color(double(cd.get("r", cd.get("R", 1.0))),
+                             double(cd.get("g", cd.get("G", 1.0))),
+                             double(cd.get("b", cd.get("B", 1.0))),
+                             double(cd.get("a", cd.get("A", 1.0))));
+            }
+            return color(item, Color(1, 1, 1, 1));
+        };
+        if (n == 1)
+            return get_col(0);
+        String sampling_mode = enum_name(argument("ArraySamplingMode", "Interpolate"));
+        if (sampling_mode == "SelectByIndex" || sampling_mode == "Index")
+            return get_col(int(eval("Index", 0, "/index")));
+        bool norm_interp = bool(argument("NormalizedInterpolation", true));
+        double interp = double(eval("Interpolation", 0.0, "/interpolation"));
+        double t = norm_interp ? std::clamp(interp, 0.0, 1.0) * double(n - 1)
+                               : std::clamp(interp, 0.0, double(n - 1));
+        int i0 = std::clamp(int(std::floor(t)), 0, n - 2);
+        double frac = std::clamp(t - double(i0), 0.0, 1.0);
+        Color c0 = get_col(i0), c1 = get_col(i0 + 1);
+        return Color(c0.r + (c1.r - c0.r) * frac, c0.g + (c1.g - c0.g) * frac,
+                     c0.b + (c1.b - c0.b) * frac, c0.a + (c1.a - c0.a) * frac);
+    }
     if (name == "VectorFromFloat")
         return Vector3(1, 1, 1) * double(eval("Value", 1., "/value"));
     if (name == "Vector2DFromFloat")
         return Vector2(1, 1) * double(eval("Value", 1., "/value"));
+    if (name == "ModuloFloat") {
+        double a = eval("A", 0., "/a"), b = eval("B", 1., "/b");
+        return std::abs(b) > 1e-8 ? std::fmod(a, b) : 0.;
+    }
     if (name == "Add_Float" || name == "Multiply_Float") {
         double fallback = name == "Add_Float" ? 0. : 1., a = eval("A", fallback, "/a"),
                b = eval("B", fallback, "/b");
@@ -534,17 +615,148 @@ Variant NBNativeValues::evaluate_depth(const Variant &value, const Dictionary &c
                     : double(eval(has_false ? "FalseFloat" : "FalseValue", 0., has_false ? "/falsefloat" : "/falsevalue"));
     }
     if (name == "LerpLinearColors") {
-        Color a = color(eval("A", Color(1, 1, 1, 1), "/a")), b = color(eval("B", Color(1, 1, 1, 1), "/b"));
-        double alpha = eval("Alpha", 0.5, "/alpha");
+        bool has_start = argument("StartColor", Variant()).get_type() != Variant::NIL;
+        bool has_end = argument("EndColor", Variant()).get_type() != Variant::NIL;
+        bool has_factor = argument("LerpFactor", Variant()).get_type() != Variant::NIL;
+        Color a = color(eval(has_start ? "StartColor" : "A", Color(1, 1, 1, 1), has_start ? "/startcolor" : "/a"));
+        Color b = color(eval(has_end ? "EndColor" : "B", Color(1, 1, 1, 1), has_end ? "/endcolor" : "/b"));
+        double alpha = eval(has_factor ? "LerpFactor" : "Alpha", 0.5, has_factor ? "/lerpfactor" : "/alpha");
         return a.lerp(b, alpha);
     }
     if (name == "HueShiftLinearColor" || name == "HueShiftLinearColor@1.0") {
-        Color c = color(eval("Color", Color(1, 1, 1, 1), "/color"));
-        double angle = double(eval("HueShift", 0., "/hueshift")) * 6.283185307179586;
-        double cs = std::cos(angle), sn = std::sin(angle);
-        Vector3 rgb(c.r, c.g, c.b), k(0.57735027, 0.57735027, 0.57735027);
-        Vector3 r = rgb * cs + k.cross(rgb) * sn + k * k.dot(rgb) * (1.0 - cs);
-        return Color(r.x, r.y, r.z, c.a);
+        bool has_lc = argument("LinearColor", Variant()).get_type() != Variant::NIL;
+        bool has_hue = argument("Hue", Variant()).get_type() != Variant::NIL;
+        Color c = color(eval(has_lc ? "LinearColor" : "Color", Color(1, 1, 1, 1), has_lc ? "/linearcolor" : "/color"));
+        double hue = double(eval(has_hue ? "Hue" : "HueShift", 0., has_hue ? "/hue" : "/hueshift"));
+        double sat = double(eval("Saturation", 1., "/saturation"));
+        double val = double(eval("Value", 1., "/value"));
+        return NBNativeLinearColor::hue_shift(c, hue, sat, val);
+    }
+    if (name == "NormalizeDistanceRange") {
+        Vector3 start_p = vector3(eval("StartPosition", Vector3(), "/startposition"));
+        Vector3 end_p = vector3(eval("EndPosition", context.get("Particles.Position", Vector3()), "/endposition"));
+        double dist = std::max(double(eval("Distance", 100.0, "/distance")), 0.0001);
+        double t = std::clamp((end_p - start_p).length() / dist, 0.0, 1.0);
+        return bool(eval("InvertNormalizedRange", false, "/invertnormalizedrange")) ? (1.0 - t) : t;
+    }
+    // UE 5.8 names the vector pin InputPosition. Older graphs use Vector.
+    if (name == "ConvertVectorToPosition" && argument("InputPosition").get_type() != Variant::NIL)
+        return vector3(eval("InputPosition", Vector3(), "/inputposition"));
+    if (name == "ConvertVectorToPosition")
+        return vector3(eval("Vector", Vector3(), "/vector"));
+    if (name == "ConvertPositionToVector" && argument("InputPosition").get_type() != Variant::NIL)
+        return vector3(eval("InputPosition", Vector3(), "/input_position"));
+    if (name == "ConvertPositionToVector")
+        return vector3(eval("Position", Vector3(), "/position"));
+    if (name == "Sine" || name == "Cosine") {
+        String pin = argument("NormalizedAngle").get_type() != Variant::NIL ? "NormalizedAngle" :
+                     argument("Input").get_type() != Variant::NIL ? String("Input") : name + "Input";
+        double x = eval(pin, 0.0, "/" + pin.to_lower());
+        double period = eval("Period", 1.0, "/period");
+        double scale = eval("Scale", 1.0, "/scale");
+        double bias = eval("Bias", 0.0, "/bias");
+        double phase = std::abs(period) > 1e-6 ? x * (6.283185307179586 / period) : 0.0;
+        return (name == "Sine" ? std::sin(phase) : std::cos(phase)) * scale + bias;
+    }
+    if (name == "Multiply_Vector2D") {
+        Vector2 a = vector2(eval("A", Vector2(1, 1), "/a"), Vector2(1, 1));
+        Vector2 b = vector2(eval("B", Vector2(1, 1), "/b"), Vector2(1, 1));
+        return Vector2(a.x * b.x, a.y * b.y);
+    }
+    if (name == "MakeIntFromFloat") {
+        double v = double(eval("Float", 0.0, "/float"));
+        String mode = enum_name(argument("ConversionMode", "Truncate"));
+        if (mode == "Floor") return int64_t(std::floor(v));
+        if (mode == "Ceil") return int64_t(std::ceil(v));
+        if (mode == "Round") return int64_t(std::round(v));
+        return int64_t(std::trunc(v));
+    }
+    if (name == "MakeFloatFromInt") {
+        bool has_int = argument("Int", Variant()).get_type() != Variant::NIL;
+        return double(eval(has_int ? "Int" : "Integer", 0, has_int ? "/int" : "/integer"));
+    }
+    if (name == "Boolean_OrOperation")
+        return bool(eval("A", false, "/a")) || bool(eval("B", false, "/b"));
+    if (name == "Boolean_AndOperation")
+        return bool(eval("A", false, "/a")) && bool(eval("B", false, "/b"));
+    if (name == "Boolean_XorOperation")
+        return bool(eval("A", false, "/a")) != bool(eval("B", false, "/b"));
+    if (name == "Boolean_NotOperation") {
+        bool has_a = argument("A", Variant()).get_type() != Variant::NIL;
+        return !bool(eval(has_a ? "A" : "Boolean", false, has_a ? "/a" : "/boolean"));
+    }
+    if (name == "v2/SetBoolByFloatComparison" || name == "SetBoolByFloatComparison") {
+        bool has_ia = argument("InputA", Variant()).get_type() != Variant::NIL;
+        bool has_ib = argument("InputB", Variant()).get_type() != Variant::NIL;
+        double a = double(eval(has_ia ? "InputA" : "A", 0.0, "/a"));
+        double b = double(eval(has_ib ? "InputB" : "B", 0.0, "/b"));
+        Variant cmp_arg = argument("ComparisonType", Variant());
+        if (cmp_arg.get_type() == Variant::NIL)
+            cmp_arg = argument("Comparison", "GreaterThan");
+        String cmp = enum_name(cmp_arg).to_lower();
+        if (cmp.contains("greater") && cmp.contains("equal")) return a >= b;
+        if (cmp.contains("less") && cmp.contains("equal")) return a <= b;
+        if (cmp.contains("less")) return a < b;
+        if (cmp.contains("not") && cmp.contains("equal")) return a != b;
+        if (cmp.contains("equal")) return a == b;
+        return a > b;
+    }
+    if (name == "MakeQuatFromAxisAngle") {
+        Vector3 ax = vector3(eval("Axis", Vector3(0, 0, 1), "/axis"));
+        bool has_ang = argument("Angle", Variant()).get_type() != Variant::NIL;
+        double deg = double(eval(has_ang ? "Angle" : "AngleDegrees", 0.0, "/angle"));
+        Vector3 n = ax.length_squared() > 1e-10 ? ax.normalized() : Vector3(0, 0, 1);
+        double hr = Math::deg_to_rad(deg) * 0.5;
+        return Quaternion(n.x * std::sin(hr), n.y * std::sin(hr), n.z * std::sin(hr), std::cos(hr));
+    }
+    if (name == "RandomRangeLinearColor") {
+        Dictionary cache = context.get("cache", Dictionary());
+        bool cached = enum_name(argument("EvaluationType", "")) == "SpawnOnly";
+        if (cached && cache.has(path) && !context.has("source_rng"))
+            return cache[path];
+        bool has_min = argument("Minimum", Variant()).get_type() != Variant::NIL;
+        bool has_max = argument("Maximum", Variant()).get_type() != Variant::NIL;
+        Color lo = color(eval(has_min ? "Minimum" : "Min", Color(0, 0, 0, 1), "/min"));
+        Color hi = color(eval(has_max ? "Maximum" : "Max", Color(1, 1, 1, 1), "/max"));
+        String channel_mode = enum_name(argument("ColorChannelMode", "Independent"));
+        Object *obj = context.get("rng", Variant());
+        RandomNumberGenerator *rng = Object::cast_to<RandomNumberGenerator>(obj);
+        Color result;
+        if (!rng) {
+            result = lo.lerp(hi, 0.5f);
+        } else if (channel_mode == "LinkAll") {
+            float t = rng->randf();
+            result = Color(Math::lerp(lo.r, hi.r, t), Math::lerp(lo.g, hi.g, t),
+                           Math::lerp(lo.b, hi.b, t), Math::lerp(lo.a, hi.a, t));
+        } else if (channel_mode == "LinkRGB/LinkA" || channel_mode == "LinkRGB") {
+            float t_rgb = rng->randf();
+            float t_a = rng->randf();
+            result = Color(Math::lerp(lo.r, hi.r, t_rgb), Math::lerp(lo.g, hi.g, t_rgb),
+                           Math::lerp(lo.b, hi.b, t_rgb), Math::lerp(lo.a, hi.a, t_a));
+        } else {
+            result = Color(rng->randf_range(lo.r, hi.r), rng->randf_range(lo.g, hi.g),
+                           rng->randf_range(lo.b, hi.b), rng->randf_range(lo.a, hi.a));
+        }
+        if (cached)
+            cache[path] = result;
+        return result;
+    }
+    if (name == "SimulationPosition") {
+        return vector3(context.get("Engine.Emitter.SimulationPosition", Vector3()));
+    }
+    if (name == "CrossProduct") {
+        bool has_va = argument("VectorA", Variant()).get_type() != Variant::NIL;
+        bool has_vb = argument("VectorB", Variant()).get_type() != Variant::NIL;
+        Vector3 a = vector3(eval(has_va ? "VectorA" : "A", Vector3(1, 0, 0), "/a"));
+        Vector3 b = vector3(eval(has_vb ? "VectorB" : "B", Vector3(0, 0, 1), "/b"));
+        if (bool(eval("NormalizeIncomingVectors", false, "/norm_in"))) {
+            if (a.length_squared() > 1e-10) a = a.normalized();
+            if (b.length_squared() > 1e-10) b = b.normalized();
+        }
+        Vector3 c = a.cross(b);
+        if (bool(eval("NormalizeOutput", false, "/norm_out")) && c.length_squared() > 1e-10)
+            c = c.normalized();
+        return c;
     }
     return Variant();
 }

@@ -26,7 +26,9 @@ class Compiler {
     static Variant input(const Ref<Resource> &object, const String &key, const Variant &fallback = Variant());
     static String mode(const Ref<Resource> &object, const String &key, const Variant &fallback = Variant());
     static void issue(Dictionary result, const Ref<Resource> &emitter, const Ref<Resource> &operation,
-                      const String &severity, const String &message);
+                      const String &severity, const String &message, const String &code = String(),
+                      const String &scope = String(), const String &source_condition = String());
+    static void stamp_diagnostic_ids(Dictionary result, const String &source_system);
     Dictionary parameters(const Ref<Resource> &effect, const Dictionary &overrides) const;
     Dictionary compile(const Ref<Resource> &effect, Dictionary parameters, Dictionary options) const;
     int64_t dynamic_mask(const Dictionary &plan, const Ref<Resource> &renderer) const;
@@ -50,6 +52,7 @@ class Compiler {
                                      const Dictionary &parameters, const Dictionary &layout) const;
     TypedArray<String> written_errors(const Ref<Resource> &renderer, const Dictionary &layout) const;
     static Dictionary spawn_order(const Ref<Resource> &emitter);
+    static Dictionary baseline_diff(const Ref<Resource> &effect, const Ref<Resource> &emitter);
     static Vector3 mesh_scale(const Ref<Resource> &emitter);
     Dictionary mesh_renderer(const Ref<Resource> &renderer, const Dictionary &parameters, Dictionary result,
                              const Ref<Resource> &emitter) const;

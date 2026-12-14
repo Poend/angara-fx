@@ -1,4 +1,7 @@
+#include "data_interfaces.h"
+#include "value_evaluator.h"
 #include "gpu_backend.h"
+#include "vm_program.h"
 #include "builtin_compute.h"
 #include <godot_cpp/classes/resource_loader.hpp>
 #include "gpu_buffers.h"
@@ -19,6 +22,36 @@
 #include <mutex>
 #include <unordered_map>
 namespace godot {
+// NiagaraGpuComputeDispatch adds submitted births immediately. A count readback
+// retires only deaths since the previous submission. Model the two outstanding
+// frames of the fixed-step render pipeline without delaying the actual rows.
+void NBNativeVMReaders::publish_gpu(const String &name, const Array &particles, Dictionary emitter) {
+    const int64_t submitted = int64_t(emitter.get("emitted", 0));
+    const int64_t last = int64_t(emitter.get("_reader_submitted", 0));
+    const int64_t live = particles.size();
+    const int64_t births = submitted >= last ? submitted - last : submitted;
+    const int64_t before = submitted >= last ? int64_t(emitter.get("_reader_live", 0)) : 0;
+    const int64_t pending = submitted >= last ? int64_t(emitter.get("_reader_deaths", 0)) : 0;
+    const int64_t deaths = std::max<int64_t>(0, before + births - live);
+    const int64_t estimate = live + pending + deaths;
+    emitter["_reader_submitted"] = submitted;
+    emitter["_reader_live"] = live;
+    emitter["_reader_deaths"] = deaths;
+    emitter["_reader_estimate"] = estimate;
+    if (has_meta("_nb_reader_probe")) {
+        Dictionary probe = get_meta("_nb_reader_probe");
+        probe[String("gpu/") + name] = Array::make(submitted, live, pending, deaths, estimate);
+        Object *gpu = emitter.get("gpu", Variant());
+        if (const auto *backend = Object::cast_to<NBNativeGPUBackend>(gpu))
+            probe[String("gpu_generation/") + name] = Array::make(frame_generation,
+                backend->get_dispatch_count(), backend->get_last_source_dispatch_counter(),
+                int64_t(backend->get_persistent_generation()));
+    }
+    publish(name, particles, Ref<NBNativeVMIDs>(), int(births));
+    Dictionary frame = current[name];
+    frame["gpu_estimate"] = estimate;
+}
+
 namespace {
 std::atomic<uint32_t> source_counter{0};
 std::mutex shared_local_rd_mutex;
@@ -293,10 +326,20 @@ bool NBNativeGPUBackend::configure(const Dictionary &compiled, bool defer_local)
         return false;
     }
     Dictionary grid_program = program.get("grid_stages", Dictionary());
+    spline_header_slot = distance_header_slot = mesh_header_slot = -1;
+    Array definitions = program.get("parameters", Array());
+    for (int i = 0; i < definitions.size(); ++i)
+        if (Dictionary(definitions[i]).get("name", "") == Variant("_NB.SplinePacket"))
+            spline_header_slot = 8 + i;
+        else if (Dictionary(definitions[i]).get("name", "") == Variant("_NB.DFGrid"))
+            distance_header_slot = 8 + i;
+        else if (Dictionary(definitions[i]).get("name", "") == Variant("_NB.StaticMeshPacket"))
+            mesh_header_slot = 8 + i;
     particle_reader_columns = program.get("reader_columns", Array());
     grid_parameter_layouts.clear();
     positive_grid_parameters.clear();
     gas3d_program = Dictionary();
+    source_grid_reset = true;
     if (bool(grid_program.get("gas3d", false))) {
         gas3d_program = grid_program;
         published_grids.instantiate();
@@ -481,8 +524,10 @@ bool NBNativeGPUBackend::run(const Array &values, double delta, double time, dou
             phase_start = now;
         }
     };
-    if (values.is_empty())
+    if (values.is_empty()) {
+        if (delta > 0.) last_source_dispatch_counter = reserve_source_dispatches(1);
         return true;
+    }
     if (!ensure_local()) return false;
     int64_t started = Time::get_singleton()->get_ticks_usec();
     if (values.size() > capacity && !resize(values.size() * 2))
@@ -535,6 +580,45 @@ PackedByteArray NBNativeGPUBackend::dispatch_bytes(const PackedByteArray &upload
     uint32_t counter = reserve_source_dispatches(1);
     last_source_dispatch_counter = counter;
     Dictionary parameters = user_values.duplicate();
+    if (spline_header_slot >= 0 && parameters.has("User.Spline")) {
+        const Variant spline = parameters["User.Spline"];
+        Object *host = spline.get_validated_object();
+        parameters["_NB.SplineData"] = NBNativeDataInterfaces::spline_packet(host).to_byte_array();
+    }
+    if (distance_header_slot >= 0) {
+        // A2: Optional scene DF receiver plane normal/offset (UE cm); zero normal = empty world branch.
+        if (parameters.has("User.DistanceFieldSurfaceNormal")) {
+            Vector3 nrm = NBNativeValues::vector3(parameters["User.DistanceFieldSurfaceNormal"], Vector3());
+            parameters["_NB.DFPlaneNormal"] = nrm.length_squared() > 1e-6 ? nrm.normalized() : Vector3();
+            parameters["_NB.DFPlaneOffset"] = double(parameters.get("User.DistanceFieldSurfaceOffset", 0.0));
+        } else if (!parameters.has("_NB.DFPlaneNormal")) {
+            parameters["_NB.DFPlaneNormal"] = Vector3(0.0, 0.0, 0.0);
+            parameters["_NB.DFPlaneOffset"] = 0.0;
+        }
+        parameters["_NB.DFSphereCenter"] = parameters.get("User.DistanceFieldSphereCenter", Vector3());
+        parameters["_NB.DFSphereRadius"] = parameters.get("User.DistanceFieldSphereRadius", 0.);
+        if (!bool(parameters.get("User.DistanceFieldValid", true))) {
+            parameters["_NB.DFPlaneNormal"] = Vector3();
+            parameters["_NB.DFSphereRadius"] = 0.;
+        } else {
+            // Samples are in world space, in UE centimetres, with X varying fastest.
+            Dictionary grid = parameters.get("User.DistanceFieldGrid", Dictionary());
+            Vector3i dims = grid.get("dimensions", Vector3i());
+            Vector3 step = grid.get("spacing_cm", Vector3());
+            PackedFloat32Array values = grid.get("distances_cm", PackedFloat32Array());
+            if (dims.x >= 2 && dims.y >= 2 && dims.z >= 2 && step.is_finite() && step.x > 0 && step.y > 0 && step.z > 0 &&
+                values.size() / dims.x / dims.y == dims.z && int64_t(dims.x) * dims.y * dims.z == values.size()) {
+                Vector3 origin = grid.get("origin_cm", Vector3());
+                PackedFloat32Array rows;
+                for (Vector3 row : {Vector3(dims), origin, step}) {
+                    rows.append(row.x); rows.append(row.y); rows.append(row.z); rows.append(0.f);
+                }
+                rows.append_array(values);
+                rows.resize((rows.size() + 3) / 4 * 4);
+                parameters["_NB.DistanceData"] = rows.to_byte_array();
+            }
+        }
+    }
     int32_t signed_counter;
     std::memcpy(&signed_counter, &counter, 4);
     parameters["_NB.GPU.DispatchCounter"] = signed_counter;
@@ -563,25 +647,40 @@ PackedByteArray NBNativeGPUBackend::dispatch_bytes(const PackedByteArray &upload
         }
         bytes.append_array(packet);
         reader_upload_bytes = packet.size();
-        if (bytes.size() > parameter_capacity) {
-            int64_t next = std::max<int64_t>(bytes.size(), std::min<int64_t>(INT32_MAX, parameter_capacity * 2));
-            RID replacement = device->storage_buffer_create(next);
-            if (!replacement.is_valid()) {
-                error_message = "Cannot grow indexed particle reader buffer.";
-                return PackedByteArray();
-            }
-            RID old_buffer = parameter_buffer, old_set = uniforms;
-            parameter_buffer = replacement;
-            if (!bind_buffers()) {
-                device->free_rid(replacement);
-                uniforms = old_set;
-                parameter_buffer = old_buffer;
-                return PackedByteArray();
-            }
-            device->free_rid(old_set);
-            device->free_rid(old_buffer);
-            parameter_capacity = next;
+    }
+    for (const auto &binding : {std::make_pair(spline_header_slot, "_NB.SplineData"),
+                                 std::make_pair(mesh_header_slot, "_NB.StaticMeshData"),
+                                std::make_pair(distance_header_slot, "_NB.DistanceData")}) {
+        if (binding.first < 0)
+            continue;
+        PackedByteArray packet = parameters.get(binding.second, PackedByteArray());
+        if (packet.size() % 16 || packet.size() > INT32_MAX - bytes.size()) {
+            error_message = "Invalid spatial data packet size.";
+            return {};
         }
+        const int32_t base = packet.is_empty() ? 0 : int32_t(bytes.size() / 16);
+        std::memcpy(bytes.ptrw() + binding.first * 16, &base, 4);
+        bytes.append_array(packet);
+        reader_upload_bytes += packet.size();
+    }
+    if (bytes.size() > parameter_capacity) {
+        int64_t next = std::max<int64_t>(bytes.size(), std::min<int64_t>(INT32_MAX, parameter_capacity * 2));
+        RID replacement = device->storage_buffer_create(next);
+        if (!replacement.is_valid()) {
+            error_message = "Cannot grow GPU parameter buffer.";
+            return PackedByteArray();
+        }
+        RID old_buffer = parameter_buffer, old_set = uniforms;
+        parameter_buffer = replacement;
+        if (!bind_buffers()) {
+            device->free_rid(replacement);
+            uniforms = old_set;
+            parameter_buffer = old_buffer;
+            return PackedByteArray();
+        }
+        device->free_rid(old_set);
+        device->free_rid(old_buffer);
+        parameter_capacity = next;
     }
     if (device->buffer_update(particles, 0, upload.size(), upload) != OK ||
         device->buffer_update(parameter_buffer, 0, bytes.size(), bytes) != OK) {
@@ -613,8 +712,12 @@ bool NBNativeGPUBackend::run_buffer(const Ref<NBNativeGPUParticleBuffer> &buffer
         error_message = "Resident GPU buffer has an incompatible schema.";
         return false;
     }
-    if (!buffer->get_count())
+    if (!buffer->get_count()) {
+        // Niagara increments TickCounter for the scheduled stage before
+        // skipping dispatches with no instances (NiagaraGpuComputeDispatch).
+        if (delta > 0.) last_source_dispatch_counter = reserve_source_dispatches(1);
         return true;
+    }
     if (!ensure_local()) return false;
     int64_t started = Time::get_singleton()->get_ticks_usec();
     if (profile_phases)
@@ -642,11 +745,44 @@ bool NBNativeGPUBackend::run_buffer(const Ref<NBNativeGPUParticleBuffer> &buffer
 }
 bool NBNativeGPUBackend::step_grids(const Dictionary &parameters, const Array &emitter_states,
                                     const Dictionary &volume_state, const Array &scene_colliders) {
+    // NiagaraGpuComputeDispatch builds one dispatch per scheduled iteration,
+    // even for stages that ultimately have no particles to process. The particle
+    // simulation itself already reserved its counter in step().
+    const bool trace_grid = has_meta("_nb_trace_grid_publication") && bool(get_meta("_nb_trace_grid_publication"));
+    auto account_stages = [&](const Array &schedule) {
+        Array iteration_trace;
+        int64_t extra = 0;
+        for (int i = 0; i < schedule.size(); ++i) {
+            Dictionary stage = schedule[i];
+            String behavior = stage.get("behavior", "Always");
+            if ((source_grid_reset && behavior == "NotOnSimulationReset") ||
+                (!source_grid_reset && behavior == "OnSimulationReset"))
+                continue;
+            Variant enabled = stage.get("enabled", true);
+            if (stage.has("enable_binding"))
+                enabled = parameters.get(stage["enable_binding"], enabled);
+            if (!bool(enabled))
+                continue;
+            Variant iterations = stage.get("iterations", 1);
+            if (stage.has("iteration_binding"))
+                iterations = parameters.get(stage["iteration_binding"], iterations);
+            const int64_t resolved = std::clamp<int64_t>(int64_t(iterations), 0, 65535);
+            extra += resolved;
+            if (trace_grid)
+                iteration_trace.append(Array::make(i, stage.get("iteration_binding", ""), resolved));
+        }
+        if (extra > 0)
+            reserve_source_dispatches(extra);
+        if (trace_grid)
+            set_meta("_nb_grid_iterations", iteration_trace);
+        source_grid_reset = false;
+    };
     if (bool(gas3d_program.get("gas3d", false)) && published_grids.is_valid()) {
         Dictionary frame_data;
         frame_data["parameters"] = parameters;
         if (!scene_colliders.is_empty()) frame_data["colliders"] = scene_colliders;
         frame_data["scatter_cfg"] = gas3d_program.get("scatter_cfg", Dictionary());
+        frame_data["compiled_buoyancy"] = gas3d_program.get("compiled_buoyancy", Dictionary());
         String ename = gas3d_program.get("emitter_name", "");
         if (!ename.is_empty() && !volume_state.is_empty()) {
             String pfx = ename + ".";
@@ -676,7 +812,7 @@ bool NBNativeGPUBackend::step_grids(const Dictionary &parameters, const Array &e
                     Ref<NBNativeGPUPersistent> src_pers = src_native->get_persistent();
                     Dictionary src_prog = src_native->get_program();
                     Array attr_layout = src_prog.get("attribute_layout", Array());
-                    int32_t rad_slot = -1, dens_slot = -1, temp_slot = -1, vel_slot = -1;
+                    int32_t rad_slot = -1, dens_slot = -1, temp_slot = -1, vel_slot = -1, color_slot = -1;
                     for (int a = 0; a < attr_layout.size(); ++a) {
                         Dictionary row = attr_layout[a];
                         String aname = row.get("name", "");
@@ -685,9 +821,11 @@ bool NBNativeGPUBackend::step_grids(const Dictionary &parameters, const Array &e
                         else if (aname == "Particles.fluids_source_density") dens_slot = vec4_idx;
                         else if (aname == "Particles.fluids_source_temperature") temp_slot = vec4_idx;
                         else if (aname == "Particles.fluids_source_velocity") vel_slot = vec4_idx;
+                        else if (aname == "Particles.fluids_source_color") color_slot = vec4_idx;
                     }
                     PackedInt32Array layout_meta;
-                    layout_meta.resize(6);
+                    layout_meta.resize(7);
+                    layout_meta.set(6, color_slot);
                     layout_meta.set(0, int32_t(src_pers->get_stride_vec4()));
                     layout_meta.set(1, rad_slot);
                     layout_meta.set(2, dens_slot);
@@ -725,7 +863,29 @@ bool NBNativeGPUBackend::step_grids(const Dictionary &parameters, const Array &e
                 }
             }
         }
+        if (trace_grid && has_meta("_nb_trace_grid_channels"))
+            frame_data["trace_channels"] = get_meta("_nb_trace_grid_channels");
         published_grids->step_gas3d(frame_data);
+        if (trace_grid) {
+            Dictionary trace;
+            trace["reader"] = reader;
+            trace["has_color"] = gas3d_program.get("has_color", false);
+            for (const Variant &key : parameters.keys()) {
+                const String k = key;
+                if (k.ends_with(".WorldToUnit") || k.ends_with(".LocalPivot") || k.ends_with(".GridLocalPivot"))
+                    trace[k] = parameters[key];
+            }
+            trace["paired_source"] = gas3d_program.get("paired_source", false);
+            trace["scatter_cfg"] = frame_data.get("scatter_cfg", Dictionary());
+            trace["dispatch"] = last_source_dispatch_counter;
+            trace["gpu_source_layout"] = frame_data.get("gpu_source_layout", Variant());
+            trace["cpu_source_count"] = PackedByteArray(frame_data.get("particles", PackedByteArray())).size() / 48;
+            trace["scalar_size"] = frame_data.get("scalar_size", Variant());
+            trace["sim_size"] = frame_data.get("sim_size", Variant());
+            trace["textures"] = get_volume_textures().keys();
+            set_meta("_nb_grid_submission", trace);
+        }
+        account_stages(gas3d_program.get("source_stage_schedule", Array()));
         return true;
     }
     Array stages;
@@ -763,12 +923,14 @@ bool NBNativeGPUBackend::step_grids(const Dictionary &parameters, const Array &e
         error_message=grids.step(device, stages);
         if(!error_message.is_empty()) return false;
     }
+    if (published_grids.is_valid() || device)
+        account_stages(Dictionary(program.get("grid_stages", Dictionary())).get("stages", Array()));
     return true;
 }
 bool NBNativeGPUBackend::ensure_persistent() {
     if (persistent.is_valid() && persistent->is_initialized())
         return true;
-    if (!device_available() || program.is_empty() || !particle_reader_columns.is_empty())
+    if (!device_available() || program.is_empty() || distance_header_slot >= 0 || spline_header_slot >= 0 || mesh_header_slot >= 0 || !particle_reader_columns.is_empty())
         return false;
     Ref<NBNativeGPUPersistent> driver;
     driver.instantiate();

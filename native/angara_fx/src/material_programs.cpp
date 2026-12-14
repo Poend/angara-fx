@@ -388,11 +388,17 @@ Dictionary NBNativeMaterialPrograms::seal_system(const String &shader, const Typ
         Array names = values.keys();
         for (int64_t j = 0; j < names.size(); ++j)
             snapshot->set_shader_parameter(names[j], values[names[j]]);
-        sources.append(nbdocument::dict({{"material", snapshot},
+        Dictionary source = nbdocument::dict({{"material", snapshot},
                                        {"renderer_kind", int64_t(context["renderer_kind"])},
                                        {"subimage_size", context["subimage_size"]},
                                        {"dynamic_mask", int64_t(context.get("dynamic_mask", 0))},
-                                       {"subimage_blend", bool(context.get("subimage_blend", false))}}));
+                                       {"subimage_blend", bool(context.get("subimage_blend", false))}});
+        // The raster surface and distortion passes recompile from this snapshot.
+        if (context.has("disable_ribbon_culling"))
+            source["disable_ribbon_culling"] = context["disable_ribbon_culling"];
+        if (context.has("verified_residency"))
+            source["verified_residency"] = Dictionary(context["verified_residency"]).duplicate(true);
+        sources.append(source);
     }
     return nbdocument::dict({{"schema_version", 1},
                            {"shader_sha256", shader.sha256_text()},
@@ -407,10 +413,15 @@ String NBNativeMaterialPrograms::context_hash(const Array &contexts, const Array
         Dictionary context = contexts[i];
         Ref<ShaderMaterial> material = context["material"];
         Dictionary program = material->get_meta(program_meta);
-        descriptors.append(
-            nbmaterial::list({program.get("shader_sha256", Variant()), program.get("graph_sha256", Variant()),
+        Array descriptor = nbmaterial::list({program.get("shader_sha256", Variant()), program.get("graph_sha256", Variant()),
                               context["renderer_kind"], context["subimage_size"], context["dynamic_mask"],
-                              context["subimage_blend"]}));
+                              context["subimage_blend"]});
+        // Keep the original digest for saved programs without a captured texture view.
+        if (context.has("verified_residency"))
+            descriptor.append(context["verified_residency"]);
+        if (context.has("disable_ribbon_culling"))
+            descriptor.append(context["disable_ribbon_culling"]);
+        descriptors.append(descriptor);
     }
     return UtilityFunctions::var_to_str(nbmaterial::list({descriptors, aliases})).sha256_text();
 }

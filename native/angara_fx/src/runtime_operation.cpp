@@ -93,20 +93,41 @@ void NBNativeRuntimeOperations::refresh_emitters(const Array &emitters, const Re
     const bool is_editor = Engine::get_singleton() && Engine::get_singleton()->is_editor_hint();
     for (int n = 0; n < emitters.size(); ++n) {
         Dictionary emitter = emitters[n];
-        if (emitter.has("native_vm") || emitter.has("gpu"))
+        Dictionary plan = emitter["plan"];
+        if (emitter.has("gpu"))
             continue;
-        Dictionary plan = emitter["plan"], stages = plan["stages"];
+        if (emitter.has("native_vm") && !bool(plan.get("vm_authored_spawn", false)) &&
+            !bool(plan.get("vm_authored_update", false)))
+            continue;
+        Dictionary stages = plan["stages"];
         if (!is_editor && plan.has("runtime_source_stages"))
             continue;
         bool changed = false;
-        if (!plan.has("runtime_source_stages"))
-            plan["runtime_source_stages"] = stages.duplicate();
+        if (!plan.has("runtime_source_stages")) {
+            Dictionary source_copy;
+            Dictionary own_stages;
+            Array stage_keys = stages.keys();
+            for (int sk = 0; sk < stage_keys.size(); ++sk) {
+                Variant val = stages[stage_keys[sk]];
+                if (val.get_type() == Variant::ARRAY) {
+                    Array arr = val;
+                    source_copy[stage_keys[sk]] = arr.duplicate(false);
+                    own_stages[stage_keys[sk]] = arr.duplicate(false);
+                } else {
+                    source_copy[stage_keys[sk]] = val;
+                    own_stages[stage_keys[sk]] = val;
+                }
+            }
+            plan["runtime_source_stages"] = source_copy;
+            plan["stages"] = own_stages;
+            stages = own_stages;
+        }
         Dictionary source_stages = plan["runtime_source_stages"];
         Array names = source_stages.keys();
         for (int stage = 0; stage < names.size(); ++stage) {
             Array source = source_stages[names[stage]], current = stages[names[stage]];
             if (current.size() != source.size()) {
-                current = source.duplicate();
+                current = source.duplicate(false);
                 stages[names[stage]] = current;
             }
             for (int index = 0; index < source.size(); ++index) {
@@ -114,10 +135,6 @@ void NBNativeRuntimeOperations::refresh_emitters(const Array &emitters, const Re
                 if (prepared.is_null() || !runtime_script->instance_has(prepared.ptr()) ||
                     prepared->get("source") != Variant(operation) ||
                     int64_t(prepared->get("source_signature")) != signature(operation)) {
-                    if (current == source) {
-                        current = source.duplicate();
-                        stages[names[stage]] = current;
-                    }
                     current[index] = create(operation, runtime_script, input_script);
                     changed = true;
                 }

@@ -1,5 +1,6 @@
 #include "renderer_geometry.h"
 #include "attribute_values.h"
+#include "renderer_filter.h"
 #include "value_evaluator.h"
 #include <godot_cpp/classes/multi_mesh_instance3d.hpp>
 #include <godot_cpp/classes/multi_mesh.hpp>
@@ -36,7 +37,7 @@ Dictionary NBNativeRendererGeometry::synchronize_resident(Dictionary renderer,Di
     const int64_t count=rows.rows.size();
     if(requested_count>int64_t(renderer["capacity"])) {
         int64_t capacity=std::max(int64_t(16),requested_count*2);renderer["capacity"]=capacity;
-        multimesh->set_instance_count(capacity);int64_t width=std::min(capacity*5,int64_t(1024)),height=(capacity*5+width-1)/width;
+        multimesh->set_instance_count(capacity);int64_t width=std::min(capacity*6,int64_t(1024)),height=(capacity*6+width-1)/width;
         Ref<Image> image=Image::create_empty(width,height,false,Image::FORMAT_RGBAF);renderer["attributes_image"]=image;
         Ref<ImageTexture> texture=renderer["attributes_texture"];texture->set_image(image);
         renderer.erase("_cached_multimesh_buffer");renderer.erase("_cached_multimesh_id");
@@ -48,6 +49,32 @@ Dictionary NBNativeRendererGeometry::synchronize_resident(Dictionary renderer,Di
     Ref<Resource> entry=binding.get("entry",Variant());Dictionary facing=binding.get("facing",Dictionary());
     if(mesh && entry.is_null()) {rows.errors.append("Mesh renderer has no valid compiled entry.");multimesh->set_visible_instance_count(0);return result;}
     int64_t handles[12]={ch.position,ch.velocity,ch.mesh_scale,ch.mesh_orientation,ch.color,ch.subimage,ch.random,ch.normalized_age,ch.dyn[0],ch.dyn[1],ch.dyn[2],ch.dyn[3]};
+    if (mesh && source.is_valid()) {
+        auto resolve_mesh_binding = [&](int slot_idx, const char *key, const char *prop, const char *fallback_name) {
+            String ref = NBNativeRendererFilter::binding_reference(source, key, prop, fallback_name);
+            if (!ref.is_empty() && ref != String(fallback_name)) {
+                int64_t bh = rows.source->binding_handle(ref, builtins);
+                if (bh >= 0 && size_t(bh) < rows.slots.size() && rows.slots[size_t(bh)] >= 0) {
+                    handles[slot_idx] = bh;
+                    return;
+                }
+            }
+            int64_t cur = handles[slot_idx];
+            if (cur >= 0 && size_t(cur) < rows.slots.size() && rows.slots[size_t(cur)] >= 0)
+                return;
+            if (!ref.is_empty()) {
+                int64_t bh = rows.source->binding_handle(ref, builtins);
+                if (bh >= 0)
+                    handles[slot_idx] = bh;
+            }
+        };
+        resolve_mesh_binding(0, "Position", "PositionBinding", "Particles.Position");
+        resolve_mesh_binding(1, "Velocity", "VelocityBinding", "Particles.Velocity");
+        resolve_mesh_binding(2, "Scale", "ScaleBinding", "Particles.Scale");
+        resolve_mesh_binding(3, "MeshOrientation", "MeshOrientationBinding", "Particles.MeshOrientation");
+        resolve_mesh_binding(4, "Color", "ColorBinding", "Particles.Color");
+        resolve_mesh_binding(5, "SubImageIndex", "SubImageIndexBinding", "Particles.SubImageIndex");
+    }
     bool fixed=!offset_name.begins_with("Particles.");
     double shared=(fixed && !offset_name.is_empty() && offset_name != "None") ? camera_offset(offset_name,Dictionary(),emitter,frame,builtins) : 0.;int64_t offset=-1;
     if(!fixed) {
@@ -150,7 +177,7 @@ Dictionary NBNativeRendererGeometry::synchronize_resident(Dictionary renderer,Di
             const auto particle=sprite_renderer_row(sprite_frame,sprite_columns_value,rows,row);
             const auto footprint=coverage_prepared(coverage_frame,particle.size,space.xform(NBNativeValues::unreal_to_godot(particle.position)));
             transform=sprite_transform_row(sprite_frame,particle,camera_offset_value,footprint.size_ratio);color*=footprint.color_scale;
-            attributes=Color(rows.field_native<double>(row,handles[5]),rows.field_native<double>(row,handles[6]),particle.uv_x*(particle.size.x<0 ? -1. : 1.),particle.uv_y*(particle.size.y<0 ? -1. : 1.));
+            attributes=Color(sprite_frame.atlas_coordinate(rows.field_native<double>(row,handles[5])),rows.field_native<double>(row,handles[6]),particle.uv_x*(particle.size.x<0 ? -1. : 1.),particle.uv_y*(particle.size.y<0 ? -1. : 1.));
         }
         Color dynamic=rows.field_native<Color>(row,handles[8]);
         if(instance_data) {
@@ -169,10 +196,10 @@ Dictionary NBNativeRendererGeometry::synchronize_resident(Dictionary renderer,Di
         }
         AABB current=transform.xform(mesh_bounds);bounds=index==0 ? current : bounds.merge(current);
         if(image.is_valid()) {
-            Color values[]={attributes,rows.field_native<Color>(row,handles[9]),rows.field_native<Color>(row,handles[10]),rows.field_native<Color>(row,handles[11]),Color(rows.field_native<double>(row,handles[7]),0,0,0)};
+            Color values[]={attributes,rows.field_native<Color>(row,handles[9]),rows.field_native<Color>(row,handles[10]),rows.field_native<Color>(row,handles[11]),Color(rows.field_native<double>(row,handles[7]),0,0,0),color};
             int64_t width=image->get_width();
-            for(int field=0;field<5;++field) {
-                int64_t pixel=index*5+field;
+            for(int field=0;field<6;++field) {
+                int64_t pixel=index*6+field;
                 if(pixel_data && pixel*16+16<=pixels_ptr->size()) {
                     std::array<float,4> rgba;for(int component=0;component<4;++component) rgba[component]=float(values[field][component]);
                     std::memcpy(pixel_data+pixel*16,rgba.data(),16);

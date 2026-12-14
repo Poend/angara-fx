@@ -9,9 +9,12 @@ class NBNativeMaterialCompiler : public RefCounted {
     static void _bind_methods();
 
   public:
+    static String integrate_volume(const String &code, const String &legacy_sampler);
     static Dictionary compile(const Ref<Resource> &graph, const Dictionary &textures,
                               const Dictionary &options, Dictionary trace);
     static Dictionary support_for_features(const Dictionary &features, bool batch);
+    static Dictionary support_for_features_pruned(const Dictionary &features, bool batch,
+                                                  const String &frag_refs, const String &vert_refs);
     static bool verified_unbiased_full_chain(const Dictionary &descriptor, const Ref<Texture2D> &texture);
 };
 class NBNativeCustomArithmetic : public RefCounted {
@@ -27,6 +30,7 @@ class NBNativeCustomArithmetic : public RefCounted {
 namespace nbmaterial {
 using nbdocument::dict;
 String text(const Dictionary &data, const String &key, const String &fallback = "");
+String shading_model(const Dictionary &properties);
 String code(const Dictionary &value);
 int width(const Dictionary &value);
 Dictionary expression(const String &source, int channels);
@@ -39,6 +43,7 @@ struct Context {
     TypedArray<String> declarations, body, requirements, used_ops, vertex_body;
     TypedArray<Dictionary> bindings, errors;
     std::vector<bool> uniform_stack;
+    std::vector<int> vi_pack_used;
     int64_t serial = 0;
     Context(const Ref<Resource> &g = {}, const Dictionary &t = {}, const Dictionary &o = {})
         : graph(g), textures(t), options(o) {}
@@ -56,13 +61,15 @@ struct Context {
     Dictionary function_call(const Dictionary &node, const Dictionary &scope, int output);
     Dictionary switch_node(const Dictionary &node, const Dictionary &scope);
     Dictionary texture(const Dictionary &node, const Dictionary &scope, const Dictionary &raw_object = {});
+    Dictionary cube_texture(const Dictionary &node, const Dictionary &scope, const Dictionary &descriptor,
+                            const String &source, const String &parameter);
     Dictionary volume_texture(const Dictionary &node, const Dictionary &scope, const Dictionary &descriptor,
                               const String &source, const String &parameter);
     String sampler_filter_hint(const Dictionary &descriptor, bool no_mips);
     Dictionary parameter(const String &kind, const String &name, const Variant &initial, int channels);
     Array output_mask(const String &op, int output);
     Dictionary swizzle(const Dictionary &value, const Array &mask);
-    Dictionary cast(const Dictionary &value, int channels);
+    Dictionary cast(const Dictionary &value, int channels, double pad = 0.0);
     int common(const Dictionary &a, const Dictionary &b);
     bool same_expression(const Dictionary &a, const Dictionary &b);
     double float32(const Variant &value);

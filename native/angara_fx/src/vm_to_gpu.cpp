@@ -34,13 +34,14 @@ int nb_vm_u2i(uint x) { return int(x); }
 uint nb_vm_i2u(int x) { return uint(x); }
 uint nb_vm_b2u(bool b) { return b ? 0xFFFFFFFFu : 0u; }
 bool nb_vm_u2b(uint x) { return x != 0u; }
-float nb_vm_div(float a, float b) { return abs(b) > 1e-30 ? (a / b) : 0.0; }
-float nb_vm_rcp(float a) { return abs(a) > 1e-30 ? (1.0 / a) : 0.0; }
-float nb_vm_rsq(float a) { return a > 1e-30 ? inversesqrt(a) : 0.0; }
-float nb_vm_sqrt(float a) { return sqrt(max(a, 0.0)); }
-float nb_vm_log(float a) { return log(max(a, 1e-30)); }
+float nb_vm_div(float a, float b) { return abs(b) > 1e-8 ? (a / b) : 0.0; }
+float nb_vm_rcp(float a) { return abs(a) > 1e-8 ? (1.0 / a) : 0.0; }
+float nb_vm_rsq(float a) { return a > 1e-8 ? inversesqrt(a) : 0.0; }
+float nb_vm_sqrt(float a) { return a > 1e-8 ? sqrt(a) : 0.0; }
+float nb_vm_log(float a) { return a > 0.0 ? log(a) : 0.0; }
 float nb_vm_log2(float a) { return log2(max(a, 1e-30)); }
-float nb_vm_pow(float a, float b) { return pow(max(a, 1e-30), b); }
+float nb_vm_pow(float a, float b) { return a > 1e-8 ? pow(a, b) : 0.0; }
+float nb_vm_frac(float x) { return x - trunc(x); }
 float nb_vm_fmod(float a, float b) { return abs(b) > 1e-30 ? (a - b * trunc(a / b)) : 0.0; }
 int nb_vm_divi(int a, int b) { return b != 0 ? (a / b) : 0; }
 )GLSL";
@@ -406,14 +407,14 @@ static bool emit_primitive_op(const String &op, const Array &in, const Array &ou
     if (op == "ceil") { set_f(O(0), "ceil(" + reg_f(I(0)) + ")"); return true; }
     if (op == "floor") { set_f(O(0), "floor(" + reg_f(I(0)) + ")"); return true; }
     if (op == "fmod") { set_f(O(0), "nb_vm_fmod(" + reg_f(I(0)) + ", " + reg_f(I(1)) + ")"); return true; }
-    if (op == "frac") { set_f(O(0), "fract(" + reg_f(I(0)) + ")"); return true; }
+    if (op == "frac") { set_f(O(0), "nb_vm_frac(" + reg_f(I(0)) + ")"); return true; }
     if (op == "trunc") { set_f(O(0), "trunc(" + reg_f(I(0)) + ")"); return true; }
     if (op == "clamp") { set_f(O(0), "clamp(" + reg_f(I(0)) + ", " + reg_f(I(1)) + ", " + reg_f(I(2)) + ")"); return true; }
     if (op == "min") { set_f(O(0), "min(" + reg_f(I(0)) + ", " + reg_f(I(1)) + ")"); return true; }
     if (op == "max") { set_f(O(0), "max(" + reg_f(I(0)) + ", " + reg_f(I(1)) + ")"); return true; }
     if (op == "pow") { set_f(O(0), "nb_vm_pow(" + reg_f(I(0)) + ", " + reg_f(I(1)) + ")"); return true; }
-    if (op == "round") { set_f(O(0), "round(" + reg_f(I(0)) + ")"); return true; }
-    if (op == "sign") { set_f(O(0), "sign(" + reg_f(I(0)) + ")"); return true; }
+    if (op == "round") { set_f(O(0), "roundEven(" + reg_f(I(0)) + ")"); return true; }
+    if (op == "sign") { set_f(O(0), "(" + reg_f(I(0)) + " >= 0.0 ? 1.0 : -1.0)"); return true; }
     if (op == "step") { set_f(O(0), "step(" + reg_f(I(0)) + ", " + reg_f(I(1)) + ")"); return true; }
 
     // Float comparisons & select
@@ -501,7 +502,7 @@ static bool emit_primitive_op(const String &op, const Array &in, const Array &ou
 }
 
 static bool translate_stage(const Dictionary &prog, const DatasetMapper &mapper, const Dictionary &parameters,
-                            bool is_spawn, String &glsl_body, int &translated_ops, Array &errors) {
+                            String &glsl_body, int &translated_ops, Array &errors) {
     TypedArray<String> val_errs = NBNativeVMExecutor::validate_program(prog);
     if (!val_errs.is_empty()) {
         for (int i = 0; i < val_errs.size(); ++i)
@@ -615,33 +616,15 @@ static bool translate_stage(const Dictionary &prog, const DatasetMapper &mapper,
                     reg_i(int(int64_t(a[0]))) + ");\n";
             continue;
         }
-        if (op == "random") {
-            code += "  " + reg_u(int(int64_t(b[0]))) + " = nb_vm_f2u(nb_random(p) * " +
-                    reg_f(int(int64_t(a[0]))) + ");\n";
-            continue;
-        }
-        if (op == "random_add") {
-            code += "  " + reg_u(int(int64_t(b[0]))) + " = nb_vm_f2u(nb_random(p) * " +
-                    reg_f(int(int64_t(a[0]))) + " + " + reg_f(int(int64_t(a[1]))) + ");\n";
-            continue;
-        }
-        if (op == "random_2x") {
-            code += "  " + reg_u(int(int64_t(b[0]))) + " = nb_vm_f2u(nb_random(p) * " + reg_f(int(int64_t(a[0]))) + ");\n";
-            code += "  " + reg_u(int(int64_t(b[1]))) + " = nb_vm_f2u(nb_random(p) * " + reg_f(int(int64_t(a[1]))) + ");\n";
-            continue;
+        if (op == "random" || op == "random_add" || op == "random_2x" ||
+                op == "acquire_id" || op == "update_id") {
+            errors.append("CPU VectorVM batch RNG and persistent ID tables require the native VM.");
+            return false;
         }
         if (op == "sin_cos") {
-            code += "  " + reg_u(int(int64_t(b[0]))) + " = nb_vm_f2u(sin(" + reg_f(int(int64_t(a[0]))) + "));\n";
-            code += "  " + reg_u(int(int64_t(b[1]))) + " = nb_vm_f2u(cos(" + reg_f(int(int64_t(a[0]))) + "));\n";
-            continue;
-        }
-        if (op == "acquire_id") {
-            code += "  " + reg_u(int(int64_t(b[0]))) + " = nb_vm_i2u(int(p.id));\n";
-            if (b.size() > 1)
-                code += "  " + reg_u(int(int64_t(b[1]))) + " = 0u;\n";
-            continue;
-        }
-        if (op == "update_id") {
+            code += "  { float angle = " + reg_f(int(int64_t(a[0]))) + ";\n";
+            code += "  " + reg_u(int(int64_t(b[0]))) + " = nb_vm_f2u(sin(angle));\n";
+            code += "  " + reg_u(int(int64_t(b[1]))) + " = nb_vm_f2u(cos(angle)); }\n";
             continue;
         }
         if (!emit_primitive_op(op, a, b, code)) {
@@ -650,8 +633,6 @@ static bool translate_stage(const Dictionary &prog, const DatasetMapper &mapper,
         }
     }
 
-    if (is_spawn)
-        code += "  p.alive = 1.0;\n";
     code += "}\n";
     glsl_body = code;
     return true;
@@ -671,8 +652,7 @@ void NBNativeVMToGPU::_bind_methods() {
 bool NBNativeVMToGPU::is_opcode_supported(const String &opcode) {
     if (opcode == "done" || opcode == "acquireindex" || opcode == "outputdata_float" ||
         opcode == "outputdata_int32" || opcode == "exec_index" || opcode == "exec_indexf" ||
-        opcode == "exec_index_addi" || opcode == "random" || opcode == "random_add" ||
-        opcode == "random_2x" || opcode == "sin_cos" || opcode == "acquire_id" || opcode == "update_id")
+        opcode == "exec_index_addi" || opcode == "sin_cos")
         return true;
     Array dummy_in = Array::make(0, 1, 2, 3);
     Array dummy_out = Array::make(0, 1);
@@ -697,9 +677,9 @@ Dictionary NBNativeVMToGPU::translate_programs(const Dictionary &spawn_program, 
 
     String spawn_glsl, update_glsl;
     int ops_spawn = 0, ops_update = 0;
-    if (!translate_stage(spawn_program, mapper, parameters, true, spawn_glsl, ops_spawn, errors))
+    if (!translate_stage(spawn_program, mapper, parameters, spawn_glsl, ops_spawn, errors))
         return result;
-    if (!translate_stage(update_program, mapper, parameters, false, update_glsl, ops_update, errors))
+    if (!translate_stage(update_program, mapper, parameters, update_glsl, ops_update, errors))
         return result;
 
     const int64_t base_stride = int64_t(contracts["stride"]);

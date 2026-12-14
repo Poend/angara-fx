@@ -2,6 +2,7 @@
 #include "effect_compiler.h"
 #include "compiler_frontend.h"
 #include "vm_datasets.h"
+#include "vm_external.h"
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/core/error_macros.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
@@ -18,6 +19,62 @@ void NBNativeSourceProgram::_bind_methods() {
                                 &NBNativeSourceProgram::invoke);
 }
 namespace {
+// Resolve legacy emitter-local references without mutating the signed packet.
+// A renderer slot is an index into all authored renderers, including disabled ones.
+Array mesh_interfaces(const Ref<Resource> &emitter, const Array &original) {
+    Array result = original;
+    const String name = emitter->get("display_name");
+    for (int i = 0; i < original.size(); ++i) {
+        Dictionary info = original[i];
+        if (String(info.get("type", "")) != "NiagaraDataInterfaceMeshRendererInfo" ||
+            info.has("mesh_renderer") || info.has("num_meshes") ||
+            String(info.get("source_emitter", name)) != name)
+            continue;
+        String owner = info.get("compile_name", info.get("name", ""));
+        if (owner.get_slice_count(".") < 2)
+            continue;
+        String alias = owner.get_slice(".", owner.get_slice_count(".") - 2);
+        Array stages = emitter->get("stages"), renderers = emitter->get("renderers");
+        int matches = 0, count = -1;
+        for (int j = 0; j < stages.size(); ++j) {
+            Ref<Resource> stage = stages[j];
+            Array operations = stage->get("operations");
+            for (int m = 0; m < operations.size(); ++m) {
+                Ref<Resource> op = operations[m];
+                String op_alias = op->get("alias_name");
+                if (op_alias.is_empty())
+                    op_alias = String(op->get("module_name")).get_file();
+                if (!bool(op->get("enabled")) || alias.is_empty() || op_alias != alias)
+                    continue;
+                Array inputs = op->get("inputs");
+                for (int j2 = 0; j2 < inputs.size(); ++j2) {
+                    Ref<Resource> input = inputs[j2];
+                    if (String(input->get("input_name")) != "MeshRendererInfo")
+                        continue;
+                    ++matches;
+                    String value = input->get("value").stringify();
+                    String prefix = "dfxself://renderer/" + name + "/";
+                    int start = value.find(prefix);
+                    if (start < 0)
+                        continue;
+                    String index = value.substr(start + prefix.length()).get_slice("'", 0);
+                    if (!index.is_valid_int() || index.to_int() < 0 || index.to_int() >= renderers.size())
+                        continue;
+                    Ref<Resource> renderer = renderers[int(index.to_int())];
+                    if (renderer.is_valid() && String(renderer->get("renderer_type")) == "MeshRenderer")
+                        count = Array(renderer->get("mesh_entries")).size();
+                }
+            }
+        }
+        if (matches == 1 && count >= 0) {
+            result = result.duplicate(false);
+            info = info.duplicate(false);
+            info["num_meshes"] = count;
+            result[i] = info;
+        }
+    }
+    return result;
+}
 void fingerprint_stages(Array records, const Ref<Resource> &r) {
     Array stages = r->get("stages");
     for (int s = 0; s < stages.size(); ++s) {
@@ -92,8 +149,10 @@ Dictionary NBNativeSourceProgram::build(const Ref<Resource> &effect, const Dicti
     using nbcompiler::named;
     Dictionary result, stages, curves, math;
     Array errors;
+    Dictionary error_conditions;
     result["supported"] = false;
     result["errors"] = errors;
+    result["error_conditions"] = error_conditions;
     result["stages"] = stages;
     result["curves"] = curves;
     result["cpu_math"] = math;
@@ -101,23 +160,30 @@ Dictionary NBNativeSourceProgram::build(const Ref<Resource> &effect, const Dicti
     result["seed_mode"] = "";
     result["system_update_on_spawn"] = 1;
     Ref<Resource> emitter = plan["source"];
-    Dictionary packet = emitter->get("source_rng_contracts");
+    Dictionary packet = plan.get("comparison_rng_packet", emitter->get("source_rng_contracts"));
     if (bool(packet.get("comparison_excluded", false))) {
-        errors.append("Emitter was explicitly excluded from this source comparison; no compiled execution "
-                      "contract is attached.");
+        String msg = "Emitter was explicitly excluded from this source comparison; no compiled execution "
+                     "contract is attached.";
+        errors.append(msg);
+        error_conditions[msg] = "comparison_excluded";
         return result;
     }
     if (packet.is_empty()) {
-        errors.append("Source execution requires a paired compiled source contract.");
+        String msg = "Source execution requires a paired compiled source contract.";
+        errors.append(msg);
+        error_conditions[msg] = "compiled_source_contract_missing";
         return result;
     }
+    const bool allow_edited = bool(plan.get("allow_edited_source", false));
     // A translated particle stack binds the original compiled calls to its
     // lowered modules. Check provenance against the authored stack.
     Ref<Resource> source_document = emitter;
     if (emitter->has_meta("niagara_particle_source_document"))
         source_document = emitter->get_meta("niagara_particle_source_document");
-    if (source_document.is_null() || !equal(packet.get("source_hash", ""), effect->get("source_hash")) ||
-        !equal(packet.get("document_fingerprint", ""), fingerprint(source_document)))
+    if (source_document.is_null() || !equal(packet.get("source_hash", ""), effect->get("source_hash")))
+        errors.append(
+            "Compiled RNG contract does not match this effect source/document; re-extract after edits.");
+    else if (!allow_edited && !equal(packet.get("document_fingerprint", ""), fingerprint(source_document)))
         errors.append(
             "Compiled RNG contract does not match this effect source/document; re-extract after edits.");
     if (!named(packet.get("seed_mode", ""),
@@ -128,7 +194,8 @@ Dictionary NBNativeSourceProgram::build(const Ref<Resource> &effect, const Dicti
     result["uses_instance_seed"] = false;
     result["uses_unseeded_gpu"] = false;
     result["gpu_spawn_unseeded_calls"] = 0;
-    if (packet.has("system_fingerprint") && !equal(packet["system_fingerprint"], system_fingerprint(effect))) {
+    if (!allow_edited && packet.has("system_fingerprint") &&
+        !equal(packet["system_fingerprint"], system_fingerprint(effect))) {
         // User defaults go through the same compiled parameter bindings as a
         // player override. Verify the exported ABI and every authored stage
         // against the original digest before accepting edited default values.
@@ -153,27 +220,35 @@ Dictionary NBNativeSourceProgram::build(const Ref<Resource> &effect, const Dicti
     if (!bool(plan.get("native_system", false)))
         nbsource::bind_lifecycle(effect, plan, packet, result);
     if (bool(plan.get("native_vm_requested", false))) {
+        const bool vm_authored_spawn = bool(plan.get("vm_authored_spawn", false));
+        const bool vm_authored_update = bool(plan.get("vm_authored_update", false));
         Dictionary vm_stages;
         result["vm_stages"] = vm_stages;
-        Array stage_names = Array::make("ParticleSpawn", "ParticleUpdate"), keys = packet.keys();
+        Array stage_names, keys = packet.keys();
+        if (!vm_authored_spawn)
+            stage_names.append("ParticleSpawn");
+        if (!vm_authored_update)
+            stage_names.append("ParticleUpdate");
         for (int i = 0; i < keys.size(); ++i)
             if (String(keys[i]).begins_with("EventHandler:"))
                 stage_names.append(keys[i]);
+        Dictionary vm_params = parameters.duplicate(false);
+        nbvm::inject_authored_array_di_defaults(emitter, vm_params);
         for (int s = 0; s < stage_names.size(); ++s) {
             String name = stage_names[s];
             Dictionary contract = packet.get(name, Dictionary()),
                        program = contract.get("vm_program", Dictionary());
             Ref<NBNativeVMParticles> adapter;
             adapter.instantiate();
-            TypedArray<String> invalid = adapter->configure(
-                program, contract.get("cached_default_data_interfaces", Array()), parameters, contract);
+            Array interfaces = mesh_interfaces(emitter, contract.get("cached_default_data_interfaces", Array()));
+            TypedArray<String> invalid = adapter->configure(program, interfaces, vm_params, contract);
             for (int i = 0; i < invalid.size(); ++i)
                 errors.append(name + ": " + String(invalid[i]));
             if (!invalid.is_empty())
                 continue;
             Dictionary stage;
             stage["program"] = program;
-            stage["interfaces"] = contract.get("cached_default_data_interfaces", Array());
+            stage["interfaces"] = interfaces;
             stage["external_parameter_defaults"] = contract.get("external_parameter_defaults", Array());
             stage["external_parameter_defaults_producer"] =
                 contract.get("external_parameter_defaults_producer", "");
@@ -203,6 +278,10 @@ Dictionary NBNativeSourceProgram::build(const Ref<Resource> &effect, const Dicti
         if (bool(result["uses_instance_seed"]) && (seed_max < 1 || seed_max > 2147483647))
             errors.append("InstanceSeed requires the original platform RAND_MAX export.");
         result["supported"] = errors.is_empty();
+        return result;
+    }
+    if (allow_edited) {
+        result["supported"] = false;
         return result;
     }
     return nbsource::module_programs(plan, packet, result);

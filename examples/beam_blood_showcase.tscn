@@ -1,0 +1,129 @@
+[gd_scene load_steps=9 format=3]
+
+[ext_resource type="Script" path="beam_blood_showcase.gd" id="1_showcase"]
+[ext_resource type="Texture2D" path="beam_blood_showcase_assets/studio_backdrop.png" id="2_backdrop"]
+
+[sub_resource type="Environment" id="Environment_studio"]
+background_mode = 1
+background_color = Color(0, 0, 0, 1)
+ambient_light_source = 3
+reflected_light_source = 2
+tonemap_mode = 3
+
+[sub_resource type="StandardMaterial3D" id="Material_backdrop"]
+shading_mode = 0
+albedo_texture = ExtResource("2_backdrop")
+texture_repeat = false
+
+[sub_resource type="QuadMesh" id="Mesh_backdrop"]
+material = SubResource("Material_backdrop")
+size = Vector2(1, 1)
+
+[sub_resource type="StandardMaterial3D" id="Material_platform"]
+albedo_color = Color(0.160078, 0.160078, 0.160078, 1)
+roughness = 0.92
+metallic_specular = 0.2
+
+[sub_resource type="CylinderMesh" id="Mesh_platform"]
+resource_local_to_scene = true
+material = SubResource("Material_platform")
+top_radius = 2.0
+bottom_radius = 2.0
+height = 0.04
+
+[sub_resource type="CylinderShape3D" id="Shape_platform"]
+resource_local_to_scene = true
+radius = 2.0
+height = 0.04
+
+[node name="BeamBloodShowcase" type="Control"]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+script = ExtResource("1_showcase")
+
+[node name="ImageLayout" type="AspectRatioContainer" parent="."]
+layout_mode = 1
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+ratio = 1.7777778
+mouse_filter = 2
+
+[node name="Image" type="TextureRect" parent="ImageLayout"]
+layout_mode = 2
+mouse_filter = 2
+expand_mode = 1
+
+[node name="Studio" type="SubViewport" parent="."]
+own_world_3d = true
+size = Vector2i(960, 540)
+render_target_update_mode = 1
+
+[node name="Environment" type="WorldEnvironment" parent="Studio"]
+environment = SubResource("Environment_studio")
+
+[node name="KeyLight" type="DirectionalLight3D" parent="Studio"]
+transform = Transform3D(0.857493, 0.415767, -0.303046, 0, 0.589015, 0.808122, 0.514496, -0.692944, 0.505076, 0, 0, 0)
+light_color = Color(1, 0.986693, 0.959347, 1)
+light_energy = 2.0
+light_intensity_lux = 6.283
+
+[node name="Camera" type="Camera3D" parent="Studio"]
+transform = Transform3D(0, -0.215639, 0.976473, 0, 0.976473, 0.215639, -1, 0, 0, 24, 5.3, 0)
+current = true
+fov = 48.0
+
+[node name="Backdrop" type="MeshInstance3D" parent="Studio/Camera"]
+position = Vector3(0, 0, -60)
+scale = Vector3(95.191, 53.545, 1)
+layers = 2
+cast_shadow = 0
+mesh = SubResource("Mesh_backdrop")
+
+[node name="BloodPlatform" type="StaticBody3D" parent="Studio"]
+visible = false
+position = Vector3(0, -0.57, 0)
+collision_layer = 0
+
+[node name="Mesh" type="MeshInstance3D" parent="Studio/BloodPlatform"]
+cast_shadow = 0
+mesh = SubResource("Mesh_platform")
+
+[node name="Collision" type="CollisionShape3D" parent="Studio/BloodPlatform"]
+shape = SubResource("Shape_platform")
+
+[node name="PreviewControls" type="HBoxContainer" parent="."]
+layout_mode = 1
+anchors_preset = 12
+anchor_right = 1.0
+anchor_top = 1.0
+anchor_bottom = 1.0
+offset_left = 12.0
+offset_top = -44.0
+offset_right = -12.0
+offset_bottom = -10.0
+grow_horizontal = 2
+grow_vertical = 0
+theme_override_constants/separation = 8
+
+[node name="Previous" type="Button" parent="PreviewControls"]
+layout_mode = 2
+text = "Previous"
+
+[node name="Effect" type="OptionButton" parent="PreviewControls"]
+layout_mode = 2
+
+[node name="Next" type="Button" parent="PreviewControls"]
+layout_mode = 2
+text = "Next"
+
+[node name="Replay" type="Button" parent="PreviewControls"]
+layout_mode = 2
+text = "Replay"
+

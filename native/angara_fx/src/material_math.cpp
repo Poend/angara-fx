@@ -29,6 +29,15 @@ Dictionary Context::node_math(const String &op, const Dictionary &n, const Dicti
         Dictionary folded = fold_binary(op, a, literal_b, channels);
         if (!folded.is_empty())
             value = folded;
+    } else if (op == "Fmod") {
+        Dictionary a = input(n, "A", scope, constant(p.get("ConstA", 0.0))),
+                   b = input(n, "B", scope, constant(p.get("ConstB", 1.0)));
+        int channels = common(a, b);
+        feature("fmod");
+        value = expression("nb_fmod(" + code(cast(a, channels)) + ", " + code(cast(b, channels)) + ")", channels);
+        Dictionary folded = fold_binary("Fmod", a, b, channels);
+        if (!folded.is_empty())
+            value = folded;
     } else if (op == "Min" || op == "Max") {
         Dictionary a = input(n, "A", scope, constant(p.get("ConstA", 0.0))),
                    b = input(n, "B", scope, constant(p.get("ConstB", 1.0)));
@@ -159,7 +168,7 @@ Dictionary Context::node_math(const String &op, const Dictionary &n, const Dicti
                                       : "clamp(" + code(v) + ", " + code(low) + ", " + code(high) + ")"),
                            width(v));
     } else if (op == "SquareRoot" || op == "Normalize" || op == "Ceil" || op == "Floor" || op == "Abs" ||
-               op == "Frac") {
+               op == "Frac" || op == "Sign") {
         String key = op == "Normalize" ? "VectorInput" : "Input";
         if (!inputs.has(key))
             error("unary_input", op + String(" requires ") + key);
@@ -169,8 +178,11 @@ Dictionary Context::node_math(const String &op, const Dictionary &n, const Dicti
                 ? "sqrt"
                 : (op == "Normalize"
                        ? "normalize"
-                       : (op == "Ceil" ? "ceil"
-                                       : (op == "Floor" ? "floor" : (op == "Abs" ? "abs" : "fract"))));
+                       : (op == "Ceil"
+                              ? "ceil"
+                              : (op == "Floor" ? "floor"
+                                               : (op == "Abs" ? "abs"
+                                                              : (op == "Sign" ? "sign" : "fract")))));
         value = expression(operation + "(" + code(v) + ")", width(v));
         if (op == "Normalize" && is_uniform(v))
             value["code"] =
@@ -192,6 +204,10 @@ Dictionary Context::node_math(const String &op, const Dictionary &n, const Dicti
         value = expression((op == "Sine" ? String("sin") : String("cos")) + "(" + code(v) + " * " +
                                number(period > 0 ? 6.283185307179586476925286766559 / period : 1.0) + ")",
                            width(v));
+    } else if (op == "CrossProduct") {
+        Dictionary a = input(n, "A", scope, constant(0.0));
+        Dictionary b = input(n, "B", scope, constant(0.0));
+        value = expression("cross(" + code(cast(a, 3)) + ", " + code(cast(b, 3)) + ")", 3);
     } else if (op == "DotProduct" || op == "Distance") {
         Dictionary a = input(n, "A", scope, constant(0.0)), b = input(n, "B", scope, constant(0.0));
         int size = common(a, b);

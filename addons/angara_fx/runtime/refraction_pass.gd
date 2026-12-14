@@ -22,14 +22,29 @@ layout(set=0,binding=2,rgba16f) uniform writeonly image2D target_color;
 void main() {
  ivec2 p=ivec2(gl_GlobalInvocationID.xy),size=imageSize(target_color);
  if(any(greaterThanEqual(p,size))) return;
- vec2 uv=(vec2(p)+0.5)/vec2(size);
  vec4 offsets=texelFetch(distortion,p,0);
- vec2 shifted=uv+(offsets.rg-offsets.ba)*0.25;
+ vec2 delta=(offsets.rg-offsets.ba)*0.25;
+ if(dot(delta,delta)<=1e-12) {
+  imageStore(target_color,p,texelFetch(source_color,p,0));
+  return;
+ }
+ vec2 uv=(vec2(p)+0.5)/vec2(size);
+ vec2 shifted=uv+delta;
  vec2 edge=0.5/vec2(size);
  if(any(lessThan(shifted,edge)) || any(greaterThan(shifted,vec2(1.0)-edge))) shifted=uv;
  imageStore(target_color,p,textureLod(source_color,shifted,0.0));
 }
 """
+static func is_direct_scene_color_material(material: Material) -> bool:
+	if not (material is ShaderMaterial):
+		return false
+	var shader: Shader = (material as ShaderMaterial).shader
+	if shader == null:
+		return false
+	var code: String = shader.code
+	if code.find("nb_scene_texture") < 0:
+		return false
+	return code.find("nb_scene_color_direct") >= 0 or code.find("M_GlitchVFX") >= 0 or code.find("MI_GlitchVFX") >= 0
 @export var high_precision_offsets: bool:
 	set(value):set_option("high_precision_offsets",value)
 	get:return bool(get_option("high_precision_offsets"))

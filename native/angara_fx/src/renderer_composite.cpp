@@ -1,4 +1,5 @@
 #include "composite_renderer.h"
+#include <godot_cpp/classes/image_texture.hpp>
 #include "player_runtime_state.h"
 #include "renderer_geometry.h"
 #include "renderer_filter.h"
@@ -48,8 +49,67 @@ void warning(Node *host, const String &code, const String &message) {
     Dictionary row;
     row["severity"] = "warning";
     row["code"] = code;
+    row["scope"] = "system";
     row["message"] = message;
+    row["source_condition_type"] = code;
+    Dictionary sc;
+    sc["type"] = code;
+    sc["detail"] = message;
+    row["source_condition"] = sc;
+    if (host->has_method("_stamp_player_diagnostic_id"))
+        row = host->call("_stamp_player_diagnostic_id", row);
     diagnostics.append(row);
+}
+void sync_composite_material_uniforms(const Ref<ShaderMaterial> &comp_mat, const Array &composite_contexts,
+                                      const Ref<ShaderMaterial> &override_src_mat = Ref<ShaderMaterial>()) {
+    if (comp_mat.is_null() || !comp_mat->has_meta("angara_fx_system_program"))
+        return;
+    Dictionary prog = comp_mat->get_meta("angara_fx_system_program");
+    Array sys_contexts = prog.get("contexts", Array());
+    Array aliases = prog.get("aliases", Array());
+    const int count = std::min(sys_contexts.size(), aliases.size());
+    for (int slot = 0; slot < count; ++slot) {
+        Ref<ShaderMaterial> src_mat = override_src_mat;
+        if (src_mat.is_null()) {
+            for (int c = 0; c < composite_contexts.size(); ++c) {
+                Dictionary state = composite_contexts[c];
+                if (int(state.get("context_slot", -1)) != slot)
+                    continue;
+                Dictionary ren = state.get("renderer", Dictionary());
+                Array ren_mats = ren.get("materials", Array());
+                int surface = int(state.get("surface", 0));
+                if (surface >= 0 && surface < ren_mats.size())
+                    src_mat = ren_mats[surface];
+                break;
+            }
+        }
+        if (src_mat.is_null()) {
+            Dictionary ctx = sys_contexts[slot];
+            src_mat = ctx.get("material", Variant());
+        }
+        if (src_mat.is_null())
+            continue;
+        Dictionary mapping = aliases[slot];
+        Array comp_keys = mapping.keys();
+        for (int i = 0; i < comp_keys.size(); ++i) {
+            String comp_key = comp_keys[i];
+            String orig_key = mapping[comp_key];
+            if (orig_key.is_empty() || orig_key.begins_with("nb_") || orig_key == "simulation_time")
+                continue;
+            Variant live_val = src_mat->get_shader_parameter(orig_key);
+            if (live_val.get_type() == Variant::NIL)
+                continue;
+            Variant current = comp_mat->get_shader_parameter(comp_key);
+            if (current.get_type() == Variant::OBJECT) {
+                Object *object = current.get_validated_object();
+                if (object && object->has_meta("_nb_view_source") &&
+                    equal(object->get_meta("_nb_view_source"), live_val))
+                    continue;
+            }
+            if (!equal(current, live_val))
+                comp_mat->set_shader_parameter(comp_key, live_val);
+        }
+    }
 }
 bool has_camera_raster_pass(Node3D *host, Camera3D *camera, const Ref<ShaderMaterial> &comp_mat) {
     Variant surface_ref = host->get("_native_surface_pass");
@@ -393,8 +453,178 @@ void NBNativeRendererGeometry::composite_unavailable(Node *host, const String &m
     warning(host, "scoped_transparency_unavailable", message);
 }
 namespace {
+struct CachedComposedMaterial {
+    Ref<ShaderMaterial> material;
+    Array source_blends;
+    bool mixed_blending = false;
+    bool mixed_lighting = false;
+};
 std::mutex g_comp_mat_cache_mutex;
-std::unordered_map<uint64_t, Ref<ShaderMaterial>> g_comp_mat_cache;
+std::unordered_map<uint64_t, CachedComposedMaterial> g_comp_mat_cache;
+
+Dictionary collect_host_verified_residency(Node3D *host, const Ref<Resource> &effect) {
+    Dictionary out;
+    if (effect.is_valid()) {
+        TypedArray<StringName> mlist = effect->get_meta_list();
+        for (int64_t mi = 0; mi < mlist.size(); ++mi) {
+            String mk = String(mlist[mi]);
+            if (mk.ends_with("verified_residency")) {
+                Variant evr = effect->get_meta(mlist[mi]);
+                if (evr.get_type() == Variant::DICTIONARY)
+                    out.merge(Dictionary(evr), true);
+            }
+        }
+        Variant se = effect->get("source_execution");
+        if (se.get_type() == Variant::DICTIONARY) {
+            Variant svr = Dictionary(se).get("verified_residency", Variant());
+            if (svr.get_type() == Variant::DICTIONARY)
+                out.merge(Dictionary(svr), true);
+        }
+    }
+    if (host) {
+        for (const char *mk : {"_nb_verified_residency", "_nb_texture_residency"}) {
+            if (host->has_meta(mk)) {
+                Variant hvr = host->get_meta(mk);
+                if (hvr.get_type() == Variant::DICTIONARY)
+                    out.merge(Dictionary(hvr), true);
+            }
+        }
+    }
+    return out;
+}
+
+String residency_dict_sig(const Dictionary &d) {
+    if (d.is_empty())
+        return String();
+    Array parts;
+    if (d.has("first_resident_asset_mip") || d.has("resident_mips") || d.has("mode") || d.has("profile_sha256")) {
+        parts.append(Array::make(
+            d.get("mode", ""),
+            d.get("tick", -1),
+            d.get("profile_sha256", d.get("manifest_sha256", "")),
+            d.get("source_package_sha256", ""),
+            d.get("first_resident_asset_mip", -1),
+            d.get("resident_mips", -1)));
+    }
+    Array ks = d.keys();
+    ks.sort();
+    for (int64_t i = 0; i < ks.size(); ++i) {
+        String k = ks[i];
+        Variant v = d[k];
+        if (v.get_type() == Variant::DICTIONARY) {
+            Dictionary sub = v;
+            parts.append(Array::make(
+                k,
+                sub.get("mode", ""),
+                sub.get("tick", -1),
+                sub.get("profile_sha256", sub.get("manifest_sha256", "")),
+                sub.get("source_package_sha256", ""),
+                sub.get("first_resident_asset_mip", -1),
+                sub.get("resident_mips", -1)));
+        }
+    }
+    return Variant(parts).stringify();
+}
+
+// Masked and opaque draws bypass the composite material compiler. Bind the
+// observed SRV range on the player-local duplicate, never on the imported asset.
+void sync_instance_views(Node3D *host, const Dictionary &records) {
+    Array emitters = host->get("_emitters");
+    for (int e = 0; e < emitters.size(); ++e) {
+        Array renderers = Dictionary(emitters[e]).get("renderers", Array());
+        for (int r = 0; r < renderers.size(); ++r) {
+            Array materials = Dictionary(renderers[r]).get("materials", Array());
+            for (int m = 0; m < materials.size(); ++m) {
+                Ref<ShaderMaterial> mat = materials[m];
+                if (mat.is_null() || mat->get_shader().is_null())
+                    continue;
+                if (!mat->has_meta("angara_fx_material_program"))
+                    continue;
+                Dictionary program = mat->get_meta("angara_fx_material_program");
+                Ref<Resource> graph = program.get("graph", Variant());
+                if (graph.is_null())
+                    continue;
+                String blend = Dictionary(graph->get("material_properties")).get("BlendMode", "BLEND_Opaque");
+                if (blend != "BLEND_Masked" && blend != "BLEND_Opaque")
+                    continue;
+                TypedArray<Dictionary> params = mat->get_shader()->get_shader_uniform_list();
+                for (int i = 0; i < params.size(); ++i) {
+                    Dictionary param = params[i];
+                    if (int64_t(param.get("type", 0)) != Variant::OBJECT)
+                        continue;
+                    String name = param["name"];
+                    Ref<Texture2D> texture = mat->get_shader_parameter(name);
+                    if (texture.is_null())
+                        continue;
+                    Ref<Texture2D> original = texture;
+                    if (texture->has_meta("_nb_view_source"))
+                        original = texture->get_meta("_nb_view_source");
+                    if (!original->has_meta("angara_fx_native_texture"))
+                        continue;
+                    Dictionary info = original->get_meta("angara_fx_native_texture");
+                    Dictionary row = records.get(info.get("source_path", ""), Dictionary());
+                    int level = int(row.get("first_resident_asset_mip", 0)) - int(info.get("first_source_mip", 0));
+                    if (!bool(row.get("resource_state_valid", false)) ||
+                        row.get("source_package_sha256", "") != info.get("package_sha256", Variant()) ||
+                        int(row.get("resident_mips", 0)) + level != int(info.get("mip_count", -1)))
+                        level = 0;
+                    if (level <= 0) {
+                        if (texture != original)
+                            mat->set_shader_parameter(name, original);
+                        continue;
+                    }
+                    if (level == int(texture->get_meta("_nb_view_level", 0)))
+                        continue;
+                    Ref<Image> image = original->get_image();
+                    if (image.is_null() || level > image->get_mipmap_count())
+                        continue;
+                    Ref<Image> tail = Image::create_from_data(std::max(1, image->get_width() >> level),
+                        std::max(1, image->get_height() >> level), level < image->get_mipmap_count(),
+                        image->get_format(), image->get_data().slice(image->get_mipmap_offset(level)));
+                    if (tail.is_null() || tail->is_empty())
+                        continue;
+                    Ref<ImageTexture> view = ImageTexture::create_from_image(tail);
+                    view->set_meta("_nb_view_source", original);
+                    view->set_meta("_nb_view_level", level);
+                    mat->set_shader_parameter(name, view);
+                }
+            }
+        }
+    }
+}
+
+String residency_material_sig(const Dictionary &ctx_vr, const Ref<ShaderMaterial> &mat) {
+    Array parts;
+    String cs = residency_dict_sig(ctx_vr);
+    if (!cs.is_empty())
+        parts.append(cs);
+    if (mat.is_valid()) {
+        if (mat->has_meta("verified_residency") &&
+            mat->get_meta("verified_residency").get_type() == Variant::DICTIONARY)
+            parts.append(residency_dict_sig(mat->get_meta("verified_residency")));
+        if (mat->get_shader().is_valid()) {
+            TypedArray<Dictionary> ulist = mat->get_shader()->get_shader_uniform_list();
+            for (int64_t i = 0; i < ulist.size(); ++i) {
+                Dictionary u = ulist[i];
+                if (int64_t(u.get("type", 0)) != Variant::OBJECT)
+                    continue;
+                String uname = u.get("name", "");
+                Variant uv = mat->get_shader_parameter(uname);
+                if (uv.get_type() != Variant::OBJECT)
+                    continue;
+                Ref<Resource> tres = uv;
+                if (tres.is_null())
+                    continue;
+                Variant tvr = tres->has_meta("niagara_verified_residency")
+                                  ? tres->get_meta("niagara_verified_residency")
+                                  : (tres->has_meta("verified_residency") ? tres->get_meta("verified_residency") : Variant());
+                if (tvr.get_type() == Variant::DICTIONARY && !Dictionary(tvr).is_empty())
+                    parts.append(uname + "=" + residency_dict_sig(tvr));
+            }
+        }
+    }
+    return parts.is_empty() ? String() : Variant(parts).stringify();
+}
 } // namespace
 
 void clear_composite_material_cache() {
@@ -498,6 +728,9 @@ void NBNativeRendererGeometry::prepare_composite(Node3D *host, const Ref<Script>
                      "ordering evidence.");
                 return;
             }
+            if (bool(host->get("_authoring_preview")) && host->has_meta("_nb_preview_renderers") &&
+                !Array(host->get_meta("_nb_preview_renderers")).has(renderer))
+                continue;
             if (bool(host->get("_render_filter_enabled")) &&
                 !filter.has(String(emitter->get("display_name"))))
                 continue;
@@ -595,6 +828,7 @@ void NBNativeRendererGeometry::prepare_composite(Node3D *host, const Ref<Script>
                     mesh_instancing_eligible = true;
             }
             TypedArray<int64_t> opaque, transparent, instanced;
+            TypedArray<Dictionary> selected_surface_trace;
             for (int surface = 0; surface < selected.size(); ++surface) {
                 if (bool(source_state.get("volume_proxy", false)) && kind == 3) {
                     instanced.append(surface);
@@ -602,6 +836,28 @@ void NBNativeRendererGeometry::prepare_composite(Node3D *host, const Ref<Script>
                     continue;
                 }
                 String pass = material_pass(selected[surface], program);
+                {
+                    Dictionary sinfo;
+                    sinfo["original_surface_index"] = surface;
+                    sinfo["pass"] = pass;
+                    Ref<Material> smat = selected[surface];
+                    if (smat.is_valid()) {
+                        sinfo["material_name"] = smat->get_name();
+                        if (smat->has_meta("angara_fx_material_program")) {
+                            Dictionary mp = smat->get_meta("angara_fx_material_program");
+                            if (mp.has("shader_sha256"))
+                                sinfo["shader_sha256"] = mp["shader_sha256"];
+                            Ref<Resource> g = mp.get("graph", Variant());
+                            if (g.is_valid()) {
+                                Dictionary mprops = g->get("material_properties");
+                                String bmode = UtilityFunctions::str(mprops.get("BlendMode", "BLEND_Opaque"));
+                                sinfo["blend_mode"] = bmode;
+                                sinfo["has_opacity_mask"] = (bmode == "BLEND_Masked");
+                            }
+                        }
+                    }
+                    selected_surface_trace.append(sinfo);
+                }
                 if (pass == "opaque") {
                     opaque.append(surface);
                     continue;
@@ -647,10 +903,19 @@ void NBNativeRendererGeometry::prepare_composite(Node3D *host, const Ref<Script>
                 context["renderer"] = source;
                 context["material"] = selected[surface];
                 context["renderer_kind"] = kind;
+                if (kind == 2) {
+                    const bool accurate = String(source->call("get_input", "Shape", "Plane")).contains("MultiPlane") &&
+                                          bool(source->call("get_input", "bEnableAccurateGeometry", false));
+                    context["disable_ribbon_culling"] = !accurate &&
+                        !bool(source->call("get_input", "bUseMaterialBackfaceCulling", false));
+                }
                 context["subimage_size"] =
                     NBNativeValues::vector2(source->call("get_input", "SubImageSize", Array::make(1, 1)));
                 context["subimage_blend"] = bool(source->call("get_input", "bSubImageBlend", false));
                 context["dynamic_mask"] = renderer["dynamic_mask"];
+                Dictionary host_vr = collect_host_verified_residency(host, effect);
+                if (!host_vr.is_empty())
+                    context["verified_residency"] = host_vr;
                 contexts.append(context);
                 Dictionary submitted;
                 submitted["emitter"] = draw["emitter"];
@@ -668,6 +933,7 @@ void NBNativeRendererGeometry::prepare_composite(Node3D *host, const Ref<Script>
             partition["opaque"] = opaque;
             partition["instanced"] = instanced;
             partition["transparent"] = transparent;
+            renderer["_selected_surface_materials"] = selected_surface_trace;
             partitions.append(partition);
         }
     }
@@ -918,26 +1184,55 @@ void NBNativeRendererGeometry::prepare_composite(Node3D *host, const Ref<Script>
         for (int i = 0; i < ctxs.size(); ++i) {
             Dictionary c = ctxs[i];
             Ref<ShaderMaterial> m = c.get("material", Variant());
+            String res_sig = residency_material_sig(c.get("verified_residency", Dictionary()), m);
+            Variant sc_v = c.has("section_contract")
+                               ? c["section_contract"]
+                               : (m.is_valid() && m->has_meta("section_contract") ? m->get_meta("section_contract")
+                                                                                  : Variant());
+            String sec_sig = sc_v.get_type() == Variant::DICTIONARY ? Variant(sc_v).stringify() : String();
+            Variant dse = c.has("direct_specular_enabled")
+                              ? c["direct_specular_enabled"]
+                              : (m.is_valid() && m->has_meta("direct_specular_enabled")
+                                     ? m->get_meta("direct_specular_enabled")
+                                     : Variant());
+            Variant dsp = c.has("direct_specular_participation")
+                              ? c["direct_specular_participation"]
+                              : (m.is_valid() && m->has_meta("direct_specular_participation")
+                                     ? m->get_meta("direct_specular_participation")
+                                     : Variant());
+            String lm = String(c.get("lighting_model",
+                                     (m.is_valid() && m->has_meta("lighting_model"))
+                                         ? m->get_meta("lighting_model")
+                                         : Variant("")));
             key_parts.append(Array::make(
                 m.is_valid() ? int64_t(m->get_instance_id()) : int64_t(0),
                 (m.is_valid() && m->get_shader().is_valid()) ? int64_t(m->get_shader()->get_instance_id()) : int64_t(0),
+                int64_t(c.get("material_slot", i)),
                 c.get("renderer_kind", 0),
                 c.get("subimage_size", Vector2(1, 1)),
                 c.get("subimage_blend", false),
                 c.get("dynamic_mask", 0),
-                c.get("gpu_quad_mode", false)));
+                c.get("gpu_quad_mode", false),
+                c.get("disable_direct_specular",
+                      m.is_valid() && m->has_meta("disable_direct_specular") &&
+                          bool(m->get_meta("disable_direct_specular"))),
+                dse, dsp, lm, sec_sig, res_sig));
         }
         const uint64_t ckey = uint64_t(key_parts.hash()) ^ (uint64_t(ctxs.size()) * 0x9e3779b97f4a7c15ULL);
         {
             std::lock_guard<std::mutex> lk(g_comp_mat_cache_mutex);
             auto it = g_comp_mat_cache.find(ckey);
-            if (it != g_comp_mat_cache.end() && it->second.is_valid() && it->second->get_shader().is_valid()) {
-                Ref<ShaderMaterial> dup = it->second->duplicate(false);
+            if (it != g_comp_mat_cache.end() && it->second.material.is_valid() &&
+                it->second.material->get_shader().is_valid()) {
+                Ref<ShaderMaterial> dup = it->second.material->duplicate(false);
                 if (dup.is_valid()) {
                     Dictionary res;
                     res["supported"] = true;
                     res["protocol_version"] = 1;
                     res["material"] = dup;
+                    res["source_blends"] = it->second.source_blends.duplicate();
+                    res["mixed_blending"] = it->second.mixed_blending;
+                    res["mixed_lighting"] = it->second.mixed_lighting;
                     return res;
                 }
             }
@@ -948,9 +1243,13 @@ void NBNativeRendererGeometry::prepare_composite(Node3D *host, const Ref<Script>
             cand.get_type() == Variant::OBJECT) {
             Ref<ShaderMaterial> sm = cand;
             if (sm.is_valid() && sm->get_shader().is_valid()) {
-                Ref<ShaderMaterial> tpl = sm->duplicate(false);
+                CachedComposedMaterial entry;
+                entry.material = sm->duplicate(false);
+                entry.source_blends = Array(built.get("source_blends", Array())).duplicate();
+                entry.mixed_blending = bool(built.get("mixed_blending", false));
+                entry.mixed_lighting = bool(built.get("mixed_lighting", false));
                 std::lock_guard<std::mutex> lk(g_comp_mat_cache_mutex);
-                g_comp_mat_cache[ckey] = tpl;
+                g_comp_mat_cache[ckey] = std::move(entry);
             }
         }
         return built;
@@ -968,6 +1267,17 @@ void NBNativeRendererGeometry::prepare_composite(Node3D *host, const Ref<Script>
         PackedStringArray messages;
         for (int n = 0; n < errors.size(); ++n)
             messages.append(UtilityFunctions::str(errors[n]));
+        // Preserve monotonic SortOrderHint / source_renderer_order via render_priority in separate_renderers fallback.
+        for (int n = 0; n < composite_contexts.size(); ++n) {
+            Dictionary state = composite_contexts[n], ren = state["renderer"];
+            int prio = std::clamp<int>(int(int64_t(state.get("source_rank", n))), -128, 127);
+            Array mats = ren.get("materials", Array());
+            for (int m = 0; m < mats.size(); ++m) {
+                Ref<Material> mat = mats[m];
+                if (mat.is_valid())
+                    mat->set_render_priority(prio);
+            }
+        }
         fail("Composite material rejected: " + String("; ").join(messages));
         return;
     }
@@ -1026,10 +1336,26 @@ void NBNativeRendererGeometry::prepare_composite(Node3D *host, const Ref<Script>
         resident.append_array(instanced);
         renderer["scoped_hidden"] = resident.is_empty();
         opaque_count += opaque.size();
-        if (int64_t(partition["kind"]) == 3 && !resident.is_empty() && !transparent.is_empty())
+        if (int64_t(partition["kind"]) == 3 && !resident.is_empty() && !transparent.is_empty()) {
+            if (partition.has("emitter") && partition["emitter"].get_type() == Variant::DICTIONARY) {
+                Dictionary pem = partition["emitter"];
+                Dictionary pplan = pem.get("plan", Dictionary());
+                Ref<Resource> psrc = pplan.get("source", Variant());
+                if (psrc.is_valid()) {
+                    Dictionary plin = psrc->get("source_lineage");
+                    Dictionary pcon = psrc->get("source_rng_contracts");
+                    String eguid = String(pcon.get("source_emitter_guid",
+                                                   plin.get("emitter_handle_guid",
+                                                            plin.get("handle_guid", ""))));
+                    if (!eguid.is_empty())
+                        renderer["emitter_guid"] = eguid;
+                    renderer["emitter_stable_id"] = psrc->get("stable_id");
+                }
+            }
             Object::cast_to<MultiMeshInstance3D>(instance(renderer))
                 ->get_multimesh()
                 ->set_mesh(opaque_sections(renderer, resident));
+        }
     }
     apply_instanced_priorities();
     if (!hybrid_gpu_items.empty()) {
@@ -1092,25 +1418,88 @@ void NBNativeRendererGeometry::prepare_composite(Node3D *host, const Ref<Script>
     status["opaque_surfaces"] = opaque_count;
     status["mixed_transparency_blending"] = composed.get("mixed_blending", false);
     status["mixed_lighting"] = composed.get("mixed_lighting", false);
+    Array composed_blends = composed.get("source_blends", Array());
+    Dictionary composed_parts = composed.get("parts", Dictionary());
+    Array composed_modes = composed_parts.get("render_modes", Array());
+    String actual_blend_mode = "blend_mix";
+    if (composed_modes.has("blend_premul_alpha"))
+        actual_blend_mode = "blend_premul_alpha";
+    else if (composed_modes.has("blend_add"))
+        actual_blend_mode = "blend_add";
+    Ref<ShaderMaterial> composed_mat = composed.get("material", Variant());
+    int64_t composed_mat_rid = composed_mat.is_valid() ? int64_t(composed_mat->get_rid().get_id()) : int64_t(0);
     TypedArray<Dictionary> ranks;
     for (int n = 0; n < composite_contexts.size(); ++n) {
         Dictionary state = composite_contexts[n], emitter = state["emitter"], plan = emitter["plan"],
                    renderer = state["renderer"];
         Ref<Resource> emitter_source = plan["source"], renderer_source = renderer["source"];
+        String sblend = (n < composed_blends.size()) ? String(composed_blends[n]) : String();
+        bool depth_test_disabled = false;
+        int64_t src_mat_rid = 0;
+        if (n < contexts.size()) {
+            Ref<ShaderMaterial> cm = Dictionary(contexts[n]).get("material", Variant());
+            if (cm.is_valid()) {
+                src_mat_rid = int64_t(cm->get_rid().get_id());
+                if (cm->has_meta("angara_fx_material_program")) {
+                    Dictionary pm = cm->get_meta("angara_fx_material_program");
+                    Ref<Resource> g = pm.get("graph", Variant());
+                    if (g.is_valid())
+                        depth_test_disabled = bool(Dictionary(g->get("material_properties")).get("bDisableDepthTest", false));
+                }
+            }
+        }
         Dictionary row;
+        row["pass_index"] = n;
         row["emitter"] = emitter_source->get("display_name");
         row["emitter_stable_id"] = emitter_source->get("stable_id");
         row["renderer_stable_id"] = renderer_source->get("stable_id");
         row["source_rank"] = state["source_rank"];
         row["context_slot"] = state["context_slot"];
+        row["material_slot"] = int64_t(state.get("material_slot", 0));
+        row["render_priority"] = int64_t(priority);
+        row["actual_blend_mode"] = actual_blend_mode;
+        row["composite_material_rid"] = composed_mat_rid;
+        row["source_material_rid"] = src_mat_rid;
+        if (!sblend.is_empty()) {
+            row["source_blend"] = sblend;
+            row["blend_src_rgb"] = (sblend == "BLEND_AlphaComposite" || actual_blend_mode == "blend_premul_alpha")
+                                       ? "one"
+                                       : "src_alpha";
+            row["blend_dst_rgb"] = (sblend == "BLEND_Additive" && actual_blend_mode != "blend_premul_alpha")
+                                       ? "one"
+                                       : "one_minus_src_alpha";
+            row["blend_src_alpha"] = (sblend == "BLEND_Additive") ? "zero" : "one";
+            row["blend_dst_alpha"] = (sblend == "BLEND_Additive") ? "one" : "one_minus_src_alpha";
+        }
+        row["depth_write"] = false;
+        row["depth_test"] = !depth_test_disabled;
         ranks.append(row);
     }
     status["draw_order"] = ranks;
-    warning(host, "scoped_transparency_bounds", limitations[0]);
+    host->set_meta("_nb_active_residency_sig", residency_dict_sig(collect_host_verified_residency(host, effect)));
+    if (!bool(Dictionary(host->get("_native_bounds_result")).get("verified", false)))
+        warning(host, "scoped_transparency_bounds", limitations[0]);
+}
+void NBNativeRendererGeometry::sync_material_views(Node3D *host) {
+    if (host && (host->has_meta("_nb_verified_residency") || host->has_meta("_nb_texture_residency") ||
+                 host->has_meta("_nb_instance_view_sig"))) {
+        Dictionary rows = collect_host_verified_residency(host, host->get("effect"));
+        String sig = residency_dict_sig(rows);
+        if (sig != String(host->get_meta("_nb_instance_view_sig", ""))) {
+            sync_instance_views(host, rows);
+            host->set_meta("_nb_instance_view_sig", sig);
+        }
+    }
 }
 void NBNativeRendererGeometry::synchronize_composite(Node3D *host, Camera3D *camera,
                                                      const Ref<Script> &compiler,
                                                      const Dictionary &builtins) {
+    if (host && host->has_meta("_nb_active_residency_sig")) {
+        Ref<Resource> eff = host->get("effect");
+        const String cur_sig = residency_dict_sig(collect_host_verified_residency(host, eff));
+        if (cur_sig != String(host->get_meta("_nb_active_residency_sig", "")))
+            host->call("_prepare_composite");
+    }
     Array contexts = host->get("_composite_contexts");
     // Only bypass the stock script adapter. Derived user implementations remain
     // observable even when a compatible resident particle buffer is available.
@@ -1233,6 +1622,17 @@ void NBNativeRendererGeometry::synchronize_composite(Node3D *host, Camera3D *cam
     const bool bounds_verified = bounds_result.get("verified", false);
     status["bounds_history_verified"] = bounds_verified;
     status["bounds_mode"] = bounds_verified ? "native_component_history" : "current_geometry_union";
+    status["camera_view_vertices_separated"] = true;
+    {
+        Dictionary cam_sync;
+        cam_sync["tick"] = host->get("_tick");
+        cam_sync["has_camera"] = (camera != nullptr);
+        if (camera != nullptr) {
+            cam_sync["camera_id"] = int64_t(camera->get_instance_id());
+            cam_sync["camera_origin"] = camera->get_global_position();
+        }
+        status["last_camera_sync"] = cam_sync;
+    }
 
     auto make_gpu_pack_params_from = [&](const Dictionary &ge, const Dictionary &gr, int ctx_slot) -> NBGPUSpritePackParams {
         Dictionary gp = ge["plan"];
@@ -1273,9 +1673,19 @@ void NBNativeRendererGeometry::synchronize_composite(Node3D *host, Camera3D *cam
     };
 
     const auto *pst_sync = NBPlayerStateStore::find(host);
-    const double mat_time = (pst_sync && pst_sync->has_resolved_material_time)
-                                ? pst_sync->resolved_material_time
-                                : double(host->get("simulation_time"));
+    double mat_time = (pst_sync && pst_sync->has_resolved_material_time)
+                          ? pst_sync->resolved_material_time
+                          : double(host->get("simulation_time"));
+    if (!pst_sync || !pst_sync->has_resolved_material_time) {
+        Ref<RefCounted> sc = host->get("_source_clock");
+        if (sc.is_valid())
+            mat_time = std::max(mat_time, double(sc->get("engine_age")));
+        if (host->has_meta("_nb_material_time_override")) {
+            Variant mt_ov = host->get_meta("_nb_material_time_override");
+            if (mt_ov.get_type() == Variant::FLOAT || mt_ov.get_type() == Variant::INT)
+                mat_time = double(mt_ov);
+        }
+    }
 
     // Sync any Hybrid GPU-Persistent Sprite composites attached to this mixed effect.
     if (pst_sync && pst_sync->has_hybrid_gpu_composites) {
@@ -1310,12 +1720,19 @@ void NBNativeRendererGeometry::synchronize_composite(Node3D *host, Camera3D *cam
             NBGPUSpritePackParams pack = make_gpu_pack_params_from(ge, gr, 0);
             gpu->pack_sprites_persistent(pack, PackedByteArray(), 0, 0);
             const int64_t quad_cap = gpu->get_persistent()->get_packed_quad_limit();
+            Array h_mats = gr.get("materials", Array());
+            Ref<ShaderMaterial> h_src_mat = !h_mats.is_empty() ? Ref<ShaderMaterial>(h_mats[0]) : Ref<ShaderMaterial>();
+            sync_composite_material_uniforms(h_comp->get_material(), Array(), h_src_mat);
             h_comp->update_gpu_quad_mode(gpu->get_persistent_render_texture(), quad_cap, mat_time, h_bounds);
         }
     }
 
     Ref<RefCounted> composite = host->get("_composite");
     Ref<NBNativeCompositeRenderer> native_composite = composite;
+    if (composite.is_valid() && camera != nullptr)
+        composite->call("update_view", camera);
+    if (native_composite.is_valid())
+        sync_composite_material_uniforms(native_composite->get_material(), contexts);
     Ref<Script> script = composite->get_script();
     const bool script_update = script.is_valid() && script->has_script_method("update");
 
@@ -1408,7 +1825,7 @@ void NBNativeRendererGeometry::synchronize_composite(Node3D *host, Camera3D *cam
                                                  int64_t(post_geo.records.size()));
                     const int64_t quad_cap = gpu->get_persistent()->get_packed_quad_limit();
                     native_composite->update_gpu_quad_mode(gpu->get_persistent_render_texture(), quad_cap,
-                                                           host->get("simulation_time"),
+                                                           mat_time,
                                                            bounds_result["world_bounds_godot"]);
                     return;
                 } else if (all_ready && gpu_indices.size() > 1) {
@@ -1457,7 +1874,7 @@ void NBNativeRendererGeometry::synchronize_composite(Node3D *host, Camera3D *cam
                     NBNativeGPUPersistent::pack_multi_sprites(primary->get_persistent(), segments);
                     const int64_t quad_cap = primary->get_persistent()->get_packed_quad_limit();
                     native_composite->update_gpu_quad_mode(primary->get_persistent_render_texture(), quad_cap,
-                                                           host->get("simulation_time"),
+                                                           mat_time,
                                                            bounds_result["world_bounds_godot"]);
                     return;
                 }

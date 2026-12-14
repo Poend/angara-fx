@@ -4,6 +4,10 @@
 #include "renderer_geometry.h"
 #include "vm_datasets.h"
 #include <godot_cpp/classes/shader_material.hpp>
+#include <godot_cpp/classes/node3d.hpp>
+#include <godot_cpp/classes/shader.hpp>
+#include <godot_cpp/classes/viewport.hpp>
+#include <godot_cpp/classes/world3d.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
 namespace godot {
 namespace {
@@ -173,7 +177,8 @@ void NBNativeEffectController::sync_primitive_bounds(Node *player) {
                 for (int m = 0; m < mats.size(); ++m) {
                     Ref<ShaderMaterial> mat = mats[m];
                     if (mat.is_valid() &&
-                        (mat->get_shader_parameter("nb_mesh_bounds_min").get_type() != Variant::NIL ||
+                        ((mat->get_shader().is_valid() && mat->get_shader()->get_code().contains("uniform vec4 nb_directional_extent[8]")) ||
+                         mat->get_shader_parameter("nb_mesh_bounds_min").get_type() != Variant::NIL ||
                          mat->get_shader_parameter("nb_object_world_center").get_type() != Variant::NIL)) {
                         any_needed = true;
                         return;
@@ -194,6 +199,32 @@ void NBNativeEffectController::sync_primitive_bounds(Node *player) {
             if (!any_needed)
                 return;
         }
+        PackedVector4Array angular_extents;
+        auto sync_light_extents = [&](const Array &materials) {
+            for (int i = 0; i < materials.size(); ++i) {
+                Ref<ShaderMaterial> material = materials[i];
+                if (material.is_null() || material->get_shader().is_null() ||
+                    !material->get_shader()->get_code().contains("uniform vec4 nb_directional_extent[8]"))
+                    continue;
+                if (angular_extents.is_empty()) {
+                    angular_extents.resize(8);
+                    Viewport *vp = player->get_viewport();
+                    if (!vp)
+                        return;
+                    TypedArray<Node> lights = vp->find_children("*", "DirectionalLight3D", true, false);
+                    int slot = 0;
+                    for (int j = 0; j < lights.size() && slot < 8; ++j) {
+                        auto *light = Object::cast_to<Node3D>(lights[j]);
+                        if (!light || !light->is_visible_in_tree() || light->get_world_3d() != vp->find_world_3d())
+                            continue;
+                        Vector3 dir = light->get_global_basis().get_column(2).normalized();
+                        double angle = double(light->get("light_angular_distance"));
+                        angular_extents.set(slot++, Vector4(dir.x, dir.y, dir.z, std::sin(Math::deg_to_rad(angle) * .5)));
+                    }
+                }
+                material->set_shader_parameter("nb_directional_extent", angular_extents);
+            }
+        };
         Dictionary bounds_result = player->get("_native_bounds_result");
         Array diagnostics;
         bool diag_loaded = false;
@@ -204,16 +235,36 @@ void NBNativeEffectController::sync_primitive_bounds(Node *player) {
                 diagnostics = player->get("diagnostics");
                 diag_loaded = true;
             }
-            diagnostics.append_array(errs);
+            const bool can_stamp = player->has_method("_stamp_player_diagnostic_id");
+            for (int i = 0; i < errs.size(); ++i) {
+                Dictionary row = errs[i];
+                if (can_stamp)
+                    row = player->call("_stamp_player_diagnostic_id", row);
+                diagnostics.append(row);
+            }
         };
         for (int n = 0; n < emitters.size(); ++n) {
             Array renderers = Dictionary(emitters[n])["renderers"];
-            for (int slot = 0; slot < renderers.size(); ++slot)
-                push_diags(NBNativeRendererGeometry::primitive_bounds(renderers[slot], bounds_result));
+            for (int slot = 0; slot < renderers.size(); ++slot) {
+                Dictionary r = renderers[slot];
+                if (!r.has("index") || int64_t(r["index"]) < 0)
+                    r["index"] = slot;
+                sync_light_extents(r.get("materials", Array()));
+                push_diags(NBNativeRendererGeometry::primitive_bounds(r, bounds_result));
+            }
         }
         Ref<RefCounted> composite = player->get("_composite");
-        if (composite.is_valid())
-            push_diags(NBNativeRendererGeometry::primitive_bounds(composite->get("bounds_context"), bounds_result));
+        if (composite.is_valid()) {
+            Dictionary bc = composite->get("bounds_context");
+            sync_light_extents(bc.get("materials", Array()));
+            if (!bc.has("index") || int64_t(bc["index"]) < 0)
+                bc["index"] = 0;
+            if (!bc.has("renderer_id"))
+                bc["renderer_id"] = "composite";
+            if (!bc.has("renderer_type"))
+                bc["renderer_type"] = "CompositeRenderer";
+            push_diags(NBNativeRendererGeometry::primitive_bounds(bc, bounds_result));
+        }
         return;
     }
     for (int n = 0; n < emitters.size(); ++n) {

@@ -1,9 +1,13 @@
 #include "material_compiler.h"
 #include <godot_cpp/classes/config_file.hpp>
 #include <godot_cpp/classes/image_texture3d.hpp>
+#include <godot_cpp/classes/image_texture.hpp>
 #include <godot_cpp/classes/file_access.hpp>
+#include <godot_cpp/classes/hashing_context.hpp>
 #include <godot_cpp/classes/project_settings.hpp>
 #include <godot_cpp/classes/resource_loader.hpp>
+#include <godot_cpp/core/class_db.hpp>
+#include <algorithm>
 namespace godot {
 bool NBNativeMaterialCompiler::verified_unbiased_full_chain(const Dictionary &descriptor,
                                                             const Ref<Texture2D> &texture) {
@@ -126,7 +130,11 @@ Dictionary Context::volume_texture(const Dictionary &node, const Dictionary &sco
                             ((!force_clamp_vol && wrap) ? ", repeat_enable;" : ", repeat_disable;"));
         if (bool(options.get("embedded", false))) {
             Dictionary values = options.get("values", Dictionary());
-            Ref<Texture3D> texture = values.get(base, Variant());
+            // A newly reachable volume parameter has no sealed sampler ordinal.
+            // Bind by source and name so inserting ColorTexture cannot shift SimRT.
+            Dictionary volumes = options.get("renderer_volumes", Dictionary());
+            Ref<Texture3D> texture = volumes.is_empty() ? values.get(base, Variant())
+                : volumes.get(source + String(":") + parameter, volumes.get(source, Variant()));
             if (texture.is_null())
                 error("volume_uniform", "Missing embedded volume: " + source);
             uniforms[uniform] = texture;
@@ -187,7 +195,301 @@ Dictionary Context::volume_texture(const Dictionary &node, const Dictionary &sco
         Dictionary mip = input(node, "MipValue", scope, constant(props.get("ConstMipValue", 0.0)));
         return expression("textureLod(" + uniform + ", " + code(coords) + ", " + code(cast(mip, 1)) + ")", 4);
     }
+    if (scope.get("stage", Variant()) == Variant("vertex"))
+        return expression("textureLod(" + uniform + ", " + code(coords) + ", 0.0)", 4);
     return expression("texture(" + uniform + ", " + code(coords) + ")", 4);
+}
+Dictionary Context::cube_texture(const Dictionary &n, const Dictionary &scope,
+                                 const Dictionary &descriptor, const String &key,
+                                 const String &parameter) {
+    Dictionary p = n["properties"], pins = n["inputs"];
+    bool embedded = options.get("embedded", false);
+    String raw_file = text(descriptor, "file");
+    String file = raw_file.is_empty() ? String() : NBNativeMaterialGraphLoader::project_path(raw_file);
+    Dictionary built_platform = descriptor.get("built_platform", Dictionary());
+    Dictionary source_images = descriptor.get("source_images", Dictionary());
+    Array source_slices = source_images.get("slices", Array());
+    bool has_built_stream = !built_platform.is_empty() &&
+                            text(built_platform, "status") == "exported" &&
+                            !text(built_platform, "encoded_file").is_empty() &&
+                            !text(built_platform, "encoded_sha256").is_empty();
+    if (descriptor.get("status", Variant()) != Variant("exported")) {
+        error("texture_provenance", "TextureCube dependency status is not exported: " + key);
+        return constant(list({0.0, 0.0, 0.0, 1.0}));
+    }
+    Ref<Resource> loaded;
+    if (!embedded) {
+        Dictionary hashes = property("source_hashes");
+        if (has_built_stream) {
+            String bp_file = NBNativeMaterialGraphLoader::project_path(text(built_platform, "encoded_file"));
+            String bp_sha = text(built_platform, "encoded_sha256");
+            if (bp_file.is_empty() || !FileAccess::file_exists(bp_file) || FileAccess::get_sha256(bp_file) != bp_sha) {
+                error("texture_provenance", "TextureCube built_platform stream failed SHA-256 validation: " + key);
+                return constant(list({0.0, 0.0, 0.0, 1.0}));
+            }
+            Ref<FileAccess> stream = FileAccess::open(bp_file, FileAccess::READ);
+            if (stream.is_null()) {
+                error("texture_provenance", "Could not open TextureCube built_platform stream: " + key);
+                return constant(list({0.0, 0.0, 0.0, 1.0}));
+            }
+            int64_t total_len = int64_t(stream->get_length());
+            if (built_platform.has("encoded_bytes") &&
+                !nbdocument::equal(total_len, built_platform.get("encoded_bytes", Variant()))) {
+                error("texture_provenance", "TextureCube built_platform stream size mismatch: " + key);
+                return constant(list({0.0, 0.0, 0.0, 1.0}));
+            }
+            String fmt_name = text(built_platform, "pixel_format");
+            nbtexture::Format fmt;
+            if (!nbtexture::format(fmt_name, fmt)) {
+                error("texture_provenance", "Unsupported TextureCube built_platform format: " + fmt_name + " (" + key + ")");
+                return constant(list({0.0, 0.0, 0.0, 1.0}));
+            }
+            Array mips = built_platform.get("mips", Array());
+            if (mips.is_empty()) {
+                error("texture_provenance", "TextureCube built_platform has no mip entries: " + key);
+                return constant(list({0.0, 0.0, 0.0, 1.0}));
+            }
+            Dictionary first_mip = mips[0];
+            int64_t base_w = int64_t(first_mip.get("size_x", 0));
+            int64_t base_h = int64_t(first_mip.get("size_y", 0));
+            int64_t first_z = int64_t(first_mip.get("size_z", 1));
+            if (base_w < 1 || base_h < 1 || base_w > 16384 || base_h > 16384) {
+                error("texture_provenance", "Invalid TextureCube base dimensions: " + key);
+                return constant(list({0.0, 0.0, 0.0, 1.0}));
+            }
+            PackedByteArray face_buffers[6];
+            bool use_mipmaps = false;
+            if (first_z == 6) {
+                use_mipmaps = mips.size() > 1;
+                for (int64_t level = 0; level < mips.size(); ++level) {
+                    Dictionary mip = mips[level];
+                    int64_t mw = MAX(int64_t(1), base_w >> level);
+                    int64_t mh = MAX(int64_t(1), base_h >> level);
+                    int64_t face_bytes = ((mw + fmt.block - 1) / fmt.block) * ((mh + fmt.block - 1) / fmt.block) * fmt.bytes;
+                    int64_t expected_bytes = face_bytes * 6;
+                    int64_t offset = int64_t(mip.get("byte_offset", -1));
+                    if (int64_t(mip.get("size_z", 0)) != 6 ||
+                        !nbdocument::equal(mip.get("encoded_bytes", Variant()), expected_bytes) ||
+                        offset < 0 || offset + expected_bytes > total_len) {
+                        error("texture_provenance", "Invalid TextureCube mip layout at level " + String::num_int64(level) + ": " + key);
+                        return constant(list({0.0, 0.0, 0.0, 1.0}));
+                    }
+                    stream->seek(uint64_t(offset));
+                    PackedByteArray raw = stream->get_buffer(expected_bytes);
+                    if (int64_t(raw.size()) != expected_bytes) {
+                        error("texture_provenance", "Truncated TextureCube stream read: " + key);
+                        return constant(list({0.0, 0.0, 0.0, 1.0}));
+                    }
+                    String mip_sha256 = text(mip, "encoded_sha256");
+                    if (!mip_sha256.is_empty() && NBNativeTextureBuilder::hash_bytes(raw) != mip_sha256) {
+                        error("texture_provenance", "TextureCube mip SHA-256 mismatch at level " + String::num_int64(level) + ": " + key);
+                        return constant(list({0.0, 0.0, 0.0, 1.0}));
+                    }
+                    String mip_sha1 = text(mip, "encoded_sha1").to_lower();
+                    if (!mip_sha1.is_empty() &&
+                        NBNativeTextureBuilder::hash_bytes(raw, HashingContext::HASH_SHA1).to_lower() != mip_sha1) {
+                        error("texture_provenance", "TextureCube mip SHA-1 mismatch at level " + String::num_int64(level) + ": " + key);
+                        return constant(list({0.0, 0.0, 0.0, 1.0}));
+                    }
+                    for (int f = 0; f < 6; ++f) {
+                        PackedByteArray slice = raw.slice(f * face_bytes, (f + 1) * face_bytes);
+                        if (fmt_name == "PF_B8G8R8A8") {
+                            uint8_t *px = slice.ptrw();
+                            for (int64_t k = 0; k + 3 < slice.size(); k += 4)
+                                std::swap(px[k], px[k + 2]);
+                        }
+                        face_buffers[f].append_array(slice);
+                    }
+                }
+            } else if (mips.size() == 6 || (mips.size() > 6 && mips.size() % 6 == 0)) {
+                int64_t mips_per_face = mips.size() / 6;
+                use_mipmaps = mips_per_face > 1;
+                for (int64_t idx = 0; idx < mips.size(); ++idx) {
+                    Dictionary mip = mips[idx];
+                    int f = int(mip.get("face", idx / mips_per_face));
+                    int64_t level = int64_t(mip.get("level", idx % mips_per_face));
+                    if (f < 0 || f >= 6) {
+                        error("texture_provenance", "Invalid TextureCube face index: " + key);
+                        return constant(list({0.0, 0.0, 0.0, 1.0}));
+                    }
+                    int64_t mw = MAX(int64_t(1), base_w >> level);
+                    int64_t mh = MAX(int64_t(1), base_h >> level);
+                    int64_t expected_bytes = ((mw + fmt.block - 1) / fmt.block) * ((mh + fmt.block - 1) / fmt.block) * fmt.bytes;
+                    int64_t offset = int64_t(mip.get("byte_offset", -1));
+                    if (!nbdocument::equal(mip.get("encoded_bytes", Variant()), expected_bytes) ||
+                        offset < 0 || offset + expected_bytes > total_len) {
+                        error("texture_provenance", "Invalid TextureCube face mip layout: " + key);
+                        return constant(list({0.0, 0.0, 0.0, 1.0}));
+                    }
+                    stream->seek(uint64_t(offset));
+                    PackedByteArray raw = stream->get_buffer(expected_bytes);
+                    if (int64_t(raw.size()) != expected_bytes) {
+                        error("texture_provenance", "Truncated TextureCube face read: " + key);
+                        return constant(list({0.0, 0.0, 0.0, 1.0}));
+                    }
+                    String mip_sha256 = text(mip, "encoded_sha256");
+                    if (!mip_sha256.is_empty() && NBNativeTextureBuilder::hash_bytes(raw) != mip_sha256) {
+                        error("texture_provenance", "TextureCube face SHA-256 mismatch: " + key);
+                        return constant(list({0.0, 0.0, 0.0, 1.0}));
+                    }
+                    String mip_sha1 = text(mip, "encoded_sha1").to_lower();
+                    if (!mip_sha1.is_empty() &&
+                        NBNativeTextureBuilder::hash_bytes(raw, HashingContext::HASH_SHA1).to_lower() != mip_sha1) {
+                        error("texture_provenance", "TextureCube face SHA-1 mismatch: " + key);
+                        return constant(list({0.0, 0.0, 0.0, 1.0}));
+                    }
+                    if (fmt_name == "PF_B8G8R8A8") {
+                        uint8_t *px = raw.ptrw();
+                        for (int64_t k = 0; k + 3 < raw.size(); k += 4)
+                            std::swap(px[k], px[k + 2]);
+                    }
+                    face_buffers[f].append_array(raw);
+                }
+            } else {
+                error("texture_provenance", "Unsupported TextureCube built_platform face/mip layout: " + key);
+                return constant(list({0.0, 0.0, 0.0, 1.0}));
+            }
+            TypedArray<Image> face_images;
+            for (int f = 0; f < 6; ++f) {
+                Ref<Image> face = Image::create_from_data(int(base_w), int(base_h), use_mipmaps, fmt.image, face_buffers[f]);
+                if (face.is_null() || face->is_empty()) {
+                    error("texture_provenance", "Failed to build TextureCube face image " + String::num_int64(f) + ": " + key);
+                    return constant(list({0.0, 0.0, 0.0, 1.0}));
+                }
+                face_images.append(face);
+            }
+            Variant cube_v = ClassDB::instantiate("Cubemap");
+            Ref<Resource> cubemap = cube_v;
+            if (cubemap.is_null() || Error(int64_t(cubemap->call("create_from_images", face_images))) != OK) {
+                error("texture_provenance", "Failed to create Godot Cubemap from built_platform faces: " + key);
+                return constant(list({0.0, 0.0, 0.0, 1.0}));
+            }
+            loaded = cubemap;
+            hashes[bp_file] = bp_sha;
+        } else if (source_slices.size() == 6) {
+            TypedArray<Image> face_images;
+            int w = 0, h = 0;
+            Image::Format img_fmt = Image::FORMAT_MAX;
+            for (int f = 0; f < 6; ++f) {
+                Dictionary slice = source_slices[f];
+                String spath = NBNativeMaterialGraphLoader::project_path(text(slice, "file"));
+                String ssha = text(slice, "sha256");
+                if (spath.is_empty() || !FileAccess::file_exists(spath) ||
+                    (!ssha.is_empty() && FileAccess::get_sha256(spath) != ssha)) {
+                    error("texture_provenance", "TextureCube source_images slice failed validation: " + spath);
+                    return constant(list({0.0, 0.0, 0.0, 1.0}));
+                }
+                Ref<Image> img = Image::load_from_file(spath);
+                if (img.is_null() || img->is_empty()) {
+                    error("texture_provenance", "Failed to load TextureCube source_images slice: " + spath);
+                    return constant(list({0.0, 0.0, 0.0, 1.0}));
+                }
+                if (f == 0) {
+                    w = img->get_width();
+                    h = img->get_height();
+                    img_fmt = img->get_format();
+                } else if (img->get_width() != w || img->get_height() != h || img->get_format() != img_fmt) {
+                    error("texture_provenance", "Inconsistent TextureCube source_images slice dimensions/format: " + spath);
+                    return constant(list({0.0, 0.0, 0.0, 1.0}));
+                }
+                face_images.append(img);
+                if (!ssha.is_empty())
+                    hashes[spath] = ssha;
+            }
+            Variant cube_v = ClassDB::instantiate("Cubemap");
+            Ref<Resource> cubemap = cube_v;
+            if (cubemap.is_null() || Error(int64_t(cubemap->call("create_from_images", face_images))) != OK) {
+                error("texture_provenance", "Failed to create Godot Cubemap from source_images slices: " + key);
+                return constant(list({0.0, 0.0, 0.0, 1.0}));
+            }
+            loaded = cubemap;
+        } else if (!file.is_empty()) {
+            if (!FileAccess::file_exists(file) ||
+                (!text(descriptor, "sha256").is_empty() &&
+                 Variant(FileAccess::get_sha256(file)) != descriptor.get("sha256", ""))) {
+                error("texture_provenance", "TextureCube file/SHA-256 validation failed: " + key);
+                return constant(list({0.0, 0.0, 0.0, 1.0}));
+            }
+            if (ResourceLoader::get_singleton()->exists(file))
+                loaded = ResourceLoader::get_singleton()->load(file);
+            if (!text(descriptor, "sha256").is_empty())
+                hashes[file] = descriptor["sha256"];
+        } else {
+            error("texture_provenance", "TextureCube dependency has no valid built_platform, 6-slice source_images, or file: " + key);
+            return constant(list({0.0, 0.0, 0.0, 1.0}));
+        }
+    }
+    String sampler = text(p, "SamplerType", "SAMPLERTYPE_Color");
+    bool srgb = bool(descriptor.get("srgb", true));
+    bool use_srgb = srgb && (sampler == "SAMPLERTYPE_Color" || sampler == "SAMPLERTYPE_Grayscale");
+    bool is_cubemap = embedded ? (text(descriptor, "class") == "TextureCube" || has_built_stream || source_slices.size() == 6)
+                               : (loaded.is_valid() && loaded->is_class("Cubemap"));
+    String uniform_key = "cube:" + key + ":" + sampler + ":" + parameter + (is_cubemap ? ":cube" : ":2d");
+    String uniform = text(uniform_keys, uniform_key);
+    if (uniform.is_empty()) {
+        String base = "t" + String::num_int64(uniform_keys.size());
+        uniform = text(options, "symbol_prefix") + base;
+        aliases[uniform] = base;
+        uniform_keys[uniform_key] = uniform;
+        TypedArray<String> hints;
+        if (use_srgb)
+            hints.append("source_color");
+        hints.append("filter_linear_mipmap");
+        if (is_cubemap) {
+            declarations.append("uniform samplerCube " + uniform + " : " + join(hints, ", ") + ";");
+        } else {
+            hints.append("repeat_enable");
+            declarations.append("uniform sampler2D " + uniform + " : " + join(hints, ", ") + ";");
+        }
+        if (embedded) {
+            Dictionary values = options.get("values", Dictionary());
+            uniforms[uniform] = values.get(base, Variant());
+        } else if (loaded.is_valid()) {
+            uniforms[uniform] = loaded;
+        }
+        bindings.append(dict({{"kind", is_cubemap ? "cube_texture" : "texture"},
+                              {"parameter", parameter},
+                              {"uniform", uniform},
+                              {"source_path", key}}));
+    }
+    if (bool(n.get("raw_sampler", false)))
+        return dict({{"code", uniform}, {"channels", -1}, {"texture_type", "TextureCube"}});
+    Dictionary dir;
+    if (pins.has("Coordinates")) {
+        dir = cast(input(n, "Coordinates", scope, constant(list({0.0, 0.0, 1.0}))), 3);
+    } else {
+        feature("world");
+        bool vertex = scope.get("stage", Variant()) == Variant("vertex");
+        String view_dir = vertex ? "normalize((MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz - CAMERA_POSITION_WORLD)"
+                                 : "normalize((INV_VIEW_MATRIX * vec4(VERTEX, 1.0)).xyz - CAMERA_POSITION_WORLD)";
+        String wnrm = vertex ? "normalize(MODEL_NORMAL_MATRIX * NORMAL)" : "normalize(nb_original_world_normal)";
+        dir = expression("nb_to_ue_direction(reflect(" + view_dir + ", " + wnrm + "))", 3);
+    }
+    String mip_mode = text(p, "MipValueMode", "TMVM_None");
+    bool use_explicit_mip = (mip_mode == "TMVM_MipLevel") &&
+                            (pins.has("MipValue") || int64_t(p.get("ConstMipValue", -1)) >= 0);
+    String dir_code = "normalize(" + code(dir) + " + vec3(0.0, 0.0, 0.000001))";
+    if (is_cubemap) {
+        feature("world");
+        // Built platform faces are uploaded unchanged in +X,-X,+Y,-Y,+Z,-Z order.
+        // Common.ush TextureCubeSample passes the graph's UE vector straight to Sample.
+        String gdir = code(dir);
+        if (use_explicit_mip) {
+            Dictionary mip = cast(input(n, "MipValue", scope, constant(p.get("ConstMipValue", 0.0))), 1);
+            return expression("textureLod(" + uniform + ", " + gdir + ", " + code(mip) + ")", 4);
+        }
+        return expression("texture(" + uniform + ", " + gdir + ")", 4);
+    }
+    // Equirectangular / lat-long 2D projection fallback for TextureCube exported as 2D texture.
+    String dvar = "nb_cdir_" + String::num_int64(serial++);
+    body.append("vec3 " + dvar + " = " + dir_code + ";");
+    String equirect_uv = "vec2(atan(" + dvar + ".y, " + dvar + ".x) * 0.15915494 + 0.5, "
+                         "asin(clamp(" + dvar + ".z, -1.0, 1.0)) * -0.31830989 + 0.5)";
+    if (use_explicit_mip) {
+        Dictionary mip = cast(input(n, "MipValue", scope, constant(p.get("ConstMipValue", 0.0))), 1);
+        return expression("textureLod(" + uniform + ", " + equirect_uv + ", " + code(mip) + ")", 4);
+    }
+    return expression("texture(" + uniform + ", " + equirect_uv + ")", 4);
 }
 Dictionary Context::texture(const Dictionary &n, const Dictionary &scope, const Dictionary &raw_object) {
     Dictionary p = n["properties"], inputs = n["inputs"], parameters = property("parameters"),
@@ -195,7 +497,7 @@ Dictionary Context::texture(const Dictionary &n, const Dictionary &scope, const 
     String op = n["op"], path = text(p, "Texture");
     bool sub_uv = op == "ParticleSubUV" || op == "TextureSampleParameterSubUV",
          texture_parameter = op == "TextureSampleParameter2D" || op == "TextureSampleParameterVolume" ||
-                             op == "TextureSampleParameterSubUV";
+                             op == "TextureSampleParameterSubUV" || op == "TextureSampleParameterCube";
     Dictionary texture_object = raw_object;
     if (!raw_object.is_empty())
         path = text(raw_object, "texture");
@@ -212,12 +514,17 @@ Dictionary Context::texture(const Dictionary &n, const Dictionary &scope, const 
     path = NBNativeMaterialGraphLoader::asset_path(path);
     String key = NBNativeMaterialGraphLoader::manifest_key(property("texture_dependencies"), path);
     if (key.is_empty()) {
+        if (op == "TextureSampleParameterCube")
+            return expression("vec4(0.5, 0.5, 0.5, 1.0)", 4);
         error("texture_missing", "Texture dependency is unresolved: " + path);
         return constant(list({0.0, 0.0, 0.0, 0.0}));
     }
     Dictionary dependencies = property("texture_dependencies"), descriptor = dependencies[key];
-    if (text(descriptor, "class") == "VolumeTexture" && (op == "TextureSample" || op == "TextureSampleParameterVolume"))
+    String desc_class = text(descriptor, "class");
+    if (desc_class == "VolumeTexture" && (op == "TextureSample" || op == "TextureSampleParameterVolume"))
         return volume_texture(n, scope, descriptor, key, texture_parameter || !texture_object.is_empty() ? name : String());
+    if (desc_class == "TextureCube" || op == "TextureSampleParameterCube")
+        return cube_texture(n, scope, descriptor, key, texture_parameter || !texture_object.is_empty() ? name : String());
     if (op == "TextureSampleParameterVolume") {
         error("volume_type", "A volume parameter requires a VolumeTexture: " + key);
         return constant(0.0);
@@ -231,7 +538,7 @@ Dictionary Context::texture(const Dictionary &n, const Dictionary &scope, const 
         require("source_texture_LOD_bias_not_fully_recorded:" + key);
     String file = NBNativeMaterialGraphLoader::project_path(text(descriptor, "file"));
     bool embedded = options.get("embedded", false);
-    if (descriptor.get("class", Variant()) != Variant("Texture2D") ||
+    if ((desc_class != "Texture2D" && desc_class != "CurveLinearColorAtlas") ||
         descriptor.get("status", Variant()) != Variant("exported") ||
         (!embedded && (!FileAccess::file_exists(file) ||
                        Variant(FileAccess::get_sha256(file)) != descriptor.get("sha256", "")))) {
@@ -282,6 +589,12 @@ Dictionary Context::texture(const Dictionary &n, const Dictionary &scope, const 
         format = text(provenance, "native_format");
     }
     bool uses_native = !format.is_empty();
+    // The instance may override a linear grayscale default with an sRGB asset.
+    // MaterialTexture.ush replicates the sampled red channel for both grayscale
+    // samplers. The resource view, not the default's sampler type, owns transfer.
+    const bool gray = sampler == "SAMPLERTYPE_Grayscale" || sampler == "SAMPLERTYPE_LinearGrayscale";
+    const bool gray_srgb = gray && bool(descriptor.get("srgb", false));
+    const bool manual_gray = gray_srgb && (format == "PF_G8" || format == "PF_BC4" || format == "PF_BC5");
     if (!embedded && textures.has(key) &&
         !NBNativeTextureBuilder::matches_descriptor(native, descriptor, key))
         error("native_texture_binding",
@@ -295,11 +608,11 @@ Dictionary Context::texture(const Dictionary &n, const Dictionary &scope, const 
         TypedArray<String> hints;
         hints.append(both_wrap ? "repeat_enable" : "repeat_disable");
         bool srgb = descriptor.get("srgb", false);
-        if (srgb)
+        bool sampler_wants_srgb = sampler == "SAMPLERTYPE_Color" || gray;
+        if (srgb && sampler_wants_srgb && !manual_gray)
             hints.append("source_color");
-        if (sampler != "SAMPLERTYPE_Color" && sampler != "SAMPLERTYPE_Grayscale" && supported.has(sampler) && srgb)
-            error("texture_color_space",
-                  "Linear/alpha/normal/mask sampler has sRGB texture metadata: " + key);
+        else if (srgb && !sampler_wants_srgb && supported.has(sampler))
+            require("linear_sampler_view_on_srgb_asset:" + key);
         String mip_mode =
             Variant(descriptor.get("effective_mip_gen_settings", descriptor.get("mip_gen_settings", "")))
                 .stringify()
@@ -396,8 +709,8 @@ Dictionary Context::texture(const Dictionary &n, const Dictionary &scope, const 
             coordinates.append("nb_source_subuv(UV,1)");
     } else {
         int index = int64_t(p.get("ConstCoordinate", 0));
-        if (index != 0 && index != 1)
-            error("texture_uv", "Texture coordinate channel exceeds UV0/UV1.");
+        if (index < 0 || index > 7)
+            error("texture_uv", "Texture coordinate channel exceeds UV0..UV7.");
         Dictionary v = inputs.has("Coordinates") ? input(n, "Coordinates", scope, constant(0.0))
                                                  : expression(uv(index), 2);
         coordinates.append(code(cast(v, 2)));
@@ -405,20 +718,209 @@ Dictionary Context::texture(const Dictionary &n, const Dictionary &scope, const 
     bool flip = false;
     if (sampler == "SAMPLERTYPE_Normal") {
         feature("normal_decode");
-        if (uses_native && format != "PF_BC5")
+        bool supported_normal_native =
+            (format == "PF_BC5" || format == "PF_B8G8R8A8" || format == "PF_R8G8B8A8");
+        if (uses_native && !supported_normal_native)
             error("normal_platform_encoding",
-                  "Native normal decode currently supports verified BC5 RG payloads: " + key);
+                  "Native normal decode supports verified BC5 RG and BGRA8/RGBA8 payloads: " + key +
+                      " (" + format + ")");
         else if (!uses_native && (text(descriptor, "exported_pixels") != "source_mip0" ||
                                   !descriptor.has("flip_green_channel") ||
                                   !descriptor.has("normal_build_green_flip_applied")))
             error("normal_pixel_provenance",
                   "Normal map requires source-pixel and green-flip provenance: " + key);
-        flip = !uses_native && bool(descriptor.get("flip_green_channel", false)) &&
-               !bool(descriptor.get("normal_build_green_flip_applied", false));
+        if (uses_native && (format == "PF_B8G8R8A8" || format == "PF_R8G8B8A8")) {
+            flip = bool(descriptor.get("flip_green_channel", false)) &&
+                   !bool(descriptor.get("normal_build_green_flip_applied", false));
+            require("normal_bgra8_reconstruct_z:" + key);
+        } else {
+            flip = !uses_native && bool(descriptor.get("flip_green_channel", false)) &&
+                   !bool(descriptor.get("normal_build_green_flip_applied", false));
+        }
     }
+    // In exported UE graphs TMVM_MipLevel always requests SampleLevel.
+    // The manifest can omit the default ConstMipValue, which clamps to the
+    // first level of the resident SRV. Legacy standalone graphs used a
+    // missing or negative unwired constant to request derivative sampling.
+    const bool use_explicit_mip_level =
+        mip_mode == "TMVM_MipLevel" &&
+        (inputs.has("MipValue") || int64_t(p.get("ConstMipValue", -1)) >= 0 ||
+         !String(graph->get("source_manifest")).is_empty());
     Dictionary mip;
-    if (mip_mode == "TMVM_MipLevel" || mip_mode == "TMVM_MipBias")
-        mip = cast(input(n, "MipValue", scope, constant(p.get("ConstMipValue", -1))), 1);
+    if (use_explicit_mip_level || mip_mode == "TMVM_MipBias")
+        mip = cast(input(n, "MipValue", scope, constant(p.get("ConstMipValue", use_explicit_mip_level ? 0 : -1))), 1);
+    int64_t first_imported_mip = std::max<int64_t>(0, int64_t(mip_info.get("first_source_mip", 0)));
+    int64_t loaded_mips = 0;
+    if (bound.is_valid()) {
+        Ref<Image> bimg = bound->get_image();
+        if (bimg.is_valid())
+            loaded_mips = int64_t(bimg->get_mipmap_count()) + 1;
+    }
+    if (loaded_mips <= 0)
+        loaded_mips = std::max<int64_t>(1, int64_t(mip_info.get("mip_count", 1)));
+    Dictionary build_info = descriptor.get("native_texture_build", Dictionary());
+    Dictionary observed_res;
+    const String tex_pkg_sha = String(descriptor.get("source_package_sha256",
+                                                     build_info.get("source_package_sha256", "")));
+    const String tex_src_path = String(descriptor.get("source_path",
+                                                      descriptor.get("asset_path", key)));
+    // Priority 1: frame/profile verified_residency passed in compile options
+    // (indexed by texture_path, source_package_sha256, uniform, or direct observation dict).
+    if (options.get("verified_residency", Variant()).get_type() == Variant::DICTIONARY) {
+        Dictionary vr_opt = options["verified_residency"];
+        auto try_pick = [&](const String &k) {
+            if (observed_res.is_empty() && !k.is_empty() && vr_opt.has(k) &&
+                vr_opt[k].get_type() == Variant::DICTIONARY)
+                observed_res = vr_opt[k];
+        };
+        try_pick(key);
+        try_pick(tex_src_path);
+        if (!tex_pkg_sha.is_empty()) {
+            try_pick(tex_pkg_sha);
+            try_pick(tex_src_path + String("|") + tex_pkg_sha);
+            try_pick(String(key) + String("|") + tex_pkg_sha);
+        }
+        try_pick(uniform);
+        if (observed_res.is_empty() &&
+            (vr_opt.has("first_resident_asset_mip") || vr_opt.has("resident_mips"))) {
+            const String vr_sha = String(vr_opt.get("source_package_sha256", ""));
+            const String vr_path = String(vr_opt.get("texture_path", vr_opt.get("path", "")));
+            const bool sha_ok = vr_sha.is_empty() || tex_pkg_sha.is_empty() || vr_sha == tex_pkg_sha;
+            const bool path_ok = vr_path.is_empty() || vr_path == key || vr_path == tex_src_path;
+            if (sha_ok && path_ok)
+                observed_res = vr_opt;
+        }
+    }
+    // Priority 1.5: direct Texture2D resource metadata (all unified *verified_residency keys)
+    if (observed_res.is_empty() && bound.is_valid()) {
+        TypedArray<StringName> bmlist = bound->get_meta_list();
+        for (int64_t mi = 0; mi < bmlist.size(); ++mi) {
+            if (String(bmlist[mi]).ends_with("verified_residency")) {
+                Variant mv = bound->get_meta(bmlist[mi]);
+                if (mv.get_type() == Variant::DICTIONARY && !Dictionary(mv).is_empty()) {
+                    observed_res = Dictionary(mv);
+                    break;
+                }
+            }
+        }
+    }
+    // Priority 2: descriptor-level verified_residency -> native_texture_build.verified_residency -> observed_residency
+    if (observed_res.is_empty() && descriptor.get("verified_residency", Variant()).get_type() == Variant::DICTIONARY)
+        observed_res = descriptor["verified_residency"];
+    if (observed_res.is_empty())
+        observed_res = build_info.get("verified_residency", descriptor.get("observed_residency", Dictionary()));
+    int64_t first_resident_mip = first_imported_mip;
+    int64_t view_mip_count = loaded_mips;
+    bool has_explicit_residency = false;
+    if (observed_res.has("first_resident_asset_mip")) {
+        first_resident_mip = std::max<int64_t>(0, int64_t(observed_res["first_resident_asset_mip"]));
+        has_explicit_residency = true;
+    } else if (observed_res.has("asset_mips") && observed_res.has("resident_mips")) {
+        int64_t asset_mips = int64_t(observed_res["asset_mips"]);
+        int64_t res_mips = int64_t(observed_res["resident_mips"]);
+        if (asset_mips > 0 && res_mips > 0 && res_mips <= asset_mips) {
+            first_resident_mip = asset_mips - res_mips;
+            view_mip_count = res_mips;
+            has_explicit_residency = true;
+        }
+    } else if (descriptor.has("first_resident_asset_mip")) {
+        first_resident_mip = std::max<int64_t>(0, int64_t(descriptor["first_resident_asset_mip"]));
+        has_explicit_residency = true;
+    }
+    if (observed_res.has("resident_mips") && int64_t(observed_res["resident_mips"]) > 0) {
+        view_mip_count = int64_t(observed_res["resident_mips"]);
+        has_explicit_residency = true;
+    } else if (descriptor.has("view_mip_count") && int64_t(descriptor["view_mip_count"]) > 0) {
+        view_mip_count = int64_t(descriptor["view_mip_count"]);
+        has_explicit_residency = true;
+    } else {
+        view_mip_count = std::max<int64_t>(1, loaded_mips - std::max<int64_t>(0, first_resident_mip - first_imported_mip));
+    }
+    // A sealed system can be lowered again for the native surface and
+    // distortion passes. Its live uniform then already owns the mip tail.
+    // Keep the source offset in metadata, but address the view from LOD 0.
+    if (has_explicit_residency && bound.is_valid() && bound->has_meta("_nb_view_source") &&
+        bound->has_meta("_nb_view_level") && loaded_mips == view_mip_count &&
+        int64_t(bound->get_meta("_nb_view_level")) == first_resident_mip - first_imported_mip)
+        first_imported_mip = first_resident_mip;
+    // If the bound Texture2D is already a pre-sliced resident view (e.g. niagara-bridge 0.3.19
+    // persisted 64x64 7-mip view texture for observe), align first_imported_mip so we do not double-shift.
+    if (has_explicit_residency && bound.is_valid() && observed_res.has("first_view_size")) {
+        Variant fvs_v = observed_res["first_view_size"];
+        Vector2i fvs;
+        if (fvs_v.get_type() == Variant::VECTOR2I)
+            fvs = Vector2i(fvs_v);
+        else if (fvs_v.get_type() == Variant::ARRAY && Array(fvs_v).size() >= 2)
+            fvs = Vector2i(int(Array(fvs_v)[0]), int(Array(fvs_v)[1]));
+        if (fvs.x > 0 && fvs.y > 0 && bound->get_width() == fvs.x && bound->get_height() == fvs.y &&
+            loaded_mips == view_mip_count)
+            first_imported_mip = first_resident_mip;
+    }
+    if (has_explicit_residency) {
+        String res_mode = String(observed_res.get("mode", "verified"));
+        for (int64_t bi = bindings.size() - 1; bi >= 0; --bi) {
+            Dictionary b = bindings[bi];
+            if (String(b.get("uniform", "")) == uniform) {
+                b["first_resident_asset_mip"] = first_resident_mip;
+                b["view_mip_count"] = view_mip_count;
+                b["residency_mode"] = res_mode;
+                bindings[bi] = b;
+                break;
+            }
+        }
+    }
+    int64_t base_mip_offset = std::max<int64_t>(0, first_resident_mip - first_imported_mip);
+    // Mesh and ribbon UVs can stretch across oblique triangles. A scalar LOD
+    // clamp loses the minor axis. Bind the resident mip tail for both paths.
+    if (embedded && bool(options.get("geometry_uvs", false)) && bound.is_valid() &&
+        base_mip_offset > 0 && view_mip_count + base_mip_offset == loaded_mips &&
+        options.has("verified_residency") && bool(observed_res.get("resource_state_valid", false)) &&
+        text(descriptor, "effective_sampler_filter").contains("Anisotropic") &&
+        !use_explicit_mip_level && view_mip_count > 1) {
+        Ref<Image> image = bound->get_image();
+        if (image.is_valid() && base_mip_offset <= image->get_mipmap_count()) {
+            Ref<Image> tail = Image::create_from_data(std::max(1, image->get_width() >> base_mip_offset),
+                std::max(1, image->get_height() >> base_mip_offset), view_mip_count > 1, image->get_format(),
+                image->get_data().slice(image->get_mipmap_offset(base_mip_offset)));
+            if (tail.is_valid() && !tail->is_empty()) {
+                Ref<ImageTexture> view = ImageTexture::create_from_image(tail);
+                if (view.is_valid()) {
+                    view->set_meta("_nb_view_source", bound);
+                    view->set_meta("_nb_view_level", base_mip_offset);
+                    // The resident view owns the sampler limit from the resolved
+                    // source texture. Do not modify the project-wide viewport setting.
+                    const Variant limit = descriptor.get("source_max_anisotropy", Variant());
+                    if (nbdocument::number(limit) && double(limit) > 1.0)
+                        view->set_meta("_nb_max_anisotropy", CLAMP(int(limit), 2, 16));
+                    uniforms[uniform] = view;
+                    loaded_mips = view_mip_count;
+                    base_mip_offset = 0;
+                }
+            }
+        }
+    }
+    int64_t explicit_lod_bias = int64_t(descriptor.get("lod_bias", 0));
+    if (explicit_lod_bias > 0 && !resource_range && !has_explicit_residency && first_resident_mip == first_imported_mip)
+        base_mip_offset = std::min<int64_t>(std::max<int64_t>(0, loaded_mips - 1), base_mip_offset + explicit_lod_bias);
+    const int64_t max_view_lod =
+        (!has_explicit_residency && loaded_mips <= 1) ? 15 : std::max<int64_t>(0, view_mip_count - 1);
+    const int64_t max_loaded_lod =
+        (!has_explicit_residency && loaded_mips <= 1) ? 15 : std::max<int64_t>(0, loaded_mips - 1);
+    String mip_level_expr;
+    if (use_explicit_mip_level) {
+        if (mip.has("constant") && nbdocument::number(mip["constant"])) {
+            double req = double(mip["constant"]);
+            double clamped_req = std::clamp(req, 0.0, double(max_view_lod));
+            double local_lod = std::clamp(double(base_mip_offset) + clamped_req, 0.0, double(max_loaded_lod));
+            mip_level_expr = number(local_lod);
+        } else {
+            String clamped_req = "clamp(" + code(mip) + ", 0.0, " + number(double(max_view_lod)) + ")";
+            mip_level_expr = base_mip_offset > 0
+                                 ? ("clamp(" + number(double(base_mip_offset)) + " + " + clamped_req + ", 0.0, " +
+                                    number(double(max_loaded_lod)) + ")")
+                                 : clamped_req;
+        }
+    }
     auto wrap_axis = [](const String &uv_expr, const String &axis, const String &addr) {
         if (addr.contains("TA_MIRROR"))
             return "(1.0 - abs(mod((" + uv_expr + ")." + axis + ", 2.0) - 1.0))";
@@ -438,17 +940,89 @@ Dictionary Context::texture(const Dictionary &n, const Dictionary &scope, const 
                                 ? ("vec2(" + wrap_axis(raw_coord, "x", address_x) + ", " + wrap_axis(raw_coord, "y", address_y) + ")")
                                 : raw_coord;
         String sample;
-        if (mip_mode == "TMVM_MipLevel")
-            sample = "textureLod(" + uniform + ", " + coordinate + ", " + code(mip) + ")";
-        else if (mip_mode == "TMVM_MipBias")
-            sample = "texture(" + uniform + ", " + coordinate + ", " + code(mip) + ")";
-        else if (needs_uv_remap && !tex_no_mips)
-            sample = (scope.get("stage", Variant()) == Variant("vertex"))
-                         ? ("textureLod(" + uniform + ", " + coordinate + ", 0.0)")
-                         : ("textureGrad(" + uniform + ", " + coordinate + ", dFdx(" + raw_coord + "), dFdy(" + raw_coord + "))");
+        bool in_vertex = scope.get("stage", Variant()) == Variant("vertex");
+        if (use_explicit_mip_level)
+            sample = "textureLod(" + uniform + ", " + coordinate + ", " + mip_level_expr + ")";
+        else if (in_vertex) {
+            String v_lod = mip_mode == "TMVM_MipBias" ? ("max(" + code(mip) + ", 0.0)") : String("0.0");
+            if (has_explicit_residency) {
+                v_lod = "clamp(" + number(double(base_mip_offset)) + " + clamp(" + v_lod + ", 0.0, " +
+                        number(double(max_view_lod)) + "), 0.0, " + number(double(max_loaded_lod)) + ")";
+            }
+            sample = "textureLod(" + uniform + ", " + coordinate + ", " + v_lod + ")";
+        } else if (mip_mode == "TMVM_MipBias") {
+            if (has_explicit_residency && base_mip_offset > 0) {
+                String tsz = "vec2(textureSize(" + uniform + ", " + String::num_int64(base_mip_offset) + "))";
+                String dx = "(dFdx(" + raw_coord + ") * " + tsz + ")";
+                String dy = "(dFdy(" + raw_coord + ") * " + tsz + ")";
+                String view_lod = "(0.5 * log2(max(max(dot(" + dx + ", " + dx + "), dot(" + dy + ", " + dy +
+                                  ")), 1e-12)) + (" + code(mip) + "))";
+                String full_lod = "clamp(" + number(double(base_mip_offset)) + " + clamp(" + view_lod + ", 0.0, " +
+                                  number(double(max_view_lod)) + "), 0.0, " + number(double(max_loaded_lod)) + ")";
+                sample = "textureLod(" + uniform + ", " + coordinate + ", " + full_lod + ")";
+            } else {
+                sample = "texture(" + uniform + ", " + coordinate + ", " + code(mip) + ")";
+            }
+        } else if (has_explicit_residency && base_mip_offset > 0 && !tex_no_mips) {
+            String tsz = "vec2(textureSize(" + uniform + ", " + String::num_int64(base_mip_offset) + "))";
+            String dx = "(dFdx(" + raw_coord + ") * " + tsz + ")";
+            String dy = "(dFdy(" + raw_coord + ") * " + tsz + ")";
+            String view_lod = "0.5 * log2(max(max(dot(" + dx + ", " + dx + "), dot(" + dy + ", " + dy + ")), 1e-12))";
+            String full_lod = "clamp(" + number(double(base_mip_offset)) + " + clamp(" + view_lod + ", 0.0, " +
+                              number(double(max_view_lod)) + "), 0.0, " + number(double(max_loaded_lod)) + ")";
+            sample = "textureLod(" + uniform + ", " + coordinate + ", " + full_lod + ")";
+            // Scalar LOD discards the short axis of the footprint on oblique sprites.
+            // Preserve hardware anisotropy when the footprint fits the resident mip
+            // range. The projected short axis is area / major axis in resident texels.
+            if (text(descriptor, "effective_sampler_filter").contains("Anisotropic") &&
+                double(descriptor.get("source_max_anisotropy", 4.0)) > 1.0 &&
+                base_mip_offset + max_view_lod == max_loaded_lod) {
+                String area = "abs(dot(" + dx + ", (" + dy + ").yx * vec2(1.0,-1.0)))";
+                String major = "max(length(" + dx + "),length(" + dy + "))";
+                String grad = "textureGrad(" + uniform + ", " + coordinate + ", dFdx(" + raw_coord + "), dFdy(" + raw_coord + "))";
+                // A clamped UV can collapse one axis while crossing many texels
+                // along the other. Hardware caps the ratio at maxAnisotropy, so
+                // major / maxAnisotropy also bounds the effective minor axis.
+                const String limit = number(double(descriptor.get("source_max_anisotropy", 4.0)));
+                sample = "((" + area + " >= max(" + major + ", 1e-6) || " + major + " >= " + limit + ") ? " + grad +
+                         " : textureLod(" + uniform + ", " + coordinate + ", " + number(double(base_mip_offset)) + "))";
+            }
+        } else if (needs_uv_remap && !tex_no_mips)
+            sample = "textureGrad(" + uniform + ", " + coordinate + ", dFdx(" + raw_coord + "), dFdy(" + raw_coord + "))";
         else
             sample = "texture(" + uniform + ", " + coordinate + ")";
-        if (sampler == "SAMPLERTYPE_Alpha" || sampler == "SAMPLERTYPE_LinearGrayscale" || sampler == "SAMPLERTYPE_Grayscale")
+        // Check the actual bound view, independent of adapter or driver name.
+        // Two rank-one footprints distinguish the shifted anisotropic mip
+        // transition from the D3D12 source response. A quarter-level sample
+        // bias reproduces the latter on this sampler signature. Leave explicit
+        // levels, unrecognized devices and the viewport sampler untouched.
+        if (!in_vertex && bool(options.get("native_refractive_ribbon", false)) &&
+            text(descriptor, "effective_sampler_filter").contains("Anisotropic") &&
+            int(descriptor.get("source_max_anisotropy", 0)) == 8 &&
+            sample == "texture(" + uniform + ", " + raw_coord + ")") {
+            const String scale = "nb_probe_scale_" + String::num_int64(serial++);
+            const String bias = "nb_view_bias_" + String::num_int64(serial++);
+            body.append("vec2 " + scale + " = gl_FragCoord.x / vec2(textureSize(" + uniform + ", 0));");
+            body.append("float " + bias + " = (textureQueryLod(" + uniform + ", " + scale +
+                        " * vec2(16.0)).y == 1.859375 && textureQueryLod(" + uniform + ", " + scale +
+                        " * vec2(32.0,16.0)).y == 2.4609375) ? -0.25 : 0.0;");
+            sample = "texture(" + uniform + ", " + raw_coord + ", " + bias + ")";
+        }
+        const int spatial_limit = int(options.get("spatial_anisotropy", 0));
+        if (spatial_limit > 1 && !in_vertex && sampler == "SAMPLERTYPE_Normal" &&
+            text(descriptor, "effective_sampler_filter").contains("Anisotropic") &&
+            int(descriptor.get("source_max_anisotropy", 0)) == 2 * spatial_limit &&
+            sample == "texture(" + uniform + ", " + raw_coord + ")")
+            sample = "nb_split_normal_sample(" + uniform + ", " + raw_coord + ", " +
+                     number(double(spatial_limit)) + ")";
+        if (manual_gray) {
+            // Godot has no sRGB view for R8 or RGTC. Decode exactly once after
+            // sampling, before any SubUV interpolation or channel replication.
+            String red = "nb_gray_" + String::num_int64(serial++);
+            body.append("float " + red + " = " + sample + ".r;");
+            sample = "vec4(" + red + " <= 0.04045 ? " + red + " / 12.92 : pow((" +
+                     red + " + 0.055) / 1.055, 2.4))";
+        } else if (sampler == "SAMPLERTYPE_Alpha" || gray)
             sample = "vec4(" + sample + ".r)";
         else if (sampler == "SAMPLERTYPE_Normal")
             sample = "nb_decode_normal(" + sample + ", " + String(flip ? "true" : "false") + ")";

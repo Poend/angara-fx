@@ -1,4 +1,5 @@
 #include "source_program.h"
+#include "authored_operation.h"
 #include "effect_compiler.h"
 #include "value_evaluator.h"
 
@@ -6,8 +7,46 @@ namespace godot::nbsource {
 using nbcompiler::Compiler;
 using nbcompiler::equal;
 using nbcompiler::named;
+
+// Older imports attested the helper body and its unused circle output on the
+// sphere call only. Keep the circle's ordinal: UE still advances the counter.
+static bool restore_circle_marks(Array &calls, const Array &diagnostics) {
+    if (diagnostics.is_empty()) return false;
+    int matched = 0;
+    for (int i = 1; i < calls.size(); ++i) {
+        Dictionary circle = calls[i], sphere = calls[i - 1];
+        if (!bool(sphere.get("unit_sphere_draw", false)) ||
+            int64_t(sphere.get("components", 0)) != 2 ||
+            !equal(sphere.get("random_mode", ""), String("unseeded")) ||
+            !equal(circle.get("random_mode", ""), String("unseeded")) ||
+            !equal(circle.get("primitive", ""), String("rand_float")) ||
+            int64_t(circle.get("components", 0)) != 1 ||
+            int64_t(circle.get("unseeded_draw_count", 0)) != 1 ||
+            int64_t(sphere.get("unseeded_call_index", -2)) + 1 != int64_t(circle.get("unseeded_call_index", -1)) ||
+            !Array(circle.get("semantic_targets", Array())).is_empty() ||
+            !Array(circle.get("parameter_uses", Array())).is_empty()) continue;
+        Array a = sphere.get("call_stack", Array()), b = circle.get("call_stack", Array());
+        if (a.size() != 4 || b.size() != 4 || a[0] != b[0] || a[1] != b[1] || a[2] != b[2] ||
+            !String(a[2]).begins_with("CalculateRandomUnitVector_") ||
+            !String(a[3]).begins_with("CalculateRandomRange_") ||
+            !String(b[3]).begins_with("CalculateRandomRangeFloat_")) continue;
+        if (matched >= diagnostics.size()) return false;
+        Dictionary diag = diagnostics[matched++];
+        if (int64_t(diag.get("line", -1)) != int64_t(circle.get("line", -2)) ||
+            !equal(diag.get("message", ""), String("RNG call has no traceable parameter-map destination."))) return false;
+        circle["unused_circle_draw"] = true;
+    }
+    return matched == diagnostics.size();
+}
+
 Dictionary module_programs(const Dictionary &plan, const Dictionary &packet, Dictionary result) {
     Array errors = result["errors"];
+    Dictionary error_conditions = result.get("error_conditions", Dictionary());
+    auto emit_error = [&](const String &msg, const String &cond) {
+        errors.append(msg);
+        if (!cond.is_empty())
+            error_conditions[msg] = cond;
+    };
     Dictionary source_stages = plan["stages"], result_stages = result["stages"],
                result_math = result["cpu_math"], result_curves = result["curves"];
     Ref<Resource> emitter = plan["source"];
@@ -15,12 +54,16 @@ Dictionary module_programs(const Dictionary &plan, const Dictionary &packet, Dic
     for (const char *stage_key : {"ParticleSpawn", "ParticleUpdate"}) {
         String stage_name = stage_key;
         Dictionary c = packet.get(stage_name, Dictionary());
-        if (!bool(c.get("complete", false)) || !Array(c.get("diagnostics", Array())).is_empty() ||
+        Array calls = Array(c.get("calls", Array())).duplicate(true), used;
+        const Array diagnostics = c.get("diagnostics", Array());
+        if (((!bool(c.get("complete", false)) || !diagnostics.is_empty()) &&
+             !(backend == "gpu_compute" && restore_circle_marks(calls, diagnostics))) ||
             String(c.get("hlsl_sha256", "")).length() != 64) {
-            errors.append("Incomplete/unpaired compiled RNG stage: " + stage_name);
+            emit_error("Incomplete/unpaired compiled RNG stage: " + stage_name +
+                           (diagnostics.is_empty() ? String() : String(" ") + diagnostics[0].stringify()),
+                       "compiled_rng_stage_unpaired");
             continue;
         }
-        Array calls = Array(c.get("calls", Array())).duplicate(true), used;
         Dictionary bindings, math_bindings;
         if (backend == "gpu_compute" && stage_name == "ParticleSpawn") {
             int64_t count = result["gpu_spawn_unseeded_calls"];
@@ -39,6 +82,43 @@ Dictionary module_programs(const Dictionary &plan, const Dictionary &packet, Dic
             String module = op->get("module_name"), alias = op->get("alias_name"), id = op->get("stable_id");
             if (alias.is_empty())
                 alias = module.get_slice("@", 0).get_file();
+            // The scratch module's distance is internal, with no exposed pin.
+            // Only bind a draw proven to feed the spline DI's U argument.
+            if (nbauthored::is_spline_module(module)) {
+                for (int k = 0; k < calls.size(); ++k) {
+                    Dictionary call = calls[k];
+                    if (used.has(k) || int64_t(call.get("components", 0)) != 1)
+                        continue;
+                    Array uses = call.get("parameter_uses", Array());
+                    for (int u = 0; u < uses.size(); ++u) {
+                        Dictionary site = uses[u];
+                        if (!String(site.get("function", "")).begins_with("SampleSplinePositionByUnitDistanceWS_") ||
+                            !equal(site.get("parameter", ""), String("U")))
+                            continue;
+                        if (bindings.has(id + "/$SplineU"))
+                            errors.append("Ambiguous spline distance binding.");
+                        bindings[id + "/$SplineU"] = call;
+                        used.append(k);
+                        break;
+                    }
+                }
+            }
+            if (alias == "ScaleColor" && module.begins_with("ScaleColor")) {
+                // Lowered color modules can retain the original alias in HLSL.
+                String owner;
+                bool ambiguous = false;
+                for (int ci = 0; ci < calls.size(); ++ci) {
+                    Array targets = Dictionary(calls[ci]).get("semantic_targets", Array());
+                    for (int ti = 0; ti < targets.size(); ++ti) {
+                        String target = targets[ti];
+                        if (!target.ends_with(".ScaleRGB")) continue;
+                        String candidate = target.trim_suffix(".ScaleRGB");
+                        if (!owner.is_empty() && owner != candidate) ambiguous = true;
+                        owner = candidate;
+                    }
+                }
+                if (!ambiguous && !owner.is_empty()) alias = owner;
+            }
             Dictionary reader = Dictionary(plan.get("gpu_readers", Dictionary())).get(id, Dictionary());
             if (!reader.is_empty()) alias = reader["alias"];
             if (backend == "cpu" && c.has("vm_math")) {
@@ -52,6 +132,33 @@ Dictionary module_programs(const Dictionary &plan, const Dictionary &packet, Dic
                     if (scopes.has(alias + "_Emitter_Func"))
                         math_bindings[id] = Dictionary(scopes[alias + "_Emitter_Func"]).duplicate(true);
                 }
+            }
+            if (backend == "gpu_compute" && module.begins_with("V2/SubUVAnimation")) {
+                const String playback = Compiler::mode(op, "SubUVAnimationMode", "Linear");
+                if (playback == "Random")
+                    bind(calls, used, bindings, id + "/$SubImage", "Particles.SubImageIndex", 1, errors);
+                else if (playback == "Linear" && bool(Compiler::input(op, "RandomStartFrame", false))) {
+                    // The phase draw belongs to this module, even if other modules also write SubImageIndex.
+                    const String path = id + "/$SubUVStart";
+                    bind(calls, used, bindings, path, "Local." + alias + ".RandomNormalizedStartFrame", 1, errors);
+                    if (bindings.has(path) && !equal(Dictionary(bindings[path]).get("primitive", ""), String("rand_int")))
+                        errors.append("SubUV random start requires an integer RNG site.");
+                }
+            }
+            // Legacy CylinderLocation draws a second scalar even for a filled cylinder.
+            // Keep it in the contract so the next module retains the compiled ordinal.
+            if (backend == "gpu_compute" && module == "CylinderLocation" &&
+                Compiler::mode(op, "CylinderDistribution", "Random") == "Random" &&
+                Compiler::mode(op, "RotationMode", "AxisAngle") == "AxisAngle" &&
+                Compiler::mode(op, "RotationAngleType", "NormalizedAngle") == "NormalizedAngle" &&
+                Compiler::mode(op, "OffsetMode", "None") == "None" &&
+                Compiler::mode(op, "ApplyToParticlePosition", "Apply") == "Apply" &&
+                !bool(Compiler::input(op, "SurfaceOnly", false)) &&
+                !bool(Compiler::input(op, "HemicircleX", false)) &&
+                !bool(Compiler::input(op, "HemicircleY", false)) &&
+                !bool(Compiler::input(op, "EnableLatheProfile", false))) {
+                bind(calls, used, bindings, id + "/$CylinderPoint", "Local." + alias + ".RandomVector01", 3, errors);
+                bind(calls, used, bindings, id + "/$CylinderChoice", "Local." + alias + ".RandomFloat01", 1, errors);
             }
             if (module == "ShapeLocation") {
                 String shape = Compiler::mode(op, "ShapePrimitive", "Sphere");
@@ -67,9 +174,16 @@ Dictionary module_programs(const Dictionary &plan, const Dictionary &packet, Dic
                 } else if (shape == "Sphere")
                     bind_intrinsic(calls, used, bindings, id + "/$ShapeSphere", alias,
                                    "CalculateRandomPointInConeSphereIntersection_v1_1_", 1, 3, errors);
-                else
-                    errors.append("Intrinsic geometric RNG mapping is not implemented for this ShapeLocation "
-                                  "primitive.");
+                else if (shape == "Ring/Disc" || shape == "Ring" || shape == "Disc") {
+                    if (Compiler::mode(op, "Ring/DiscDistributionMode", Compiler::mode(op, "RingDistribution",
+                        Compiler::input(op, "UPosition", Variant()).get_type() == Variant::NIL ? "Random" : "Direct")) == "Random") {
+                        bind(calls, used, bindings, id + "/$ShapeRing/0", "Local." + alias + ".RandomRadius", 1, errors);
+                        bind(calls, used, bindings, id + "/$ShapeRing/1", "Local." + alias + ".RandomU", 1, errors);
+                    }
+                } else if (shape != "Torus")
+                    emit_error("Intrinsic geometric RNG mapping is not implemented for this ShapeLocation "
+                               "primitive.",
+                               "shape_location_rng_unimplemented");
             }
             if (module == "BoxLocation") {
                 if (bool(Compiler::input(op, "SurfaceOnly", false))) {
@@ -81,11 +195,22 @@ Dictionary module_programs(const Dictionary &plan, const Dictionary &packet, Dic
             if (module == "V2/SphereLocation")
                 bind_intrinsic(calls, used, bindings, id + "/$Sphere", alias, "CalculateRandomPointInSphere_",
                                3, 1, errors);
-            if (module == "TorusLocation" &&
+            if ((module == "TorusLocation" || (module == "ShapeLocation" &&
+                 Compiler::mode(op, "ShapePrimitive", "Sphere") == "Torus")) &&
                 Compiler::mode(op, "TorusDistributionMode", "Random") == "Random")
                 for (const char *field : {"Radius", "U", "V"})
                     bind(calls, used, bindings, id + "/$Torus" + field, "Local." + alias + ".Random" + field,
                          1, errors);
+            if (module == "AerodynamicDrag") {
+                for (const Variant &item : calls) {
+                    Dictionary call = item;
+                    if (Array(call.get("semantic_targets", Array())).has("Transient.DragLocalOffset") &&
+                        Array(call.get("call_stack", Array())).has(alias + "_Emitter_Func")) {
+                        bind(calls, used, bindings, id + "/$DragPivot/0", "Transient.DragLocalOffset", 3, errors);
+                        break;
+                    }
+                }
+            }
             if (module == "AddVelocityFromPoint" ||
                 (module == "AddVelocity" && Compiler::mode(op, "VelocityMode", "Linear") == "FromPoint")) {
                 bind_intrinsic(calls, used, bindings, id + "/$PointDirection", alias, "RandomUnitVector_", 2,
@@ -139,8 +264,12 @@ Dictionary module_programs(const Dictionary &plan, const Dictionary &packet, Dic
                 }
             }
             Array inputs = op->get("inputs");
+            Dictionary occurrences;
             for (int n = 0; n < inputs.size(); ++n) {
                 Ref<Resource> input = inputs[n];
+                String pin_name = input->get("input_name");
+                int occurrence = occurrences.get(pin_name, 0);
+                occurrences[pin_name] = occurrence + 1;
                 Variant value = input->get("value");
                 if (!reader.is_empty() && value.get_type() == Variant::DICTIONARY &&
                     Dictionary(value).get("name","") == Variant("V2/RandomVector")) {
@@ -151,23 +280,180 @@ Dictionary module_programs(const Dictionary &plan, const Dictionary &packet, Dic
                     continue;
                 }
                 int64_t count = random_count(value);
+                if (backend == "gpu_compute" && value.get_type() == Variant::DICTIONARY &&
+                    equal(Dictionary(value).get("name", ""), String("MakeVectorFromLinearColorRGB"))) {
+                    Variant color = NBNativeValues::input_value(Dictionary(value).get("arguments", Array()), "Color", Variant());
+                    if (color.get_type() == Variant::DICTIONARY &&
+                        equal(Dictionary(color).get("name", ""), String("SelectLinearColorFromArray")) &&
+                        NBNativeValues::enum_name(NBNativeValues::input_value(
+                            Dictionary(color).get("arguments", Array()), "ArraySamplingMode", "")) == "Random") {
+                        String key = id + "/" + pin_name + "/" + String::num_int64(occurrence) + "/color/index";
+                        bind(calls, used, bindings, key, "MakeVectorFromLinearColorRGB.Color", 1, errors);
+                        continue;
+                    }
+                }
                 if (count == 0)
                     continue;
                 bool assignment = equal(op->get("operation_kind"), String("assignment"));
                 String name = input->get("input_name"),
-                       path = assignment ? id + "/assignment" : id + "/" + name + "/0";
+                       path = assignment ? id + "/assignment" : id + "/" + name + "/" + String::num_int64(occurrence);
+                if (backend == "gpu_compute" && count == 1 &&
+                    equal(Dictionary(value).get("name", ""), String("MakeVectorFromLinearColorRGB"))) {
+                    Variant color = NBNativeValues::input_value(Dictionary(value).get("arguments", Array()), "Color", Variant());
+                    if (color.get_type() == Variant::DICTIONARY &&
+                        equal(Dictionary(color).get("name", ""), String("RandomRangeLinearColor"))) {
+                        String mode = NBNativeValues::enum_name(NBNativeValues::input_value(
+                            Dictionary(color).get("arguments", Array()), "ColorChannelMode", ""));
+                        if (named(mode, {"LinkRGB/LinkA", "LinkRGB"})) {
+                            // The alpha draw is present even when the consumer drops alpha.
+                            bind(calls, used, bindings, path + "/color/rgb", "MakeVectorFromLinearColorRGB.Color.r", 1, errors);
+                            bind(calls, used, bindings, path + "/color/alpha", "MakeVectorFromLinearColorRGB.Color.a", 1, errors);
+                            continue;
+                        }
+                    }
+                }
                 Array leaves = random_leaves(value, path);
-                if (count != 1 || leaves.size() != 1) {
-                    errors.append(
+                String base_target = assignment ? module : alias + "." + name;
+                if (count != leaves.size() || leaves.is_empty()) {
+                    emit_error(
                         "Multiple composed RNG expressions require unambiguous compiled value mapping: " +
-                        alias + "." + name);
+                            alias + "." + name,
+                        "rng_expression_ambiguous");
                     continue;
                 }
-                Dictionary leaf = leaves[0];
-                int components =
-                    equal(Dictionary(leaf["value"])["name"], String("RandomRangeVector")) ? 3 : 1;
-                bind(calls, used, bindings, leaf["path"], assignment ? module : alias + "." + name,
-                     components, errors);
+                if (leaves.size() == 1) {
+                    Dictionary leaf = leaves[0];
+                    int components =
+                        equal(Dictionary(leaf["value"])["name"], String("RandomRangeVector")) ? 3 : 1;
+                    // The compiled color assignment follows hue conversion, while the scalar
+                    // draw feeds the dynamic input's Value pin before that conversion.
+                    if (assignment && value.get_type() == Variant::DICTIONARY &&
+                        String(Dictionary(value).get("name", "")).get_slice("@", 0) == "HueShiftLinearColor" &&
+                        leaf["path"] == Variant(path + "/value"))
+                        base_target = "HueShiftLinearColor.Value";
+                    // Niagara may lower a versioned module path to its final namespace.
+                    // Search the entire emitter-stage contract, including consumed sites.
+                    if (backend == "gpu_compute" && !assignment && alias.contains("/") &&
+                        base_target == alias + "." + name && !alias.get_file().is_empty()) {
+                        const String lowered = alias.get_file() + "." + name;
+                        bool exact = false;
+                        int sites = 0;
+                        for (int j = 0; j < calls.size(); ++j) {
+                            const Dictionary site = calls[j];
+                            const Array targets = site.get("semantic_targets", Array());
+                            exact |= targets.has(base_target);
+                            if (targets.has(lowered) && int64_t(site.get("components", 0)) == components)
+                                ++sites;
+                        }
+                        if (!exact && sites > 0) {
+                            int owners = 0;
+                            for (int j = 0; j < operations.size(); ++j) {
+                                Ref<Resource> other = operations[j];
+                                if (!bool(other->get("enabled")))
+                                    continue;
+                                String other_alias = other->get("alias_name");
+                                if (other_alias.is_empty())
+                                    other_alias = String(other->get("module_name")).get_slice("@", 0);
+                                if (other_alias.get_file() != alias.get_file())
+                                    continue;
+                                Array pins = other->get("inputs");
+                                for (int k = 0; k < pins.size(); ++k) {
+                                    Ref<Resource> pin = pins[k];
+                                    if (String(pin->get("input_name")) == pin_name)
+                                        ++owners;
+                                }
+                            }
+                            if (sites != 1 || owners != 1) {
+                                emit_error("Ambiguous lowered RNG alias: " + base_target, "rng_expression_ambiguous");
+                                continue;
+                            }
+                            Dictionary aliases = result.get("resolved_rng_aliases", Dictionary());
+                            aliases[stage_name + "/" + base_target] = lowered;
+                            result["resolved_rng_aliases"] = aliases;
+                            base_target = lowered;
+                        }
+                    }
+                    bind(calls, used, bindings, leaf["path"], base_target, components, errors);
+                } else {
+                    String prefix = path + "/";
+                    for (int l = 0; l < leaves.size(); ++l) {
+                        Dictionary leaf = leaves[l];
+                        String leaf_path = leaf["path"];
+                        int components =
+                            equal(Dictionary(leaf["value"])["name"], String("RandomRangeVector")) ? 3 : 1;
+                        String rel = leaf_path.begins_with(prefix) ? leaf_path.trim_prefix(prefix) : String();
+                        // Signed HLSL preserves the intermediate multiply and sine pins.
+                        // Match the path into the parent expression, never its enumeration order.
+                        String root = Dictionary(value).get("name", "");
+                        if (root == "Multiply_VectorByFloat" || root == "Multiply_Float" || root == "Multiply_Vector") {
+                            Array candidates;
+                            for (int ci = 0; ci < calls.size(); ++ci) {
+                                Dictionary call = calls[ci];
+                                Array targets = call.get("semantic_targets", Array());
+                                if (!targets.has(base_target) || int64_t(call["components"]) != components) continue;
+                                bool match = root == "Multiply_VectorByFloat" &&
+                                    ((rel.begins_with("vector/") && targets.has("Multiply_VectorByFloat.VECTOR_VAR")) ||
+                                     (rel.begins_with("float/") && targets.has("Multiply_VectorByFloat.FLOAT_VAR")));
+                                for (int ti = 0; ti < targets.size(); ++ti) {
+                                    String t = targets[ti];
+                                    if (root == "Multiply_Float" && t.begins_with("Multiply_Float")) {
+                                        if (rel == "a" && t.ends_with(".A")) match = true;
+                                        if (rel == "b" && t.ends_with(".B")) match = true;
+                                    }
+                                    if (root == "Multiply_Float" && rel.contains("/scale/") &&
+                                        t.begins_with("FloatFromCurve") && t.ends_with(".ScaleCurve")) match = true;
+                                    if (root == "Multiply_Vector" &&
+                                        ((rel.ends_with("/period") && t == "Sine.Period") ||
+                                         (rel.ends_with("/scale") && t == "Sine.Scale") ||
+                                         (rel.ends_with("/value/a") && t == "Multiply_Float.A"))) match = true;
+                                }
+                                if (match) candidates.append(ci);
+                            }
+                            if (candidates.size() == 1 && !used.has(candidates[0])) {
+                                used.append(candidates[0]);
+                                bindings[leaf_path] = calls[int64_t(candidates[0])];
+                                continue;
+                            }
+                        }
+                        String comp_target;
+                        if (rel == "x" || rel == "y" || rel == "z" || rel == "w")
+                            comp_target = base_target + "." + rel;
+                        else if (rel == "r")
+                            comp_target = base_target + ".x";
+                        else if (rel == "g")
+                            comp_target = base_target + ".y";
+                        else if (rel == "b")
+                            comp_target = base_target + ".z";
+                        else if (rel == "a")
+                            comp_target = base_target + ".w";
+                        else if (rel.contains("/")) {
+                            // A scalar expression under MakeVector.Y (for example
+                            // Y/A in a multiply) still feeds the signed Y lane.
+                            String first = rel.get_slice("/", 0);
+                            String last = rel.get_slice("/", rel.get_slice_count("/") - 1);
+                            if (root.begins_with("MakeVector") &&
+                                (first == "x" || first == "y" || first == "z" || first == "w"))
+                                comp_target = base_target + "." + first;
+                            else if (last == "x" || last == "y" || last == "z" || last == "w")
+                                comp_target = base_target + "." + last;
+                        }
+                        if (comp_target.is_empty()) {
+                            emit_error(
+                                "Multiple composed RNG expressions require unambiguous compiled value mapping: " +
+                                    alias + "." + name,
+                                "rng_expression_ambiguous");
+                            continue;
+                        }
+                        Array leaf_errors;
+                        bind(calls, used, bindings, leaf_path, comp_target, components, leaf_errors);
+                        if (!leaf_errors.is_empty()) {
+                            emit_error(
+                                "Multiple composed RNG expressions require unambiguous compiled value mapping: " +
+                                    alias + "." + name + " (" + comp_target + ")",
+                                "rng_expression_ambiguous");
+                        }
+                    }
+                }
             }
         }
         for (int i = 0; i < calls.size(); ++i) {
@@ -184,8 +470,9 @@ Dictionary module_programs(const Dictionary &plan, const Dictionary &packet, Dic
             if (dead_unused_seeded)
                 continue;
             if (!used.has(i) && !bool(call.get("unused_circle_draw",false)))
-                errors.append("Unmapped compiled RNG call at line " + call.get("line", 0).stringify() +
-                              " in " + stage_name);
+                emit_error("Unmapped compiled RNG call at line " + call.get("line", 0).stringify() +
+                               " in " + stage_name,
+                           "compiled_rng_call_unmapped");
             if (equal(call.get("random_mode", "seeded"), String("unseeded"))) {
                 if (backend != "gpu_compute")
                     errors.append("Native unseeded CPU RNG requires VectorVM stream/batch execution: " +

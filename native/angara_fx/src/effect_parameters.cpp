@@ -5,6 +5,8 @@
 #include "gpu_backend.h"
 #include "spawn_scheduler.h"
 #include "particle_view.h"
+#include "runtime_control.h"
+#include "value_evaluator.h"
 #include "vm_program.h"
 #include "vm_datasets.h"
 #include <godot_cpp/classes/random_number_generator.hpp>
@@ -23,6 +25,135 @@ void inject_runtime_di_overrides(Node *player, Dictionary &values) {
     Variant hf = player->get("heightfield_texture");
     if (hf.get_type() == Variant::OBJECT && Object::cast_to<Object>(hf) != nullptr)
         values["__angara_heightfield_texture"] = hf;
+}
+double spawn_f32(double v) {
+    return double(float(v));
+}
+bool eval_spawn_override(Node *player, Dictionary emitter, const Variant &op_var, double lifecycle_delta,
+                         double delta, int &out_count, double &out_start_dt, double &out_interval,
+                         int &out_group, String &out_err) {
+    out_count = 0;
+    out_start_dt = 0.0;
+    out_interval = 0.0;
+    out_group = 0;
+    if (op_var.get_type() != Variant::OBJECT)
+        return true;
+    Ref<Resource> op = op_var;
+    if (op.is_null() || !bool(op->get("enabled")))
+        return true;
+    Dictionary state = emitter.get("lifecycle", Dictionary());
+    double age = double(state.get("LoopedAge", emitter.get("source_looped_age", 0.0)));
+    double sim_time = double(player->get("simulation_time"));
+    String name = op->get("module_name");
+    Array inputs = op->get("inputs");
+    auto get_in = [&](const String &key, const Variant &fb) -> Variant {
+        return NBNativeDocument::input_value(inputs, key, fb);
+    };
+    Dictionary ctx = player->call("_emitter_context", emitter, lifecycle_delta, sim_time + delta);
+    auto eval_scalar = [&](const Variant &raw, double fb) -> double {
+        Variant r = (raw.get_type() == Variant::DICTIONARY) ? NBNativeValues::evaluate(raw, ctx) : raw;
+        if ((r.get_type() == Variant::FLOAT || r.get_type() == Variant::INT) && std::isfinite(double(r)))
+            return double(r);
+        return fb;
+    };
+    auto check_spawn_gates = [&]() -> bool {
+        if (bool(get_in("UseLoopCountLimit", false))) {
+            int64_t limit = int64_t(std::floor(eval_scalar(get_in("LoopCountLimit", 1), 1.0)));
+            int64_t loops = int64_t(state.get("LoopCount", 0));
+            if (limit <= 0 || loops >= limit)
+                return false;
+        }
+        if (bool(get_in("UseSpawnProbability", false))) {
+            double prob = eval_scalar(get_in("SpawnProbability", 1.0), 1.0);
+            if (prob <= 0.0)
+                return false;
+            if (prob < 1.0) {
+                Ref<RandomNumberGenerator> rng = emitter.get("rng", Variant());
+                double draw = rng.is_valid() ? double(rng->randf()) : 0.0;
+                if (draw >= prob)
+                    return false;
+            }
+        }
+        return true;
+    };
+    if (name == "SpawnRate") {
+        if (age < 0.0)
+            return true;
+        if (!check_spawn_gates())
+            return true;
+        Variant resolved = NBNativeValues::evaluate(get_in("SpawnRate", 0.0), ctx);
+        if ((resolved.get_type() != Variant::FLOAT && resolved.get_type() != Variant::INT) ||
+            !std::isfinite(double(resolved))) {
+            out_err = "SpawnRate override requires a finite scalar.";
+            return false;
+        }
+        double rate = spawn_f32(double(resolved));
+        Dictionary carry = emitter.get("rate_carry", Dictionary());
+        String id = op->get("stable_id");
+        if (rate <= 0.0) {
+            carry[id] = 0.0;
+            emitter["rate_carry"] = carry;
+            return true;
+        }
+        double previous = double(carry.get(id, 0.0));
+        double total = spawn_f32(spawn_f32(rate * lifecycle_delta) + previous);
+        if (!std::isfinite(total) || total >= double(INT32_MAX)) {
+            out_err = "SpawnRate override exceeds the supported integer population range.";
+            return false;
+        }
+        out_interval = spawn_f32(1.0 / rate);
+        out_start_dt = spawn_f32(out_interval * spawn_f32(1.0 - previous));
+        int64_t count = int64_t(std::floor(total));
+        carry[id] = spawn_f32(total - double(count));
+        emitter["rate_carry"] = carry;
+        out_count = int(std::max<int64_t>(0, count));
+    } else if (name == "SpawnBurst_Instantaneous@1.0") {
+        if (!check_spawn_gates())
+            return true;
+        double spawn_t = spawn_f32(eval_scalar(get_in("SpawnTime", 0.0), 0.0));
+        out_start_dt = spawn_f32(spawn_t - spawn_f32(age - lifecycle_delta));
+        if (out_start_dt >= 0.0 && spawn_f32(spawn_t - age) < 0.0)
+            out_count = int(std::max<int64_t>(0, int64_t(std::floor(eval_scalar(get_in("SpawnCount", 0), 0.0)))));
+    } else if (name == "SpawnBurst_Instantaneous") {
+        if (!check_spawn_gates())
+            return true;
+        double spawn_t = spawn_f32(eval_scalar(get_in("SpawnTime", 0.0), 0.0));
+        out_start_dt = spawn_f32(spawn_t - spawn_f32(age - lifecycle_delta));
+        if (out_start_dt >= 0.0 && spawn_f32(spawn_t - age) < 0.0)
+            out_count = int(std::max<int64_t>(0, int64_t(std::floor(eval_scalar(get_in("SpawnCount", 1), 0.0)))));
+    } else if (name == "SpawnPerUnit") {
+        if (age < 0.0)
+            return true;
+        double dist_cm = double(emitter.get("_step_distance_cm", 0.0));
+        double tol = std::max(0.0, eval_scalar(get_in("MovementTolerance", 0.1), 0.1));
+        if (dist_cm <= tol)
+            return true;
+        double per_unit = std::max(0.0, eval_scalar(get_in("SpawnPerUnit", 1.0), 1.0));
+        double spacing = std::max(1e-4, eval_scalar(get_in("SpawnSpacing", 10.0), 10.0));
+        int64_t max_frame = std::max<int64_t>(1, int64_t(eval_scalar(get_in("MaxFrameSpawnCount", 500), 500.0)));
+        Dictionary carry = emitter.get("rate_carry", Dictionary());
+        String id = op->get("stable_id");
+        double previous = double(carry.get(id, 0.0));
+        double total = previous + (dist_cm / spacing) * per_unit;
+        if (!std::isfinite(total) || total <= 0.0)
+            return true;
+        int64_t count = std::min<int64_t>(max_frame, int64_t(std::floor(total)));
+        carry[id] = total - double(std::floor(total));
+        emitter["rate_carry"] = carry;
+        out_count = int(std::max<int64_t>(0, count));
+        if (out_count > 0) {
+            out_interval = spawn_f32(lifecycle_delta / double(out_count));
+            out_start_dt = spawn_f32(out_interval * 0.5);
+        }
+    }
+    Variant group_v = NBNativeValues::evaluate(get_in("SpawnGroup", 0), ctx);
+    if ((group_v.get_type() != Variant::FLOAT && group_v.get_type() != Variant::INT) ||
+        !std::isfinite(double(group_v)) || double(group_v) != std::floor(double(group_v))) {
+        out_err = "SpawnGroup override must resolve to an integer.";
+        return false;
+    }
+    out_group = int(int64_t(group_v));
+    return true;
 }
 } // namespace
 Dictionary NBNativeEffectRevision::parameters(Node *player, const Ref<Script> &compiler) {
@@ -312,6 +443,8 @@ void capacity_warning(Node *player, Dictionary emitter, const String &message) {
     row["message"] = message;
     row["emitter"] = source->get("display_name");
     Array diagnostics = player->get("diagnostics");
+    if (player->has_method("_stamp_player_diagnostic_id"))
+        row = player->call("_stamp_player_diagnostic_id", row);
     diagnostics.append(row);
     player->set("_capacity_reported", true);
 }
@@ -357,6 +490,12 @@ void NBNativeEffectController::schedule_source_stock(Node *player, Dictionary em
         emitter["_step_distance_cm"] = step_distance_cm;
         if (lc_cache)
             lc_cache->last_step_dist_cm = step_distance_cm;
+    }
+    Dictionary em_plan = emitter.get("plan", Dictionary());
+    if (em_plan.has("spawn_slot_overrides") || em_plan.has("extra_spawn_ops") ||
+        bool(em_plan.get("vm_authored_spawn", false))) {
+        schedule_source(player, emitter, delta);
+        return;
     }
     const bool has_nvm = (lc_cache && lc_cache->sched_ready) ? lc_cache->has_native_vm : emitter.has("native_vm");
     const bool pure_hot_pod =
@@ -573,15 +712,28 @@ void NBNativeEffectController::schedule_source(Node *player, Dictionary emitter,
             return;
         if (!emitter.has("_compiled_spawn_attrs")) {
             Ref<Resource> source = Dictionary(emitter["plan"])["source"];
-            emitter["_compiled_spawn_attrs"] =
-                Dictionary(source->get("source_lineage"))["compiled_spawn_attributes"];
+            Dictionary lineage = source->get("source_lineage");
+            emitter["_compiled_spawn_attrs"] = lineage.get("compiled_spawn_attributes", Array());
+            emitter["_compiled_spawn_order_available"] = bool(lineage.get("compiled_spawn_order_available", false));
         }
         Array spawn_attrs = emitter["_compiled_spawn_attrs"];
+        Dictionary em_plan_check = emitter["plan"];
+        bool has_authored_fallback =
+            spawn_attrs.is_empty() && !bool(emitter.get("_compiled_spawn_order_available", false)) &&
+            Dictionary(em_plan_check.get("spawn_slot_overrides", Dictionary())).is_empty() &&
+            Array(em_plan_check.get("extra_spawn_ops", Array())).is_empty();
+        if (!has_authored_fallback) {
         if (auto *native_sys = Object::cast_to<NBNativeVMSystem>(system.ptr())) {
+            Dictionary em_plan = emitter["plan"];
+            Dictionary slot_overrides = em_plan.get("spawn_slot_overrides", Dictionary());
+            Array extra_ops = em_plan.get("extra_spawn_ops", Array());
+            const bool vm_authored_spawn = bool(em_plan.get("vm_authored_spawn", false));
+            const double lifecycle_delta = double(player->get("_lifecycle_delta"));
             Ref<NBNativeVMDataset> sys_layout = native_sys->get_update_layout();
             const std::shared_ptr<NBRawPodColumns> sys_raw = native_sys->get_raw_state();
             Dictionary packed_sys = (sys_raw != nullptr) ? Dictionary() : native_sys->get_packed_state();
             if ((sys_raw != nullptr || !packed_sys.is_empty()) && sys_layout.is_valid() && emitter.has("native_vm") &&
+                !vm_authored_spawn &&
                 NBNativeParticleView::stock_player_method(player, "_spawn_events")) {
                 PackedInt32Array spawn_slots = emitter.get("_compiled_spawn_slots", PackedInt32Array());
                 if (spawn_slots.size() != spawn_attrs.size()) {
@@ -607,21 +759,9 @@ void NBNativeEffectController::schedule_source(Node *player, Dictionary emitter,
                     int64_t pending_fast_births = 0;
                     bool capacity_reached = false;
                     TypedArray<String> errs;
-                    for (int n = 0; n < spawn_slots.size(); ++n) {
-                        int count = 0, group = 0;
-                        double start_dt = 0., interval = 0.;
-                        String err;
-                        bool read_ok = sys_raw
-                                           ? sys_layout->read_spawn_event_raw(*sys_raw, sp[n], count, start_dt,
-                                                                              interval, group, err)
-                                           : sys_layout->read_spawn_event_pod(sys_floats, sys_ints, sp[n], count,
-                                                                              start_dt, interval, group, err);
-                        if (!read_ok) {
-                            errs.append(err);
-                            break;
-                        }
+                    auto emit_fast_batch = [&](int count, double start_dt, double interval, int group) -> bool {
                         if (count <= 0)
-                            continue;
+                            return true;
                         int64_t available = std::max(
                             int64_t(0), maximum - NBNativeParticleView::particle_count(emitter) - pending_fast_births);
                         int64_t created_count = std::min<int64_t>(count, available);
@@ -630,12 +770,12 @@ void NBNativeEffectController::schedule_source(Node *player, Dictionary emitter,
                         if (created_count > 0) {
                             if (created_count > 1000000) {
                                 errs.append("Invalid native spawn template count.");
-                                break;
+                                return false;
                             }
                             Ref<RandomNumberGenerator> stream = emitter.get("rng", Variant());
                             if (stream.is_null()) {
                                 errs.append("Native spawn templates require the emitter RNG.");
-                                break;
+                                return false;
                             }
                             for (int64_t i = 0; i < created_count; ++i)
                                 stream->randi();
@@ -654,6 +794,48 @@ void NBNativeEffectController::schedule_source(Node *player, Dictionary emitter,
                             Array batches = emitter["vm_spawn_batches"];
                             batches.append(batch);
                         }
+                        return true;
+                    };
+                    for (int n = 0; n < spawn_slots.size(); ++n) {
+                        int count = 0, group = 0;
+                        double start_dt = 0., interval = 0.;
+                        String err;
+                        bool read_ok = false;
+                        if (slot_overrides.has(int64_t(n))) {
+                            read_ok = eval_spawn_override(player, emitter, slot_overrides[int64_t(n)], lifecycle_delta,
+                                                          delta, count, start_dt, interval, group, err);
+                            if (read_ok && sp[n] >= 0) {
+                                if (sys_raw)
+                                    sys_layout->write_spawn_event_raw(*sys_raw, sp[n], count, start_dt, interval, group);
+                                else
+                                    sys_layout->write_spawn_event_pod(sys_floats, sys_ints, sp[n], count, start_dt,
+                                                                      interval, group);
+                            }
+                        } else {
+                            read_ok = sys_raw
+                                          ? sys_layout->read_spawn_event_raw(*sys_raw, sp[n], count, start_dt,
+                                                                             interval, group, err)
+                                          : sys_layout->read_spawn_event_pod(sys_floats, sys_ints, sp[n], count,
+                                                                             start_dt, interval, group, err);
+                        }
+                        if (!read_ok) {
+                            errs.append(err);
+                            break;
+                        }
+                        if (!emit_fast_batch(count, start_dt, interval, group))
+                            break;
+                    }
+                    for (int e = 0; errs.is_empty() && e < extra_ops.size(); ++e) {
+                        int count = 0, group = 0;
+                        double start_dt = 0., interval = 0.;
+                        String err;
+                        if (!eval_spawn_override(player, emitter, extra_ops[e], lifecycle_delta, delta, count,
+                                                 start_dt, interval, group, err)) {
+                            errs.append(err);
+                            break;
+                        }
+                        if (!emit_fast_batch(count, start_dt, interval, group))
+                            break;
                     }
                     if (!errs.is_empty()) {
                         player->call("_native_vm_failure", emitter, errs);
@@ -671,6 +853,66 @@ void NBNativeEffectController::schedule_source(Node *player, Dictionary emitter,
                 return;
             }
             Array ev_list = events["events"];
+            if (!slot_overrides.is_empty() || !extra_ops.is_empty()) {
+                Array updated_list = ev_list.duplicate(false);
+                TypedArray<String> override_errs;
+                Array sys_floats = (sys_raw == nullptr && !packed_sys.is_empty()) ? Array(packed_sys.get("float32", Array())) : Array();
+                Array sys_ints = (sys_raw == nullptr && !packed_sys.is_empty()) ? Array(packed_sys.get("int32", Array())) : Array();
+                for (int n = 0; n < spawn_attrs.size(); ++n) {
+                    if (!slot_overrides.has(int64_t(n)))
+                        continue;
+                    int count = 0, group = 0;
+                    double start_dt = 0., interval = 0.;
+                    String err;
+                    if (!eval_spawn_override(player, emitter, slot_overrides[int64_t(n)], lifecycle_delta, delta,
+                                             count, start_dt, interval, group, err)) {
+                        override_errs.append(err);
+                        break;
+                    }
+                    if (sys_layout.is_valid() && spawn_attrs[n].get_type() == Variant::STRING) {
+                        int32_t sidx = sys_layout->find_slot(String(spawn_attrs[n]));
+                        if (sidx >= 0) {
+                            if (sys_raw)
+                                sys_layout->write_spawn_event_raw(*sys_raw, sidx, count, start_dt, interval, group);
+                            else if (!sys_floats.is_empty())
+                                sys_layout->write_spawn_event_pod(sys_floats, sys_ints, sidx, count, start_dt, interval,
+                                                                  group);
+                        }
+                    }
+                    Dictionary ev;
+                    ev["count"] = count;
+                    ev["start_dt"] = start_dt;
+                    ev["interval"] = interval;
+                    ev["group"] = group;
+                    if (n < updated_list.size())
+                        updated_list[n] = ev;
+                    else
+                        updated_list.append(ev);
+                }
+                for (int e = 0; override_errs.is_empty() && e < extra_ops.size(); ++e) {
+                    int count = 0, group = 0;
+                    double start_dt = 0., interval = 0.;
+                    String err;
+                    if (!eval_spawn_override(player, emitter, extra_ops[e], lifecycle_delta, delta, count, start_dt,
+                                             interval, group, err)) {
+                        override_errs.append(err);
+                        break;
+                    }
+                    if (count > 0) {
+                        Dictionary ev;
+                        ev["count"] = count;
+                        ev["start_dt"] = start_dt;
+                        ev["interval"] = interval;
+                        ev["group"] = group;
+                        updated_list.append(ev);
+                    }
+                }
+                if (!override_errs.is_empty()) {
+                    player->call("_native_vm_failure", emitter, override_errs);
+                    return;
+                }
+                ev_list = updated_list;
+            }
             if (ev_list.is_empty())
                 return;
             if (NBNativeParticleView::stock_player_method(player, "_spawn_events"))
@@ -692,7 +934,22 @@ void NBNativeEffectController::schedule_source(Node *player, Dictionary emitter,
         else
             player->call("_spawn_events", emitter, ev_list, delta);
         return;
+        }
+        emitter["_skip_emitter_state_tick"] = true;
+    } else {
+        emitter.erase("_skip_emitter_state_tick");
     }
+    Dictionary sibling_counts;
+    Array all_emitters = player->get("_emitters");
+    for (int s = 0; s < all_emitters.size(); ++s) {
+        Dictionary se = all_emitters[s];
+        Dictionary sp = se.get("plan", Dictionary());
+        Ref<Resource> ss = sp.get("source", Variant());
+        if (ss.is_valid())
+            sibling_counts[String(ss->get("display_name"))] = se.has("_reader_estimate")
+                ? int64_t(se["_reader_estimate"]) : NBNativeParticleView::particle_count(se);
+    }
+    emitter["_sibling_emitter_counts"] = sibling_counts;
     Dictionary scheduled = NBNativeSpawnScheduler::source(
         emitter, player->get("_system_state"), player->get("simulation_time"), delta,
         player->get("_lifecycle_delta"), Callable(player, "_emitter_context"),
@@ -720,7 +977,9 @@ void NBNativeEffectController::spawn_events(Node *player, Dictionary emitter, co
     if (events.is_empty())
         return;
     Dictionary ctx_frame, schema;
-    if (!emitter.has("native_vm")) {
+    Dictionary plan = emitter["plan"];
+    const bool has_vm_spawn = emitter.has("native_vm") && Dictionary(emitter["native_vm"]).has("ParticleSpawn");
+    if (!has_vm_spawn || bool(plan.get("vm_authored_spawn", false))) {
         ctx_frame = player->call("_context_frame");
         schema = player->call("_particle_schema");
     } else {

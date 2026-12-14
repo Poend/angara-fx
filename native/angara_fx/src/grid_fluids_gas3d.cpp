@@ -32,7 +32,9 @@ bool has_gas3d_marker(const String &mod) {
            mod == "/NiagaraFluids/Modules/Grid3D/Grid3D_AdvectVector@1.0" ||
            mod == "/NiagaraFluids/Modules/Grid3D/Grid3D_SetRTValues@1.0" ||
            mod == "/NiagaraFluids/Modules/Grid3D/Grid3D_BakeDirectionalLight@1.0" ||
-           mod == "/NiagaraFluids/Modules/Grid3D/Grid3D_ProjectPressure@2.0";
+           mod == "/NiagaraFluids/Modules/Grid3D/Grid3D_ProjectPressure@2.0" ||
+           mod.contains("ClearRasterizationScalarGrids_0") ||
+           mod.contains("ClearRasterizationSimGrids_0");
 }
 
 RID create_img3d(RenderingDevice *rd, Vector3i sz, RenderingDevice::DataFormat fmt, const Color &clear_col) {
@@ -87,6 +89,40 @@ RID create_tex2d(RenderingDevice *rd, const Ref<Texture2D> &texture) {
     TypedArray<PackedByteArray> data;
     data.append(image->get_data());
     return rd->texture_create(tf, view, data);
+}
+
+// Match the UE system gradient volume. Sample directions repeat every 15
+// lattice points, but the border plane distance uses the unwrapped coordinate.
+RID create_gradient_volume(RenderingDevice *rd) {
+    uint32_t seed = 0x1234;
+    uint8_t ids[15*15*15];
+    for (uint8_t &id : ids) {
+        seed = seed * 196314165u + 907633515u;
+        id = uint8_t(((seed >> 9) * 12u) >> 23);
+    }
+    PackedByteArray data;
+    data.resize(16*16*16*4);
+    uint8_t *dst = data.ptrw();
+    for (int z=0; z<16; ++z) for (int y=0; y<16; ++y) for (int x=0; x<16; ++x) {
+        const int id = ids[(z%15*15+y%15)*15+x%15];
+        int n[3]{};
+        const int zero = id%3;
+        n[zero == 0 ? 1 : 0] = id >= 6 ? -1 : 1;
+        n[zero == 2 ? 1 : 2] = (id/3)%2 ? -1 : 1;
+        for (int c : n) *dst++ = uint8_t(127*(c+1));
+        *dst++ = uint8_t(127+x*n[0]+y*n[1]+z*n[2]);
+    }
+    Ref<RDTextureFormat> format;
+    format.instantiate();
+    format->set_texture_type(RenderingDevice::TEXTURE_TYPE_3D);
+    format->set_format(RenderingDevice::DATA_FORMAT_R8G8B8A8_UNORM);
+    format->set_width(16); format->set_height(16); format->set_depth(16);
+    format->set_usage_bits(RenderingDevice::TEXTURE_USAGE_SAMPLING_BIT);
+    Ref<RDTextureView> view;
+    view.instantiate();
+    TypedArray<PackedByteArray> layers;
+    layers.append(data);
+    return rd->texture_create(format, view, layers);
 }
 
 RID create_white_tex2d(RenderingDevice *rd) {
@@ -182,6 +218,8 @@ struct Gas3DFrameUBO {
     int32_t gpu_src_meta[4];                                    // x=stride_vec4, y=rad_vec4, z=dens_vec4, w=temp_vec4
     float source_unit_scale[4];
     float source_unit_offset[4];
+    float source_matrix0[4], source_matrix1[4], source_matrix2[4];
+    int32_t source_color[4]; // attribute slot, first scratch word, affine flag, float bits of ColorRadiusScale
     float collider_min[4], collider_max[4];
     float collider_to_shape[8][3][4];
     float collider_velocity_gradient[8][3][4];
@@ -195,9 +233,10 @@ struct Gas3DFrameUBO {
     float spot_proj_up[4];         // [126] xyz=local projector up
     float sphere_src_pos_rad[4];   // [127] xyz=local pos (cm), w=radius (cm), <=0 off
     float sphere_src_vel_dens[4];  // [128] xyz=vel (cm/s), w=density rate
+    float noise_settings[4];
     float sphere_src_temp_shift[4];// [129] x=temp rate, yzw=grid_shift_uvw
 };
-static_assert(sizeof(Gas3DFrameUBO) == 130 * 16, "UBO size mismatch");
+static_assert(sizeof(Gas3DFrameUBO) == 135 * 16, "UBO size mismatch");
 
 const char *kUBOHeader = R"GLSL(
 layout(set=0,binding=6,std140) uniform Frame {
@@ -237,6 +276,8 @@ layout(set=0,binding=6,std140) uniform Frame {
     ivec4 gpu_src_meta;
     vec4 source_unit_scale;
     vec4 source_unit_offset;
+    vec4 source_matrix0, source_matrix1, source_matrix2;
+    ivec4 source_color;
     vec4 collider_min, collider_max;
     vec4 collider_to_shape[8][3];
     vec4 collider_velocity_gradient[8][3];
@@ -250,6 +291,7 @@ layout(set=0,binding=6,std140) uniform Frame {
     vec4 spot_proj_up;
     vec4 sphere_src_pos_rad;
     vec4 sphere_src_vel_dens;
+    vec4 noise_settings;
     vec4 sphere_src_temp_shift;
 } F;
 bool near_colliders(vec3 position,float margin) {
@@ -271,7 +313,8 @@ float grid_half_store(float v) {
 vec3 grid_half_store(vec3 v) {
     return vec3(grid_half_store(v.x), grid_half_store(v.y), grid_half_store(v.z));
 }
-int domain_border_width() { return F.source_wind.w > 0.5 ? 2 : 1; }
+// Both raster-grid source variants use a two-cell boundary in ComputeBoundary.
+int domain_border_width() { return abs(F.source_wind.w) > 0.5 ? 2 : 1; }
 int scalar_cells() { return F.scalar_sz.x * F.scalar_sz.y * F.scalar_sz.z; }
 int velocity_owner(int cell) { return scalar_cells() + cell; }
 int velocity_value(int cell) { return scalar_cells() + F.sim_sz.x*F.sim_sz.y*F.sim_sz.z + 3*cell; }
@@ -313,6 +356,17 @@ vec4 lagrange_weights(float f) {
     return vec4(-f*(f-1.0)*(f-2.0), 3.0*(f+1.0)*(f-1.0)*(f-2.0),
                 -3.0*(f+1.0)*f*(f-2.0), (f+1.0)*f*(f-1.0)) / 6.0;
 }
+#ifdef VELOCITY_STENCIL
+// Keep the generated SimGrid polynomial order through all three axes.
+// Accumulating precomputed weights rounds differently near a local extremum.
+vec4 velocity_axis(vec4 a, vec4 b, vec4 c, vec4 d, float t) {
+    vec4 c0 = 6.0*a;
+    vec4 c1 = -11.0*a + 18.0*b - 9.0*c + 2.0*d;
+    vec4 c2 = 6.0*a - 15.0*b + 12.0*c - 3.0*d;
+    vec4 c3 = -a + 3.0*b - 3.0*c + d;
+    return (1.0/6.0)*(c0+t*(c1+t*(c2+t*c3)));
+}
+#endif
 vec4 advect_sample(sampler3D field, vec3 uvw, ivec3 dims, bool cubic) {
     vec3 grid_pos = uvw * vec3(dims) - 0.5;
     ivec3 base = ivec3(floor(grid_pos));
@@ -322,6 +376,25 @@ vec4 advect_sample(sampler3D field, vec3 uvw, ivec3 dims, bool cubic) {
     bool cached = all(greaterThanEqual(local_base, ivec3(1))) && all(lessThan(local_base + 2, tile_size));
     if (cached && mixed_tile == 0u) return TILE_VALUE(0);
     vec3 f = fract(grid_pos);
+#ifdef VELOCITY_STENCIL
+    vec4 planes[4], rows[4], vals[4];
+    vec4 lo = vec4(65504.0), hi = -lo;
+    for (int z=0; z<4; ++z) {
+        for (int y=0; y<4; ++y) {
+            for (int x=0; x<4; ++x) {
+                ivec3 offset = ivec3(x,y,z) - 1;
+                vec4 value = cached ? TILE_VALUE(tile_index(local_base + offset)) : texelFetch(field, base + offset, 0);
+                vals[x] = value;
+                lo = min(lo,value);
+                hi = max(hi,value);
+            }
+            rows[y] = velocity_axis(vals[0],vals[1],vals[2],vals[3],1.0+f.x);
+        }
+        planes[z] = velocity_axis(rows[0],rows[1],rows[2],rows[3],1.0+f.y);
+    }
+    vec4 result = velocity_axis(planes[0],planes[1],planes[2],planes[3],1.0+f.z);
+    if (F.collider_meta.w == 5) return result;
+#else
     vec4 wx = lagrange_weights(f.x), wy = lagrange_weights(f.y), wz = lagrange_weights(f.z);
     vec4 lo = vec4(65504.0), hi = -lo, result = vec4(0.0);
     for (int z = 0; z < 4; ++z) {
@@ -339,6 +412,7 @@ vec4 advect_sample(sampler3D field, vec3 uvw, ivec3 dims, bool cubic) {
         }
         result += wz[z] * plane;
     }
+#endif
     return clamp(result, lo, hi);
 }
 )GLSL";
@@ -348,36 +422,59 @@ vec4 advect_sample(sampler3D field, vec3 uvw, ivec3 dims, bool cubic) {
 // belong to the same writer, so resolve its index before publishing the vector.
 const char *kRasterSource = R"GLSL(
 vec3 source_grid_unit(vec3 position) {
+    if (F.source_color.z != 0)
+        return position.x * F.source_matrix0.xyz + position.y * F.source_matrix1.xyz +
+               position.z * F.source_matrix2.xyz + F.source_unit_offset.xyz;
     vec3 local = position.x * F.w2l0.xyz + position.y * F.w2l1.xyz + position.z * F.w2l2.xyz;
     return local * F.source_unit_scale.xyz + F.source_unit_offset.xyz;
 }
-void splat_source(int owner, vec3 uvw, float radius_cm, float density, vec3 velocity, bool vector_field) {
-    if (publish_source && !vector_field) return;
+void splat_source(int owner, vec3 uvw, float radius_cm, float density, float temperature, vec3 velocity, bool vector_field, vec4 particle_color) {
+    if (publish_source && !vector_field && F.source_color.x < 0) return;
     ivec3 dims = vector_field ? F.sim_sz.xyz : F.scalar_sz.xyz;
     float spacing = vector_field ? F.dt_dx_dxs_t.y : F.dt_dx_dxs_t.z;
     float scale = vector_field ? F.scatter_splats.z : F.scatter_splats.x;
     float r = max(0.0, radius_cm * scale / spacing);
+    // Color and density have independent footprints even though both use the scalar grid.
+    bool color_enabled = !vector_field && F.source_color.x >= 0;
+    float color_radius = color_enabled ? max(0.0, (radius_cm / spacing) * intBitsToFloat(F.source_color.w)) : 0.0;
+    float extent = max(r, color_radius);
     vec3 index = uvw * vec3(dims) - 0.5;
-    if (any(lessThan(index + r, vec3(-1))) || any(greaterThanEqual(index - r, vec3(dims)))) return;
+    if (any(lessThan(index + extent, vec3(-1))) || any(greaterThanEqual(index - extent, vec3(dims)))) return;
     // Niagara adds each integer offset before truncation. At the lower face
     // fractional negative coordinates can still address cell zero.
-    ivec3 radius = ivec3(ceil(r));
+    ivec3 radius = ivec3(ceil(extent));
     ivec3 lo = max(-radius, ivec3(floor(-1.0 - index)) + 1);
     ivec3 hi = min(radius, ivec3(ceil(vec3(dims) - index)) - 1);
     for (int x = lo.x; x <= hi.x; ++x)
     for (int y = lo.y; y <= hi.y; ++y)
     for (int z = lo.z; z <= hi.z; ++z) {
         vec3 offset = vec3(x,y,z);
-        if (dot(offset,offset) > r*r) continue;
+        float distance_sq = dot(offset,offset);
+        bool in_color = color_enabled && sqrt(distance_sq) <= color_radius;
+        bool in_field = distance_sq <= r*r;
+        if (!in_color && !in_field) continue;
         ivec3 p = ivec3(index + offset);
         if (any(lessThan(p,ivec3(0))) || any(greaterThanEqual(p,dims))) continue;
         int cell = p.x + dims.x * (p.y + dims.y * p.z);
         if (!vector_field) {
+            // A color splat is a separate unattenuated write in the Niagara
+            // raster grid. Resolve one owner before publishing both half pairs.
+            if (in_color) {
+                int address = F.source_color.y + 3*cell;
+                if (!publish_source) atomicExchange(raster.v[address], owner);
+                else if (raster.v[address] == owner) {
+                    raster.v[address+1] = int(packHalf2x16(particle_color.rg));
+                    raster.v[address+2] = int(packHalf2x16(particle_color.ba));
+                }
+            }
+            if (publish_source || !in_field) continue;
             float weight = 1.0;
             if (F.scatter_mults.w > 0.5 && r > 0.0)
                 weight -= smoothstep(max(0.0,r-2.41421),r,length(index-vec3(p)));
             float value = grid_half_store(density * weight);
-            atomicExchange(raster.v[cell],floatBitsToInt(value));
+            // The scalar texture's RG channels must share a single writer.
+            int word = F.source_wind.w < -0.5 ? int(packHalf2x16(vec2(value,temperature * weight))) : floatBitsToInt(value);
+            atomicExchange(raster.v[cell], word);
             continue;
         }
         int base = velocity_owner(cell);
@@ -423,10 +520,11 @@ void main() {
     );
     vec3 ext = max(F.extents_t1.xyz, vec3(1e-3));
     vec3 unit_p = (lpos / ext) + 0.5;
-    if (F.source_wind.w > 0.5) {
+    if (abs(F.source_wind.w) > 0.5) {
+        vec4 source_rgba = vec4(0);
         unit_p = source_grid_unit(wpos);
-        splat_source(int(idx)+1, unit_p, radius, dens*F.scatter_mults.x, vel*F.scatter_mults.z, false);
-        splat_source(int(idx)+1, unit_p, radius, dens*F.scatter_mults.x, vel*F.scatter_mults.z, true);
+        splat_source(int(idx)+1, unit_p, radius, dens*F.scatter_mults.x, temp*F.scatter_mults.y, vel*F.scatter_mults.z, false, source_rgba);
+        splat_source(int(idx)+1, unit_p, radius, dens*F.scatter_mults.x, temp*F.scatter_mults.y, vel*F.scatter_mults.z, true, source_rgba);
         return;
     }
     if (any(lessThan(unit_p, vec3(-0.05))) || any(greaterThan(unit_p, vec3(1.05)))) return;
@@ -528,10 +626,11 @@ void main() {
     );
     vec3 ext = max(F.extents_t1.xyz, vec3(1e-3));
     vec3 unit_p = (lpos / ext) + 0.5;
-    if (F.source_wind.w > 0.5) {
+    if (abs(F.source_wind.w) > 0.5) {
+        vec4 source_rgba = F.source_color.x >= 0 ? src.data[pbase + uint(F.source_color.x)] : vec4(0);
         unit_p = source_grid_unit(wpos);
-        splat_source(int(idx)+1, unit_p, radius, dens*F.scatter_mults.x, vel*F.scatter_mults.z, false);
-        splat_source(int(idx)+1, unit_p, radius, dens*F.scatter_mults.x, vel*F.scatter_mults.z, true);
+        splat_source(int(idx)+1, unit_p, radius, dens*F.scatter_mults.x, temp*F.scatter_mults.y, vel*F.scatter_mults.z, false, source_rgba);
+        splat_source(int(idx)+1, unit_p, radius, dens*F.scatter_mults.x, temp*F.scatter_mults.y, vel*F.scatter_mults.z, true, source_rgba);
         return;
     }
     if (any(lessThan(unit_p, vec3(-0.05))) || any(greaterThan(unit_p, vec3(1.05)))) return;
@@ -610,6 +709,14 @@ void apply_density(ivec3 p, bool wall) {
         imageStore(scalar,p,vec4(0.0));
         raster.v[base] = 0;
     } else if (raster.v[base] != 0) {
+        if (F.source_wind.w < -0.5) {
+            vec2 pair = unpackHalf2x16(uint(raster.v[base]));
+            vec4 previous = imageLoad(scalar,p);
+            previous.xy = F.source_modes.x != 0 ? max(previous.xy,pair) : previous.xy + F.dt_dx_dxs_t.x * pair;
+            imageStore(scalar,p,previous);
+            raster.v[base] = 0;
+            return;
+        }
         float value = intBitsToFloat(raster.v[base]);
         float previous = imageLoad(scalar,p).x;
         float result = F.source_modes.x != 0 ? max(previous,value) : previous + F.dt_dx_dxs_t.x * value;
@@ -631,6 +738,35 @@ String make_pre_sim_glsl(bool matched = false, bool indexed = false) {
                       "layout(set=0,binding=2) uniform sampler3D scalar_samp;\n") +
            kUBOHeader + (matched ? kApplyDensity : "") + turbulence_kernel + boundary_kernel +
            R"GLSL(
+layout(set=0,binding=4) uniform sampler3D noise_lattice;
+float gradient_noise(vec3 pos) {
+    vec3 q = fract(pos / 15.0) * 15.0;
+    vec3 a = fract(q);
+    vec3 ramp = a*a*a*(a*(a*6.0-15.0)+10.0);
+    vec4 grad = textureLod(noise_lattice, (floor(q)+ramp+0.5)/16.0, 0.0);
+    return dot(q,grad.xyz*(255.0/127.0)-1.0)-(grad.w*255.0-127.0);
+}
+vec3 temperature_force(vec3 uvw, float temp, vec3 velocity, float dx) {
+    float mask = clamp((temp-0.1)/0.05,0.0,1.0);
+    if (mask == 0.0) return vec3(0.0);
+    mat3 domain = mat3(F.source_matrix0.xyz,F.source_matrix1.xyz,F.source_matrix2.xyz);
+    vec3 world = inverse(domain)*(uvw-F.source_unit_offset.xyz);
+    float freq = min(F.noise_settings.y,1.0/dx);
+    float phase = F.dt_dx_dxs_t.w * 0.5;
+    vec3 noise;
+    noise.x = gradient_noise(world*freq+phase);
+    world += vec3(123.45,234.56,345.67);
+    noise.y = gradient_noise(world*freq+phase);
+    world -= vec3(987.65,876.54,765.43);
+    noise.z = gradient_noise(world*freq+phase);
+    noise *= mask;
+    float speed = length(velocity);
+    vec3 direction = length(noise)>1e-5 ? normalize(noise) : vec3(0,0,1);
+    vec3 motion = speed>1e-5 ? velocity/speed : vec3(0,0,1);
+    float limit = speed*(1.0-clamp(dot(direction,motion),0.0,1.0));
+    vec3 f = F.noise_settings.x*sqrt(3.0)>limit ? noise*F.noise_settings.x : direction*limit;
+    return mat3(F.w2l0.xyz,F.w2l1.xyz,F.w2l2.xyz)*f;
+}
 #ifdef INDEXED_COLLIDERS
 layout(set=1,binding=0,std430) readonly buffer ColliderIndex { vec4 rows[]; } C;
 #define COL_POS(i) C.rows[F.collider_meta.y*2+9*(i)]
@@ -667,7 +803,7 @@ float curl_magnitude(ivec3 p, ivec3 sz, float inv2dx) {
         return tile_curl[q.x + tile.x*(q.y+tile.y*q.z)];
 #endif
     float result = length(compute_curl(p,sz,inv2dx));
-    return F.source_wind.w > 0.5 ? grid_half_store(result) : result;
+    return abs(F.source_wind.w) > 0.5 ? grid_half_store(result) : result;
 }
 void main() {
     ivec3 sz = F.sim_sz.xyz;
@@ -701,15 +837,17 @@ void main() {
     float temp = sc.y;
 
     vec3 force = F.source_wind.xyz;
+    float temperature_dz = -F.buoy_diss.y * temp * F.g_vort.z * dt;
     // Buoyancy + Wind drag (apply to smoke/heated plume; avoids accelerating millions of empty air cells)
     force += (F.buoy_diss.x * density - F.buoy_diss.y * temp) * F.g_vort.xyz;
     if (F.wind_mc.w > 1e-5 && (density > 5e-4 || temp > 1e-3)) {
         force += (F.wind_mc.xyz - vel) * F.wind_mc.w;
     }
 
+    float before_curl = force.z;
     // The modern stage confines velocity even in transparent air around the plume.
 #ifndef MATCHED_DENSITY
-    bool moving = F.source_wind.w > 0.5 || ((density > 8e-4 || temp > 1e-3) && dot(vel,vel) > 1e-2);
+    bool moving = abs(F.source_wind.w) > 0.5 || ((density > 8e-4 || temp > 1e-3) && dot(vel,vel) > 1e-2);
     vec3 center_curl = moving && F.g_vort.w != 0.0 ? compute_curl(p,sz,inv2dx) : vec3(0.0);
 #endif
     if (any(notEqual(center_curl,vec3(0)))) {
@@ -726,9 +864,13 @@ void main() {
         }
     }
 
+    float curl_dz = (force.z - before_curl) * dt;
     // Turbulence 1 & 2
     vec3 local_pos = (uvw - 0.5) * F.extents_t1.xyz;
-    if (F.extents_t1.w > 0.5) {
+    float pre_noise = force.z;
+    if (F.noise_settings.x > 0.0) {
+        force += temperature_force(uvw,temp,vel,dx);
+    } else if (F.extents_t1.w > 0.5) {
         force += nb_grid3d_turbulence(local_pos, F.turb1_params.z, F.turb1_params.w, F.dt_dx_dxs_t.w,
                                       F.turb1_bias_t2.xyz, density, F.turb1_bands.xy, F.turb1_params.x,
                                       temp, F.turb1_bands.zw, F.turb1_params.y);
@@ -748,10 +890,11 @@ void main() {
     }
 
     vel += force * dt;
+    float before_source = vel.z;
 
     // Transfer rasterized particle velocity (weighted average + UE5 Velocity Comp Mode = Max coupling,
     // box-filtered over fine scalar_sz subcells to eliminate downsample aliasing & velocity explosion)
-    if (F.source_wind.w > 0.5) {
+    if (abs(F.source_wind.w) > 0.5) {
         int cell = p.x+sz.x*(p.y+sz.y*p.z);
         int base = velocity_owner(cell);
         if (raster.v[base] != 0) {
@@ -762,7 +905,7 @@ void main() {
             vec3 incoming = intBitsToFloat(ivec3(raster.v[value],raster.v[value+1],raster.v[value+2]));
             if (F.source_modes.y == 0) vel += incoming * dt;
             else if (dot(incoming,incoming) > dot(vel,vel)) vel = incoming;
-            raster.v[base] = 0;
+            if (F.collider_meta.w == 0) raster.v[base] = 0;
         }
     } else if (F.lgt2_sh_ms_pc_sdt.z > 0.5) {
         ivec3 rsz = F.scalar_sz.xyz;
@@ -793,6 +936,12 @@ void main() {
         }
     }
 
+    if (F.collider_meta.w != 0) {
+        vec4 terms = F.collider_meta.w == 2 ? vec4(temp,boundary,(force.z-pre_noise)*dt,vel.z)
+            : vec4(temperature_dz, curl_dz, vel.z - before_source, before_source);
+        imageStore(vel_out, p, terms);
+        return;
+    }
     // Scene Colliders (Sphere / Box SDF obstacles + solid velocity)
     vec3 solid_vel = vec3(0.0);
     bool has_solid_vel = false;
@@ -845,7 +994,7 @@ void main() {
         #endif
     }
 
-    if (boundary == 1.0 || (F.source_wind.w > 0.5 && boundary != 0.0))
+    if (boundary == 1.0 || (abs(F.source_wind.w) > 0.5 && boundary != 0.0))
         vel = has_solid_vel ? solid_vel : vec3(0.0);
     imageStore(vel_out, p, vec4(vel, boundary));
 #ifdef MATCHED_DENSITY
@@ -855,18 +1004,26 @@ void main() {
 )GLSL";
 }
 
-String make_source_scalar_glsl() {
+String make_source_scalar_glsl(bool color = false) {
     return String("#version 450\n"
                   "layout(local_size_x=8,local_size_y=4,local_size_z=2) in;\n"
                   "layout(set=0,binding=0,rgba16f) uniform image3D scalar;\n"
                   "layout(set=0,binding=1,std430) buffer Raster { int v[]; } raster;\n"
-                  "layout(set=0,binding=2) uniform sampler3D velocity_boundary;\n") + kUBOHeader + kApplyDensity + R"GLSL(
+                  "layout(set=0,binding=2) uniform sampler3D velocity_boundary;\n") + (color ? String("#define PAIRED_COLOR\nlayout(set=0,binding=3,rgba16f) uniform image3D color_grid;\n") : String()) + kUBOHeader + kApplyDensity + R"GLSL(
 void main() {
     ivec3 p = ivec3(gl_GlobalInvocationID.xyz), sz = F.scalar_sz.xyz;
     if (any(greaterThanEqual(p, sz))) return;
     vec3 uvw = (vec3(p)+0.5)/vec3(sz);
     vec3 edge = min(uvw,1.0-uvw)*vec3(F.sim_sz.xyz);
     bool near_wall = min(edge.x,min(edge.y,edge.z)) < float(domain_border_width()) + 0.5 || F.collider_meta.x > 0;
+#ifdef PAIRED_COLOR
+    int address = F.source_color.y + 3*(p.x + sz.x*(p.y + sz.y*p.z));
+    if (raster.v[address] != 0) {
+        vec4 rgba = vec4(unpackHalf2x16(uint(raster.v[address+1])), unpackHalf2x16(uint(raster.v[address+2])));
+        imageStore(color_grid, p, mix(imageLoad(color_grid,p), rgba, rgba.a));
+        raster.v[address] = 0;
+    }
+#endif
     apply_density(p,near_wall && textureLod(velocity_boundary,uvw,0.0).w > 1e-5);
 }
 )GLSL";
@@ -881,7 +1038,7 @@ String make_advect_vel_glsl(int height = 4) {
     return advection_header(height) +
                   "layout(set=0,binding=0) uniform sampler3D vel_samp;\n"
                   "layout(set=0,binding=1,rgba16f) uniform writeonly image3D vel_out;\n" +
-           kUBOHeader + kCubicAdvection +
+           kUBOHeader + "\n#define VELOCITY_STENCIL\n" + kCubicAdvection +
            R"GLSL(
 void main() {
     ivec3 sz = F.sim_sz.xyz;
@@ -894,9 +1051,19 @@ void main() {
     float dt = F.dt_dx_dxs_t.x;
     float dx = max(F.dt_dx_dxs_t.y, 1e-4);
     vec3 step_cells = (dt / dx) * cur_v;
-    if (F.source_wind.w < 0.5) step_cells = clamp(step_cells, vec3(-16.0), vec3(16.0));
+    if (abs(F.source_wind.w) < 0.5) step_cells = clamp(step_cells, vec3(-16.0), vec3(16.0));
     vec3 prev = (vec3(p) - step_cells + 0.5) / vec3(sz) - F.sphere_src_temp_shift.yzw;
     bool moved_out = any(lessThan(prev, vec3(0.0))) || any(greaterThan(prev, vec3(1.0)));
+    if (F.collider_meta.w == 3) {
+        imageStore(vel_out,p,vec4(prev,moved_out ? 1.0 : 0.0));
+        return;
+    }
+    if (F.collider_meta.w == 4) {
+        vec3 linear_v = textureLod(vel_samp, prev, 0.0).xyz;
+        vec3 cubic_v = advect_sample(vel_samp, prev, sz, true).xyz;
+        imageStore(vel_out,p,vec4(moved_out ? vec3(0.0) : cubic_v - linear_v, 0.0));
+        return;
+    }
     vec3 adv = moved_out ? vec3(0.0)
                          : ((all(equal(step_cells, vec3(0.0))) && all(equal(F.sphere_src_temp_shift.yzw, vec3(0.0))))
                                 ? cur_v
@@ -908,7 +1075,7 @@ void main() {
 
 const char *kPressureWeight = R"GLSL(
 float pressure_weight() {
-    return min(F.source_wind.w > 0.5 ? 1.99999 : 1.93, 1.0 + clamp(F.tdiss_rel_open_sv.y,0.0,1.0));
+    return min(abs(F.source_wind.w) > 0.5 ? 1.99999 : 1.93, 1.0 + clamp(F.tdiss_rel_open_sv.y,0.0,1.0));
 }
 )GLSL";
 
@@ -958,7 +1125,7 @@ void main() {
     // Niagara publishes divergence in its half-float temporary grid, then
     // applies solid-face flux while solving pressure in full precision.
     float effective_div;
-    if (F.source_wind.w > 0.5)
+    if (abs(F.source_wind.w) > 0.5)
         effective_div = grid_half_store(0.5 * sum / dx) - wall_flux / dx;
     else
         effective_div = unpackHalf2x16(packHalf2x16(vec2((0.5 * sum - wall_flux) / dx, 0.0))).x;
@@ -1052,7 +1219,7 @@ void main() {
     ivec3 p = ivec3(gl_GlobalInvocationID.xyz);
     if (any(greaterThanEqual(p, sz))) return;
     vec4 v = imageLoad(vel_in, p);
-    if (F.source_wind.w > 0.5 && v.w != 1.0) {
+    if (abs(F.source_wind.w) > 0.5 && v.w != 1.0) {
         float scale = 0.5 * F.dt_dx_dxs_t.x / F.dt_dx_dxs_t.y;
         ivec3 width = ivec3(domain_border_width());
         bool near_wall = any(lessThanEqual(p,width)) || any(greaterThanEqual(p,sz-width-1));
@@ -1363,7 +1530,7 @@ void main() {
 }
 
 // 8. Fused Advect Scalars + Raster Scalar Sourcing + Dissipation + Lighting Resample + SimRT RGBA16F Publish
-String make_advect_publish_glsl(bool scalar_only = false, int height = 4, bool has_color = false) {
+String make_advect_publish_glsl(bool scalar_only = false, int height = 4, bool has_color = false, bool paired_color = false, bool rgb10a2 = false) {
     return advection_header(height) +
                   "layout(set=0,binding=0) uniform sampler3D vel_samp;\n"
                   "layout(set=0,binding=1) uniform sampler3D scalar_samp;\n"
@@ -1371,6 +1538,8 @@ String make_advect_publish_glsl(bool scalar_only = false, int height = 4, bool h
                   "layout(set=0,binding=3,rgba16f) uniform writeonly image3D scalar_out;\n"
                   "layout(set=0,binding=4,rgba16f) uniform writeonly image3D sim_rt_out;\n"
                   "layout(set=0,binding=5,std430) buffer Raster { int v[]; } raster;\n" +
+           (rgb10a2 ? String("#define COLOR_RT_RGB10A2\n") : String()) +
+           (paired_color ? String("#define PAIRED_COLOR\nlayout(set=0,binding=9,rgba16f) uniform writeonly image3D color_rt;\n") : String()) +
            (has_color ? String("#define HAS_COLOR\nlayout(set=0,binding=7) uniform sampler3D color_samp;\nlayout(set=0,binding=8,rgba16f) uniform writeonly image3D color_out;\n") : String()) +
            kUBOHeader + (scalar_only ? "#define DENSITY_STENCIL\n" : "") + kCubicAdvection + dissipate_kernel +
            R"GLSL(
@@ -1391,16 +1560,17 @@ void main() {
     float density = 0.0;
     float temp = 0.0;
     vec3 col_rgb = vec3(1.0);
-    if (!open_border || F.source_wind.w > 0.5) {
+    vec4 advected_color = vec4(0.0);
+    if (!open_border || abs(F.source_wind.w) > 0.5) {
         // Sample velocity slightly off closed solid wall texels so floor mist advects horizontally along the ground
         vec3 vel_uvw = uvw;
         if (p.z <= 1 && (oflags & 16) == 0) vel_uvw.z = max(vel_uvw.z, 2.5 / float(F.sim_sz.z));
         if (p.z >= sz.z - 2 && (oflags & 32) == 0) vel_uvw.z = min(vel_uvw.z, 1.0 - 2.5 / float(F.sim_sz.z));
-        vec3 vel = textureLod(vel_samp, F.source_wind.w > 0.5 ? uvw : vel_uvw, 0.0).xyz;
+        vec3 vel = textureLod(vel_samp, abs(F.source_wind.w) > 0.5 ? uvw : vel_uvw, 0.0).xyz;
         float dt = F.dt_dx_dxs_t.x;
         float dxs = max(F.dt_dx_dxs_t.z, 1e-4);
         vec3 prev;
-        if (F.source_wind.w > 0.5) {
+        if (abs(F.source_wind.w) > 0.5) {
             // Niagara backtraces in cell coordinates before converting to normalized UV.
             prev = (vec3(p) - (dt / dxs) * vel + 0.5) * (1.0 / vec3(sz)) - F.sphere_src_temp_shift.yzw;
         } else {
@@ -1414,7 +1584,8 @@ void main() {
         bool moved_out = any(lessThan(prev, vec3(0.0))) || any(greaterThan(prev, vec3(1.0)));
         vec2 sc = moved_out ? vec2(0.0) : advect_sample(scalar_samp, prev, sz, F.source_modes.z != 0).xy;
 #ifdef HAS_COLOR
-        col_rgb = moved_out ? vec3(1.0) : textureLod(color_samp, prev, 0.0).rgb;
+        advected_color = moved_out ? vec4(0) : textureLod(color_samp, prev, 0.0);
+        col_rgb = moved_out ? vec3(1.0) : advected_color.rgb;
 #endif
 
         // Optional clamped 2nd-order MacCormack (BFECC) advection for razor-sharp UE5 smoke sheets (skip empty air!)
@@ -1440,7 +1611,7 @@ void main() {
             sc = clamp(mc_sc, mn, mx);
         }
 
-        if (F.source_wind.w < 0.5 && F.lgt2_sh_ms_pc_sdt.z > 0.5) {
+        if (abs(F.source_wind.w) < 0.5 && F.lgt2_sh_ms_pc_sdt.z > 0.5) {
 #ifdef HAS_COLOR
             int rbase = (p.x + sz.x * (p.y + sz.y * p.z)) * 9;
 #else
@@ -1471,12 +1642,12 @@ void main() {
                 sc.y += F.sphere_src_temp_shift.x * sfall * nmod * dt;
             }
         }
-        density = nb_dissipate_float(max(0.0, sc.x), F.buoy_diss.w, dt, 0.0);
-        temp = nb_dissipate_float(max(0.0, sc.y), F.tdiss_rel_open_sv.x, dt, 0.0);
-        if (F.source_wind.w < 0.5 && density < 2.5e-4) density = 0.0;
-        if (temp < 2.5e-4) temp = 0.0;
+        density = nb_dissipate_float(max(0.0, sc.x), F.buoy_diss.w, dt, F.source_unit_scale.w);
+        temp = nb_dissipate_float(max(0.0, sc.y), F.tdiss_rel_open_sv.x, dt, F.source_unit_offset.w);
+        if (abs(F.source_wind.w) < 0.5 && density < 2.5e-4) density = 0.0;
+        if (F.source_wind.w > -0.5 && temp < 2.5e-4) temp = 0.0;
     }
-    if (F.source_wind.w < 0.5 && F.lgt2_sh_ms_pc_sdt.z > 0.5) {
+    if (abs(F.source_wind.w) < 0.5 && F.lgt2_sh_ms_pc_sdt.z > 0.5) {
 #ifdef HAS_COLOR
         int rbase = (p.x + sz.x * (p.y + sz.y * p.z)) * 9;
         raster.v[rbase + 6] = 0; raster.v[rbase + 7] = 0; raster.v[rbase + 8] = 0;
@@ -1495,10 +1666,30 @@ void main() {
     }
     imageStore(scalar_out, p, vec4(density, temp, 0.0, 0.0));
 #ifdef HAS_COLOR
+#ifdef PAIRED_COLOR
+    imageStore(color_out, p, advected_color);
+    vec3 rgb = advected_color.a < 1e-5 ? advected_color.rgb : advected_color.rgb / advected_color.a;
+    // PostSimScalars gates the published ColorRT by density. Preserve RGBA in the advected grid.
+    vec4 published = density > F.pt_lgt_cfg.w ? vec4(rgb, advected_color.a) : vec4(0.0);
+#ifdef COLOR_RT_RGB10A2
+    // Match the normalized target at publication only, before trilinear sampling.
+    const vec4 levels = vec4(1023.0, 1023.0, 1023.0, 3.0);
+    published = roundEven(clamp(published, 0.0, 1.0) * levels) / levels;
+#endif
+    imageStore(color_rt, p, published);
+#else
     imageStore(color_out, p, vec4(col_rgb, 1.0));
+#endif
 #endif
     if (F.source_wind.w > 0.5) {
         imageStore(sim_rt_out, p, vec4(density > F.pt_lgt_cfg.w ? density : 0.0));
+        return;
+    }
+    if (F.source_wind.w < -0.5) {
+        // Grid3D_SetRTValues for the paired scalar stage publishes RG00.
+        // The legacy light channels are not part of this texture.
+        vec2 pair = vec2(density, temp);
+        imageStore(sim_rt_out, p, vec4(mix(vec2(0.0), pair, greaterThan(pair, vec2(F.pt_lgt_cfg.w))), 0.0, 0.0));
         return;
     }
     vec3 lgt = textureLod(light_samp, uvw, 0.0).xyz;
@@ -1591,6 +1782,8 @@ bool is_gas3d_emitter(const Ref<Resource> &emitter) {
 String compile_gas3d(const Ref<Resource> &emitter, Dictionary &result) {
     String rt_name = "Emitter.SimRT";
     String reader_emitter;
+    bool emitter_splat = false;
+    bool radius_falloff = false;
     String emitter_name = emitter->get("display_name");
     Vector3i initial_scalar(64, 64, 64);
 
@@ -1604,7 +1797,35 @@ String compile_gas3d(const Ref<Resource> &emitter, Dictionary &result) {
             String kind = op->get("operation_kind");
             String ttype = op->get("target_type");
             String name = op->get("module_name");
-            if (kind == "assignment" && ttype == "DI<RenderTargetVolume>") {
+            if (name == "/NiagaraFluids/Modules/Grid3D/Grid3D_Gas_InitializeEmitter") {
+                const Variant format = op->call("get_input", "ColorRenderTargetFormat", Variant(), 0);
+                if (format.get_type() == Variant::DICTIONARY)
+                    result["color_rt_rgb10a2"] = String(Dictionary(format).get("name", "")) == "10BitRGB2BitA";
+            }
+            // Current Niagara Fluids exposes the DI on its initializer instead
+            // of as a standalone ParticleRead assignment. NDC uses another DI.
+            if (name == "/NiagaraFluids/Modules/Grid3D/Grid3D_Gas_InitializeParticleSource") {
+                const Variant use_emitter = op->call("get_input", "UseEmitterSource", false, 0);
+                const Variant use_channel = op->call("get_input", "UseDataChannelSource", false, 0);
+                if (use_emitter != Variant(true) || use_channel != Variant(false))
+                    continue;
+                Variant value = op->call("get_input", "ParticleReader", Variant(), 0);
+                if (value.get_type() == Variant::STRING)
+                    value = JSON::parse_string(String(value));
+                if (value.get_type() != Variant::DICTIONARY)
+                    continue;
+                Dictionary binding = Dictionary(value).get("EmitterBinding", Dictionary());
+                if (String(binding.get("bindingMode", "")) != "Other")
+                    continue;
+                String target = binding.get("emitterName", "");
+                if (target.is_empty() || target == emitter_name || target == "None")
+                    continue;
+                if (!reader_emitter.is_empty() && reader_emitter != target)
+                    return "Conflicting Grid3D particle reader bindings.";
+                reader_emitter = target;
+                emitter_splat = true;
+                radius_falloff = op->call("get_input", "UseRadiusFalloff", false, 0) == Variant(true);
+            } else if (kind == "assignment" && ttype == "DI<RenderTargetVolume>") {
                 rt_name = name;
             } else if (kind == "assignment" && ttype == "DI<ParticleRead>") {
                 Array ins = op->get("inputs");
@@ -1622,6 +1843,7 @@ String compile_gas3d(const Ref<Resource> &emitter, Dictionary &result) {
 
     // Extract static scatter overrides (DensityMult, TemperatureMult, VelocityMult, SplatSize*, UseFalloff, ScaleEmissionbydt)
     Dictionary scatter_cfg;
+    int buoyancy_sites = 0;
     Array stages = emitter->get("stages");
     for (int i = 0; i < stages.size(); ++i) {
         Ref<Resource> st = stages[i];
@@ -1632,6 +1854,61 @@ String compile_gas3d(const Ref<Resource> &emitter, Dictionary &result) {
             Ref<Resource> op = ops[j];
             if (!bool(op->get("enabled")))
                 continue;
+            if (String(op->get("module_name")) == "/NiagaraFluids/Modules/Grid3D/Grid3D_Gas_Buoyancy") {
+                Dictionary settings = st->get("simulation_settings");
+                bool applicable = bool(settings.get("enabled", false)) && settings.get("name", "") == Variant("Pre Sim Velocity");
+                for (const Variant &v : Array(settings.get("arguments", Array()))) {
+                    const Dictionary arg = v;
+                    if (arg.get("name", "") == Variant("Enabled") && arg.get("value", false) != Variant(true))
+                        applicable = false;
+                }
+                if (applicable) ++buoyancy_sites;
+            }
+            // Scalar advection owns its rates. They may override the older
+            // spawn controls. Leave linked inputs to the parameter store.
+            if (String(op->get("module_name")) == "/NiagaraFluids/Modules/Grid3D/Grid3D_Advect_FluidAttribute") {
+                Variant grid = op->call("get_input", "AdvectedGrid", Variant(), 0);
+                Variant attribute = op->call("get_input", "Attribute", Variant(), 0);
+                if (grid.get_type() == Variant::DICTIONARY && attribute.get_type() == Variant::DICTIONARY &&
+                    String(Dictionary(grid).get("name", "")) == "Emitter.ScalarGrid" &&
+                    String(Dictionary(attribute).get("name", "")) == "Emitter.DensityAndOrTemperature") {
+                    for (const char *pin : {"DissipationRateDensity", "DissipationRateTemperature",
+                                            "SubtractionAmountDensity", "SubtractionAmountTemperature"}) {
+                        Variant v = op->call("get_input", pin, Variant(), 0);
+                        if (v.get_type() == Variant::FLOAT || v.get_type() == Variant::INT)
+                            scatter_cfg[pin] = v;
+                    }
+                    Variant interpolation = op->call("get_input", "InterpolationType", Variant(), 0);
+                    if (interpolation.get_type() == Variant::DICTIONARY) {
+                        String mode = Dictionary(interpolation).get("name", "");
+                        if (mode == "Cubic" || mode == "Linear")
+                            scatter_cfg["CubicScalar"] = mode == "Cubic";
+                    }
+                }
+            }
+            if (emitter_splat && String(op->get("module_name")) ==
+                    "/NiagaraFluids/Modules/Grid3D/Grid3D_Gas_SplatParticleDataIntoRasterGrid") {
+                Variant enable = op->call("get_input", "Enable", Variant(), 0);
+                if (enable.get_type() != Variant::DICTIONARY ||
+                    String(Dictionary(enable).get("name", "")) != "Emitter.UseEmitterParticleSource")
+                    continue;
+                scatter_cfg["paired_source"] = true;
+                Variant color_size = op->call("get_input", "ColorRadiusScale", Variant(), 0);
+                if (color_size.get_type() == Variant::NIL)
+                    color_size = op->call("get_input", "SplatSizeRGBA", Variant(), 0);
+                if (color_size.get_type() == Variant::FLOAT || color_size.get_type() == Variant::INT)
+                    scatter_cfg["SplatSizeRGBA"] = color_size;
+                scatter_cfg["UseFalloff"] = radius_falloff;
+                for (const char *channel : {"Density", "Velocity", "Temperature"}) {
+                    String key = channel;
+                    Variant scale = op->call("get_input", key + "Scale", Variant(), 0);
+                    Variant size = op->call("get_input", key + "RadiusScale", Variant(), 0);
+                    if (scale.get_type() == Variant::FLOAT || scale.get_type() == Variant::INT)
+                        scatter_cfg[key + "Mult"] = scale;
+                    if (size.get_type() == Variant::FLOAT || size.get_type() == Variant::INT)
+                        scatter_cfg[String("SplatSize") + key] = size;
+                }
+            }
             if (String(op->get("module_name")) == "/NiagaraFluids/Modules/Grid3D/Grid3D_Gas_ParticleScatterSource@1.0") {
                 Array ins = op->get("inputs");
                 for (int k = 0; k < ins.size(); ++k) {
@@ -1694,15 +1971,61 @@ String compile_gas3d(const Ref<Resource> &emitter, Dictionary &result) {
     bool gas_col = bool(emitter->get_meta("gas_has_color", false));
     result["gas3d"] = true;
     result["has_volume_carrier"] = vol_carrier;
+    bool color_target = false;
+    for (const Variant &v : Array(emitter->get("renderers"))) {
+        Ref<Resource> r = v;
+        if (String(r->get("renderer_type")) != "VolumeRenderer") continue;
+        Dictionary contract = r->get_meta("source_renderer_contract", Dictionary());
+        Dictionary material = contract.get("MaterialParameters", Dictionary());
+        for (const Variant &raw : Array(material.get("attributeBindings", Array()))) {
+            Dictionary row = raw;
+            if (Dictionary(row.get("niagaraVariable", Dictionary())).get("name", "") == Variant("Emitter.ColorRT"))
+                color_target = true;
+        }
+    }
     result["has_color"] = gas_col;
     result["density_only"] = vol_carrier && !gas_temp && !gas_col;
     result["rt_name"] = rt_name;
     result["emitter_name"] = emitter_name;
     result["reader_emitter"] = reader_emitter;
     result["initial_size"] = initial_scalar;
+    // Modern Grid3D scalar splats assign a single RG pair, including on overlap.
+    result["paired_source"] = (!vol_carrier || gas_temp) && !gas_col && bool(scatter_cfg.get("paired_source", false));
+    if (bool(result["paired_source"]) && color_target)
+        result["has_color"] = true;
+    result["literal_buoyancy_stage"] = buoyancy_sites == 1;
     result["scatter_cfg"] = scatter_cfg;
     result["render_curves"] = render_curves;
     result["fields"] = Dictionary();
+    // The fused solver has different physical passes from Niagara. Retain
+    // the source schedule separately for the shared GPU random stream.
+    Array source_schedule;
+    for (int i = 0; i < stages.size(); ++i) {
+        Ref<Resource> st = stages[i];
+        if (!String(st->get("stage_name")).begins_with("SimulationStage:"))
+            continue;
+        Dictionary settings = st->get("simulation_settings");
+        if (settings.is_empty() || !bool(settings.get("enabled", true)))
+            continue;
+        Dictionary pass;
+        Array args = settings.get("arguments", Array());
+        for (int j = 0; j < args.size(); ++j) {
+            Dictionary arg = args[j];
+            String key = arg.get("name", "");
+            Variant value = arg.get("value", Variant());
+            bool ref = value.get_type() == Variant::DICTIONARY;
+            if (ref)
+                value = Dictionary(value).get("name", "");
+            if (key == "ExecuteBehavior")
+                pass["behavior"] = value;
+            else if (key == "Enabled")
+                pass[ref ? "enable_binding" : "enabled"] = value;
+            else if (key == "NumIterations")
+                pass[ref ? "iteration_binding" : "iterations"] = value;
+        }
+        source_schedule.append(pass);
+    }
+    result["source_stage_schedule"] = source_schedule;
     result["stages"] = Array();
     return "";
 }
@@ -1821,6 +2144,7 @@ void Gas3DExecution::free_grids(RenderingDevice *rd) {
         inscattering_tex->set_texture_rd_rid(RID());
     if (color_tex.is_valid())
         color_tex->set_texture_rd_rid(RID());
+    if (color_rt.is_valid()) { rd->free_rid(color_rt); color_rt = RID(); }
     for (int i = 0; i < 2; ++i) {
         if (color_img[i].is_valid()) { rd->free_rid(color_img[i]); color_img[i] = RID(); }
         if (scalar_img[i].is_valid()) { rd->free_rid(scalar_img[i]); scalar_img[i] = RID(); }
@@ -1848,13 +2172,13 @@ String Gas3DExecution::allocate_grids(RenderingDevice *rd) {
         if (!scalar_img[i].is_valid() || !vel_img[i].is_valid())
             return "Could not allocate Gas3D FP16 3D textures.";
     }
-    const auto pressure_format = density_only ? RenderingDevice::DATA_FORMAT_R32_SFLOAT :
+    const auto pressure_format = (density_only || paired_source) ? RenderingDevice::DATA_FORMAT_R32_SFLOAT :
         (compact_pressure ? RenderingDevice::DATA_FORMAT_R16_SFLOAT : RenderingDevice::DATA_FORMAT_R16G16B16A16_SFLOAT);
-    const auto rhs_format = density_only ?
+    const auto rhs_format = (density_only || paired_source) ?
         (compact_pressure ? RenderingDevice::DATA_FORMAT_R32_UINT : RenderingDevice::DATA_FORMAT_R32G32B32A32_SFLOAT) :
         (compact_pressure ? RenderingDevice::DATA_FORMAT_R16G16_SFLOAT : RenderingDevice::DATA_FORMAT_R16G16B16A16_SFLOAT);
     Vector3i pressure_size = sim_size;
-    if (density_only) pressure_size.x = ((sim_size.x+1)/2)*2;
+    if (density_only || paired_source) pressure_size.x = ((sim_size.x+1)/2)*2;
     press_img = create_img3d(rd, pressure_size, pressure_format, Color());
     pressure_rhs = create_img3d(rd, pressure_size, rhs_format, Color());
     light_img = create_img3d(rd, light_size, RenderingDevice::DATA_FORMAT_R16G16B16A16_SFLOAT, Color(0, 0, 0, 0));
@@ -1865,8 +2189,12 @@ String Gas3DExecution::allocate_grids(RenderingDevice *rd) {
             return "Could not allocate Gas3D occupancy texture.";
     }
     if (has_color) {
+        if (paired_source) {
+            color_rt = create_img3d(rd, scalar_size, RenderingDevice::DATA_FORMAT_R16G16B16A16_SFLOAT, Color(0,0,0,0));
+            if (!color_rt.is_valid()) return "Could not allocate Gas3D ColorRT.";
+        }
         for (int i = 0; i < 2; ++i) {
-            color_img[i] = create_img3d(rd, scalar_size, RenderingDevice::DATA_FORMAT_R16G16B16A16_SFLOAT, Color(1, 1, 1, 1));
+            color_img[i] = create_img3d(rd, scalar_size, RenderingDevice::DATA_FORMAT_R16G16B16A16_SFLOAT, paired_source ? Color(0,0,0,0) : Color(1, 1, 1, 1));
             if (!color_img[i].is_valid())
                 return "Could not allocate Gas3D color volume.";
         }
@@ -1878,7 +2206,7 @@ String Gas3DExecution::allocate_grids(RenderingDevice *rd) {
 
     const int64_t scalar_cells = int64_t(scalar_size.x) * scalar_size.y * scalar_size.z;
     const int64_t sim_cells = int64_t(sim_size.x) * sim_size.y * sim_size.z;
-    const int64_t rbytes = (density_only ? scalar_cells + 4 * sim_cells : (has_color ? 9 : 6) * scalar_cells) * 4;
+    const int64_t rbytes = ((density_only || paired_source) ? (has_color ? 4 : 1) * scalar_cells + 4 * sim_cells : (has_color ? 9 : 6) * scalar_cells) * 4;
     raster_accum_buf = rd->storage_buffer_create(rbytes);
     if (!raster_accum_buf.is_valid())
         return "Could not allocate Gas3D raster accumulation buffer.";
@@ -1895,7 +2223,7 @@ String Gas3DExecution::allocate_grids(RenderingDevice *rd) {
     }
     if (has_color) {
         if (color_tex.is_null()) color_tex.instantiate();
-        color_tex->set_texture_rd_rid(color_img[0]);
+        color_tex->set_texture_rd_rid(paired_source ? color_rt : color_img[0]);
     }
     textures_dirty = true;
 
@@ -1926,6 +2254,7 @@ String Gas3DExecution::build_uniform_sets(RenderingDevice *rd) {
         bindings.append(u_ssbo(1, raster_accum_buf));
         bindings.append(u_samp(2, sampler, vel_img[v]));
         bindings.append(u_ubo(6, frame_ubo));
+        if (paired_source && has_color) bindings.append(u_img(3, color_img[s]));
         p_source_scalar.sets[2*v+s] = rd->uniform_set_create(bindings, p_source_scalar.shader, 0);
     }
     // Scatter set 0 (both CPU-packed and direct GPU-SSBO scatter passes)
@@ -1947,6 +2276,7 @@ String Gas3DExecution::build_uniform_sets(RenderingDevice *rd) {
             bool matched = density_only && scalar_size == sim_size;
             u.append(matched ? u_img(2, scalar_img[s]) : u_samp(2, sampler, scalar_img[s]));
             u.append(u_ssbo(3, raster_accum_buf));
+            u.append(u_samp(4, sampler, noise_lattice));
             u.append(u_ubo(6, frame_ubo));
             Pass &pre = matched ? p_pre_sim_matched : p_pre_sim;
             pre.sets[v * 2 + s] = rd->uniform_set_create(u, pre.shader, 0);
@@ -1962,6 +2292,7 @@ String Gas3DExecution::build_uniform_sets(RenderingDevice *rd) {
             if (has_color) {
                 ua.append(u_samp(7, sampler, color_img[s]));
                 ua.append(u_img(8, color_img[1 - s]));
+                if (paired_source) ua.append(u_img(9, color_rt));
             }
             p_advect_publish.sets[v * 2 + s] = rd->uniform_set_create(ua, p_advect_publish.shader, 0);
         }
@@ -1981,7 +2312,7 @@ String Gas3DExecution::build_uniform_sets(RenderingDevice *rd) {
         TypedArray<RDUniform> upr;
         upr.append(u_img(0, pressure_rhs));
         upr.append(u_img(1, press_img));
-        if (density_only && compact_pressure) upr.append(u_img(2, vel_img[v]));
+        if ((density_only || paired_source) && compact_pressure) upr.append(u_img(2, vel_img[v]));
         upr.append(u_ubo(6, frame_ubo));
         p_pressure_even.sets[v] = rd->uniform_set_create(upr, p_pressure_even.shader, 0);
         p_pressure_odd.sets[v] = rd->uniform_set_create(upr, p_pressure_odd.shader, 0);
@@ -2007,6 +2338,7 @@ String Gas3DExecution::build_uniform_sets(RenderingDevice *rd) {
 String Gas3DExecution::initialize(RenderingDevice *rd, const Dictionary &program) {
     clear(rd);
     density_only = bool(program.get("density_only", false));
+    paired_source = bool(program.get("paired_source", false));
     has_volume_carrier = bool(program.get("has_volume_carrier", false));
     has_color = bool(program.get("has_color", false));
     has_prev_w2l3 = false;
@@ -2014,7 +2346,7 @@ String Gas3DExecution::initialize(RenderingDevice *rd, const Dictionary &program
                  RenderingDevice::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RenderingDevice::TEXTURE_USAGE_CAN_COPY_TO_BIT;
     compact_pressure = rd->texture_is_format_supported_for_usage(RenderingDevice::DATA_FORMAT_R16_SFLOAT,usage) &&
                        rd->texture_is_format_supported_for_usage(RenderingDevice::DATA_FORMAT_R16G16_SFLOAT,usage);
-    if (density_only)
+    if (density_only || paired_source)
         compact_pressure = rd->texture_is_format_supported_for_usage(RenderingDevice::DATA_FORMAT_R32_UINT,usage);
     advection_group_height = rd->limit_get(RenderingDevice::LIMIT_MAX_COMPUTE_WORKGROUP_INVOCATIONS) >= 256 &&
         rd->limit_get(RenderingDevice::LIMIT_MAX_COMPUTE_SHARED_MEMORY_SIZE) >= 12 * 12 * 8 * 16 + 4 ? 8 : 4;
@@ -2038,6 +2370,8 @@ String Gas3DExecution::initialize(RenderingDevice *rd, const Dictionary &program
     sampler = rd->sampler_create(st);
     if (!sampler.is_valid())
         return "Could not create Gas3D sampler.";
+    noise_lattice = create_gradient_volume(rd);
+    if (!noise_lattice.is_valid()) return "Could not allocate Gas3D gradient texture.";
     default_white_2d = create_white_tex2d(rd);
     if (!default_white_2d.is_valid())
         return "Could not create Gas3D default 2D texture.";
@@ -2056,21 +2390,21 @@ String Gas3DExecution::initialize(RenderingDevice *rd, const Dictionary &program
         if (!(err = build_pass(rd, p_occupancy_bounds, make_occupancy_bounds_glsl())).is_empty()) return err;
         if (!(err = build_pass(rd, p_density_lighting, make_density_lighting_glsl())).is_empty()) return err;
     }
-    if (density_only) {
+    if (density_only || paired_source) {
         if (!(err = build_pass(rd, p_publish, make_scatter_glsl(true))).is_empty()) return err;
         if (!(err = build_pass(rd, p_publish_gpu, make_scatter_gpu_glsl(true))).is_empty()) return err;
         if (!(err = build_pass(rd, p_pre_sim_matched, make_pre_sim_glsl(true))).is_empty()) return err;
     }
     if (!(err = build_pass(rd, p_pre_sim, make_pre_sim_glsl())).is_empty()) return err;
     const String scalar_layout = density_only ? "r16f" : "rgba16f";
-    if (!(err = build_pass(rd, p_source_scalar, make_source_scalar_glsl().replace("rgba16f", scalar_layout))).is_empty()) return err;
+    if (!(err = build_pass(rd, p_source_scalar, make_source_scalar_glsl(paired_source && has_color).replace("rgba16f", scalar_layout))).is_empty()) return err;
     if (!(err = build_pass(rd, p_advect_vel, make_advect_vel_glsl(advection_group_height))).is_empty()) return err;
-    if (!(err = build_pass(rd, p_divergence, pressure_layout(make_divergence_glsl(),compact_pressure,density_only))).is_empty()) return err;
-    if (!(err = build_pass(rd, p_pressure_even, pressure_layout(make_pressure_glsl(0),compact_pressure,density_only))).is_empty()) return err;
-    if (!(err = build_pass(rd, p_pressure_odd, pressure_layout(make_pressure_glsl(1),compact_pressure,density_only))).is_empty()) return err;
-    if (!(err = build_pass(rd, p_project, pressure_layout(make_project_glsl(),compact_pressure,density_only))).is_empty()) return err;
+    if (!(err = build_pass(rd, p_divergence, pressure_layout(make_divergence_glsl(),compact_pressure,density_only || paired_source))).is_empty()) return err;
+    if (!(err = build_pass(rd, p_pressure_even, pressure_layout(make_pressure_glsl(0),compact_pressure,density_only || paired_source))).is_empty()) return err;
+    if (!(err = build_pass(rd, p_pressure_odd, pressure_layout(make_pressure_glsl(1),compact_pressure,density_only || paired_source))).is_empty()) return err;
+    if (!(err = build_pass(rd, p_project, pressure_layout(make_project_glsl(),compact_pressure,density_only || paired_source))).is_empty()) return err;
     if (!(err = build_pass(rd, p_lighting, make_lighting_glsl())).is_empty()) return err;
-    if (!(err = build_pass(rd, p_advect_publish, make_advect_publish_glsl(density_only, advection_group_height, has_color).replace("rgba16f", scalar_layout))).is_empty()) return err;
+    if (!(err = build_pass(rd, p_advect_publish, make_advect_publish_glsl(density_only, advection_group_height, has_color, paired_source && has_color, bool(program.get("color_rt_rgb10a2", false))).replace("rgba16f", scalar_layout))).is_empty()) return err;
 
     // The first frame provides the resolved VM grid sizes. Keep one stable resource for material bindings.
     sim_rt_tex.instantiate();
@@ -2162,8 +2496,12 @@ String Gas3DExecution::step(RenderingDevice *rd, const Dictionary &frame_data, b
     Vector3 g = dict_vec3(params, "Emitter.g", dict_vec3(params, "Emitter.Grid3D_GAS_CONTROLS_SPAWN.Gravity", Vector3(0, 0, -980.0f)));
     ubo.g_x = g.x; ubo.g_y = g.y; ubo.g_z = g.z;
     ubo.vorticity = dict_float(params, "Emitter.Grid3D_GAS_CONTROLS_SPAWN.VorticityConfinement", 10.0f);
-    ubo.buoy_dens = dict_float(params, "Emitter.Grid3D_GAS_CONTROLS_SPAWN.DensityBuoyancy", 0.0f);
-    ubo.buoy_temp = dict_float(params, "Emitter.Grid3D_GAS_CONTROLS_SPAWN.TemperatureBuoyancy", 1.0f);
+    const Dictionary gas = frame_data.get("compiled_buoyancy", Dictionary());
+    if (bool(gas.get("confinement_passthrough", false))) ubo.vorticity = 0.0f;
+    ubo.buoy_dens = dict_float(params, "Emitter.Grid3D_GAS_CONTROLS_SPAWN.DensityBuoyancy", dict_float(gas, "density", 0.0f));
+    ubo.buoy_temp = dict_float(params, "Emitter.Grid3D_GAS_CONTROLS_SPAWN.TemperatureBuoyancy", dict_float(gas, "temperature", 1.0f));
+    if (int(frame_data.get("trace_channels", 0)) > 0)
+        UtilityFunctions::print("GridBuoyancy ", frame_data["trace_channels"], " ", ubo.buoy_dens, " ", ubo.buoy_temp, " ", gas.get("sha256", ""));
     ubo.vel_diss = dict_float(params, "Emitter.Grid3D_GAS_CONTROLS_SPAWN.VelocityDissipation", 0.0f);
     ubo.dens_diss = dict_float(params, "Emitter.Grid3D_GAS_CONTROLS_SPAWN.DensityDissipation", 3.0f);
     ubo.temp_diss = dict_float(params, "Emitter.Grid3D_GAS_CONTROLS_SPAWN.TemperatureDissipation", 3.0f);
@@ -2183,16 +2521,58 @@ String Gas3DExecution::step(RenderingDevice *rd, const Dictionary &frame_data, b
     dict_vec4(params, "Emitter.WorldToLocal1", ubo.w2l1, id1);
     dict_vec4(params, "Emitter.WorldToLocal2", ubo.w2l2, id2);
     dict_vec4(params, "Emitter.WorldToLocal3", ubo.w2l3, id3);
-    if (density_only) {
+    const Vector3 pivot = paired_source ? dict_vec3(params, "Emitter.LocalPivot",
+        dict_vec3(params, "Emitter.Grid3D_CreateUnitToWorldTransform.LocalPivot",
+                  dict_vec3(params, "Emitter.Grid3D_GAS_CONTROLS_SPAWN.GridLocalPivot", Vector3(0.5,0.5,0.5))))
+        : Vector3(0.5,0.5,0.5);
+    if (density_only || paired_source) {
         // Grid3D Gas builds its inverse scale in the CPU VectorVM. Its
         // reciprocal estimate is also visible at voxel transitions on the GPU.
         for (int axis = 0; axis < 3; ++axis) {
             float extent = std::max(float(ext[axis]), 1e-3f);
             ubo.source_unit_scale[axis] = nbvm::number(nbvm::VectorReciprocalEstimate(nbvm::bits(extent)));
-            ubo.source_unit_offset[axis] = 0.5f + ubo.w2l3[axis] / extent;
+            ubo.source_unit_offset[axis] = pivot[axis] + ubo.w2l3[axis] / extent;
         }
     }
 
+    // Niagara stores WorldToUnit as a row-major affine matrix for mul(position, M).
+    // Replace the derived source transform only for a complete, finite VM value.
+    ubo.source_color[2] = 0;
+    const Variant matrix_value = params.get("Emitter.WorldToUnit", Variant());
+    if (paired_source && matrix_value.get_type() == Variant::ARRAY) {
+        const Array matrix = matrix_value;
+        bool valid = matrix.size() == 16;
+        for (int i=0; valid && i<16; ++i)
+            valid = (matrix[i].get_type() == Variant::FLOAT || matrix[i].get_type() == Variant::INT) &&
+                    std::isfinite(double(matrix[i]));
+        if (valid && double(matrix[3]) == 0 && double(matrix[7]) == 0 &&
+            double(matrix[11]) == 0 && double(matrix[15]) == 1) {
+            for (int axis=0; axis<3; ++axis) {
+                ubo.source_matrix0[axis] = float(matrix[axis]);
+                ubo.source_matrix1[axis] = float(matrix[4+axis]);
+                ubo.source_matrix2[axis] = float(matrix[8+axis]);
+                ubo.source_unit_offset[axis] = float(matrix[12+axis]);
+            }
+            ubo.source_color[2] = 1;
+        }
+    }
+    const Dictionary noise = gas.get("temperature_noise", Dictionary());
+    if (paired_source && !noise.is_empty() && ubo.source_color[2] &&
+        Math::abs(Basis(Vector3(ubo.source_matrix0[0],ubo.source_matrix0[1],ubo.source_matrix0[2]),
+                        Vector3(ubo.source_matrix1[0],ubo.source_matrix1[1],ubo.source_matrix1[2]),
+                        Vector3(ubo.source_matrix2[0],ubo.source_matrix2[1],ubo.source_matrix2[2])).determinant()) > 1e-20f) {
+        ubo.noise_settings[0] = dict_float(noise,"gain",0.0f);
+        ubo.noise_settings[1] = dict_float(noise,"frequency",0.0f);
+    }
+    if (sim_rt_tex.is_valid() && !reader_emitter.is_empty()) {
+        sim_rt_tex->set_meta("_nb_grid_extent_cm", ext);
+        sim_rt_tex->set_meta("_nb_grid_local_pivot", pivot);
+        sim_rt_tex->set_meta("_nb_grid_paired_rg", paired_source);
+        for (int i = 0; i < 4; ++i) {
+            const float *v = i == 0 ? ubo.w2l0 : i == 1 ? ubo.w2l1 : i == 2 ? ubo.w2l2 : ubo.w2l3;
+            sim_rt_tex->set_meta(String("_nb_grid_row") + String::num_int64(i), Vector4(v[0], v[1], v[2], v[3]));
+        }
+    }
     ubo.extents[0] = ext.x; ubo.extents[1] = ext.y; ubo.extents[2] = ext.z;
     ubo.extents[3] = dict_float(params, "Emitter.Grid3D_GAS_CONTROLS_UPDATE.UseTurbulence1", 1.0f);
 
@@ -2250,6 +2630,10 @@ String Gas3DExecution::step(RenderingDevice *rd, const Dictionary &frame_data, b
     ubo.scatter_splats[0] = float(double(scfg.get("SplatSizeDensity", 1)));
     ubo.scatter_splats[1] = float(double(scfg.get("SplatSizeTemperature", 1)));
     ubo.scatter_splats[2] = float(double(scfg.get("SplatSizeVelocity", 2)));
+    ubo.source_color[0] = paired_source && has_color && gpu_src.is_valid() && gpu_src_layout.size() >= 7 ? gpu_src_layout[6] : -1;
+    const float color_radius_scale = dict_float(scfg, "SplatSizeRGBA", 1.0f);
+    std::memcpy(&ubo.source_color[3], &color_radius_scale, sizeof(float));
+    ubo.source_color[1] = scalar_size.x * scalar_size.y * scalar_size.z + 4 * sim_size.x * sim_size.y * sim_size.z;
     ubo.scatter_splats[3] = (gpu_src.is_valid() && gpu_src_layout.size() >= 6) ? float(gpu_src_layout[4]) : -1.0f;
 
     const Vector3 acceleration = dict_vec3(params, "Emitter.Grid3D_GAS_CONTROLS_SPAWN.WindDirection", Vector3()) *
@@ -2257,11 +2641,26 @@ String Gas3DExecution::step(RenderingDevice *rd, const Dictionary &frame_data, b
     ubo.source_wind[0] = acceleration.x;
     ubo.source_wind[1] = acceleration.y;
     ubo.source_wind[2] = acceleration.z;
-    ubo.source_wind[3] = density_only ? 1.0f : 0.0f;
+    ubo.source_wind[3] = density_only ? 1.0f : (paired_source ? -1.0f : 0.0f);
     ubo.pt_lgt_cfg[3] = dict_float(params, "Emitter.Grid3D_GAS_CONTROLS_SPAWN.RenderWriteDensityThreshold", 0.005f);
     const char *mode_keys[] = {"MaxDensitySource", "MaxVelocitySource", "CubicScalar", "CubicVelocity"};
     for (int i = 0; i < 4; ++i)
         ubo.source_modes[i] = dict_float(params, String("Emitter.Grid3D_GAS_CONTROLS_SPAWN.") + mode_keys[i], 0.0f) > 0.5f;
+    // The inverse grid transform uses xyz only. Pack the per-second
+    // subtraction terms into the two padding lanes of that transform.
+    ubo.source_unit_scale[3] = 0.0f;
+    ubo.source_unit_offset[3] = 0.0f;
+    if (paired_source) {
+        ubo.dens_diss = dict_float(scfg, "DissipationRateDensity", ubo.dens_diss);
+        ubo.temp_diss = dict_float(scfg, "DissipationRateTemperature", ubo.temp_diss);
+        ubo.source_unit_scale[3] = dict_float(scfg, "SubtractionAmountDensity", 0.0f);
+        ubo.source_unit_offset[3] = dict_float(scfg, "SubtractionAmountTemperature", 0.0f);
+        if (scfg.has("CubicScalar"))
+            ubo.source_modes[2] = bool(scfg["CubicScalar"]);
+        // Separate the compiled velocity departure mode from scalar advection.
+        if (gas.has("velocity_cubic"))
+            ubo.source_modes[3] = bool(gas["velocity_cubic"]);
+    }
     Vector3 wind = dict_vec3(params, "Emitter.Grid3D_GAS_CONTROLS_SPAWN.Wind", Vector3());
     ubo.wind_mc[0] = wind.x; ubo.wind_mc[1] = wind.y; ubo.wind_mc[2] = wind.z;
     ubo.wind_mc[3] = dict_float(params, "Emitter.Grid3D_GAS_CONTROLS_SPAWN.WindDrag", 0.0f);
@@ -2284,10 +2683,20 @@ String Gas3DExecution::step(RenderingDevice *rd, const Dictionary &frame_data, b
     ubo.sim_sz[0] = sim_size.x; ubo.sim_sz[1] = sim_size.y; ubo.sim_sz[2] = sim_size.z;
     ubo.light_sz[0] = light_size.x; ubo.light_sz[1] = light_size.y; ubo.light_sz[2] = light_size.z;
 
-    float render_density_gain = dict_float(params, "Emitter.Grid3D_GAS_CONTROLS_SPAWN.RenderDensityGain", 1.0f);
+    float render_density_gain = dict_float(
+        params, "Emitter.Grid3D_GAS_CONTROLS_SPAWN.RenderDensityGain",
+        dict_float(params, "Emitter.Grid3D_GAS_CONTROLS_UPDATE.RenderDensityGain",
+                   dict_float(params, "Emitter.RenderDensityGain", 1.0f)));
     if (density_only || has_volume_carrier) {
-        ubo.lgt1_shadow[1] = dict_float(params, "Emitter.Grid3D_GAS_CONTROLS_SPAWN.RenderDensityOffset", ubo.lgt1_shadow[1]);
-        ubo.lgt1_shadow[2] = std::max(dict_float(params, "Emitter.Grid3D_GAS_CONTROLS_SPAWN.RenderDensityRange", ubo.lgt1_shadow[2]), 1e-5f);
+        ubo.lgt1_shadow[1] = dict_float(
+            params, "Emitter.Grid3D_GAS_CONTROLS_SPAWN.RenderDensityOffset",
+            dict_float(params, "Emitter.Grid3D_GAS_CONTROLS_UPDATE.RenderDensityOffset",
+                       dict_float(params, "Emitter.RenderDensityOffset", ubo.lgt1_shadow[1])));
+        ubo.lgt1_shadow[2] = std::max(
+            dict_float(params, "Emitter.Grid3D_GAS_CONTROLS_SPAWN.RenderDensityRange",
+                       dict_float(params, "Emitter.Grid3D_GAS_CONTROLS_UPDATE.RenderDensityRange",
+                                  dict_float(params, "Emitter.RenderDensityRange", ubo.lgt1_shadow[2]))),
+            1e-5f);
     }
     Vector3 sp_pos = dict_vec3(params, "Emitter.SphereSourcePosition", Vector3());
     float sp_rad = dict_float(params, "Emitter.SphereSourceRadius", 0.0f);
@@ -2570,6 +2979,29 @@ String Gas3DExecution::step(RenderingDevice *rd, const Dictionary &frame_data, b
         light_has_data = false;
     }
 
+    // Optional synchronous diagnostics for paired FP16 grids only. No
+    // readback or compute-list splits in ordinary simulation.
+    const int trace_tick = int(frame_data.get("trace_channels", 0));
+    const bool trace = trace_tick > 0 && paired_source && !local;
+    auto trace_channels = [&](const char *phase) {
+        for (int i = 0; i < (has_color ? 4 : 2); ++i) {
+            RID target = i == 3 ? color_rt : i == 2 ? color_img[scalar_idx] : i ? vel_img[vel_idx] : scalar_img[scalar_idx];
+            PackedByteArray bytes = rd->texture_get_data(target, 0);
+            for (int channel = 0; channel < (i >= 2 ? 4 : i ? 3 : 2); ++channel) {
+                int count = 0;
+                double sum = 0, peak = 0;
+                for (int64_t j = 2 * channel; j + 1 < bytes.size(); j += 8) {
+                    double magnitude = std::abs(double(bytes.decode_half(j)));
+                    count += magnitude > 0;
+                    sum += magnitude;
+                    peak = std::max(peak, magnitude);
+                }
+                UtilityFunctions::print("GridChannels ", trace_tick, " ", String(phase), " ",
+                                        i == 3 ? "ColorRT" : i == 2 ? "color" : i ? "velocity" : "scalar", " ", channel, " ", count, " ", sum, " ", peak);
+            }
+        }
+    };
+    if (trace) trace_channels("pre");
     int64_t list = rd->compute_list_begin();
 
     // 1. Particle Scatter -> Raster SSBO (Zero-copy GPU SSBO path OR CPU-packed path)
@@ -2581,7 +3013,7 @@ String Gas3DExecution::step(RenderingDevice *rd, const Dictionary &frame_data, b
         rd->compute_list_bind_uniform_set(list, use_gpu_scatter ? active_gpu_src_set : particle_set, 1);
         rd->compute_list_dispatch(list, groups_x, 1, 1);
         rd->compute_list_add_barrier(list);
-        if (density_only) {
+        if (density_only || paired_source) {
             const Pass &publish = use_gpu_scatter ? p_publish_gpu : p_publish;
             rd->compute_list_bind_compute_pipeline(list, publish.pipeline);
             rd->compute_list_bind_uniform_set(list, publish.sets[0], 0);
@@ -2591,35 +3023,199 @@ String Gas3DExecution::step(RenderingDevice *rd, const Dictionary &frame_data, b
         }
     }
 
+    // The source pass consumes and clears the owner words. Only stall for an explicit trace.
+    if (trace && ubo.source_color[0] >= 0) {
+        rd->compute_list_end();
+        const int cells = scalar_size.x * scalar_size.y * scalar_size.z;
+        const PackedByteArray words = rd->buffer_get_data(raster_accum_buf, 4 * ubo.source_color[1], 12 * cells);
+        if (words.size() == 12 * cells) {
+            for (int start = 0; start < cells; start += 8192) {
+                PackedByteArray mask;
+                mask.resize(1024);
+                mask.fill(0);
+                uint8_t *bits = mask.ptrw();
+                bool active = false;
+                for (int j = 0; j < 8192 && start+j < cells; ++j) {
+                    const uint8_t *owner = words.ptr() + 12 * (start+j);
+                    if (owner[0] || owner[1] || owner[2] || owner[3]) {
+                        bits[j/8] |= uint8_t(1u << (j%8));
+                        active = true;
+                    }
+                }
+                if (active)
+                    UtilityFunctions::print("GridColorOwners ", trace_tick, " ", start, " ", mask.hex_encode());
+            }
+            UtilityFunctions::print("GridOwnerCells ", trace_tick, " ", cells);
+        }
+        list = rd->compute_list_begin();
+    }
     // 2. Fused Pre-Sim Velocity (Boundary + Buoyancy + Vorticity + Dual Turbulence + Raster Velocity)
     {
         bool matched = density_only && scalar_size == sim_size;
         const Pass &pre = matched ? p_pre_sim_matched : p_pre_sim;
         const bool indexed = ubo.collider_meta[1] > 0;
-        rd->compute_list_bind_compute_pipeline(list, indexed ? p_pre_indexed[matched].pipeline : pre.pipeline);
-        rd->compute_list_bind_uniform_set(list, pre.sets[vel_idx * 2 + scalar_idx], 0);
-        if (indexed)
-            rd->compute_list_bind_uniform_set(list, collider_index.get_set(matched), 1);
-        rd->compute_list_dispatch(list, g_sim.x, g_sim.y, matched ? (sim_size.z+3)/4 : g_sim.z);
-        rd->compute_list_add_barrier(list);
+        auto dispatch_velocity = [&]() {
+            rd->compute_list_bind_compute_pipeline(list, indexed ? p_pre_indexed[matched].pipeline : pre.pipeline);
+            rd->compute_list_bind_uniform_set(list, pre.sets[vel_idx * 2 + scalar_idx], 0);
+            if (indexed)
+                rd->compute_list_bind_uniform_set(list, collider_index.get_set(matched), 1);
+            rd->compute_list_dispatch(list, g_sim.x, g_sim.y, matched ? (sim_size.z+3)/4 : g_sim.z);
+            rd->compute_list_add_barrier(list);
+        };
+        // Diagnostic replay writes only the inactive texture and leaves the
+        // scatter owner words intact for the actual simulation dispatch.
+        if (trace && paired_source) {
+            rd->compute_list_end();
+            PackedByteArray probe = ubo_bytes;
+            probe.encode_s32(offsetof(Gas3DFrameUBO, collider_meta) + 3*sizeof(int32_t), 1);
+            rd->buffer_update(frame_ubo, 0, probe.size(), probe);
+            list = rd->compute_list_begin();
+            dispatch_velocity();
+            rd->compute_list_end();
+            const PackedByteArray terms = rd->texture_get_data(vel_img[1-vel_idx], 0);
+            double sums[4]{};
+            for (int64_t offset = 0; offset + 8 <= terms.size(); offset += 8)
+                for (int k = 0; k < 4; ++k) sums[k] += terms.decode_half(offset + 2*k);
+            UtilityFunctions::print("GridForces ", trace_tick, " ", sums[0], " ", sums[1], " ",
+                                    sums[2], " ", sums[3], " ", ubo.vorticity);
+            if (trace_tick >= 31 && trace_tick <= 47) {
+                probe.encode_s32(offsetof(Gas3DFrameUBO, collider_meta)+3*sizeof(int32_t), 2);
+                rd->buffer_update(frame_ubo, 0, probe.size(), probe);
+                list = rd->compute_list_begin();
+                dispatch_velocity();
+                rd->compute_list_end();
+                const PackedByteArray fields = rd->texture_get_data(vel_img[1-vel_idx], 0);
+                double heat = 0, turbulence = 0, energy = 0;
+                int walls = 0, first = -1;
+                for (int64_t i=0; i+8<=fields.size(); i+=8) {
+                    heat += fields.decode_half(i);
+                    walls += fields.decode_half(i+2) != 0.0;
+                    double dz = fields.decode_half(i+4);
+                    turbulence += dz;
+                    energy += std::abs(dz);
+                    if (first < 0 && dz != 0.0) first = int(i/8);
+                }
+                UtilityFunctions::print("GridNoise ", trace_tick," ",ubo.noise_settings[0]," ",
+                    ubo.noise_settings[1]," ",heat," ",walls," ",turbulence," ",energy," ",first);
+            }
+            rd->buffer_update(frame_ubo, 0, ubo_bytes.size(), ubo_bytes);
+            list = rd->compute_list_begin();
+        }
+        dispatch_velocity();
         vel_idx = 1 - vel_idx;
     }
 
-    if (density_only && scalar_size != sim_size) {
+    if (paired_source || (density_only && scalar_size != sim_size)) {
         rd->compute_list_bind_compute_pipeline(list, p_source_scalar.pipeline);
         rd->compute_list_bind_uniform_set(list, p_source_scalar.sets[2*vel_idx+scalar_idx], 0);
         rd->compute_list_dispatch(list, g_sc.x, g_sc.y, g_sc.z);
         rd->compute_list_add_barrier(list);
     }
+    if (trace) {
+        rd->compute_list_end();
+        trace_channels("source");
+        list = rd->compute_list_begin();
+    }
+    // Keep signed transport distinct from absolute channel energy. Pressure is
+    // stored in parity order, which does not affect these aggregate diagnostics.
+    auto trace_phase = [&](const char *phase, RID texture, int stride, int offset) {
+        if (!trace) return;
+        rd->compute_list_end();
+        const PackedByteArray data = rd->texture_get_data(texture, 0);
+        double net = 0.0, total = 0.0, peak = 0.0;
+        for (int64_t i = offset; i + stride - offset <= data.size(); i += stride) {
+            const double v = stride == 4 ? double(data.decode_float(i)) : double(data.decode_half(i));
+            net += v;
+            total += std::abs(v);
+            peak = std::max(peak, std::abs(v));
+        }
+        UtilityFunctions::print("GridPhase ", trace_tick, " ", String(phase), " ", net, " ", total, " ", peak);
+        list = rd->compute_list_begin();
+    };
+    // The fused pre-simulation pass includes buoyancy, curl and velocity sourcing.
+    trace_phase("sourced_velocity_z", vel_img[vel_idx], 8, 4);
     // 3. Advect Velocity
     {
-        rd->compute_list_bind_compute_pipeline(list, p_advect_vel.pipeline);
-        rd->compute_list_bind_uniform_set(list, p_advect_vel.sets[vel_idx], 0);
-        rd->compute_list_dispatch(list, g_sim.x, (sim_size.y + advection_group_height - 1) / advection_group_height, (sim_size.z + 3) / 4);
-        rd->compute_list_add_barrier(list);
+        auto advect = [&]() {
+            rd->compute_list_bind_compute_pipeline(list, p_advect_vel.pipeline);
+            rd->compute_list_bind_uniform_set(list, p_advect_vel.sets[vel_idx], 0);
+            rd->compute_list_dispatch(list, g_sim.x, (sim_size.y + advection_group_height - 1) / advection_group_height, (sim_size.z + 3) / 4);
+            rd->compute_list_add_barrier(list);
+        };
+        if (trace && paired_source && trace_tick >= 31 && trace_tick <= 47) {
+            rd->compute_list_end();
+            PackedByteArray probe = ubo_bytes;
+            probe.encode_s32(offsetof(Gas3DFrameUBO, collider_meta)+3*sizeof(int32_t), 3);
+            rd->buffer_update(frame_ubo, 0, probe.size(), probe);
+            list = rd->compute_list_begin();
+            advect();
+            rd->compute_list_end();
+            const PackedByteArray departure = rd->texture_get_data(vel_img[1-vel_idx], 0);
+            const PackedByteArray velocity = rd->texture_get_data(vel_img[vel_idx], 0);
+            double max_delta = 0.0;
+            int outside = 0, changed = 0;
+            const int dims[] = {sim_size.x, sim_size.y, sim_size.z};
+            for (int i=0; i<departure.size()/8; ++i) {
+                int index = i;
+                outside += departure.decode_half(i*8+6) != 0.0;
+                double largest = 0.0;
+                for (int axis=0; axis<3; ++axis) {
+                    const double vel = velocity.decode_half(i*8+axis*2);
+                    const double expected = (index%dims[axis] - vel*ubo.dt/ubo.dx + 0.5) / dims[axis];
+                    largest = std::max(largest, std::abs(departure.decode_half(i*8+axis*2) - expected));
+                    index /= dims[axis];
+                }
+                max_delta = std::max(max_delta,largest);
+                changed += largest > 0.0005;
+            }
+            UtilityFunctions::print("GridDeparture ", trace_tick," ",outside," ",changed," ",max_delta," ",ubo.source_modes[3]);
+            probe.encode_s32(offsetof(Gas3DFrameUBO, collider_meta)+3*sizeof(int32_t), 4);
+            probe.encode_s32(offsetof(Gas3DFrameUBO, source_modes)+3*sizeof(int32_t), 1);
+            rd->buffer_update(frame_ubo, 0, probe.size(), probe);
+            list = rd->compute_list_begin();
+            advect();
+            rd->compute_list_end();
+            const PackedByteArray samples = rd->texture_get_data(vel_img[1-vel_idx], 0);
+            double net_z = 0.0, max_diff = 0.0;
+            int different = 0;
+            for (int i = 0; i < samples.size()/8; ++i) {
+                const double delta = samples.decode_half(i*8+4);
+                net_z += delta;
+                max_diff = std::max(max_diff, std::abs(delta));
+                different += delta != 0.0;
+            }
+            UtilityFunctions::print("GridSampler ",trace_tick," ",different," ",net_z," ",max_diff);
+            if (trace_tick == 31) {
+                probe.encode_s32(offsetof(Gas3DFrameUBO, collider_meta)+3*sizeof(int32_t), 5);
+                rd->buffer_update(frame_ubo, 0, probe.size(), probe);
+                list = rd->compute_list_begin();
+                advect();
+                rd->compute_list_end();
+                const PackedByteArray raw = rd->texture_get_data(vel_img[1-vel_idx], 0);
+                probe.encode_s32(offsetof(Gas3DFrameUBO, collider_meta)+3*sizeof(int32_t), 0);
+                rd->buffer_update(frame_ubo, 0, probe.size(), probe);
+                list = rd->compute_list_begin();
+                advect();
+                rd->compute_list_end();
+                const PackedByteArray limited = rd->texture_get_data(vel_img[1-vel_idx], 0);
+                int first = -1, changed_z = 0;
+                for (int i = 0; i < raw.size()/8; ++i) {
+                    if (raw.decode_half(i*8+4) == limited.decode_half(i*8+4)) continue;
+                    if (first == -1) first = i;
+                    ++changed_z;
+                }
+                if (first >= 0)
+                    UtilityFunctions::print("GridLimiter ",trace_tick," ",changed_z," ",first," ",
+                        raw.decode_half(first*8+4)," ",limited.decode_half(first*8+4)," ",ubo.vel_diss);
+            }
+            rd->buffer_update(frame_ubo, 0, ubo_bytes.size(), ubo_bytes);
+            list = rd->compute_list_begin();
+        }
+        advect();
         vel_idx = 1 - vel_idx;
     }
 
+    trace_phase("advect_velocity_z", vel_img[vel_idx], 8, 4);
     // 4. Compute Divergence
     {
         rd->compute_list_bind_compute_pipeline(list, p_divergence.pipeline);
@@ -2639,6 +3235,39 @@ String Gas3DExecution::step(RenderingDevice *rd, const Dictionary &frame_data, b
         }
     }
 
+    trace_phase("pressure", press_img, 4, 0);
+    // Reconstruct the pressure equation on interior cells from the actual
+    // parity-packed solver inputs. Exclude walls, which use a different divisor.
+    if (trace && paired_source && compact_pressure && (trace_tick == 47 || trace_tick == 72)) {
+        rd->compute_list_end();
+        const PackedByteArray press = rd->texture_get_data(press_img, 0);
+        const PackedByteArray rhs = rd->texture_get_data(pressure_rhs, 0);
+        const int width = (sim_size.x+1)/2;
+        auto address = [&](int x, int y, int z) {
+            return 4*((z*sim_size.y+y)*width*2 + ((x+y+z)&1)*width + x/2);
+        };
+        double div_abs = 0, residual = 0, peak = 0;
+        int count = 0;
+        for (int z=1; z<sim_size.z-1; ++z)
+            for (int y=1; y<sim_size.y-1; ++y)
+                for (int x=1; x<sim_size.x-1; ++x) {
+                    const int i = address(x,y,z);
+                    const uint32_t word = rhs.decode_u32(i);
+                    if ((word & 0xffff0000u) != (0x7fc00000u | (6u<<16))) continue;
+                    const double divergence = rhs.decode_half(i);
+                    const double lap = press.decode_float(address(x-1,y,z)) + press.decode_float(address(x+1,y,z))
+                        + press.decode_float(address(x,y-1,z)) + press.decode_float(address(x,y+1,z))
+                        + press.decode_float(address(x,y,z-1)) + press.decode_float(address(x,y,z+1))
+                        - 6.0*press.decode_float(i);
+                    const double e = std::abs(divergence - lap*ubo.dt/(ubo.dx*ubo.dx));
+                    div_abs += std::abs(divergence);
+                    residual += e;
+                    peak = std::max(peak,e);
+                    ++count;
+                }
+        UtilityFunctions::print("GridResidual ",trace_tick," ",count," ",div_abs," ",residual," ",peak," ",pressure_iters);
+        list = rd->compute_list_begin();
+    }
     // 6. Project Pressure + Velocity Dissipation (and overlap 7. Half-Res Lighting without extra barrier!)
     {
         rd->compute_list_bind_compute_pipeline(list, p_project.pipeline);
@@ -2656,6 +3285,7 @@ String Gas3DExecution::step(RenderingDevice *rd, const Dictionary &frame_data, b
     }
     rd->compute_list_add_barrier(list);
 
+    trace_phase("project_velocity_z", vel_img[vel_idx], 8, 4);
     // 8. Fused Advect Scalars + Raster Scalar Sourcing + Dissipation + Lighting Resample + SimRT Publish
     {
         rd->compute_list_bind_compute_pipeline(list, p_advect_publish.pipeline);
@@ -2663,7 +3293,7 @@ String Gas3DExecution::step(RenderingDevice *rd, const Dictionary &frame_data, b
         rd->compute_list_dispatch(list, g_sc.x, (scalar_size.y + advection_group_height - 1) / advection_group_height, (scalar_size.z + 3) / 4);
         rd->compute_list_add_barrier(list);
         scalar_idx = 1 - scalar_idx;
-        if (has_color && color_tex.is_valid())
+        if (has_color && !paired_source && color_tex.is_valid())
             color_tex->set_texture_rd_rid(color_img[scalar_idx]);
     }
     if (density_only || has_volume_carrier) {
@@ -2687,6 +3317,7 @@ String Gas3DExecution::step(RenderingDevice *rd, const Dictionary &frame_data, b
         rd->submit();
         rd->sync();
     }
+    if (trace) trace_channels("advected");
     static_collision_snapshot = cache_boundary ? cols : Array();
     first_tick = false;
     return "";
@@ -2702,8 +3333,12 @@ Dictionary Gas3DExecution::textures() const {
             out["Emitter.DensityOccupancy"] = occupancy_tex;
         if ((density_only || has_volume_carrier) && inscattering_tex.is_valid())
             out["Emitter.InscatteringVolume"] = inscattering_tex;
-        if (has_color && color_tex.is_valid())
+        if (has_color && color_tex.is_valid()) {
             out["Emitter.ColorVolume"] = color_tex;
+            out["Emitter.ColorRT"] = color_tex;
+            if (!emitter_name.is_empty())
+                out[emitter_name + String(".ColorRT")] = color_tex;
+        }
     }
     return out;
 }
@@ -2734,6 +3369,7 @@ void Gas3DExecution::clear(RenderingDevice *rd) {
     if (frame_ubo.is_valid()) { rd->free_rid(frame_ubo); frame_ubo = RID(); }
     if (spot_proj_img.is_valid()) { rd->free_rid(spot_proj_img); spot_proj_img = RID(); }
     if (default_white_2d.is_valid()) { rd->free_rid(default_white_2d); default_white_2d = RID(); }
+    if (noise_lattice.is_valid()) { rd->free_rid(noise_lattice); noise_lattice = RID(); }
     if (sampler.is_valid()) { rd->free_rid(sampler); sampler = RID(); }
     spot_proj_id = 0;
     has_prev_w2l3 = false;

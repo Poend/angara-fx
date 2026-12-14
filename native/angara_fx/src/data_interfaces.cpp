@@ -1,5 +1,6 @@
 #include "data_interfaces.h"
 #include "value_evaluator.h"
+#include <godot_cpp/classes/array_mesh.hpp>
 #include <godot_cpp/classes/mesh_instance3d.hpp>
 #include <godot_cpp/classes/node3d.hpp>
 #include <godot_cpp/classes/engine.hpp>
@@ -108,7 +109,7 @@ const CachedMeshData *get_or_build_mesh(const Ref<Mesh> &mesh) {
             }
             Vector3 cross = (tri.p[1] - tri.p[0]).cross(tri.p[2] - tri.p[0]);
             double area = 0.5 * cross.length();
-            if (area <= 1e-10)
+            if (area <= 1e-12)
                 continue;
             Vector3 face_n = cross.normalized();
             for (int k = 0; k < 3; ++k) {
@@ -139,6 +140,8 @@ int64_t pick_triangle(const CachedMeshData &data, double tri_u) {
 } // namespace
 
 void NBNativeDataInterfaces::_bind_methods() {
+    ClassDB::bind_static_method("NBNativeDataInterfaces", D_METHOD("mesh_triangle_count", "mesh"),
+                                &NBNativeDataInterfaces::mesh_triangle_count);
     ClassDB::bind_static_method("NBNativeDataInterfaces", D_METHOD("sample_mesh", "mesh", "u", "v", "tri_u"),
                                 &NBNativeDataInterfaces::sample_mesh);
     ClassDB::bind_static_method("NBNativeDataInterfaces", D_METHOD("sample_spline", "spline", "u"),
@@ -187,6 +190,22 @@ void NBNativeDataInterfaces::clear_cache() {
     mesh_cache.clear();
 }
 
+int64_t NBNativeDataInterfaces::mesh_triangle_count(const Ref<Mesh> &mesh) {
+    if (mesh.is_null())
+        return 0;
+    Ref<ArrayMesh> array_mesh = mesh;
+    if (array_mesh.is_null())
+        return mesh->get_faces().size() / 3;
+    int64_t triangles = 0;
+    for (int surface = 0; surface < array_mesh->get_surface_count(); ++surface) {
+        if (array_mesh->surface_get_primitive_type(surface) != Mesh::PRIMITIVE_TRIANGLES)
+            continue;
+        const int indices = array_mesh->surface_get_array_index_len(surface);
+        triangles += (indices > 0 ? indices : array_mesh->surface_get_array_len(surface)) / 3;
+    }
+    return triangles;
+}
+
 Dictionary NBNativeDataInterfaces::sample_mesh(const Ref<Mesh> &mesh, double u, double v, double tri_u) {
     Dictionary out;
     out["valid"] = false;
@@ -198,24 +217,35 @@ Dictionary NBNativeDataInterfaces::sample_mesh(const Ref<Mesh> &mesh, double u, 
     if (ti < 0)
         return out;
     const SampledTri &tri = data->tris[size_t(ti)];
-    double su = std::sqrt(std::clamp(u, 0.0, 1.0));
-    double b0 = 1.0 - su;
-    double b1 = su * (1.0 - std::clamp(v, 0.0, 1.0));
-    double b2 = su * std::clamp(v, 0.0, 1.0);
+    double tu = std::clamp(u, 0.0, 1.0);
+    double tv = std::clamp(v, 0.0, 1.0);
+    if (tu + tv > 1.0) {
+        tu = 1.0 - tu;
+        tv = 1.0 - tv;
+    }
+    double b0 = 1.0 - tu - tv;
+    double b1 = tu;
+    double b2 = tv;
 
     Vector3 pos_g = tri.p[0] * b0 + tri.p[1] * b1 + tri.p[2] * b2;
     Vector3 nrm_g = (tri.n[0] * b0 + tri.n[1] * b1 + tri.n[2] * b2).normalized();
     Vector2 uv = tri.uv[0] * b0 + tri.uv[1] * b1 + tri.uv[2] * b2;
+    if (!std::isfinite(uv.x)) uv.x = 0.0f;
+    if (!std::isfinite(uv.y)) uv.y = 0.0f;
 
     out["valid"] = true;
     out["position_ue"] = NBNativeValues::godot_to_unreal(pos_g);
     out["normal_ue"] = NBNativeValues::godot_to_unreal(nrm_g).normalized();
     out["uv"] = uv;
+    out["uv0"] = uv;
     out["triangle_index"] = ti;
+    out["surface"] = tri.surface;
+    out["triangle"] = tri.face;
+    out["barycentric"] = Vector3(float(b0), float(b1), float(b2));
     return out;
 }
 
-Dictionary NBNativeDataInterfaces::sample_spline(Object *spline_obj, double u) {
+static Dictionary evaluate_spline(Object *spline_obj, double u, bool packet) {
     Dictionary out;
     out["valid"] = false;
     if (!spline_obj)
@@ -227,43 +257,235 @@ Dictionary NBNativeDataInterfaces::sample_spline(Object *spline_obj, double u) {
     if (spline_obj->is_class("Path3D")) {
         Variant c_var = spline_obj->call("get_curve");
         curve = c_var.get_validated_object();
-        if (auto *n3d = Object::cast_to<Node3D>(spline_obj)) {
-            world_xform = n3d->is_inside_tree() ? n3d->get_global_transform() : n3d->get_transform();
-            has_xform = true;
+    }
+    if (auto *n3d = Object::cast_to<Node3D>(spline_obj)) {
+        world_xform = n3d->is_inside_tree() ? n3d->get_global_transform() : n3d->get_transform();
+        has_xform = true;
+    }
+
+    struct CtrlPt {
+        Vector3 pos;
+        Vector3 out_handle; // Bezier relative handle (+leave_tangent / 3)
+        Vector3 in_handle;  // Bezier relative handle (-arrive_tangent / 3)
+        float tilt = 0.0f;
+    };
+    std::vector<CtrlPt> pts;
+    bool closed = false;
+
+    // Optional explicit UE Hermite spline control points metadata (converted to Bezier handles +/-tangent/3
+    // in component-local space before applying component-to-world transform exactly once).
+    Variant ue_pts_var = spline_obj->has_meta("ue_spline_points")
+                             ? spline_obj->get_meta("ue_spline_points")
+                             : ((curve && curve->has_meta("ue_spline_points")) ? curve->get_meta("ue_spline_points") : Variant());
+    if (ue_pts_var.get_type() == Variant::ARRAY) {
+        Array ue_pts = ue_pts_var;
+        closed = bool(spline_obj->get_meta("ue_spline_closed",
+                                           curve ? curve->get_meta("ue_spline_closed", false) : Variant(false)));
+        pts.reserve(size_t(ue_pts.size()));
+        for (int i = 0; i < ue_pts.size(); ++i) {
+            if (ue_pts[i].get_type() != Variant::DICTIONARY)
+                continue;
+            Dictionary d = ue_pts[i];
+            CtrlPt cp;
+            Vector3 p_ue = NBNativeValues::vector3(d.get("position_ue", d.get("position", Vector3())));
+            Vector3 lt_ue = NBNativeValues::vector3(d.get("leave_tangent_ue", d.get("leave_tangent", Vector3())));
+            Vector3 at_ue = NBNativeValues::vector3(d.get("arrive_tangent_ue", d.get("arrive_tangent", lt_ue)));
+            if (d.has("position_godot")) {
+                cp.pos = NBNativeValues::vector3(d["position_godot"]);
+                cp.out_handle = NBNativeValues::vector3(d.get("leave_tangent_godot", Vector3())) / 3.0f;
+                cp.in_handle = -NBNativeValues::vector3(d.get("arrive_tangent_godot", Vector3())) / 3.0f;
+            } else {
+                cp.pos = NBNativeValues::unreal_to_godot(p_ue);
+                cp.out_handle = NBNativeValues::unreal_to_godot(lt_ue) / 3.0f;
+                cp.in_handle = -NBNativeValues::unreal_to_godot(at_ue) / 3.0f;
+            }
+            cp.tilt = float(double(d.get("tilt", 0.0)));
+            pts.push_back(cp);
         }
     }
-    if (!curve || !curve->is_class("Curve3D"))
+
+    if (pts.size() < 2) {
+        Variant ctrl_var = spline_obj->has_meta("spline_control_points")
+                               ? spline_obj->get_meta("spline_control_points")
+                               : ((curve && curve->has_meta("spline_control_points")) ? curve->get_meta("spline_control_points") : Variant());
+        if (ctrl_var.get_type() == Variant::ARRAY) {
+            Array ctrl = ctrl_var;
+            if (ctrl.size() >= 2) {
+                pts.clear();
+                pts.reserve(size_t(ctrl.size()));
+                for (int i = 0; i < ctrl.size(); ++i) {
+                    CtrlPt cp;
+                    Vector3 p_ue = NBNativeValues::vector3(ctrl[i]);
+                    cp.pos = NBNativeValues::unreal_to_godot(p_ue);
+                    pts.push_back(cp);
+                }
+                for (size_t i = 0; i < pts.size(); ++i) {
+                    Vector3 prev = i > 0 ? pts[i - 1].pos : pts[i].pos;
+                    Vector3 next = (i + 1 < pts.size()) ? pts[i + 1].pos : pts[i].pos;
+                    Vector3 tang = (next - prev) * 0.5f;
+                    pts[i].out_handle = tang / 3.0f;
+                    pts[i].in_handle = -tang / 3.0f;
+                }
+            }
+        }
+    }
+
+    if (pts.size() < 2) {
+        if (!curve || !curve->is_class("Curve3D"))
+            return out;
+        pts.clear();
+        int64_t n_pts = int64_t(curve->call("get_point_count"));
+        if (n_pts < 2)
+            return out;
+        closed = bool(curve->get("closed"));
+        pts.reserve(size_t(n_pts));
+        for (int64_t i = 0; i < n_pts; ++i) {
+            CtrlPt cp;
+            cp.pos = Vector3(curve->call("get_point_position", i));
+            cp.out_handle = Vector3(curve->call("get_point_out", i));
+            cp.in_handle = Vector3(curve->call("get_point_in", i));
+            cp.tilt = float(double(curve->call("get_point_tilt", i)));
+            pts.push_back(cp);
+        }
+    }
+
+    const size_t n_segs = closed ? pts.size() : (pts.size() - 1);
+    if (n_segs == 0)
         return out;
 
-    double baked_len = double(curve->call("get_baked_length"));
-    if (baked_len <= 1e-6)
+    auto eval_cubic = [&](size_t seg, double t, Vector3 &pos_out, Vector3 &deriv_out) {
+        const CtrlPt &a = pts[seg];
+        const CtrlPt &b = pts[(seg + 1) % pts.size()];
+        const Vector3 p0 = a.pos;
+        const Vector3 p1 = a.pos + a.out_handle;
+        const Vector3 p2 = b.pos + b.in_handle;
+        const Vector3 p3 = b.pos;
+        const double omt = 1.0 - t;
+        const double omt2 = omt * omt;
+        const double t2 = t * t;
+        pos_out = p0 * float(omt2 * omt) + p1 * float(3.0 * omt2 * t) +
+                  p2 * float(3.0 * omt * t2) + p3 * float(t2 * t);
+        deriv_out = (p1 - p0) * float(3.0 * omt2) + (p2 - p1) * float(6.0 * omt * t) +
+                    (p3 - p2) * float(3.0 * t2);
+    };
+
+    // FSplineCurves builds a distance-to-input-key table by integrating each partial
+    // segment from its start. Summing chords changes the parameter at tight bends.
+    const int kStepsPerSeg = std::max(1, int(int64_t(spline_obj->get_meta(
+        "ue_reparam_steps_per_segment", curve ? curve->get_meta("ue_reparam_steps_per_segment", 10) : Variant(10)))));
+    if (n_segs > size_t(INT32_MAX / 16) / (size_t(kStepsPerSeg) + 5))
         return out;
-    double cu = std::clamp(u, 0.0, 1.0);
-    double offset = cu * baked_len;
-    Transform3D sample_xf = curve->call("sample_baked_with_rotation", offset, true, true);
-    Vector3 pos_g = sample_xf.origin;
-    Vector3 tangent_g = -sample_xf.basis.get_column(2); // Godot forward is -Z
-    Vector3 up_g = sample_xf.basis.get_column(1);
-    if (tangent_g.length_squared() < 1e-8) {
-        double eps = std::min(baked_len * 0.005, 0.01);
-        Vector3 p0 = curve->call("sample_baked", std::max(0.0, offset - eps));
-        Vector3 p1 = curve->call("sample_baked", std::min(baked_len, offset + eps));
-        tangent_g = (p1 - p0).length_squared() > 1e-10 ? (p1 - p0).normalized() : Vector3(0, 0, -1);
-    } else {
-        tangent_g.normalize();
+    constexpr double nodes[] = {0., -.5384693, .5384693, -.90617985, .90617985};
+    constexpr double weights[] = {.5688889, .47862867, .47862867, .23692688, .23692688};
+    std::vector<double> cum_dist;
+    cum_dist.reserve(n_segs * kStepsPerSeg + 1);
+    cum_dist.push_back(0.);
+    double total_len = 0.;
+    for (size_t seg = 0; seg < n_segs; ++seg) {
+        for (int k = 1; k <= kStepsPerSeg; ++k) {
+            double half = .5 * double(k) / kStepsPerSeg, integral = 0.;
+            for (int i = 0; i < 5; ++i) {
+                Vector3 pos, derivative;
+                eval_cubic(seg, half * (1. + nodes[i]), pos, derivative);
+                if (has_xform)
+                    derivative = world_xform.basis.xform(derivative);
+                integral += weights[i] * derivative.length();
+            }
+            cum_dist.push_back(total_len + half * integral);
+        }
+        total_len = cum_dist.back();
     }
+    if (total_len <= 1e-6)
+        return out;
+
+    if (packet) {
+        PackedFloat32Array rows;
+        auto append_row = [&](Vector3 xyz, float w) {
+            rows.append(xyz.x);
+            rows.append(xyz.y);
+            rows.append(xyz.z);
+            rows.append(w);
+        };
+        append_row(Vector3(n_segs, kStepsPerSeg, total_len * 100.), 0.);
+        for (double d : cum_dist)
+            append_row(Vector3(d * 100., 0, 0), 0.);
+        for (size_t seg = 0; seg < n_segs; ++seg) {
+            const CtrlPt &a = pts[seg], &b = pts[(seg + 1) % pts.size()];
+            for (Vector3 p : {a.pos, a.pos + a.out_handle, b.pos + b.in_handle, b.pos})
+                append_row(NBNativeValues::godot_to_unreal(has_xform ? world_xform.xform(p) : p), 0.);
+        }
+        out["packet"] = rows;
+        return out;
+    }
+    double cu = closed ? (u - std::floor(u)) : std::clamp(u, 0.0, 1.0);
+    if (cu < 0.0) cu += 1.0;
+    const double target_dist = cu * total_len;
+    auto it = std::upper_bound(cum_dist.begin(), cum_dist.end(), target_dist);
+    size_t idx = (it == cum_dist.begin()) ? 0 : size_t(it - cum_dist.begin()) - 1;
+    if (idx >= n_segs * kStepsPerSeg)
+        idx = n_segs * kStepsPerSeg - 1;
+    const double d0 = cum_dist[idx];
+    const double d1 = cum_dist[idx + 1];
+    const double frac = (d1 > d0 + 1e-12) ? std::clamp((target_dist - d0) / (d1 - d0), 0.0, 1.0) : 0.0;
+    const size_t seg = idx / kStepsPerSeg;
+    const double local_t = (double(idx % kStepsPerSeg) + frac) / double(kStepsPerSeg);
+    const double input_key = double(seg) + local_t;
+
+    Vector3 local_pos_g, local_deriv_g;
+    eval_cubic(seg, local_t, local_pos_g, local_deriv_g);
+    Vector3 pos_g = local_pos_g, deriv_g = local_deriv_g;
+    // Transform position and derivative to world space exactly once before normalizing tangent,
+    // preserving exact world-curve derivative orientation under non-uniform scale or rotation.
     if (has_xform) {
         pos_g = world_xform.xform(pos_g);
-        tangent_g = world_xform.basis.xform(tangent_g).normalized();
-        up_g = world_xform.basis.xform(up_g).normalized();
+        deriv_g = world_xform.basis.xform(deriv_g);
+    }
+    Vector3 tangent_g;
+    if (deriv_g.length_squared() > 1e-10f) {
+        tangent_g = deriv_g.normalized();
+    } else {
+        Vector3 p_lo, p_hi, dummy;
+        eval_cubic(seg, std::max(0.0, local_t - 0.002), p_lo, dummy);
+        eval_cubic(seg, std::min(1.0, local_t + 0.002), p_hi, dummy);
+        if (has_xform) {
+            p_lo = world_xform.xform(p_lo);
+            p_hi = world_xform.xform(p_hi);
+        }
+        tangent_g = (p_hi - p_lo).length_squared() > 1e-10f ? (p_hi - p_lo).normalized() : Vector3(0, 0, -1);
     }
 
+    // Orthonormal world-space up vector with interpolated tilt.
+    Vector3 ref_up = has_xform ? world_xform.basis.xform(Vector3(0.0f, 1.0f, 0.0f)).normalized() : Vector3(0.0f, 1.0f, 0.0f);
+    if (ref_up.length_squared() < 1e-6f || std::abs(tangent_g.dot(ref_up)) > 0.999f)
+        ref_up = std::abs(tangent_g.y) < 0.999f ? Vector3(0.0f, 1.0f, 0.0f) : Vector3(1.0f, 0.0f, 0.0f);
+    Vector3 side_g = tangent_g.cross(ref_up).normalized();
+    Vector3 up_g = side_g.cross(tangent_g).normalized();
+    const float tilt = Math::lerp(pts[seg].tilt, pts[(seg + 1) % pts.size()].tilt, float(local_t));
+    if (std::abs(tilt) > 1e-6f)
+        up_g = up_g.rotated(tangent_g, tilt).normalized();
+
     out["valid"] = true;
+    out["local_position_ue"] = NBNativeValues::godot_to_unreal(local_pos_g);
+    out["local_derivative_ue"] = NBNativeValues::godot_to_unreal(local_deriv_g);
+    const Vector3 local_up = has_xform ? world_xform.basis.inverse().xform(up_g).normalized() : up_g;
+    out["local_up_ue"] = NBNativeValues::godot_to_unreal(local_up).normalized();
     out["position_ue"] = NBNativeValues::godot_to_unreal(pos_g);
-    out["tangent_ue"] = NBNativeValues::godot_to_unreal(tangent_g).normalized();
+    const Vector3 norm_world_deriv_ue = NBNativeValues::godot_to_unreal(tangent_g).normalized();
+    out["tangent_ue"] = norm_world_deriv_ue;
+    out["normalized_world_derivative_ue"] = norm_world_deriv_ue;
+    out["world_derivative_ue"] = NBNativeValues::godot_to_unreal(deriv_g);
     out["up_ue"] = NBNativeValues::godot_to_unreal(up_g).normalized();
-    out["length_cm"] = baked_len * 100.0;
+    out["length_cm"] = total_len * 100.0;
+    out["distance_cm"] = target_dist * 100.0;
+    out["input_key"] = input_key;
     return out;
+}
+
+Dictionary NBNativeDataInterfaces::sample_spline(Object *host, double u) {
+    return evaluate_spline(host, u, false);
+}
+PackedFloat32Array NBNativeDataInterfaces::spline_packet(Object *host) {
+    return evaluate_spline(host, 0., true).get("packet", PackedFloat32Array());
 }
 
 static Dictionary sample_skinned(Node *mesh_inst_node, int surface, int face, Vector3 bary, double tri_u) {

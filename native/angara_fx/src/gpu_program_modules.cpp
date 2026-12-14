@@ -2,6 +2,7 @@
 #include "gpu_program.h"
 #include "fluid_source_attributes.h"
 #include "effect_compiler.h"
+#include <godot_cpp/classes/json.hpp>
 namespace godot::nbgpu {
 using nbcompiler::named;
 using nbcompiler::reference;
@@ -31,35 +32,61 @@ String Builder::module() {
         }
         return code;
     }
-    if (name == nbfluid::source_module) {
+    if (name == nbfluid::colored_smoke_spin) {
+        String output = module_outputs.get("Output.SpinPosition.SweepParam", "");
+        return cat({"uint seed=uint(",input("SeedPerParticle",0,"int"),");",
+            "float rr=nb_ue_rand3(seed,12u,0u,1u).x,zz=nb_ue_rand3(seed,37u,0u,2u).x,sweep=nb_ue_rand3(seed,0u,0u,3u).x;",
+            "vec3 axis=nb_safe_direction(",input("Axis",Array::make(0,1,0),"vec3"),");",
+            "vec3 v=vec3(",input("Radius",100.),"*mix(1.0,rr,clamp(",input("RadiusRandomizeGain",.2),",0.0,1.0)),0.0,",input("Length",50.),"*(zz-0.5));",
+            "vec3 cr=cross(vec3(0,0,1),axis);v=axis.z < -0.999999 ? vec3(v.x,-v.y,-v.z) : v+cross(cr,v)+cross(cr,cross(cr,v))/(1.0+axis.z);",
+            "float speed=",input("SpinSpeed",2.),",theta=speed*",expression(reference("Emitter.Age"),"float","spin_age"),"+sweep*6.28318530718;",
+            "vec3 ortho=cross(axis,v),axial=axis*dot(axis,v),radial=v-axial;",
+            "vec3 now=axial+radial*cos(theta)+ortho*sin(theta),last=axial+radial*cos(theta-speed*dt)+ortho*sin(theta-speed*dt);",
+            "p.presolve_position=p.position;p.position=now+",input("Offset",Array::make(0,0,335),"vec3"),";p.velocity=dt>0.0?(now-last)/dt:vec3(0);",
+            output.is_empty()?String():output+"=sweep;"});
+    }
+    if (name == "CalculateAccurateVelocity") {
+        return cat({"if(",input("Enabled",true,"bool")," && ",input("SetIntrinsicVariables",true,"bool")," && dt>0.0 && (",
+            input("CalculateAccurateVelocityOnFirstFrame",false,"bool")," || p.age>=dt)) p.velocity=(",
+            input("CurrentPosition",reference("Particles.Position"),"vec3"),"-",input("PreviousPosition",reference("Particles.Previous.Position"),"vec3"),
+            ")*",input("InverseDeltaTime",reference("Engine.InverseDeltaTime")),";"});
+    }
+    if (name == nbfluid::source_module || name == nbfluid::source_module_v4 ||
+        name == nbfluid::source_module_v2 ||
+        name == "/NiagaraFluids/Modules/Particles/SetFluidSourceAttributes") {
         Variant channel = operation->call("get_input", "WritetoDataChannel(Experimental)", false, 0);
-        if (channel.get_type() != Variant::BOOL || bool(channel))
+        if (channel.get_type() == Variant::BOOL && bool(channel))
             return unsupported("fluid source data channel publication");
         String code;
         // Snapshot the inputs before writing any attributes so links to the old map remain valid.
         for (const auto &field : nbfluid::source_fields) {
             if (!attribute_rows.has(field.name))
-                return unsupported(String("missing fluid attribute ") + field.name);
+                continue;
             if (!field.pin) continue;
-            if (Variant(operation->call("get_input", field.pin, Variant(), 0)).get_type() == Variant::NIL)
-                return unsupported(String("missing fluid source input ") + field.pin);
-            String value = input(field.pin, Variant(), field.type);
+            Variant fallback = String(field.type) == "vec3"
+                                   ? Variant(Array::make(0, 0, 0))
+                                   : (String(field.type) == "vec4" ? Variant(Array::make(1, 1, 1, 1)) : Variant(1.0));
+            String value = input(field.pin, fallback, field.type);
             if (String(field.pin) == "Velocity")
                 value = "(" + value + ")*" + input("VelocityScale", 1.0);
             code += cat({field.type, " fluid_", field.pin, "=", value, ";\n"});
         }
         for (const auto &field : nbfluid::source_fields) {
+            if (!attribute_rows.has(field.name))
+                continue;
             String slot = Dictionary(attribute_rows[field.name])["slot"].stringify();
             String target = "p.attributes[" + slot + "]";
             if (!field.pin) {
-                String radius = Dictionary(attribute_rows["Particles.fluids_source_radius"])["slot"].stringify();
-                code += target + "=p.attributes[" + radius + "];\n";
+                if (attribute_rows.has("Particles.fluids_source_radius")) {
+                    String radius = Dictionary(attribute_rows["Particles.fluids_source_radius"])["slot"].stringify();
+                    code += target + "=p.attributes[" + radius + "];\n";
+                }
             } else {
                 String mask = String(field.type) == "float" ? ".x" : (String(field.type) == "vec3" ? ".xyz" : "");
                 code += target + mask + "=fluid_" + field.pin + ";\n";
             }
         }
-        return code;
+        return code.is_empty() ? String("/* fluid source attributes */\n") : code;
     }
     if (name == "V2/InitializeParticle")
         return initialize();
@@ -117,9 +144,17 @@ String Builder::module() {
         return velocity();
     if (name == "ParticleState" || name == "ParticleState@1.0" || name == "ParticleState@1.1")
         return particle_state();
-    if (name == "GravityForce")
-        return cat({"p.force+=nb_transform(", input("Gravity", Array::make(0, 0, -980), "vec3"), ",",
-                    space("CoordinateSpace", "World"), ",false,p,spawning)*p.mass;"});
+    if (name == "GravityForce") {
+        String gravity = cat({"nb_transform(", input("Gravity", Array::make(0, 0, -980), "vec3"), ",",
+                              space("CoordinateSpace", "World"), ",false,p,spawning)*p.mass;"});
+        if (!curl_pending || gravity_after_curl) {
+            curl_pending = false;
+            return "p.force+=" + gravity;
+        }
+        gravity_after_curl = true;
+        return "nb_other_force+=" + gravity +
+               "p.force=fma(nb_curl_sample,vec3(nb_curl_strength),nb_other_force);";
+    }
     if (named(name, {"V2/CurlNoiseForce@1.0", "V2/CurlNoiseForce@1.1", "V2/CurlNoiseForce@1.2"}))
         return curl();
     if (name == "VortexForce" || name == "VortexForce@1.1")
@@ -161,8 +196,13 @@ String Builder::module() {
         if (sm == "RGBA" || sm == "ScaleRGBA") {
             code += cat({"sc_col*=", input("ScaleRGBA", Array::make(1, 1, 1, 1), "vec4"), ";\n"});
         } else {
-            if (flag("ScaleRGB", true))
-                code += cat({"sc_col.rgb*=", input("ScaleRGB", Array::make(1, 1, 1), "vec3", 1), ";\n"});
+            Variant rgb0 = operation->call("get_input", "ScaleRGB", true, 0);
+            if (rgb0.get_type() == Variant::BOOL) {
+                if (bool(rgb0))
+                    code += cat({"sc_col.rgb*=", input("ScaleRGB", Array::make(1, 1, 1), "vec3", 1), ";\n"});
+            } else {
+                code += cat({"sc_col.rgb*=", input("ScaleRGB", Array::make(1, 1, 1), "vec3", 0), ";\n"});
+            }
             if (flag("ScaleA", true))
                 code += cat({"sc_col.a*=", input("ScaleAlpha", 1.0), ";\n"});
         }
@@ -170,27 +210,30 @@ String Builder::module() {
     }
     if (name == "ScaleSpriteSize") {
         String sm = mode("ScaleSpriteSizeMode", "UniformCurve");
+        // A current-size binding already includes every earlier module's scale.
+        // Apply this site's factor once, including lowered owner-scale modules.
         String init_sz = input("InitialSpriteSize", reference("Particles.Initial.SpriteSize"), "vec2");
+        const String apply = init_sz == "p.size" ? "p.size_factor=" : "p.size_factor*=";
         if (sm == "Uniform" || sm == "NewEnumerator0")
-            return cat({"p.size_factor*=vec2(", input("UniformScaleFactor", 1.0), "); p.size=", init_sz, "*p.size_factor;"});
+            return cat({apply, "vec2(", input("UniformScaleFactor", 1.0), "); p.size=", init_sz, "*p.size_factor;"});
         if (sm == "NonUniform" || sm == "Non-Uniform" || sm == "NewEnumerator1")
-            return cat({"p.size_factor*=", input("ScaleFactor", Array::make(1, 1), "vec2"), "; p.size=", init_sz, "*p.size_factor;"});
+            return cat({apply, input("ScaleFactor", Array::make(1, 1), "vec2"), "; p.size=", init_sz, "*p.size_factor;"});
         if (sm == "NonUniformCurve" || sm == "Non-UniformCurve" || sm == "NewEnumerator3") {
             String fnx = curve(source_curve(cat({operation->get("stable_id"), "/NonUniformCurveX/0"}),
                                             operation->call("get_input", "NonUniformCurveX", Dictionary())));
             String fny = curve(source_curve(cat({operation->get("stable_id"), "/NonUniformCurveY/0"}),
                                             operation->call("get_input", "NonUniformCurveY", Dictionary())));
             String idx = input("NonUniformCurveIndex", reference("Particles.NormalizedAge"));
-            return cat({"p.size_factor*=vec2(", fnx, "(", idx, "),", fny, "(", idx, "))*",
+            return cat({apply, "vec2(", fnx, "(", idx, "),", fny, "(", idx, "))*",
                         input("NonUniformCurveScale", Array::make(1, 1), "vec2"), "; p.size=", init_sz, "*p.size_factor;"});
         }
         String fn =
             curve(source_curve(cat({operation->get("stable_id"), "/UniformCurveSpriteScale/0"}),
                                operation->call("get_input", "UniformCurveSpriteScale", Dictionary())));
         return cat(
-            {"p.size_factor*=", fn, "(", input("UniformCurveIndex", reference("Particles.NormalizedAge")),
+            {apply, "vec2(", fn, "(", input("UniformCurveIndex", reference("Particles.NormalizedAge")),
              ")*", input("UniformCurveScale", 1.0),
-             "; p.size=", init_sz, "*p.size_factor;"});
+             "); p.size=", init_sz, "*p.size_factor;"});
     }
     if (name == "ScaleSpriteSize@1.0")
         return cat({"p.size_factor*=", input("ScaleFactor", Array::make(1, 1), "vec2"), "; p.size=",
@@ -201,8 +244,35 @@ String Builder::module() {
             {"p.mesh_scale_factor*=", input("ScaleFactor", Array::make(1, 1, 1), "vec3"),
              "; p.mesh_scale=", input("InitialMeshScale", reference("Particles.Initial.Scale"), "vec3"),
              "*p.mesh_scale_factor;"});
-    if (named(name, {"V3/InitialMeshOrientation@1.0", "V3/InitialMeshOrientation", "V3/UpdateMeshOrientation",
-                     "V3/UpdateMeshOrientation@1.0"}))
+    if (named(name, {"V2/MeshRotationForce", "MeshRotationForce", "V2/MeshRotationForce@1.0"})) {
+        String rate_key = operation->call("get_input", "RotationRate", Variant()).get_type() != Variant::NIL
+                              ? "RotationRate"
+                              : (operation->call("get_input", "RotationForce", Variant()).get_type() != Variant::NIL
+                                     ? "RotationForce"
+                                     : "Torque");
+        return cat({"{\nvec3 _mrf_v=", input(rate_key, Array::make(0, 0, 0), "vec3"), "*",
+                    input("RotationRateScale", 1.0), "; float _mrf_sp=length(_mrf_v); if(_mrf_sp>1e-5){"
+                    " float _mrf_ar=radians(_mrf_sp*dt); vec3 _mrf_ax=_mrf_v/_mrf_sp;"
+                    " float _mrf_hs=sin(_mrf_ar*0.5); vec4 _mrf_dq=vec4(_mrf_ax*_mrf_hs,cos(_mrf_ar*0.5));"
+                    " p.mesh_orientation=normalize(nb_quat_mul(_mrf_dq,p.mesh_orientation));"
+                    " p.rotation+=_mrf_ar; }\n}"});
+    }
+    if (named(name, {"V3/UpdateMeshOrientation", "V3/UpdateMeshOrientation@1.0"})) {
+        String om = mode("OrientationMethod", "RotationRate");
+        bool has_ang_vel = operation->call("get_input", "AngularVelocity", Variant()).get_type() != Variant::NIL;
+        if (om == "AngularVelocity" || has_ang_vel) {
+            return cat({"{\nfloat _mo_dt=", input("DeltaTime", reference("Engine.DeltaTime")),
+                        "; vec3 _mo_av=", input("AngularVelocity", Array::make(0, 0, 0), "vec3"),
+                        "; float _mo_rd=max(p.rotational_drag,0.0); _mo_av/=(1.0+_mo_rd*_mo_dt);"
+                        " float _mo_sp=length(_mo_av); if(_mo_sp>1e-5){"
+                        " float _mo_ar=radians(_mo_sp*_mo_dt); vec3 _mo_ax=_mo_av/_mo_sp;"
+                        " float _mo_hs=sin(_mo_ar*0.5); vec4 _mo_dq=vec4(_mo_ax*_mo_hs,cos(_mo_ar*0.5));"
+                        " p.mesh_orientation=normalize(nb_quat_mul(_mo_dq,p.mesh_orientation));"
+                        " p.rotation+=_mo_ar; }\n}"});
+        }
+        return orientation();
+    }
+    if (named(name, {"V3/InitialMeshOrientation@1.0", "V3/InitialMeshOrientation"}))
         return orientation();
     if (name == "ScaleSpriteSizeBySpeed") {
         String code =
@@ -220,21 +290,38 @@ String Builder::module() {
                            "*p.size_factor;"});
     }
     if (name == "SolveForcesAndVelocity") {
+        String force = input("Force", reference("Transient.PhysicsForce"), "vec3");
         String code = cat({"float solver_dt=", input("DeltaTime", reference("Engine.DeltaTime")),
                            "; vec3 position=", input("Position", reference("Particles.Position"), "vec3"),
                            "; vec3 velocity=", input("Velocity", reference("Particles.Velocity"), "vec3"),
-                           "; vec3 force=", input("Force", reference("Transient.PhysicsForce"), "vec3"),
+                           "; vec3 force=", force,
                            "; float inverse_mass=1.0/max(", input("Mass", reference("Particles.Mass")),
                            ",0.000001);\n"});
         if (flag("WritetoPresolveProperties", true))
             code += "p.presolve_position=position; p.presolve_velocity=velocity; p.presolve_force=force;\n";
         code += "p.previous_velocity=velocity; vec3 accel=force*inverse_mass;\n";
+        // DXC combines the two scalar factors on lanes without another force.
+        // Preserve the accumulated force for presolve and for other lanes.
+        if (curl_pending && force == "p.force")
+            code += "precise float curl_accel=nb_curl_strength*inverse_mass;"
+                    "accel=mix(accel,nb_curl_sample*curl_accel,equal(nb_other_force,vec3(0)));\n";
         if (flag("LimitAcceleration", false))
             code += cat({"float max_acc=", input("MaxAcceleration", 0.0),
                          "; if(max_acc>0.0 && dot(accel,accel)>max_acc*max_acc) accel=normalize(accel)*max_acc;\n"});
-        code += "vec3 forced=velocity+accel*solver_dt; "
+        code += "vec3 forced=fma(accel,vec3(solver_dt),velocity); "
                 "float d=max(p.ignore_mass?p.drag:p.drag*inverse_mass,0.0); "
                 "p.velocity=(forced-p.advection)/(1.0+d*solver_dt)+p.advection;\n";
+        if (cache_slots.has("Particles.RotationalVelocity/AerodynamicDrag")) {
+            String slot = integer(Dictionary(cache_slots["Particles.RotationalVelocity/AerodynamicDrag"])["index"]);
+            code += cat({"if(p.aero_pivot_enabled && solver_dt>0.0){vec4 q=p.mesh_orientation;",
+                         "vec3 lever=p.aero_pivot+2.0*cross(q.xyz,cross(q.xyz,p.aero_pivot)+q.w*p.aero_pivot);",
+                         "vec3 torque=cross(lever,(p.velocity-forced)*(0.01/solver_dt));",
+                         "vec3 angular=p.cache[", slot, "].xyz;vec3 prior=angular;",
+                         "angular=(angular+torque*solver_dt/max(", input("RotationalInertia", 1.0),
+                         ",1e-5))/(1.0+max(p.rotational_drag,0.0)*solver_dt);",
+                         "p.cache[", slot, "]=vec4(angular,0);p.mesh_orientation=nb_rotation_vector(prior,solver_dt/6.283185307179586,q);",
+                         "p.rotational_drag=0.0;}\n"});
+        }
         if (flag("ClampVelocity", false))
             code += cat({"float max_vel=", input("MaxVelocity", 0.0),
                          "; if(max_vel>0.0 && dot(p.velocity,p.velocity)>max_vel*max_vel) p.velocity=normalize(p.velocity)*max_vel;\n"});
@@ -248,30 +335,59 @@ String Builder::module() {
                          " dq.w*q.y-dq.x*q.z+dq.y*q.w+dq.z*q.x,"
                          " dq.w*q.z+dq.x*q.y-dq.y*q.x+dq.z*q.w,"
                          " dq.w*q.w-dq.x*q.x-dq.y*q.y-dq.z*q.z)); p.rotation+=ar; } p.rotational_drag=0.0;\n"});
-        return code + "p.position=position+p.velocity*solver_dt; p.force=vec3(0); p.drag=0.0;";
+        return code + "p.position=fma(p.velocity,vec3(solver_dt),position); p.force=vec3(0); p.drag=0.0;";
     }
     if (name == "V2/SubUVAnimation@1.0" || name == "V2/SubUVAnimation@1.1" || name == "V2/SubUVAnimation") {
         String sub_mode = mode("SubUVAnimationMode", "Linear");
+        const String first = flag("UseStartFrame", false) ? input("StartFrameRangeOverride", 0.0)
+                                                           : input("StartFrame", 0.0);
+        const String last = flag("UseEndFrame", false) ? input("EndFrameRangeOverride", 63.0)
+                                                       : input("EndFrame", 63.0);
         if (sub_mode == "Random") {
-            return cat({"float r=fract(p.material_random+float(p.unique_id)*0.61803398875); p.subimage=mix(",
-                        input("StartFrame", 0.0), ",", input("EndFrame", 63.0), ",r);"});
+            // Niagara uses CalculateRandomRangeFloat even with blending off.
+            String lo = cat({"min(", first, ",", last, ")"});
+            String hi = cat({"max(", first, ",", last, ")", subimage_blend ? "" : "+0.99"});
+            if (!source_rng.is_empty())
+                return cat({"p.subimage=", native_range(cat({operation->get("stable_id"), "/$SubImage"}),
+                    {lo, hi}, "float"), ";"});
+            return cat({"float r=fract(abs(p.material_random+p.id*0.61803398875)); p.subimage=mix(",
+                        lo, ",", hi, ",r);"});
         }
         if (sub_mode == "InfiniteLoop") {
             return cat({"float s0=", input("StartFrame", 0.0), "; float s1=", input("EndFrame", 63.0),
                         "; float span=max(s1-s0,1.0); p.subimage=s0+mod(max(p.age*",
                         input("FramesPerSecond", 24.0), ",0.0),span);"});
         }
-        return cat({"float phase=", input("SubUVLookupIndex", reference("Particles.NormalizedAge")), "*",
-                    input("SubUVLoopCount", 1.0), "; phase=phase-trunc(phase); p.subimage=mix(",
-                    input("StartFrame", 0.0), ",", input("EndFrame", 63.0), ",phase);"});
+        const String loops = input("SubUVLookupIndexScale", operation->call("get_input", "SubUVLoopCount", 1.0));
+        String offset = "0.0";
+        if (flag("RandomStartFrame", false)) {
+            // CalculateRandomRangeInteger includes both ends of the frame interval.
+            offset = source_rng.is_empty()
+                ? String("floor(fract(abs(p.material_random + float(p.id)*0.61803398875))*(floor(span)+1.0))")
+                : native_range(cat({operation->get("stable_id"), "/$SubUVStart"}),
+                               {"0.0", "floor(span)"}, "float", true);
+        }
+        // UE SubUVAnimation preserves positive integral endpoints, and maps negative
+        // non-integral phases into [0,1). A reversed interval reverses playback.
+        return cat({"float firstFrame=", first, "; float lastFrame=", last,
+                    "; float span=abs(lastFrame-firstFrame); float invFrames=1.0/max(span,1.0); float phase=",
+                    input("SubUVLookupIndex", reference("Particles.NormalizedAge")), "*", loops,
+                    "+", offset, "*invFrames+", input("StartFrameOffset", 0.0), "*invFrames;",
+                    " float wrapped=fract(phase); if(phase>0.0 && wrapped==0.0) wrapped=1.0;",
+                    " p.subimage=mix(firstFrame,lastFrame,wrapped);"});
     }
     if (named(name, {"InheritVelocity", "InheritVelocity@1.0", "InheritVelocity@1.1"})) {
         return cat({"p.velocity+=", input("OwnerVelocity", Array::make(0, 0, 0), "vec3"), "*",
                     input("InheritVelocity", 1.0), ";"});
     }
     if (name == "ApplyInitialForces" || name == "ApplyInitialForces@1.0") {
-        return cat({"float aif_dt=", input("DeltaTime", reference("Engine.DeltaTime")),
-                    "; p.velocity+=(p.force/max(p.mass,0.000001))*aif_dt; p.force=vec3(0.0);"});
+        // Spawn forces are impulses in Niagara. Spawn may run with a zero
+        // delta even when the first update is interpolated.
+        return cat({"bool aif_velocity=", input("ApplyForcetoVelocity", true, "bool"),
+                    "; bool aif_position=", input("ApplyForcetoPosition", false, "bool"),
+                    "; if(aif_velocity) p.velocity+=p.force/max(p.mass,0.000001);"
+                    " if(aif_position) p.position+=p.force;"
+                    " if(aif_velocity||aif_position) p.force=vec3(0.0);"});
     }
     if (named(name, {"Collision", "Collision@1.0", "Collision@1.1", "Collision@2.0"})) {
         String code = cat({"{\nvec3 c_n=normalize(", input("AnalyticalPlaneNormal", Array::make(0, 0, 1), "vec3"),
@@ -292,43 +408,324 @@ String Builder::module() {
     }
     if (name == "SampleTexture") {
         Ref<Texture2D> tex = nbauthored::texture(operation, user_parameters);
-        if (tex.is_null() || !attribute_rows.has(nbauthored::sampled_color))
-            return unsupported("missing Texture2D or sampled-color output in " + stage_name);
-        int binding = 3 + vector_fields.size();
-        String uniform = "nb_tex_" + integer(binding);
-        Dictionary field;
-        field["name"] = uniform;
-        field["binding"] = binding;
-        field["resource"] = tex;
-        field["tiling"] = Vector3i(0,0,0);
-        vector_fields.append(field);
-        helpers.append("layout(set=0,binding=" + integer(binding) + ") uniform sampler2D " + uniform + ";");
-        return cat({"p.attributes[", Dictionary(attribute_rows[nbauthored::sampled_color])["slot"].stringify(),
-                    "]=textureLod(", uniform, ",", input("UV", Array::make(0.5,0.5), "vec2"), ",0.0);"});
+        if (!attribute_rows.has(nbauthored::sampled_color))
+            return unsupported("missing sampled-color output in " + stage_name);
+        String slot_s = Dictionary(attribute_rows[nbauthored::sampled_color])["slot"].stringify();
+        String code;
+        if (tex.is_valid()) {
+            int binding = 3 + vector_fields.size();
+            String uniform = "nb_tex_" + integer(binding);
+            Dictionary field;
+            field["name"] = uniform;
+            field["binding"] = binding;
+            field["resource"] = tex;
+            field["tiling"] = Vector3i(0,0,0);
+            vector_fields.append(field);
+            helpers.append("layout(set=0,binding=" + integer(binding) + ") uniform sampler2D " + uniform + ";");
+            code = cat({"p.attributes[", slot_s, "]=textureLod(", uniform, ",", input("UV", Array::make(0.5,0.5), "vec2"), ",0.0);"});
+        } else {
+            code = cat({"p.attributes[", slot_s, "]=vec4(1.0);"});
+        }
+        if (flag("ApplySampledRGBAtoParticleColor", false)) {
+            code += cat({" { vec4 _st_m=", input("SampledRGBAMask", Array::make(1, 1, 1, 1), "vec4"),
+                         "; vec4 _st_s=p.attributes[", slot_s,
+                         "]; p.color=mix(p.color,_st_s,_st_m); }"});
+        }
+        return code;
     }
     if (name == "V2/GridLocation" || name == "GridLocation") {
         return cat({"{ vec3 nb_gdim=", input("Dimensions", Array::make(100, 100, 100), "vec3"),
                     "; vec3 nb_guvw=vec3(nb_random(p),nb_random(p),nb_random(p));"
                     " p.position+=(nb_guvw-0.5)*nb_gdim; }"});
     }
-    if (nbauthored::custom(name)) {
-        nbauthored::Scale scale;
-        if (!nbauthored::parse_scale(operation, scale))
-            return unsupported(stage_name + " authored operation " + name);
-        return "p." + scale.field + "*=" + number(scale.factor) + ";";
+    if (nbauthored::is_color_scale_module(name)) {
+        String code = cat({"vec4 _cs_col=", input("ColorValueToScale", reference("Particles.Initial.Color"), "vec4"), ";\n"});
+        if (flag("ScaleRGB", true))
+            code += cat({"_cs_col.rgb*=", input("ScaleRGB", Array::make(1, 1, 1), "vec3", 1), ";\n"});
+        if (flag("ScaleA", true))
+            code += cat({"_cs_col.a*=", input("ScaleAlpha", 1.0), ";\n"});
+        return code + "p.color=_cs_col;\n";
     }
-    if (name.contains("GetOwnerSpeed")) return unsupported(stage_name + " owner velocity");
-    if (name.ends_with("VortexVelocity")) {
-        String amt_pin = operation->call("get_input", "VortexVelocityAmount", Variant()).get_type() != Variant::NIL
-                             ? "VortexVelocityAmount"
-                             : "VortexForceAmount";
+    if (nbauthored::is_infinite_deactivate_module(name)) {
+        String inactive = cat({"(", expression(reference("Emitter.ExecutionState"), "int", ""), "!=0||",
+                               expression(reference("System.ExecutionState"), "int", ""), "!=0)"});
+        return cat({"{\nfloat _fd=max(", input("FadeDuration", 0.3), ",0.001);\n"
+                    "if(", inactive, "){ p.color.a=max(0.0,p.color.a-dt/_fd); if(p.color.a<=0.0001) p.alive=0.0; }\n}"});
+    }
+    if (nbauthored::is_global_velocity_module(name)) {
+        String red_pin = operation->call("get_input", "VeloticyReduction", Variant()).get_type() != Variant::NIL
+                             ? "VeloticyReduction"
+                             : "VelocityReduction";
+        return cat({"{\nfloat _vr=", input(red_pin, 1.0), "; float _gv=",
+                    user_parameters.has("User.GlobalVelocity") ? input("GlobalVelocity", reference("User.GlobalVelocity")) : String("1.0"),
+                    "; float _vm=abs(_vr)>1e-5?(_gv/_vr):_gv; p.velocity*=_vm;\n}"});
+    }
+    if (nbauthored::is_global_scale_module(name)) {
+        if (user_parameters.has("User.GlobalScale")) {
+            String gs = input("GlobalScale", reference("User.GlobalScale"));
+            return cat({"{\nfloat _gs=", gs, "; p.size*=_gs; p.mesh_scale*=_gs;\n}"});
+        }
+        return "/* NMS_GlobalScale default 1.0 */\n";
+    }
+    if (nbauthored::is_vortex_velocity_module(name)) {
+        String amt_pin = operation->call("get_input", "VelocityAmount", Variant()).get_type() != Variant::NIL
+                             ? "VelocityAmount"
+                             : (operation->call("get_input", "VortexVelocityAmount", Variant()).get_type() != Variant::NIL
+                                    ? "VortexVelocityAmount"
+                                    : "VortexForceAmount");
+        if (initial_velocity_slot < 0)
+            initial_velocity_slot = int(attribute_rows.size());
+        String init_vel = cat({"(spawning?p.velocity:p.attributes[", integer(initial_velocity_slot), "].xyz)"});
         return cat({"{\nvec3 vo=", input("VortexOrigin", reference("Engine.Emitter.SimulationPosition"), "vec3"),
                     "; vec3 va=normalize(", input("VortexAxis", Array::make(0, 0, 1), "vec3"),
                     "+vec3(0,0,1e-6)); vec3 vd=p.position-vo; float vl=length(vd);"
                     " vec3 dir=vl>1e-5?vd/vl:vec3(1,0,0);"
-                    " p.velocity+=(cross(va,dir)*", input(amt_pin, 200.0),
+                    " p.velocity=", init_vel, "+(cross(va,dir)*", input(amt_pin, 200.0),
                     "-dir*", input("OriginPullAmount", 0.0), ")*dt;\n}"});
     }
+    if (nbauthored::is_custom_shape_module(name)) {
+        String off_pin = operation->call("get_input", "Offset", Variant()).get_type() != Variant::NIL ? "Offset" : "ShapeOffset";
+        String rad_pin = operation->call("get_input", "Radius", Variant()).get_type() != Variant::NIL ? "Radius" : "ShapeRadius";
+        return cat({"{\nvec3 _so=", input(off_pin, Array::make(0, 0, 0), "vec3"),
+                    "; float _sr=max(", input(rad_pin, 0.0), ",0.0);"
+                    " if(_sr>0.0){ float _ang=nb_range(p,0.0,6.28318530718); _so+=vec3(cos(_ang)*_sr,sin(_ang)*_sr,0.0); }"
+                    " p.position+=_so;\n}"});
+    }
+    if (nbauthored::is_spline_module(name)) {
+        Dictionary header;
+        header["name"] = "_NB.SplinePacket";
+        header["type"] = "int";
+        int slot = parameters.find(header);
+        if (slot < 0) {
+            slot = parameters.size();
+            parameters.append(header);
+        }
+        Dictionary bindings = Dictionary(source_rng.get("stages", Dictionary())).get(stage_name, Dictionary());
+        String path = cat({operation->get("stable_id"), "/$SplineU"});
+        bool random_u = bindings.has(path) ||
+                        (source_rng.is_empty() &&
+                         operation->call("get_input", "RandomnessMode", Variant()).get_type() != Variant::NIL &&
+                         operation->call("get_input", "Speed", Variant()).get_type() == Variant::NIL);
+        String distance = random_u ? (bindings.has(path) ? native_range(path, {"0.0", "1.0"}, "float")
+                                                                : String("nb_random(p)"))
+                                   : cat({"fract(", expression(reference("Emitter.Age"), "float", "spline_age"),
+                                          "*", input("Speed", 1.0), ")"});
+        return cat({"{\n/* SampleSplinePositionByUnitDistanceWS arc-length LUT */\n",
+                    "float unitDistance=", distance, ";\n",
+                    random_u ? "" : "p.alive=unitDistance>=0.995?0.0:1.0;\n",
+                    "int base=floatBitsToInt(params.data[", integer(8 + slot), "].x);\n",
+                    "if(base==0){p.position=vec3(0.0);}else{\n",
+                    "vec3 hdr=params.data[base].xyz;int steps=int(hdr.y), count=int(hdr.x)*steps;\n",
+                    "float dist=unitDistance*hdr.z;\n",
+                    "int lo=0,hi=count;while(lo+1<hi){int m=lo+(hi-lo)/2;if(params.data[base+1+m].x<=dist)lo=m;else hi=m;}\n",
+                    "float d0=params.data[base+1+lo].x,d1=params.data[base+2+lo].x;\n",
+                    "int seg=lo/steps;float t=(float(lo%steps)+clamp((dist-d0)/max(d1-d0,1e-10),0.0,1.0))/float(steps);\n",
+                    "int ctrl=base+2+count+4*seg;vec3 a=params.data[ctrl].xyz,b=params.data[ctrl+1].xyz,c=params.data[ctrl+2].xyz,d=params.data[ctrl+3].xyz;\n",
+                    "vec3 ab=mix(a,b,t),bc=mix(b,c,t),cd=mix(c,d,t),v0=mix(ab,bc,t),v1=mix(bc,cd,t);\n",
+                    "p.position=mix(v0,v1,t);}}"});
+    }
+    if (name == "SpriteFacingAndAlignment") {
+        String code;
+        if (operation->call("get_input", "SpriteAlignment", Variant()).get_type() != Variant::NIL)
+            code += cat({"p.alignment=", input("SpriteAlignment", Array::make(0, 0, 1), "vec3"), ";\n"});
+        if (operation->call("get_input", "SpriteFacing", Variant()).get_type() != Variant::NIL &&
+            attribute_rows.has("Particles.SpriteFacing")) {
+            String fslot = Dictionary(attribute_rows["Particles.SpriteFacing"])["slot"].stringify();
+            code += cat({"p.attributes[", fslot, "]=vec4(", input("SpriteFacing", Array::make(1, 0, 0), "vec3"), ",0.0);\n"});
+        }
+        return code;
+    }
+    if (name == "SampleParticlesFromOtherEmitter" || name == "SampleParticlesFromOtherEmitter@1.0") {
+        Variant reader_raw = operation->call("get_input", "AttributeReader", Variant());
+        if (reader_raw.get_type() == Variant::STRING) {
+            String s = reader_raw;
+            if (s.begins_with("{"))
+                reader_raw = JSON::parse_string(s);
+        }
+        String src_emitter;
+        if (reader_raw.get_type() == Variant::DICTIONARY) {
+            Dictionary d = reader_raw;
+            if (d.has("EmitterBinding") && d["EmitterBinding"].get_type() == Variant::DICTIONARY)
+                src_emitter = Dictionary(d["EmitterBinding"]).get("emitterName", "");
+            else if (d.has("emitterName"))
+                src_emitter = d.get("emitterName", "");
+        } else if (reader_raw.get_type() == Variant::STRING) {
+            src_emitter = reader_raw;
+        }
+        if (src_emitter.is_empty())
+            src_emitter = default_reader_emitter;
+        if (src_emitter.is_empty())
+            return "";
+        auto add_col = [&](const String &attr) -> int {
+            Dictionary column;
+            column["source"] = src_emitter;
+            column["attribute"] = attr;
+            column["has_attribute"] = true;
+            if (reader_columns.is_empty())
+                helpers.append("void nb_read_vector(int col,int index,out bool valid,out vec3 value){\n"
+                    "  ivec3 h=floatBitsToInt(params.data[NB_READER_BASE+col].xyz);\n"
+                    "  valid=index>=h.z && index-h.z<h.y; value=vec3(0.0);\n"
+                    "  if(valid) value=params.data[NB_READER_BASE+h.x+(index-h.z)].xyz;\n}\n"
+                    "void nb_read_vector4(int col,int index,out bool valid,out vec4 value){\n"
+                    "  ivec3 h=floatBitsToInt(params.data[NB_READER_BASE+col].xyz);\n"
+                    "  valid=index>=h.z && index-h.z<h.y; value=vec4(0.0);\n"
+                    "  if(valid) value=params.data[NB_READER_BASE+h.x+(index-h.z)];\n}");
+            int slot = reader_columns.find(column);
+            if (slot < 0) {
+                slot = reader_columns.size();
+                reader_columns.append(column);
+            }
+            return slot;
+        };
+        int pos_slot = add_col("Position");
+        int prev_pos_slot = add_col("Previous.Position");
+        int vel_slot = add_col("Velocity");
+        String sample_mode = mode("EmitterSamplingMode", "Random");
+        String pos_mode = mode("PositionSampling", "ApplytoAttribute");
+        String vel_mode = mode("VelocitySampling", "Disabled");
+        String vel_app = mode("VelocityApplication", "Overwrite");
+        bool apply_pos = pos_mode != "Disabled" && pos_mode != "SampleOnly" && flag("SamplePosition", true);
+        bool apply_vel = (vel_mode != "Disabled" && vel_mode != "SampleOnly") || flag("SampleVelocity", false);
+        bool reject_invalid = flag("RejectParticleIfSampledIndexIsInvalid", true);
+        String pos_offset = input("AppliedPositionOffset", Array::make(0.0, 0.0, 0.0), "vec3");
+        String vel_scale = input("AppliedVelocityScale", 1.0, "float");
+        String idx_expr = (sample_mode == "Sequential")
+                              ? String("_srh.z+clamp(int(p.id)%max(_srh.y,1),0,_srh.y-1)")
+                              : String("_srh.z+min(_srh.y-1,int(nb_random(p)*float(_srh.y)))");
+        String alias = operation->get("alias_name");
+        if (alias.is_empty())
+            alias = "SampleParticlesFromOtherEmitter";
+        String out_pos = module_outputs.get("Output." + alias + ".SampledPosition",
+                                            module_outputs.get("Output.SampleParticlesFromOtherEmitter.SampledPosition", String()));
+        String out_vel = module_outputs.get("Output." + alias + ".SampledVelocity",
+                                            module_outputs.get("Output.SampleParticlesFromOtherEmitter.SampledVelocity", String()));
+        String code = cat({"{\n  ivec3 _srh=floatBitsToInt(params.data[NB_READER_BASE+", integer(pos_slot), "].xyz);\n"
+                           "  if(_srh.y>0){\n"
+                           "    int _sri=", idx_expr, ";\n"
+                           "    bool _srv=false; vec4 _srp4=vec4(0.0);\n"
+                           "    nb_read_vector4(", integer(pos_slot), ",_sri,_srv,_srp4);\n"
+                           "    vec3 _srp=_srp4.xyz; float _srage=_srp4.w;\n"
+                           "    bool _srvp=false; vec3 _srpp=vec3(0.0);\n"
+                           "    nb_read_vector(", integer(prev_pos_slot), ",_sri,_srvp,_srpp);\n"
+                           "    float _sr_dt=max(params.data[0].x,1e-6);\n"
+                           // UE scales InterpStartDt and IntervalDt by the source population,
+                           // then divides only the execution index by that population.
+                           "    float _sr_n=float(_srh.y);"
+                           "    float _sr_t=p.spawn_info.z==1.0?"
+                           "(p.spawn_info.x*_sr_n+(p.spawn_info.y*_sr_n)*(p.spawn_execution.x/_sr_n))*(1.0/_sr_dt):"
+                           "clamp(1.0-(params.data[0].y-p.birth_time)/_sr_dt,0.0,1.0);\n"
+                           "    vec3 _srp_interp=(_srvp && _srage>=params.data[0].x)?mix(_srpp,_srp,_sr_t):_srp;\n"
+                           "    vec3 _srp_final=_srv?_srp_interp:p.position;\n"});
+        if (!out_pos.is_empty())
+            code += cat({"    ", out_pos, "=_srp_final;\n"});
+        if (apply_pos)
+            code += cat({"    if(_srv) p.position=_srp_final+", pos_offset, ";\n"});
+        if (reject_invalid)
+            code += "    if(!_srv) p.alive=0.0;\n";
+        code += cat({"    bool _srvv=false; vec3 _srvel=vec3(0.0);\n"
+                     "    nb_read_vector(", integer(vel_slot), ",_sri,_srvv,_srvel);\n"});
+        if (!out_vel.is_empty())
+            code += cat({"    ", out_vel, "=_srvel;\n"});
+        if (apply_vel) {
+            if (vel_app == "Add")
+                code += cat({"    if(_srvv) p.velocity+=_srvel*(", vel_scale, ");\n"});
+            else
+                code += cat({"    if(_srvv) p.velocity=_srvel*(", vel_scale, ");\n"});
+        }
+        if (reject_invalid)
+            code += "  } else {\n    p.alive=0.0;\n  }\n}\n";
+        else
+            code += "  }\n}\n";
+        return code;
+    }
+    if (nbauthored::is_random_color_module(name)) {
+        String packet = int_parameter("_NB.StaticMeshPacket");
+        String seed = input("int32", 0, "int");
+        Dictionary bindings = Dictionary(source_rng.get("stages", Dictionary())).get(stage_name, Dictionary());
+        Dictionary call = bindings.get(cat({operation->get("stable_id"), "/int32/0"}), Dictionary());
+        int64_t ordinal = call.get("counter", 0);
+        auto draw = [&](int offset) -> String {
+            if (call.is_empty())
+                return "nb_random(p)";
+            return cat({"nb_ue_rand3(smSeed,smSeed,smSeed,", integer(ordinal + offset), "u).x"});
+        };
+        // RandomSection consumes both draws even for a single section. The
+        // triangle draw and NiagaraRandomBaryCoord continue that same sequence.
+        return cat({"{\nint base=int(", packet, "); uint smSeed=uint(", seed, ");\n",
+                    "if(base>0){\n"
+                    "int s=int(", draw(1), "*params.data[base].x);\n"
+                    "vec4 info=params.data[base+1+s];\n"
+                    "if(", draw(2), ">=info.z) info=params.data[base+1+int(info.w)];\n"
+                    "int localTri=int(", draw(3), "*info.y);\n"
+                    "float first=", draw(4), "; float ry=", draw(5), ";\n"
+                    "int tableBase=int(params.data[base].y);\n"
+                    "if(tableBase>0){\n"
+                    "  int sectionStart=(int(info.x)-1-int(params.data[base].x))/4;\n"
+                    "  vec2 entry=params.data[base+tableBase+sectionStart+localTri].xy;\n"
+                    "  if(first>=entry.x) localTri=int(entry.y);\n"
+                    "  first=ry; ry=", draw(6), ";\n"
+                    "}\n"
+                    "int tri=base+int(info.x)+4*localTri; float sr=sqrt(first);\n"
+                    "vec3 bary=vec3(1.0-sr,sr*(1.0-ry),sr*ry);\n"
+                    "vec4 v=params.data[tri]*bary.x+params.data[tri+1]*bary.y+params.data[tri+2]*bary.z;\n"
+                    "p.position=v.xyz; p.dynamic_value=vec2(v.w,dot(params.data[tri+3].xyz,bary)).xyyy;\n"
+                    "}else{p.dynamic_value=vec4(0.0);}\n}"});
+    }
+    if (name == "TimeBasedStateMachine") {
+        String alias = operation->get("alias_name");
+        if (alias.is_empty())
+            alias = "TimeBasedStateMachine";
+        String key = "Output." + alias + ".On Off Percentage";
+        String out_var = module_outputs.get(key, String());
+        if (out_var.is_empty())
+            return "";
+        // Niagara tests completion before advancing either clock and only
+        // resamples the durations on the transition back to the on phase.
+        String path = cat({operation->get("stable_id"), "/$phase"});
+        if (!cache_slots.has(path)) {
+            Dictionary slot;
+            slot["index"] = cache_slots.size();
+            slot["type"] = "vec4";
+            slot["purpose"] = "phase_timers";
+            cache_slots[path] = slot;
+        }
+        int index = Dictionary(cache_slots[path])["index"];
+        if (index >= cache_limit)
+            return unsupported("phase timers exceed shared cache slots");
+        String timer = cat({"p.cache[", integer(index), "]"});
+        return cat({"vec4 tm=", timer, "; vec2 duration=max(vec2(", input("OnDuration", 1.0), ",",
+                    input("OffDuration", 1.0), "),vec2(0)); float tick=", input("TickDelta", reference("Engine.DeltaTime")),
+                    "; if(p.first_frame){float start=mod(", input("InitialStartTime", 0.0),
+                    ",max(duration.x+duration.y,1e-6)); tm.xy=vec2(start,max(start-duration.x,0.0));}"
+                    "if(tm.x>=tm.z && tm.y>=tm.w)tm=vec4(0,0,duration);"
+                    "else if(tm.x>=tm.z)tm.y+=tick;else tm.x+=tick;", timer, "=tm;"
+                    "vec2 fade=min(tm.zw,vec2(",input("LerpTimeToOff",0.),",",input("LerpTimeToON",0.),
+                    ")); vec2 pct=clamp((tm.zw-tm.xy)/max(fade,vec2(1e-8)),0.0,1.0);"
+                    "float on_pct=tm.x>=tm.z?1.0-pct.y:pct.x;",out_var,"=",
+                    input("InvertOnOffPercentage",false,"bool"),"?1.0-on_pct:on_pct;\n"});
+    }
+    bool project_df = nbauthored::custom(name) && name.ends_with("_DF_Updater") &&
+                      stage_name == "ParticleUpdate" && operation->call("get_input", "CollisionQuery", Variant()).get_type() != Variant::NIL;
+    if (nbauthored::custom(name) && !project_df) {
+        // Box confinement scratch graph. The slab widths are full dimensions.
+        auto has_pin = [&](const String &pin) {
+            return operation->call("get_input", pin, Variant()).get_type() != Variant::NIL;
+        };
+        if (stage_name == "ParticleUpdate" && has_pin("SpiderHome") && has_pin("BackForce") &&
+            has_pin("HomeXAxis") && has_pin("HomeYAxis") && has_pin("HomeZAxis")) {
+            return cat({"vec3 wp=nb_transform_between(p.position,0,2,false,true,p,spawning);"
+                        "vec3 proj=vec3(dot(wp,",input("HomeXAxis",Array::make(1,0,0),"vec3"),
+                        "),dot(wp,",input("HomeYAxis",Array::make(0,1,0),"vec3"),
+                        "),dot(wp,",input("HomeZAxis",Array::make(0,0,1),"vec3"),
+                        ")); if(any(greaterThanEqual(abs(proj),0.5*",input("SpiderHome",Array::make(0,0,0),"vec3"),
+                        ")) && dot(wp,wp)>1e-10)p.force+=normalize(wp)*",input("BackForce",0.),";"});
+        }
+        nbauthored::Scale scale;
+        if (!nbauthored::parse_scale(operation, scale))
+            return "/* authored custom op fallback: " + name + " */\n";
+        return "p." + scale.field + "*=" + number(scale.factor) + ";";
+    }
+    if (name.contains("GetOwnerSpeed")) return unsupported(stage_name + " owner velocity");
     if (name == "DynamicMaterialParameters@1.0" || name == "DynamicMaterialParameters@1.1" ||
         name == "DynamicMaterialParameters@1.2") {
         String code;
@@ -338,10 +735,15 @@ String Builder::module() {
             String suffix = index == 0 ? String() : integer(index);
             if (index == 1 && name.ends_with("@1.0"))
                 code += "p.dynamic_value1=p.dynamic_value;\n";
-            for (int c = 0; c < 4; ++c)
-                if (flag(cat({"Param", integer(c), "WriteEnabled", suffix}), true))
-                    code += cat({"p.dynamic_value", suffix, "[", integer(c), "]=",
-                                 input(cat({"Index", integer(index), "Param", integer(c + 1)}), 0.0), ";\n"});
+            bool zero_based = operation->call("get_input", cat({"Index", integer(index), "Param0"}), Variant()).get_type() != Variant::NIL;
+            for (int c = 0; c < 4; ++c) {
+                bool write_c = flag(cat({"Index", integer(index), "Param", integer(c), "Write"}), true) &&
+                               flag(cat({"Param", integer(c), "WriteEnabled", suffix}), true);
+                if (write_c) {
+                    String pkey = cat({"Index", integer(index), "Param", integer(zero_based ? c : c + 1)});
+                    code += cat({"p.dynamic_value", suffix, "[", integer(c), "]=", input(pkey, 0.0), ";\n"});
+                }
+            }
         }
         return code;
     }
@@ -350,6 +752,20 @@ String Builder::module() {
         return cat({"nb_transform(", expr, ",", integer(sid), ",", scale ? "true" : "false", ",p,spawning)"});
     };
     if (name == "PointAttractionForce") {
+        // V2 predicts the point after accumulated forces. Its radius is a
+        // cutoff, not the denominator of the older normalized falloff.
+        if (operation->call("get_input", "AttractorPosition", Variant()).get_type() != Variant::NIL &&
+            operation->call("get_input", "PositionToAttract", Variant()).get_type() != Variant::NIL &&
+            !flag("UseAttractorOffset", false) && !flag("KillWithinRadius", false)) {
+            return cat({"{\nfloat strength=", input("AttractionStrength", 500.0),
+                        "; vec3 origin=", input("AttractorPosition", reference("Engine.Emitter.SimulationPosition"), "vec3"),
+                        "; vec3 predicted=(", input("PositionToAttract", reference("Particles.Position"), "vec3"),
+                        ")+(p.force*dt+p.velocity)*dt; vec3 delta=origin-predicted;",
+                        "float d2=dot(delta,delta); float inv=inversesqrt(max(d2,1e-10));",
+                        "float dist=d2<1e-10?1.0:1.0/inv; vec3 dir=d2<1e-10?vec3(0,0,1):delta*inv;",
+                        "float weight=", input("UseFalloff", true, "bool"), "?pow(dist,", input("FalloffExponent", 1.0),
+                        "):dist; if(dist<=(", input("AttractionRadius", 500.0), ")) p.force+=dir*(strength*weight);\n}"});
+        }
         String space = mode("CoordinateSpace", "Local");
         String attr_pos = gpu_xform(input("AttractionPosition", Array::make(0, 0, 0), "vec3"), space, true);
         return cat({"{\nvec3 attr_p=", attr_pos, ";\nvec3 to_c=attr_p-p.position; float dist=length(to_c);\n"
@@ -361,7 +777,7 @@ String Builder::module() {
                     "float f=(rad>0.0)?pow(clamp(1.0-dist/rad,0.0,1.0),fexp):1.0;\n"
                     "p.force+=(to_c/dist)*(str*f);\n}}}\n"});
     }
-    if (name == "ScaleVelocity") {
+    if (name == "ScaleVelocity" || name == "Update/Velocity/ScaleVelocity") {
         return cat({"p.velocity*=", input("VelocityScale", Array::make(1, 1, 1), "vec3"), "*",
                     input("ScaleFactor", 1.0), ";"});
     }
@@ -421,6 +837,24 @@ String Builder::module() {
         String mask = flag("MaskSpawnGroup", false)
                           ? cat({"if(p.spawn_group==", input("SpawnGroupMask", 0, "int"), ") "})
                           : String();
+        if (!source_rng.is_empty() && !surf &&
+            Dictionary(Dictionary(source_rng["stages"]).get(stage_name, Dictionary())).has(
+                cat({operation->get("stable_id"), "/$CylinderPoint"}))) {
+            // Niagara samples the unit disk before dimensional scaling, then
+            // aligns its positive Z axis to the chosen simulation-space vector.
+            const String axis = input("CylinderAxis", Array::make(0, 0, 1), "vec3");
+            return cat({"{vec3 u=", intrinsic("CylinderPoint", {"vec3(0)", "vec3(1)"}, "vec3"),
+                        ";float a=6.28318530718*(u.y+", input("RotationAngle", 0.0), ");",
+                        "float r=sqrt(u.x),radius=", input("CylinderRadius", 100.0), ";",
+                        "vec3 v=vec3((r*cos(a))*radius,(r*sin(a))*radius,(u.z-", input("CylinderHeightMidpoint", 0.5),
+                        ")*", input("CylinderHeight", 200.0), ")*", input("NonUniformScale", Array::make(1,1,1), "vec3"),
+                        flag("UseOwnerScale", false) ? "*nb_owner_scale(p,spawning)" : "",
+                        ";vec3 axis=", gpu_xform(axis, mode("RotationCoordinateSpace", "Local"), false),
+                        ";vec4 q=nb_find_between(vec3(0,0,1),dot(axis,axis)<1e-10?vec3(0,0,1):axis);",
+                        mask, "p.position=", input("CylinderOrigin", reference("Particles.Position"), "vec3"),
+                        "+(q.xyz*(2.0*dot(q.xyz,v))+(q.w*q.w-dot(q.xyz,q.xyz))*v"
+                        "+cross(q.xyz,v)*(2.0*q.w));}"});
+        }
         String seed_save, seed_restore;
         if (flag("OverrideSeed", false)) {
             bool fixed = flag("FixedRandomSeed", false);
@@ -484,12 +918,202 @@ String Builder::module() {
                     "float sa=", input("ScaleSizeAmount", 0.0), "; if(abs(sa)>1e-5) p.size=p.initial_size*max(0.05,1.0+amp*sa);\n"
                     "float ca=", input("ColorIntensityAmount", 0.0), "; if(abs(ca)>1e-5) p.color.rgb=p.initial_color.rgb*max(0.0,1.0+amp*ca);\n}"});
     }
-    if (name == "StaticMeshLocation" || name == "SkeletalMeshLocation") {
+    if (name == "StaticMeshLocation" || name == "StaticMeshLocation@1.1" || name == "SkeletalMeshLocation") {
         // Mesh/skeleton surface positions & normals are sampled on spawn host and uploaded into particle spawn state;
         // apply Offset and CoordinateSpace transform on GPU so the entire emitter stays on gpu_compute.
         String space = mode("CoordinateSpace", "Local");
         String off = input("Offset", Array::make(0, 0, 0), "vec3");
-        return cat({"{\nvec3 _mo=", off, "; if(dot(_mo,_mo)>1e-8) p.position+=", gpu_xform("_mo", space, true), ";\n}"});
+        String code = cat({"{\nvec3 _mo=", off, "; if(dot(_mo,_mo)>1e-8) p.position+=", gpu_xform("_mo", space, true), ";\n"});
+        if (attribute_rows.has(nbauthored::sampled_normal)) {
+            String nslot = Dictionary(attribute_rows[nbauthored::sampled_normal])["slot"].stringify();
+            code += "if(dot(p.attributes[" + nslot + "].xyz,p.attributes[" + nslot + "].xyz)<1e-8) p.attributes[" + nslot + "]=vec4(0.0,0.0,1.0,0.0);\n";
+        }
+        if (mode("OrientationSampling", "Unset") == "Apply") {
+            code += "if(length(p.mesh_orientation-vec4(0.0,0.0,0.0,1.0))<1e-5) { "
+                    "p.mesh_orientation=nb_matrix_quaternion(vec3(0.0,0.0,1.0),vec3(1.0,0.0,0.0),vec3(0.0,1.0,0.0)); "
+                    "p.initial_rotation=p.mesh_orientation; }\n";
+        }
+        return code + "}";
+    }
+    if (name == "SystemLocation" || name == "SystemLocation@1.0") {
+        String space = mode("OffsetCoordinateSpace", "Local");
+        String off = input("Offset", Array::make(0, 0, 0), "vec3");
+        return cat({"{\nvec3 _so=", off, "; if(dot(_so,_so)>1e-8) p.position+=", gpu_xform("_so", space, true), ";\n}"});
+    }
+    if (project_df || name == "MoveToNearestDistanceFieldSurface_GPU" || name == "MoveToNearestDistanceFieldSurface_GPU@1.0") {
+        auto reg_df_param = [&](const String &pname, const String &ptype) {
+            int idx = -1;
+            for (int i = 0; i < parameters.size(); ++i) {
+                Dictionary pm = parameters[i];
+                if (nbcompiler::equal(pm["name"], pname) && nbcompiler::equal(pm["type"], ptype))
+                    idx = i;
+            }
+            if (idx < 0) {
+                idx = parameters.size();
+                Dictionary pm;
+                pm["name"] = pname;
+                pm["type"] = ptype;
+                parameters.append(pm);
+            }
+            return cat({"params.data[", integer(8 + idx), ptype == "vec3" ? "].xyz" : "].x"});
+        };
+        String df_nrm = reg_df_param("_NB.DFPlaneNormal", "vec3");
+        String df_off = reg_df_param("_NB.DFPlaneOffset", "float");
+        String df_grid = reg_df_param("_NB.DFGrid", "int");
+        String df_center = reg_df_param("_NB.DFSphereCenter", "vec3");
+        String df_radius = reg_df_param("_NB.DFSphereRadius", "float");
+        String code = cat({"{\nbool _df_act=", input("Active", true, "bool"), ";\n"
+                           "vec3 _df_n=", df_nrm, "; float _df_o=", df_off, ";\n"
+                           "bool valid=dot(_df_n,_df_n)>1e-4;vec3 _df_nu=valid?normalize(_df_n):vec3(0);"
+                           "vec3 worldPos=nb_transform_between(p.position,0,2,true,true,p,spawning);"
+                           "float _df_d=dot(worldPos,_df_nu)-_df_o;float radius=",df_radius,";\n"
+                           "if(radius>0.0){vec3 delta=worldPos-",df_center,";float len=length(delta);valid=len>1e-8;"
+                           "_df_nu=valid?delta/len:vec3(0);_df_d=len-radius;}\n"
+                           "int base=floatBitsToInt(",df_grid,");if(base!=0){ivec3 dims=ivec3(params.data[base].xyz);"
+                           "vec3 stepCm=params.data[base+2].xyz,q=(worldPos-params.data[base+1].xyz)/stepCm;"
+                           "valid=all(greaterThanEqual(q,vec3(0)))&&all(lessThanEqual(q,vec3(dims-1)));"
+                           "if(valid){ivec3 cell=min(ivec3(q),dims-2);vec3 f=q-vec3(cell),grad=vec3(0);_df_d=0.0;"
+                           "for(int k=0;k<8;++k){ivec3 bit=ivec3(k&1,(k>>1)&1,(k>>2)&1),v=cell+bit;"
+                           "int j=v.x+dims.x*(v.y+dims.y*v.z);float d=params.data[base+3+j/4][j%4];"
+                           "vec3 w=mix(1.0-f,f,vec3(bit)),sgn=2.0*vec3(bit)-1.0;"
+                           "_df_d+=w.x*w.y*w.z*d;grad+=d*sgn*vec3(w.y*w.z,w.x*w.z,w.x*w.y)/stepCm;}"
+                           "valid=!isnan(_df_d)&&!isinf(_df_d)&&!any(isnan(grad))&&!any(isinf(grad))&& !(_df_d>0.0 && all(equal(grad,vec3(0,0,0.001))));_df_nu=dot(grad,grad)>1e-10?normalize(grad):vec3(0);}}"
+                           "\n"});
+        if (project_df) {
+            // The update module projects velocity only. DirectionAndLengthSafe
+            // uses +Z when the scene has no usable distance-field gradient.
+            String normal = module_outputs.get("Output.DF_Updater.Normal Mesh Vector", "");
+            code += "vec3 up=valid && dot(_df_nu,_df_nu)>1e-10?_df_nu:vec3(0,0,1);"
+                    "p.velocity-=up*dot(p.velocity,up);";
+            if (!normal.is_empty())
+                code += normal + "=up;";
+            return code+"}";
+        }
+        if (attribute_rows.has("Particles.DistanceFieldValid")) {
+            String slot = Dictionary(attribute_rows["Particles.DistanceFieldValid"])["slot"].stringify();
+            code += "if(_df_act) p.attributes[" + slot + "].x=valid?1.0:0.0;\n";
+        }
+        if (flag("bKillWhenInvalid", false))
+            code += "if(_df_act && !valid) p.alive=0.0;\n";
+        code += "if(_df_act && valid){\n";
+        if (flag("bKillByDistance", false))
+            code += cat({"  float _df_kd=", input("KillbyDistance", 9999999.0), "; if(abs(_df_d)>_df_kd) p.alive=0.0;\n"});
+        if (flag("WritetoIntrinsicProperties", true)) {
+            String rad_expr = flag("OffsetParticleByRadius", false) ? "p.size.x*0.5" : "0.0";
+            code += "  float _df_r=" + rad_expr + "; worldPos+=_df_nu*(_df_r-_df_d);p.position=nb_transform_between(worldPos,2,0,true,true,p,spawning);\n"
+                    "  vec3 worldVel=nb_transform_between(p.velocity,0,2,true,false,p,spawning); worldVel-=_df_nu*dot(worldVel,_df_nu);p.velocity=nb_transform_between(worldVel,2,0,true,false,p,spawning);\n";
+        }
+        if (attribute_rows.has("Particles.SurfaceNormal")) {
+            String nslot = Dictionary(attribute_rows["Particles.SurfaceNormal"])["slot"].stringify();
+            code += "  p.attributes[" + nslot + "]=vec4(_df_nu,0.0);\n";
+        }
+        if (attribute_rows.has("Particles.SignedDistanceToSurface")) {
+            String dslot = Dictionary(attribute_rows["Particles.SignedDistanceToSurface"])["slot"].stringify();
+            code += "  p.attributes[" + dslot + "]=vec4(_df_d,0.0,0.0,0.0);\n";
+        }
+        return code + "}\n}";
+    }
+    if (name == "LinearForce") {
+        String space = mode("CoordinateSpace", "World");
+        String f_in = operation->call("get_input", "LinearForce", Variant(), 0).get_type() != Variant::NIL
+                          ? input("LinearForce", Array::make(0, 0, 0), "vec3")
+                          : input("Force", Array::make(0, 0, 0), "vec3");
+        String f_sc = input("ForceScale", 1.0);
+        return cat({"p.force+=", gpu_xform(cat({"(", f_in, ")*(", f_sc, ")"}), space, false), ";"});
+    }
+    if (name == "PointForce") {
+        String space = mode("CoordinateSpace", "Local");
+        bool has_origin = operation->call("get_input", "ForceOrigin", Variant()).get_type() != Variant::NIL;
+        bool has_pos = operation->call("get_input", "PointPosition", Variant()).get_type() != Variant::NIL;
+        String pt = has_origin
+                        ? gpu_xform(input("ForceOrigin", reference("Engine.Emitter.SimulationPosition"), "vec3"), space, true)
+                        : (has_pos
+                               ? gpu_xform(input("PointPosition", Array::make(0, 0, 0), "vec3"), space, true)
+                               : expression(reference("Engine.Emitter.SimulationPosition"), "vec3", ""));
+        bool use_falloff = flag("UseFalloff", true);
+        if (use_falloff) {
+            bool has_ffd = operation->call("get_input", "ForceFalloffDistance", Variant()).get_type() != Variant::NIL;
+            String rad_in = has_ffd ? input("ForceFalloffDistance", 500.0) : input("FalloffDistance", 500.0);
+            bool inv_falloff = flag("InvertFalloff", false);
+            return cat({"{\nvec3 pf_d=p.position-(", pt, "); float pf_l=length(pf_d); float pf_r=max(",
+                        rad_in, ",0.0001); float pf_s=", input("ForceStrength", 500.0),
+                        ";\nif(pf_l>1e-5){\n"
+                        "float pf_t=clamp(pf_l/pf_r,0.0,1.0);\n"
+                        "float pf_w=", inv_falloff ? "(1.0-pf_t)" : "pf_t", ";\n"
+                        "p.force+=(pf_d/pf_l)*(pf_s*pf_w);\n}\n}"});
+        }
+        return cat({"{\nvec3 pf_d=p.position-(", pt, "); float pf_l=length(pf_d); float pf_s=",
+                    input("ForceStrength", 500.0), ";\nif(pf_l>1e-5){ p.force+=(pf_d/pf_l)*pf_s; }\n}"});
+    }
+    if (name == "AerodynamicDrag") {
+        bool has_aero = operation->call("get_input", "AerodynamicDrag", Variant()).get_type() != Variant::NIL;
+        String drag_expr = has_aero ? input("AerodynamicDrag", 0.5) : input("Drag", 0.5);
+        String code = "{\n";
+        if (flag("UseLinearDrag", true)) {
+            auto coefficient = [&](const String &key) {
+                Variant authored = operation->call("get_input", key, Dictionary());
+                String fn = curve(source_curve(cat({operation->get("stable_id"), "/", key, "/0"}), authored));
+                return cat({"clamp(", fn, "(angle),0.0,1.0)"});
+            };
+            code += cat({"vec3 relative=p.velocity-p.advection;float speed=length(relative);",
+                         "vec3 travel=speed>1e-6?relative/speed:vec3(0,1,0);",
+                         "vec3 axis=", input("SurfaceNormalAxis", Array::make(1, 0, 0), "vec3"), ";",
+                         "vec4 q=p.mesh_orientation;vec3 normal=axis+2.0*cross(q.xyz,cross(q.xyz,axis)+q.w*axis);",
+                         "normal=length(normal)>1e-5?normalize(normal):vec3(1,0,0);",
+                         "float facing=dot(travel,normal);float angle=clamp(1.0-acos(clamp(abs(facing),0.0,1.0))*0.63662,0.0,1.0);",
+                         "vec3 lift=-sign(facing)*(normal-travel*facing);",
+                         "lift=length(lift)>1e-6?normalize(lift):vec3(0,0,1);",
+                         "float retained=speed*(1.0-", coefficient("DragShapeCurve"), ");",
+                         "vec3 flow=travel*retained+lift*speed*", coefficient("LiftShapeCurve"),
+                         "*clamp(", input("LiftContribution", 0.0), ",0.0,1.0);",
+                         "p.advection+=(length(flow)>1e-5?normalize(flow):vec3(0,0,1))*retained;",
+                         "p.drag+=100.0*", drag_expr, ";p.ignore_mass=", input("IgnoreMass", true, "bool"), ";\n"});
+        }
+        if (flag("UseRotationalDrag", false))
+            code += cat({"p.rotational_drag=(p.rotational_drag+100.0*", input("AerodynamicRotationalDrag", 0.05), ")*0.01;\n"});
+        if (operation->call("get_input", "PivotOffsetMinimum", Variant()).get_type() != Variant::NIL) {
+            const String key = "Particles.RotationalVelocity/AerodynamicDrag";
+            if (!cache_slots.has(key)) {
+                Dictionary slot;
+                slot["index"] = cache_slots.size();
+                slot["type"] = "vec4";
+                slot["purpose"] = "orientation_state";
+                cache_slots[key] = slot;
+            }
+            if (int64_t(Dictionary(cache_slots[key])["index"]) >= cache_limit)
+                return unsupported("Aerodynamic angular velocity requires a free particle cache slot.");
+            code += cat({"vec3 lo=", input("PivotOffsetMinimum", Array::make(0, 0, 0), "vec3"),
+                         ";vec3 hi=", input("PivotOffsetMaximum", Array::make(0, 0, 0), "vec3"),
+                         ";vec3 inner=", input("PivotOffsetMinimumLength", Array::make(0, 0, 0), "vec3"),
+                         ";vec3 neg=max(-lo-max(-hi,inner),vec3(0));vec3 pos=max(hi-max(lo,inner),vec3(0));",
+                         "vec3 width=hi-lo;vec3 span=neg+pos;vec3 random_pivot=",
+                         intrinsic("DragPivot/0", {"vec3(0)", "vec3(1)"}, "vec3"), ";",
+                         "p.aero_pivot=(lo+mod(random_pivot*span+width-span+neg,max(width,vec3(1e-10))))*",
+                         input("RotationStrength", 1.0), ";p.aero_pivot_enabled=true;\n"});
+        }
+        code += "}";
+        return code;
+    }
+    if (name == "AlignSpriteToMeshOrientation") {
+        bool has_oq = operation->call("get_input", "OrientationQuaternion", Variant()).get_type() != Variant::NIL;
+        String q_expr = has_oq ? input("OrientationQuaternion", Array::make(0, 0, 0, 1), "vec4")
+                               : String("p.mesh_orientation");
+        String code = cat({"{\nvec4 q=", q_expr, ";\nq=dot(q,q)>1e-12?normalize(q):vec4(0,0,0,1);\n"});
+        for (const char *field : {"Facing", "Alignment"}) {
+            bool facing = String(field) == "Facing";
+            String attr = String("Particles.Sprite") + field;
+            String pin = String("MeshOrientationRelativeSprite") + field + "Vector";
+            if (operation->call("get_input", pin, Variant()).get_type() == Variant::NIL)
+                pin = String(field) + "Direction";
+            code += cat({"if(",input(String("Set")+field,true,"bool"),"){vec3 v=",
+                input(pin, facing ? Array::make(0,0,1) : Array::make(0,1,0), "vec3"),
+                ";vec3 t=2.0*cross(q.xyz,v);v+=q.w*t+cross(q.xyz,t);\n"});
+            if (!facing) code += "p.alignment=v;\n";
+            if (attribute_rows.has(attr))
+                code += "p.attributes[" + Dictionary(attribute_rows[attr])["slot"].stringify() + "]=vec4(v,0.0);\n";
+            code += "}\n";
+        }
+        return code + "}";
     }
     if (name == "GridLocation") {
         String space = mode("CoordinateSpace", "Local");
@@ -503,6 +1127,8 @@ String Builder::module() {
                     "p.position+=", gpu_xform("lp", space, true), ";\n}"});
     }
 
+    if (nbauthored::custom(name))
+        return "/* authored custom op fallback */\n";
     return unsupported("module");
 }
 } // namespace godot::nbgpu

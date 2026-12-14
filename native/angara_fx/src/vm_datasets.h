@@ -48,6 +48,10 @@ class NBNativeVMDataset : public RefCounted {
     bool read_spawn_event_raw(const NBRawPodColumns &raw, int32_t slot_idx, int &out_count,
                               double &out_start_dt, double &out_interval, int &out_group, String &error,
                               int lane = 0) const;
+    bool write_spawn_event_raw(NBRawPodColumns &raw, int32_t slot_idx, int count, double start_dt,
+                               double interval, int group, int lane = 0) const;
+    bool write_spawn_event_pod(Array floats, Array ints, int32_t slot_idx, int count, double start_dt,
+                               double interval, int group, int lane = 0) const;
     static Dictionary components(const Variant &value, const Dictionary &row);
     static Variant value(const Dictionary &raw);
     Dictionary get_variables() const {
@@ -120,6 +124,7 @@ class NBNativeVMParticles : public RefCounted {
                                  const Dictionary &contract = Dictionary());
     Dictionary pack(const Array &particles, bool packed_columns = false) const;
     Dictionary import_buffer(const Array &particles);
+    Dictionary import_full_buffer(const Array &particles);
     Dictionary run_buffer(const Ref<NBNativeParticleBuffer> &buffer, const Dictionary &current,
                           const Dictionary &previous,
                           const Ref<NBNativeVMRandom> &random = Ref<NBNativeVMRandom>(),

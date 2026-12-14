@@ -1,5 +1,5 @@
 shader_type spatial;
-render_mode unshaded, cull_disabled, blend_mix;
+render_mode unshaded, cull_disabled, blend_mix, depth_draw_never;
 
 uniform vec4 ground_color : source_color = vec4(0.055, 0.065, 0.085, 1.0);
 uniform vec4 minor_color : source_color = vec4(0.14, 0.17, 0.22, 1.0);
@@ -32,8 +32,8 @@ void fragment() {
 	float fw_x = max(fwidth(world_position.x), 0.001);
 	float x_axis = 1.0 - clamp(abs(world_position.z) / (fw_z * 1.4), 0.0, 1.0);
 	float z_axis = 1.0 - clamp(abs(world_position.x) / (fw_x * 1.4), 0.0, 1.0);
-	col = mix(col, vec3(0.75, 0.28, 0.28), x_axis * 0.55 * fade);
-	col = mix(col, vec3(0.26, 0.52, 0.85), z_axis * 0.55 * fade);
+	col = mix(col, vec3(0.75, 0.28, 0.28), x_axis * 0.14 * fade);
+	col = mix(col, vec3(0.26, 0.52, 0.85), z_axis * 0.14 * fade);
 
 	ALBEDO = col;
 	ALPHA = fade;

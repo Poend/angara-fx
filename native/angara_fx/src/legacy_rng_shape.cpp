@@ -46,11 +46,16 @@ String NBNativeLegacyRNGShape::signature(const String &body) {
 }
 Dictionary NBNativeLegacyRNGShape::inspect(const String &name, const Dictionary &functions,
                                            const Dictionary &env) {
-    if (!name.begins_with("RandomRangeFloat_") && !name.begins_with("RandomRange_"))
+    if (!name.begins_with("RandomRangeFloat_") && !name.begins_with("RandomRange_") &&
+        !name.begins_with("RandomRangeInteger_"))
         return Dictionary();
     Dictionary definition = functions[name];
     String shape = signature(definition["body"]), type;
-    if (shape == SCALAR || shape == "f6903ffde5d0253be400cadcec752945cf532356112f8986065dfeb5955f4a68" ||
+    // UE 5.8 RandomRangeInteger evaluates both rand_int overloads, then
+    // selects the result with GetRandomInfo. Its upper bound is inclusive.
+    if (shape == "3433d9b3c629c79378cfa298e8cc606ae10fc8eca66638a58a60e3854ce87f02")
+        type = "int";
+    else if (shape == SCALAR || shape == "f6903ffde5d0253be400cadcec752945cf532356112f8986065dfeb5955f4a68" ||
         shape == "7a151da5ff0085b87ccae271baaae14a7aa973d8dc8500f6ce74f8acfec7d4ce" ||
         shape == FIXED_SEED_SCALAR)
         type = "float";
@@ -79,7 +84,7 @@ Dictionary NBNativeLegacyRNGShape::inspect(const String &name, const Dictionary 
     if (!nbcompiler::named(mode, {"0", "1"}) || !nbcompiler::named(override_seed, {"true", "false"}))
         return Dictionary();
     // Legacy scalar overloads without this input hardcode false inside the signed helper.
-    if ((type != "float" || shape == SCALAR || shape == FIXED_SEED_SCALAR) && !env.has("In_FixedOverrideSeed"))
+    if (((type != "float" && type != "int") || shape == SCALAR || shape == FIXED_SEED_SCALAR) && !env.has("In_FixedOverrideSeed"))
         return Dictionary();
     String fixed = env.has("In_FixedOverrideSeed") ? argument("In_FixedOverrideSeed") : String("false");
     if (!nbcompiler::named(fixed, {"true", "false"}))
@@ -99,7 +104,7 @@ Dictionary NBNativeLegacyRNGShape::inspect(const String &name, const Dictionary 
         result["override_seed"] = seed.to_int();
     result["fixed"] = fixed == "true";
     result["type"] = type;
-    result["primitive"] = shape == SCALAR ? "rand" : "rand_float";
+    result["primitive"] = type == "int" ? "rand_int" : shape == SCALAR ? "rand" : "rand_float";
     result["map"] = "Context." + map->get_string(1);
     result["range_shape"] = shape;
     result["info_shape"] = info_shape;

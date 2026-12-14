@@ -325,6 +325,18 @@ void NBNativeRNGContract::record_rng(const String &primitive, const Array &args,
         call["seed2_expression"] = seeds[2];
         call["seed3_expression"] = seeds[3];
         String second = seeds[2];
+        // Specialized UE helpers inline the tick seed directly instead of
+        // going through the legacy randomness-mode switch. Require all three
+        // operands from the same particle stage before selecting that path.
+        if (!under_control && !stack.is_empty()) {
+            String entry = stack[0];
+            String map = entry == "SimulateMapSpawn" ? "Context.MapSpawn" :
+                         entry == "SimulateMapUpdate" ? "Context.MapUpdate" : "";
+            if (!map.is_empty() && String(seeds[1]) == map + ".Particles.UniqueID" &&
+                second == map + ".Engine.System.TickCount" &&
+                String(seeds[3]) == map + ".Emitter.RandomSeed")
+                tick_seed = true;
+        }
         if (second.is_valid_int())
             call["call_id"] = second.to_int();
         else if (!second.ends_with(".Emitter.RandomSeed") &&

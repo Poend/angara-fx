@@ -8,6 +8,12 @@
 #include <godot_cpp/core/class_db.hpp>
 namespace godot {
 namespace {
+int64_t emitter_random_seed(const Dictionary &emitter, const Ref<Resource> &source) {
+    if (emitter.has("source_profile_seed"))
+        return int64_t(emitter["source_profile_seed"]);
+    return source.is_valid() ? int64_t(NBNativeValues::input_value(source->get("settings"), "RandomSeed", 0)) : 0;
+}
+
 void copy_field(Dictionary context, const Dictionary &particle, const String &name,
                 const Dictionary &builtins, const Dictionary &extra, bool custom) {
     if (name == "Particles.SpriteRotation")
@@ -77,11 +83,11 @@ Dictionary NBNativeParticleContext::for_particle(Dictionary particle, Dictionary
     result["Emitter.LoopedAge"] = std::fmod(time, duration);
     result["Emitter.Age"] = time;
     result["System.Age"] = time;
+    result["Engine.System.Age"] = time;
     Ref<Resource> source = plan.get("source", Variant());
-    result["Emitter.Determinism"] = source.is_valid() && bool(NBNativeValues::input_value(source->get("settings"), "Determinism", false));
-    result["Emitter.RandomSeed"] =
-        source.is_valid() ? int64_t(NBNativeValues::input_value(source->get("settings"), "RandomSeed", 0))
-                          : 0;
+    result["Emitter.Determinism"] = emitter.has("source_profile_seed") ||
+        (source.is_valid() && bool(NBNativeValues::input_value(source->get("settings"), "Determinism", false)));
+    result["Emitter.RandomSeed"] = emitter_random_seed(emitter, source);
     if (!emitter.has("curl_phases"))
         emitter["curl_phases"] = Dictionary();
     result["_curl_phases"] = emitter["curl_phases"];
@@ -125,7 +131,7 @@ Dictionary NBNativeParticleContext::for_particle(Dictionary particle, Dictionary
                    curves = source_rng["curves"], math = source_rng.get("cpu_math", Dictionary());
         result["source_rng"] = stages["ParticleUpdate"];
         result["source_curves"] = curves["ParticleUpdate"];
-        result["source_seed"] = source_rng["seed"];
+        result["source_seed"] = emitter.get("source_profile_seed", source_rng["seed"]);
         result["source_unique_id"] = particle["id"];
         result["source_cpu_math"] = math.get("ParticleUpdate", Dictionary());
         result["Emitter.LoopedAge"] = double(emitter.get("source_looped_age", 0.));
@@ -188,7 +194,9 @@ Dictionary NBNativeParticleContext::for_emitter(Dictionary emitter, double delta
     result["Emitter.LoopedAge"] = double(emitter.get("source_looped_age", std::fmod(time, duration)));
     result["Emitter.Age"] = double(emitter.get("source_emitter_age", time));
     result["System.Age"] = time;
+    result["Engine.System.Age"] = time;
     result["Emitter.NormalizedLoopAge"] = double(result["Emitter.LoopedAge"]) / duration;
+    result["Emitter.RandomSeed"] = emitter_random_seed(emitter, plan.get("source", Variant()));
     result["Engine.System.TickCount"] = frame.get("tick", 0);
     if (emitter.has("source_instance_seed"))
         result["Engine.Emitter.InstanceSeed"] = emitter["source_instance_seed"];
@@ -237,7 +245,7 @@ void NBNativeParticleContext::assign_emitter(const Ref<Resource> &operation, Dic
             Dictionary extra;
             extra["source_rng"] = stages[stage];
             extra["source_curves"] = curves.get(stage, Dictionary());
-            extra["source_seed"] = source["seed"];
+            extra["source_seed"] = emitter.get("source_profile_seed", source["seed"]);
             extra["source_unique_id"] = 0;
             ctx.merge(extra);
         }

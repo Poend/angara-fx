@@ -64,6 +64,35 @@ void bind(const Array &calls, Array used, Dictionary bindings, const String &key
             int64_t(call.get("components", 0)) == components)
             matches.append(i);
     }
+    if (matches.is_empty() && target.contains(".")) {
+        int dot = target.rfind(".");
+        String target_mod = target.left(dot);
+        String target_pin = target.substr(dot + 1);
+        for (int i = 0; i < calls.size(); ++i) {
+            if (used.has(i))
+                continue;
+            Dictionary call = calls[i];
+            if (int64_t(call.get("components", 0)) != components)
+                continue;
+            Array sem = call.get("semantic_targets", Array());
+            bool matched = false;
+            for (int j = 0; j < sem.size(); ++j) {
+                String s = sem[j];
+                int sdot = s.rfind(".");
+                if (sdot <= 0)
+                    continue;
+                String smod = s.left(sdot);
+                String spin = s.substr(sdot + 1);
+                if (spin == target_pin &&
+                    (target_mod.ends_with("_" + smod) || smod.ends_with("_" + target_mod))) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (matched)
+                matches.append(i);
+        }
+    }
     if (matches.size() != 1 || used.has(matches.is_empty() ? Variant(-1) : matches[0])) {
         errors.append("Missing or ambiguous compiled RNG target: " + target);
         return;
@@ -82,7 +111,7 @@ void bind_intrinsic(const Array &calls, Array used, Dictionary bindings, const S
         if (!helper.is_empty()) {
             bool found = false;
             for (int s = 0; s < stack.size(); ++s)
-                if (String(stack[s]).begins_with(helper))
+                if (String(stack[s]).begins_with(helper) || (helper == "RandomUnitVector_" && String(stack[s]).begins_with("CalculateRandomUnitVector_")))
                     found = true;
             if (!found)
                 continue;
@@ -127,6 +156,9 @@ void bind_curl(const Array &calls, Array used, Dictionary bindings, const Ref<Re
     }
     call["verified_seed1_constant"] = int64_t(seed);
     call["verified_seed2_constant"] = randomized ? emitter_seed : 0;
+    // Authored seed is only a fallback. Comparison profiles override the
+    // emitter uniform without changing this compiled module's seed1/seed3.
+    call["verified_seed2_emitter"] = randomized;
     call["verified_seed3_constant"] = 0;
 }
 void bind_orientation(const Array &calls, Array used, Dictionary bindings, const Ref<Resource> &op,
@@ -136,6 +168,16 @@ void bind_orientation(const Array &calls, Array used, Dictionary bindings, const
     if (!bindings.has(key + "/0"))
         return;
     Dictionary call = bindings[key + "/0"];
+    // SimulationDefaults on an unseeded GPU emitter lowers to rand(float3).
+    // Its seed comes from the lane, dispatch and call ordinal, never Seed3.
+    if (equal(call.get("random_mode", ""), String("unseeded")) &&
+        equal(call.get("primitive", ""), String("rand")) &&
+        int64_t(call.get("unseeded_call_index", 0)) > 0 &&
+        int64_t(call.get("unseeded_draw_count", 0)) == 1) {
+        bindings.erase(key + "/0");
+        bindings[key] = call;
+        return;
+    }
     String expression = String(call.get("seed3_expression", "")).strip_edges();
     Variant seed = Compiler::input(op, "RandomSeed", 1);
     if (!expression.is_valid_int() || !signed32(seed) || expression.to_int() != int64_t(seed)) {

@@ -1,6 +1,9 @@
-"""Regenerate Angara's periodic curl fields from analytic plane waves (Python 3)."""
+"""Verify baked Niagara curl fields or generate separate analytic fixtures."""
 import argparse
 import math
+import hashlib
+from array import array
+import sys
 from pathlib import Path
 
 OUTPUT = Path(__file__).resolve().parents[1] / "addons/angara_fx/data/vector_fields"
@@ -50,17 +53,36 @@ vectors_xyz = PackedFloat32Array('''
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="verify the checked-in text resources")
+    parser.add_argument("--output-dir", type=Path, help="write synthetic analytic fixtures here")
     args = parser.parse_args()
-    if not args.check:
-        OUTPUT.mkdir(parents=True, exist_ok=True)
+    if not args.check and (not args.output_dir or args.output_dir.resolve() == OUTPUT.resolve()):
+        parser.error("choose --check or a separate --output-dir for analytic fixtures")
+    # SHA-256 of little-endian float32 XYZ triples decoded from the UE 5.8
+    # TilingCurl uassets' float16 RGBA bulk data, in voxel storage order.
+    reference = {
+        16: "907961faa830f34ff496637837b760b60b352de159e82742de532eb17a109594",
+        32: "c91e5c5208148b80ceb8b03d6cb2b52f83dfcce50ca01968d56802a645e2097f",
+        64: "f5dcdc77bb0ca81c37886af2a6b86c59d6e628f47cc32614871618fd96e477e6",
+    }
     for size in (16, 32, 64):
-        path = OUTPUT / f"TilingCurl{size}.tres"
-        expected = resource(size)
         if args.check:
-            if path.read_text(encoding="utf-8") != expected:
-                raise SystemExit(f"Field differs from generator: {path}")
+            path = OUTPUT / f"TilingCurl{size}.tres"
+            text = path.read_text(encoding="utf-8")
+            raw = text.split("vectors_xyz = PackedFloat32Array(", 1)[1].split(")", 1)[0]
+            values = array("f", map(float, raw.split(",")))
+            if sys.byteorder != "little":
+                values.byteswap()
+            if len(values) != size ** 3 * 3 or hashlib.sha256(values).hexdigest() != reference[size]:
+                raise SystemExit(f"Voxel data differs from the UE source field: {path}")
+            for field in (f"size = Vector3i({size}, {size}, {size})",
+                          "bounds_min = PackedFloat64Array(-500, -500, 0)",
+                          "bounds_max = PackedFloat64Array(500, 500, 1000)"):
+                if field not in text.splitlines():
+                    raise SystemExit(f"Field metadata mismatch in {path}: {field}")
         else:
-            path.write_bytes(expected.encode("utf-8"))
+            args.output_dir.mkdir(parents=True, exist_ok=True)
+            path = args.output_dir / f"TilingCurl{size}.tres"
+            path.write_bytes(resource(size).encode("utf-8"))
         print(f"{size}^3: {path.name}")
 
 

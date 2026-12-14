@@ -1,9 +1,33 @@
 #include "material_compiler.h"
 #include "material_shader_text.h"
 namespace godot::nbmaterial {
+namespace {
+bool is_id_char(char32_t c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+bool has_ident(const String &src, const String &name) {
+    int64_t pos = 0, len = src.length(), nlen = name.length();
+    while (pos <= len - nlen) {
+        int64_t hit = src.find(name, pos);
+        if (hit < 0)
+            return false;
+        bool left_ok = (hit == 0) || !is_id_char(src[hit - 1]);
+        bool right_ok = (hit + nlen == len) || !is_id_char(src[hit + nlen]);
+        if (left_ok && right_ok)
+            return true;
+        pos = hit + 1;
+    }
+    return false;
+}
+} // namespace
 Dictionary Context::shader_support() {
     TypedArray<String> header, vertex;
     bool batch = bool(options.get("batch", false));
+    bool prune = bool(options.get("_prune_varyings", false));
+    String frag_refs = prune ? text(options, "_frag_refs") : String();
+    String vert_refs = prune ? text(options, "_vert_refs") : String();
+    auto in_frag = [&](const String &id) { return !prune || has_ident(frag_refs, id); };
+    auto in_vert = [&](const String &id) { return !prune || has_ident(frag_refs, id) || has_ident(vert_refs, id); };
     if (features.has("blackbody"))
         header.append(shader_text::blackbody);
     if (features.has("native_unlit_color_limit"))
@@ -23,46 +47,140 @@ Dictionary Context::shader_support() {
         if (batch)
             header.append("#define NB_PARTICLE_CONTEXT_FROM_GEOMETRY");
         header.append(shader_text::particle_include);
-        header.append(shader_text::dynamic_uniforms);
-        for (int i = 1; i < 4; ++i)
-            header.append("varying vec4 nb_dynamic_values" + String::num_int64(i) + ";");
-        header.append(batch ? "varying vec4 nb_particle_color;" : "uniform int nb_renderer_kind = 0;\nuniform int nb_instance_id_modulo = 0;");
-        header.append(shader_text::sprite_uv);
+        header.append("uniform bool nb_use_vertex_custom = false;");
+        if (in_frag("nb_dynamic_values"))
+            header.append("varying vec4 nb_dynamic_values;");
+        for (int i = 1; i < 4; ++i) {
+            String dname = "nb_dynamic_values" + String::num_int64(i);
+            if (in_frag(dname))
+                header.append("varying vec4 " + dname + ";");
+        }
+        bool batch_pc_frag = batch && in_frag("nb_particle_color");
+        if (batch) {
+            if (batch_pc_frag)
+                header.append("varying vec4 nb_particle_color;");
+        } else {
+            header.append("uniform int nb_renderer_kind = 0;\nuniform int nb_instance_id_modulo = 0;");
+        }
+        // NiagaraSpriteVertexFactory computes the SubUV frame at each vertex.
+        // Preserve its fractional blend weight too, without another interpolator.
+        const String frame = batch ? "nb_subimage_size.z" : "nb_attributes.x";
+        header.append(String(shader_text::sprite_uv).replace("nb_attributes.x", frame));
         if (features.has("particle_subuv")) {
-            header.append(shader_text::source_subuv);
-            header.append(shader_text::subuv_lerp);
+            header.append(String(shader_text::source_subuv).replace("nb_attributes.x", frame));
+            header.append(String(shader_text::subuv_lerp).replace("nb_attributes.x", frame));
         }
         if (!batch)
             vertex.append("int nb_inst_id = (nb_instance_id_modulo > 0) ? (INSTANCE_ID % nb_instance_id_modulo) : INSTANCE_ID;");
         vertex.append(batch ? "nb_attributes = nb_read_attributes(int(CUSTOM1.y));"
                             : "nb_attributes = nb_read_attributes(nb_inst_id);");
-        vertex.append(batch ? "nb_dynamic_values = CUSTOM0;"
-                            : "nb_dynamic_values = nb_use_vertex_custom ? CUSTOM0 : INSTANCE_CUSTOM;");
+        if (batch)
+            vertex.append("nb_subimage_size.z = nb_attributes.x;");
+        if (in_vert("nb_dynamic_values")) {
+            String prefix = in_frag("nb_dynamic_values") ? String() : String("vec4 ");
+            vertex.append(prefix + (batch ? "nb_dynamic_values = CUSTOM0;"
+                                          : "nb_dynamic_values = nb_use_vertex_custom ? CUSTOM0 : INSTANCE_CUSTOM;"));
+        }
         for (int i = 1; i < 4; ++i) {
             String field = String::num_int64(i);
-            vertex.append("nb_dynamic_values" + field + " = " +
+            String dname = "nb_dynamic_values" + field;
+            if (!in_vert(dname))
+                continue;
+            String prefix = in_frag(dname) ? String() : String("vec4 ");
+            vertex.append(prefix + dname + " = " +
                           (batch ? "nb_read_attribute_record(int(CUSTOM1.y)," + field + ")"
                                  : "(nb_use_vertex_custom ? CUSTOM" + field +
                                        " : nb_read_attribute_record(nb_inst_id," + field + "))") +
                           ";");
         }
         if (batch) {
-            vertex.append(shader_text::particle_color_read);
+            vertex.append(String(batch_pc_frag ? "" : "vec4 ") + String(shader_text::particle_color_read));
             vertex.append(shader_text::particle_color_assign);
         } else {
             uniforms["nb_vertex_colors_enabled"] = false;
             header.append(shader_text::vertex_color_include);
             vertex.append(shader_text::vertex_color_assign);
+            if (features.has("particle_color") && in_vert("nb_particle_color")) {
+                bool pc_frag = in_frag("nb_particle_color");
+                if (pc_frag)
+                    header.append("varying vec4 nb_particle_color;");
+                // Ribbons carry signed/HDR ParticleColor via float vertex-color texture;
+                // MultiMesh Sprite/Mesh carries signed/HDR ParticleColor in attribute record 5 (stride >= 6).
+                vertex.append(
+                    String(pc_frag ? "" : "vec4 ") +
+                    "nb_particle_color = (nb_renderer_kind == 2 && nb_vertex_colors_enabled) ? COLOR : "
+                    "((nb_particle_attributes_enabled && nb_particle_attribute_stride > 5) ? "
+                    "nb_read_attribute_record(nb_inst_id, 5) : COLOR);");
+            }
+        }
+        if (features.has("uv1_fallback")) {
+            uniforms["nb_uv1_fallback_to_uv0"] = false;
+            header.append("uniform bool nb_uv1_fallback_to_uv0 = false;");
+        }
+        if (features.has("extra_uv")) {
+            uniforms["nb_extra_uv_enabled"] = false;
+            uniforms["nb_extra_uv_channels"] = 0;
+            header.append(shader_text::extra_uv_header);
+            // Pack any fragment-used extra UVs in pairs into shared varying vec4s; demote vertex-only extra UVs to locals.
+            int frag_pack_count = 0;
+            for (int ch = 2; ch <= 7; ++ch) {
+                String cstr = String::num_int64(ch);
+                String uname = "nb_extra_uv_" + cstr;
+                if (!features.has("extra_uv_" + cstr) || !in_vert(uname))
+                    continue;
+                String rhs = "(nb_extra_uv_enabled && " + String::num_int64(ch - 2) +
+                             " < nb_extra_uv_channels) ? nb_read_extra_uv(VERTEX_ID, " + cstr +
+                             ") : (nb_uv1_fallback_to_uv0 ? UV : UV2)";
+                if (in_frag(uname)) {
+                    int pack_idx = frag_pack_count / 2;
+                    bool second = (frag_pack_count % 2) == 1;
+                    String pname = "nb_extra_uv_pack_" + String::num_int64(pack_idx);
+                    if (!second) {
+                        header.append("varying vec4 " + pname + ";");
+                        vertex.append(pname + " = vec4(0.0);");
+                    }
+                    String lane = second ? ".zw" : ".xy";
+                    header.append("#define " + uname + " " + pname + lane);
+                    vertex.append(pname + lane + " = " + rhs + ";");
+                    ++frag_pack_count;
+                } else {
+                    vertex.append("vec2 " + uname + " = " + rhs + ";");
+                }
+            }
+        }
+        bool pir_vert = features.has("per_instance_random") && in_vert("nb_per_instance_random");
+        bool pir_frag = pir_vert && in_frag("nb_per_instance_random");
+        bool rt_vert_pre = features.has("particle_relative_time") && in_vert("nb_particle_relative_time");
+        bool rt_frag_pre = rt_vert_pre && in_frag("nb_particle_relative_time");
+        bool pack_scalars = pir_frag && rt_frag_pre;
+        if (pack_scalars) {
+            header.append("varying vec2 nb_particle_scalars;");
+            header.append("#define nb_per_instance_random nb_particle_scalars.x");
+            header.append("#define nb_particle_relative_time nb_particle_scalars.y");
+        }
+        if (pir_vert) {
+            if (pir_frag && !pack_scalars)
+                header.append("varying float nb_per_instance_random;");
+            vertex.append(
+                String(pir_frag ? "" : "float ") +
+                "nb_per_instance_random = nb_particle_attributes_enabled ? fract(abs(nb_attributes.y)) : "
+                "fract(sin(float(INSTANCE_ID) * 12.9898 + 78.233) * 43758.5453);");
         }
     }
-    if (features.has("particle_relative_time")) {
+    if (features.has("particle_relative_time") && in_vert("nb_particle_relative_time")) {
         int record = batch ? 9 : 4;
         uniforms["nb_particle_relative_time_record"] = record;
-        header.append(String(shader_text::relative_time_header).replace("%d", String::num_int64(record)));
+        bool rt_frag = in_frag("nb_particle_relative_time");
+        bool pack_scalars = features.has("particle") && features.has("per_instance_random") &&
+                            in_vert("nb_per_instance_random") && in_frag("nb_per_instance_random") && rt_frag;
+        if (rt_frag && !pack_scalars)
+            header.append(String(shader_text::relative_time_header).replace("%d", String::num_int64(record)));
+        else
+            header.append("uniform int nb_particle_relative_time_record = " + String::num_int64(record) + ";");
         String index = batch ? "int(CUSTOM1.y)"
                              : (features.has("particle") ? "(nb_renderer_kind == 2 ? VERTEX_ID : nb_inst_id)"
                                                          : "(nb_renderer_kind == 2 ? VERTEX_ID : INSTANCE_ID)");
-        vertex.append(String(shader_text::relative_time_vertex).replace("%s", index));
+        vertex.append(String(rt_frag ? "" : "float ") + String(shader_text::relative_time_vertex).replace("%s", index));
     }
     if (batch && features.has("instance_transform"))
         vertex.append(shader_text::geometry_transform);
@@ -84,12 +202,24 @@ Dictionary Context::shader_support() {
     }
     if (features.has("world")) {
         header.append(shader_text::world_helpers);
-        vertex.append(shader_text::world_position_vertex);
-        vertex.append(shader_text::world_normal_vertex);
+        if (in_vert("nb_original_world_position")) {
+            bool wp_frag = in_frag("nb_original_world_position");
+            if (wp_frag)
+                header.append("varying vec3 nb_original_world_position;");
+            vertex.append(String(wp_frag ? "" : "vec3 ") + String(shader_text::world_position_vertex));
+        }
+        if (in_vert("nb_original_world_normal")) {
+            bool wn_frag = in_frag("nb_original_world_normal");
+            if (wn_frag)
+                header.append("varying vec3 nb_original_world_normal;");
+            vertex.append(String(wn_frag ? "" : "vec3 ") + String(shader_text::world_normal_vertex));
+        }
     }
-    if (features.has("local_position")) {
-        header.append("varying vec3 nb_local_position;");
-        vertex.append("nb_local_position = VERTEX;");
+    if (features.has("local_position") && in_vert("nb_local_position")) {
+        bool lp_frag = in_frag("nb_local_position");
+        if (lp_frag)
+            header.append("varying vec3 nb_local_position;");
+        vertex.append(String(lp_frag ? "" : "vec3 ") + "nb_local_position = VERTEX;");
     }
     if (features.has("fragment_world_to_local") || features.has("fragment_local_to_world")) {
         bool forward = features.has("fragment_local_to_world");
@@ -109,11 +239,46 @@ Dictionary Context::shader_support() {
             header.append("#define nb_instance_local_to_world nb_instance_matrix()");
     }
     if (features.has("tangent_frame")) {
-        header.append(shader_text::tangent_header);
-        vertex.append(shader_text::tangent_vertex);
-        vertex.append(shader_text::binormal_vertex);
-        vertex.append(shader_text::normal_vertex);
-        vertex.append(shader_text::sprite_tangent_sign);
+        bool need_tan = in_vert("nb_view_tangent");
+        bool need_bin = in_vert("nb_view_binormal");
+        bool need_nrm = in_vert("nb_view_normal");
+        bool tan_frag = in_frag("nb_view_tangent");
+        bool bin_frag = in_frag("nb_view_binormal");
+        bool nrm_frag = in_frag("nb_view_normal");
+        if (bin_frag) {
+            // Reconstruct view binormal in fragment from packed tangent (xyz + handedness sign in w) and view normal.
+            // Saves one vec3 varying slot while preserving exact handedness for meshes, ribbons, and flipped sprites.
+            header.append("varying vec4 nb_view_tangent_packed;");
+            header.append("varying vec3 nb_view_normal;");
+            header.append("vec3 nb_reconstruct_binormal(vec3 n, vec4 t_sign) { "
+                          "vec3 c = cross(n, t_sign.xyz); float l2 = dot(c, c); "
+                          "return (l2 > 1e-12 ? c * inversesqrt(l2) : vec3(0.0, 1.0, 0.0)) * t_sign.w; }");
+            header.append("#define nb_view_tangent nb_view_tangent_packed.xyz");
+            // MaterialTemplate.ush AssembleTangentToWorld preserves the lengths
+            // of interpolated mesh basis vectors until the final normal transform.
+            header.append("#define nb_view_binormal (nb_renderer_kind == 3 ? "
+                          "cross(nb_view_normal, nb_view_tangent_packed.xyz) * nb_view_tangent_packed.w : "
+                          "nb_reconstruct_binormal(nb_view_normal, nb_view_tangent_packed))");
+            vertex.append("vec3 nb_vt = normalize((MODELVIEW_MATRIX * vec4(TANGENT,0.0)).xyz);");
+            vertex.append("vec3 nb_vb = normalize((MODELVIEW_MATRIX * vec4(BINORMAL,0.0)).xyz);");
+            vertex.append("nb_view_normal = normalize(MODELVIEW_NORMAL_MATRIX * NORMAL);");
+            vertex.append("if (nb_renderer_kind == 1) { nb_vt *= nb_attributes.z < 0.0 ? -1.0 : 1.0; "
+                          "nb_vb *= nb_attributes.w < 0.0 ? 1.0 : -1.0; }");
+            vertex.append("float nb_vb_sign = dot(cross(nb_view_normal, nb_vt), nb_vb) < 0.0 ? -1.0 : 1.0;");
+            // NiagaraMeshVertexFactory.ush CalculateTangentToLocal reconstructs
+            // X from Y and Z before interpolation. The two determinant signs
+            // cancel here. Keep the original sign for the pixel basis.
+            vertex.append("nb_view_tangent_packed = vec4(nb_renderer_kind == 3 ? "
+                          "cross(cross(nb_view_normal, nb_vt), nb_view_normal) : nb_vt, nb_vb_sign);");
+        } else {
+            if (need_tan && tan_frag) header.append("varying vec3 nb_view_tangent;");
+            if (need_nrm && nrm_frag) header.append("varying vec3 nb_view_normal;");
+            if (need_tan) vertex.append(String(tan_frag ? "" : "vec3 ") + String(shader_text::tangent_vertex));
+            if (need_bin) vertex.append(String("vec3 ") + String(shader_text::binormal_vertex));
+            if (need_nrm) vertex.append(String(nrm_frag ? "" : "vec3 ") + String(shader_text::normal_vertex));
+            if (need_tan && need_bin)
+                vertex.append(shader_text::sprite_tangent_sign);
+        }
     }
     if (features.has("bounds")) {
         uniforms["nb_mesh_bounds_min"] = Vector3();
@@ -123,6 +288,14 @@ Dictionary Context::shader_support() {
     if (features.has("object_position")) {
         uniforms["nb_object_world_center"] = Vector3();
         header.append("uniform vec3 nb_object_world_center = vec3(0.0);");
+    }
+    if (features.has("decal_color")) {
+        uniforms["nb_decal_color"] = Color(1.0, 1.0, 1.0, 1.0);
+        header.append("uniform vec4 nb_decal_color = vec4(1.0, 1.0, 1.0, 1.0);");
+    }
+    if (features.has("decal_lifetime_opacity")) {
+        uniforms["nb_decal_lifetime_opacity"] = 1.0;
+        header.append("uniform float nb_decal_lifetime_opacity = 1.0;");
     }
     if (features.has("normal_decode"))
         header.append(shader_text::normal_decode);
@@ -154,6 +327,19 @@ Dictionary Context::shader_support() {
                               join(parts, ",") + "); }");
             }
         }
+    if (features.has("fmod")) {
+        header.append(shader_text::fmod_helper);
+        for (int width = 2; width < 5; ++width) {
+            TypedArray<String> parts;
+            for (int index = 0; index < width; ++index) {
+                String field = String("xyzw").substr(index, 1);
+                parts.append("nb_fmod(x." + field + ",y." + field + ")");
+            }
+            String w = String::num_int64(width);
+            header.append("vec" + w + " nb_fmod(vec" + w + " x,vec" + w + " y) { return vec" + w + "(" +
+                          join(parts, ",") + "); }");
+        }
+    }
     if (features.has("rotate_axis"))
         header.append(shader_text::rotate_axis);
     if (features.has("pseudorandom"))
@@ -161,6 +347,8 @@ Dictionary Context::shader_support() {
     if (features.has("pno")) {
         uniforms["nb_deferred_refraction"] = false;
         header.append(shader_text::refraction);
+    } else if (features.has("scene_color_direct")) {
+        header.append(shader_text::scene_texture);
     }
     if (features.has("depth")) {
         header.append(shader_text::depth_sampler);

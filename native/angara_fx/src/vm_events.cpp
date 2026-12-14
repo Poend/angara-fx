@@ -18,6 +18,13 @@ void NBNativeVMEvents::begin_frame() {
     previous = current;
     current = Dictionary();
 }
+// NiagaraEmitterInstanceImpl::Tick exits before BeginSimulate on the
+// event datasets for an inactive CPU source with no particles. The last
+// published buffer remains readable until HandleCompletion resets it.
+void NBNativeVMEvents::retain_inactive(const String &source) {
+    if (previous.has(source) && !current.has(source))
+        current[source] = previous[source];
+}
 Dictionary NBNativeVMEvents::read(const String &receiver, const Dictionary &settings) const {
     String source = settings.get("source_emitter", ""), event = settings.get("source_event", "");
     Dictionary empty_data;

@@ -6,6 +6,12 @@ namespace godot::nbmaterial {
 String text(const Dictionary &d, const String &key, const String &fallback) {
     return Variant(d.get(key, fallback)).stringify();
 }
+String shading_model(const Dictionary &properties) {
+    Variant model = properties.get("ShadingModel", Variant());
+    if (model.get_type() == Variant::NIL || String(model).is_empty())
+        return "MSM_DefaultLit";
+    return String(model);
+}
 String code(const Dictionary &value) {
     return text(value, "code");
 }
@@ -105,7 +111,7 @@ bool Context::same_expression(const Dictionary &a, const Dictionary &b) {
 int Context::common(const Dictionary &a, const Dictionary &b) {
     int x = width(a), y = width(b);
     if (x != y && x != 1 && y != 1)
-        error("arithmetic_dimensions", "Arithmetic vector dimensions differ.");
+        require("implicit_vector_width_coercion:" + String::num_int64(x) + "_vs_" + String::num_int64(y));
     return MAX(x, y);
 }
 Dictionary Context::fold_binary(const String &op, const Dictionary &a, const Dictionary &b, int channels) {
@@ -131,6 +137,8 @@ Dictionary Context::fold_binary(const String &op, const Dictionary &a, const Dic
                          : (denominator_zero
                                 ? left / float32(0.00001)
                                 : (right != 0 ? left / right : std::numeric_limits<double>::infinity()));
+        else if (op == "Fmod")
+            result = right != 0.0 ? std::fmod(left, right) : 0.0;
         else if (op == "Min")
             result = MIN(left, right);
         else if (op == "Max")
@@ -139,7 +147,7 @@ Dictionary Context::fold_binary(const String &op, const Dictionary &a, const Dic
     }
     return constant(values);
 }
-Dictionary Context::cast(const Dictionary &value, int channels) {
+Dictionary Context::cast(const Dictionary &value, int channels, double pad) {
     int size = width(value);
     if (size == channels)
         return value;
@@ -155,6 +163,21 @@ Dictionary Context::cast(const Dictionary &value, int channels) {
         for (int i = 0; i < channels; ++i)
             mask.append(i);
         return swizzle(value, mask);
+    }
+    if (size > 1 && channels > size && channels <= 4) {
+        // Match UE FHLSLMaterialTranslator::CoerceParameter vector widening (zero-pad extra lanes).
+        if (value.has("constant")) {
+            Array vals = literal_values(value, size);
+            for (int i = size; i < channels; ++i)
+                vals.append(float32(pad));
+            return constant(vals);
+        }
+        String padded = code(value);
+        for (int i = size; i < channels; ++i)
+            padded += ", " + number(pad);
+        Dictionary result = expression(type(channels) + "(" + padded + ")", channels);
+        result["uniform"] = is_uniform(value);
+        return result;
     }
     error("cast_dimensions",
           "Vector widening requires an explicit source operation: " + String::num_int64(size) + " -> " +
@@ -265,11 +288,19 @@ Dictionary Context::parameter(const String &kind, const String &name, const Vari
     return expression(uniform, channels);
 }
 String Context::uv(int index) {
-    if (index != 0 && index != 1)
-        error("uv_channel", "Only UV0 and UV1 are available.");
+    if (index < 0 || index > 7)
+        error("uv_channel", "Only UV0..UV7 are available.");
     require("uv_channel_" + String::num_int64(index));
     feature("particle");
+    if (index >= 1)
+        feature("uv1_fallback");
+    if (index >= 2) {
+        feature("extra_uv");
+        feature("extra_uv_" + String::num_int64(index));
+        return "(nb_renderer_kind == 1 ? nb_source_sprite_uv(UV, " + String::num_int64(index) +
+               ") : nb_extra_uv_" + String::num_int64(index) + ")";
+    }
     return "(nb_renderer_kind == 1 ? nb_source_sprite_uv(UV, " + String::num_int64(index) +
-           ") : " + (index == 0 ? String("UV") : String("UV2")) + ")";
+           ") : " + (index == 0 ? String("UV") : String("(nb_uv1_fallback_to_uv0 ? UV : UV2)")) + ")";
 }
 } // namespace godot::nbmaterial

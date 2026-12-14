@@ -175,6 +175,18 @@ Ref<Resource> NBNativeMaterialGraphLoader::load_graph(const String &manifest_pat
             continue;
         }
         graph->set("custom_shader_functions", material.get("custom_shader_functions", Dictionary()));
+        Variant mat_props_v = material.get("material_properties", Variant());
+        if (mat_props_v.get_type() == Variant::DICTIONARY && !Dictionary(mat_props_v).is_empty()) {
+            Dictionary mp = property(graph, "material_properties");
+            mp.merge(Dictionary(mat_props_v), true);
+            graph->set("material_properties", mp);
+        }
+        Variant source_pins_v = material.get("source_pins", Variant());
+        if (source_pins_v.get_type() == Variant::DICTIONARY && !Dictionary(source_pins_v).is_empty()) {
+            Dictionary mp = property(graph, "material_properties");
+            mp["_source_pins"] = Dictionary(source_pins_v).duplicate(true);
+            graph->set("material_properties", mp);
+        }
         Dictionary exported = material.get("parameters", Dictionary());
         for (int64_t j = 0; j < kinds.size(); ++j) {
             Variant value = exported.get(kinds[j], Variant());

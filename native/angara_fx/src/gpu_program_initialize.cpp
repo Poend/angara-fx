@@ -129,6 +129,15 @@ String Builder::initialize() {
         code += cat({"p.rotation=(", input("SpriteRotationAngle", 0.0), ")*6.28318530718;\n"});
     else if (rotation != "Unset")
         return unsupported("sprite rotation mode");
+    if (mode("RibbonWidthMode", "Unset") == "DirectSet")
+        code += cat({"p.attributes[", integer(Dictionary(attribute_rows["Particles.RibbonWidth"])["slot"]),
+                     "]=vec4(", input("RibbonWidth", 5.0), ",0.0,0.0,0.0);\n"});
+    if (named(mode("RibbonFacingMode", "Unset"), {"DirectSet", "Custom"})) {
+        String key = operation->call("get_input", "RibbonFacingVector", Variant()).get_type() == Variant::NIL
+                         ? "RibbonFacing" : "RibbonFacingVector";
+        code += cat({"p.attributes[", integer(Dictionary(attribute_rows["Particles.RibbonFacing"])["slot"]),
+                     "]=vec4(", input(key, Array::make(0, 0, 1), "vec3"), ",0.0);\n"});
+    }
     if (flag("WriteMaterialRandom", false))
         code += cat({"p.material_random=", intrinsic("MaterialRandom", {"0.0", "1.0"}, "float"), ";"});
     return code;

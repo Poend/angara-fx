@@ -18,7 +18,7 @@ struct NBGeometryRecord {
           dynamic3 = Color(0, 0, 0, 0), attributes = Color(0, 0, 1, 1);
     double relative_time = 0.;
     int64_t context_slot = 0;
-    PackedFloat32Array relative_times;
+    PackedFloat32Array relative_times, material_randoms;
     String error;
 };
 struct NBGeometryPacket {

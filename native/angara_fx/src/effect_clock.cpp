@@ -10,6 +10,7 @@
 #include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/node3d.hpp>
 #include <godot_cpp/classes/script.hpp>
+#include <godot_cpp/classes/shader_material.hpp>
 #include <godot_cpp/classes/viewport.hpp>
 #include <godot_cpp/classes/worker_thread_pool.hpp>
 #include <godot_cpp/core/object.hpp>
@@ -80,7 +81,10 @@ void NBNativeEffectController::advance(Node3D *player, double seconds, const Ref
         Array emitters = player->get("_emitters");
         for (int n = 0; n < emitters.size(); ++n) {
             Dictionary emitter = emitters[n];
-            if (!emitter.has("native_vm") && !emitter.has("gpu")) {
+            Dictionary em_plan = emitter.get("plan", Dictionary());
+            if ((!emitter.has("native_vm") && !emitter.has("gpu")) ||
+                bool(em_plan.get("vm_authored_spawn", false)) ||
+                bool(em_plan.get("vm_authored_update", false))) {
                 needs_runtime_ops = true;
                 break;
             }
@@ -97,6 +101,7 @@ void NBNativeEffectController::advance(Node3D *player, double seconds, const Ref
         player->call("_refresh_curve_parameters");
     bool variable = player->get("_source_variable_tick");
     double step_delta = variable ? double(float(seconds)) : double(player->get("_run_step"));
+    const double acc_before = double(player->get("_accumulator"));
     Object *clock = player->get("_source_clock");
     int64_t steps;
     if (clock)
@@ -152,10 +157,163 @@ void NBNativeEffectController::advance(Node3D *player, double seconds, const Ref
     if (steps > 0)
         player->set("_source_transform", target);
     mark("clock_after_step");
+    // Invalidate cached material time and resolve the newly presented frame's world time
+    // before renderer/composite sync (preserving _nb_material_time_override, pause, seek).
+    double presented_time = double(player->get("simulation_time"));
+    {
+        Object *cur_clock = player->get("_source_clock");
+        if (cur_clock)
+            presented_time = std::max(presented_time, double(cur_clock->get("engine_age")));
+        if (player->has_meta("_nb_material_time_override")) {
+            Variant mt_ov = player->get_meta("_nb_material_time_override");
+            if (mt_ov.get_type() == Variant::FLOAT || mt_ov.get_type() == Variant::INT)
+                presented_time = double(mt_ov);
+        }
+        auto &pst_time = NBPlayerStateStore::get(player);
+        pst_time.has_resolved_material_time = false;
+        pst_time.resolved_material_time = presented_time;
+        pst_time.has_resolved_material_time = true;
+    }
     const auto *pstate_adv = NBPlayerStateStore::find(player);
-    if (!pstate_adv || !pstate_adv->skip_render_sync)
+    if (!pstate_adv || !pstate_adv->skip_render_sync) {
         player->call("_sync_renderers");
+    } else if (revision.is_null() || revision->last_synced_material_time != presented_time) {
+        // Even when early/render sync is skipped (e.g. stationary camera batching),
+        // push the updated presented world time to existing composite & renderer materials
+        // so WPO and fragment shaders evaluate at the exact presented frame time.
+        Array ems = player->get("_emitters");
+        for (int ei = 0; ei < ems.size(); ++ei) {
+            Dictionary em = ems[ei];
+            Array rds = em.get("renderers", Array());
+            for (int ri = 0; ri < rds.size(); ++ri) {
+                Dictionary rd = rds[ri];
+                Array mats = rd.get("materials", Array());
+                for (int mi = 0; mi < mats.size(); ++mi) {
+                    Ref<ShaderMaterial> sm = mats[mi];
+                    if (sm.is_valid() && sm->get_shader_parameter("simulation_time").get_type() != Variant::NIL)
+                        sm->set_shader_parameter("simulation_time", presented_time);
+                }
+            }
+        }
+        if (revision.is_valid())
+            revision->last_synced_material_time = presented_time;
+    }
     mark("renderers");
+    // Record clock & first spawn / submit / visible tick handoff telemetry for start-frame parity diagnostics.
+    {
+        const bool render_submitted = (!pstate_adv || !pstate_adv->skip_render_sync);
+        int64_t live_particles = 0;
+        int64_t visible_submitted_particles = 0;
+        TypedArray<Dictionary> emitter_snapshots;
+        Array ems_count = player->get("_emitters");
+        for (int ei = 0; ei < ems_count.size(); ++ei) {
+            if (ems_count[ei].get_type() == Variant::DICTIONARY) {
+                Dictionary emd = ems_count[ei];
+                const int64_t em_cnt = NBNativeParticleView::particle_count(emd);
+                live_particles += em_cnt;
+                Dictionary plan = emd.get("plan", Dictionary());
+                Ref<Resource> esrc = plan.get("source", Variant());
+                const bool enabled = esrc.is_null() || bool(esrc->get("enabled"));
+                if (render_submitted && em_cnt > 0) {
+                    Array rds = emd.get("renderers", Array());
+                    if (enabled && !rds.is_empty())
+                        visible_submitted_particles += em_cnt;
+                }
+                Dictionary snap;
+                snap["emitter"] = esrc.is_valid() ? esrc->get("display_name") : Variant("");
+                snap["count"] = em_cnt;
+                if (em_cnt > 0) {
+                    int64_t min_id = INT64_MAX, max_id = INT64_MIN;
+                    double min_age = 1e30, max_age = -1e30;
+                    bool has_id = false, has_age = false;
+                    Ref<NBNativeParticleView> pv = NBNativeParticleView::for_emitter(emd);
+                    if (pv.is_valid() && pv->get_errors().is_empty() && pv->get_count() > 0) {
+                        const int64_t id_h = pv->field_handle("id");
+                        const int64_t age_h = pv->field_handle("age");
+                        const int64_t n = pv->get_count();
+                        for (int64_t pi = 0; pi < n; ++pi) {
+                            if (id_h >= 0) {
+                                int64_t pid = int64_t(pv->read(id_h, pi));
+                                min_id = std::min(min_id, pid);
+                                max_id = std::max(max_id, pid);
+                                has_id = true;
+                            }
+                            if (age_h >= 0) {
+                                double pa = double(pv->read(age_h, pi));
+                                min_age = std::min(min_age, pa);
+                                max_age = std::max(max_age, pa);
+                                has_age = true;
+                            }
+                        }
+                    } else if (emd.has("particles") && emd["particles"].get_type() == Variant::ARRAY) {
+                        Array pts = emd["particles"];
+                        for (int64_t pi = 0; pi < pts.size(); ++pi) {
+                            if (pts[pi].get_type() != Variant::DICTIONARY)
+                                continue;
+                            Dictionary pt = pts[pi];
+                            if (pt.has("id")) {
+                                int64_t pid = int64_t(pt["id"]);
+                                min_id = std::min(min_id, pid);
+                                max_id = std::max(max_id, pid);
+                                has_id = true;
+                            }
+                            if (pt.has("age") || pt.has("normalized_age")) {
+                                double pa = double(pt.get("age", pt.get("normalized_age", 0.0)));
+                                min_age = std::min(min_age, pa);
+                                max_age = std::max(max_age, pa);
+                                has_age = true;
+                            }
+                        }
+                    }
+                    if (has_id) {
+                        snap["min_id"] = min_id;
+                        snap["max_id"] = max_id;
+                    }
+                    if (has_age) {
+                        snap["min_age"] = min_age;
+                        snap["max_age"] = max_age;
+                    }
+                }
+                emitter_snapshots.append(snap);
+            }
+        }
+        Dictionary ctrace = player->has_meta("_nb_clock_trace") ? Dictionary(player->get_meta("_nb_clock_trace")) : Dictionary();
+        const int64_t cur_tick = int64_t(player->get("_tick"));
+        const double cur_sim = double(player->get("simulation_time"));
+        ctrace["last_delta"] = seconds;
+        ctrace["step_delta"] = step_delta;
+        ctrace["accumulator_before"] = acc_before;
+        ctrace["accumulator_after"] = double(player->get("_accumulator"));
+        ctrace["steps_executed"] = steps;
+        ctrace["tick"] = cur_tick;
+        ctrace["simulation_time"] = cur_sim;
+        ctrace["presented_time"] = presented_time;
+        ctrace["live_particles"] = live_particles;
+        ctrace["render_submitted"] = render_submitted;
+        ctrace["visible_submitted_particles"] = visible_submitted_particles;
+        ctrace["emitter_snapshots"] = emitter_snapshots;
+        if (live_particles > 0 && !ctrace.has("first_live_tick")) {
+            ctrace["first_live_tick"] = cur_tick;
+            ctrace["first_live_sim_time"] = cur_sim;
+            ctrace["first_live_presented_time"] = presented_time;
+        }
+        if (live_particles > 0 && !ctrace.has("first_spawn_tick")) {
+            ctrace["first_spawn_tick"] = cur_tick;
+            ctrace["first_spawn_sim_time"] = cur_sim;
+            ctrace["first_spawn_presented_time"] = presented_time;
+        }
+        if (render_submitted && live_particles > 0 && !ctrace.has("first_submit_tick")) {
+            ctrace["first_submit_tick"] = cur_tick;
+            ctrace["first_submit_sim_time"] = cur_sim;
+            ctrace["first_submit_presented_time"] = presented_time;
+        }
+        if (render_submitted && visible_submitted_particles > 0 && !ctrace.has("first_visible_tick")) {
+            ctrace["first_visible_tick"] = cur_tick;
+            ctrace["first_visible_sim_time"] = cur_sim;
+            ctrace["first_visible_presented_time"] = presented_time;
+        }
+        player->set_meta("_nb_clock_trace", ctrace);
+    }
     if(profile) player->set_meta("angara_fx_advance_timings_usec",phases);
 }
 void NBNativeEffectController::seek(Node *player, double time) {
@@ -439,7 +597,10 @@ bool NBNativeEffectController::process_frame_batch(Node3D *trigger_player, doubl
             bool needs_ops = false;
             for (int n = 0; n < emitters.size(); ++n) {
                 Dictionary em = emitters[n];
-                if (!em.has("native_vm") && !em.has("gpu")) {
+                Dictionary em_plan = em.get("plan", Dictionary());
+                if ((!em.has("native_vm") && !em.has("gpu")) ||
+                    bool(em_plan.get("vm_authored_spawn", false)) ||
+                    bool(em_plan.get("vm_authored_update", false))) {
                     needs_ops = true;
                     break;
                 }

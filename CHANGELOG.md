@@ -2,6 +2,189 @@
 
 This file records user-visible changes to the Angara FX core. Planned work lives in the [roadmap](ROADMAP.md).
 
+## 0.2.27
+
+- Filter compositor draws consistently with preview slot selection.
+- Evaluate connected Fresnel normals before masked cube shading and support pre-opaque screen-space occlusion on Forward+.
+
+## 0.2.26
+
+- Correct mesh tangent-space Transform handedness for individual and batched draws.
+- Share scene-normal declarations across composed materials.
+- Allow preview draws to be isolated while retaining the authored simulation bounds.
+
+## 0.2.25
+
+- Include decal renderer bounds in component bounds history used by material ObjectLocalBounds.
+- Decode cleared reverse-Z scene normals without normalization and preserve valid near-plane samples.
+
+## 0.2.24
+
+2026-12-12
+
+- Bind linear SubUV random starts to the compiled integer draw and respect authored frame ranges, offsets, playback scale and positive endpoints.
+
+## 0.2.23
+
+2026-12-12
+
+- Use the Niagara mesh particle instance origin for ObjectPositionWS in vertex displacement and fragment shading.
+
+## 0.2.22
+
+2026-12-12
+
+- Resolve grayscale texture transfer from the bound asset, including material instance overrides and linear-only texture formats.
+
+## 0.2.21
+
+2026-12-12
+
+- Apply two-sided backface signs after transforming mesh tangent normals.
+- Publish submitted GPU births separately from delayed death readbacks for particle count readers.
+
+## 0.2.20
+
+2026-12-12
+
+- Preserve UE cubemap lookup directions and honor custom reflection normals. Correct tangent-space normal handedness on opaque and masked Niagara meshes.
+
+## 0.2.19
+
+2026-12-12
+
+- Transform masked and opaque Niagara mesh tangent frames with the signed, scale-free instance basis, including existing sealed imports.
+
+- Apply UE viewport and field-of-view scaling to two-dimensional refraction offsets.
+
+## 0.2.18
+
+2026-12-12
+
+- Evaluate the InputPosition pin of ConvertVectorToPosition on CPU and GPU, including animated distance controls for mesh scale.
+- Advance fractional spawn carry before multiplying by the number of particles in the source emitter.
+- Consume UE GPU section and triangle alias tables when present on an imported static mesh.
+
+## 0.2.17
+
+2026-12-12
+
+- Sample indexed static mesh triangles and interpolate UV0 for GPU particles using the source section and barycentric draws.
+- Bind spline distance draws and use emitter age for timed spline traversal and termination.
+- Apply the one-centimeter Niagara ribbon segment threshold before converting coordinates to meters.
+
+## 0.2.16
+
+2026-12-12
+
+- Match Niagara GPU rounding for random ranges, spherical spawn positions, radial velocity, curl field sampling and force integration.
+- Convert scene directional light energy to irradiance before native translucency volume injection. Respect physical light units when enabled.
+
+## 0.2.15
+
+2026-12-12
+
+- Initialize live CPU VM batches from two clock readings and the batch storage address. Fixed test seeds still use the reproducible sequence.
+- Clamp normalized GPU curve time before table indexing and use fused interpolation for the sampled values.
+
+## 0.2.14
+
+2026-12-12
+
+- Preserve the unseeded draw order of sphere and quaternion helpers, including the unused circle draw in validated older imports.
+- Count scheduled empty GPU stages, skip zero-time empty setup passes and support preview replay starting after earlier dispatches in a UE batch.
+- Use original emitter indices for authored reset snapshots that include disabled emitters.
+- Remove particle scale from both mesh tangent axes when composing Niagara geometry.
+
+## 0.2.13
+
+2026-12-12
+
+- Preserve the spawn interval and first spawn time when interpolating particle reader values and calculating the first update.
+- Apply distance field normals, confinement forces and flight banking in the source simulation space. Allow floating point contraction in curl noise lookups.
+- Bind verified resident mip ranges on player-local masked and opaque materials. Keep sprite atlas indices constant across triangles.
+
+## 0.2.12
+
+2026-12-12
+
+- Read the Niagara InputPosition pin in ConvertPositionToVector on CPU and GPU. Keep support for the legacy Position pin.
+- Recognize direct particle ID, system tick and emitter seed inputs in specialized Niagara random functions.
+
+## 0.2.11
+
+2026-12-12
+
+- Bind only active sprite size curves so discarded scale modes cannot disable deterministic particle sampling.
+- Resolve nested random inputs, linked color, SubUV integer draws and curl noise seed bindings from the Niagara execution contract.
+- Interpolate system age at spawn, apply spawn impulses and use the rotated ring tangent for mesh orientation.
+- Preserve anisotropic texture filtering within resident mip ranges on oblique surfaces.
+
+## 0.2.10
+
+2026-12-12
+
+- Restore deferred distortion for lit refractive surfaces that also read SceneColor. Unlit screen effects retain inline sampling.
+
+## 0.2.9
+
+2026-12-12
+
+- Sample the authored disc coverage and angular distribution on CPU and GPU. Bind signed disc radius, angular and nested hue-value random draws to their original Niagara inputs.
+
+## 0.2.8
+
+2026-12-12
+
+- Align sprites using authored mesh-relative facing and alignment vectors on CPU and GPU. Honor the independent write switches and expose the resulting attributes to automatic sprite renderers.
+
+## 0.2.7
+
+2026-12-12
+
+- Sample authored toroidal ShapeLocation modules and use the signed radius and angular random draws.
+- Draw direct SceneColor materials against the opaque scene copy without applying post-transparent distortion to their own color.
+
+## 0.2.6
+
+2026-12-12
+
+- Evaluate the authored NormalizedAngle pin and signed period on CPU and GPU sine and cosine inputs. This restores time-varying RGB in the SoftTofu Lightning emitter.
+
+## 0.2.5
+
+2026-12-12
+
+- Resolve CPU particle reader attribute names with Niagara case-insensitive matching.
+- Apply the selected GPU RNG permutation and runtime emitter seed, axis-aligned shape rotations, and aerodynamic drag and lift curves.
+
+## 0.2.4
+
+2026-12-11
+
+- Update system and emitter clocks for interpreted particle modules at each simulation step.
+- Read the authored ribbon color binding and preserve signed HDR vertex colors.
+- Preserve the captured texture mip range when deriving native surface and distortion shaders.
+
+## 0.2.3
+
+2026-12-11
+
+Preserve authored Grid3D source emitters, upload host spline curves and account for ribbon twist in adaptive subdivision.
+
+## 0.2.2
+
+2026-12-11
+
+- Correct signed fractional VM arithmetic, spawn liveness, triangle counts, raw ribbon twist units and spawn-stage velocity scaling.
+
+## 0.2.1
+
+December 1, 2026
+
+- Draw the preview grid and origin axes before translucent effects so the guides do not cover the effect.
+- Project Niagara decals using typed texture inputs and the authored position, orientation, size, visibility and fade bindings. RealisticBlood decals use shared opacity variants for the imported dissolve mask.
+
 ## 0.2.0
 
 November 19, 2026 · Standalone Angara FX package.

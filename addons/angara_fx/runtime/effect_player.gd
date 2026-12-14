@@ -12,7 +12,7 @@ const Compiler = preload("res://addons/angara_fx/compiler/effect_compiler.gd")
 const RendererFilter=preload("renderer_filter.gd")
 const RendererAttributes=preload("renderer_attributes.gd")
 const RuntimeOperation=preload("runtime_operation.gd")
-const PARTICLE_ATTRIBUTE_STRIDE: int=5 # SubUV, dynamic1..3, relative time.
+const PARTICLE_ATTRIBUTE_STRIDE: int=6 # SubUV, dynamic1..3, relative time, signed/HDR particle color.
 const Values = preload("res://addons/angara_fx/runtime/value_evaluator.gd")
 const GPUBackend = preload("res://addons/angara_fx/runtime/gpu_backend.gd")
 const Ribbons = preload("res://addons/angara_fx/runtime/ribbon_geometry.gd")
@@ -55,6 +55,7 @@ var _authoring_preview := false
 var _scene_refraction_binding: Node
 var _scene_refraction_effect: Resource
 var _saved_revision: NBNativeEffectRevision
+var _needs_rd_reinit: bool = false
 
 @export var effect: Resource:
 	set(value):
@@ -64,11 +65,29 @@ var _saved_revision: NBNativeEffectRevision
 		effect = value
 		if is_inside_tree() and not _applying_save:
 			restart()
+
+func assign_effect_no_restart(value: Resource) -> void:
+	SavedEffects.unwatch(self, _saved_path)
+	_saved_path = SavedEffects.document_path(value)
+	_applying_save = true
+	effect = value
+	_applying_save = false
 @export var autoplay: bool = true
 @export var seed: int = 1
 @export_range(0.001, 0.1, 0.001) var fixed_step: float = 0.0166666666667
-## Player budget, also bounded by the Niagara emitter's exported maximum. Buffers grow on demand.
-@export_range(0, 100000, 1, "or_greater") var max_particles_per_emitter: int = 100000
+var _explicit_particle_limit := false
+## The exported Niagara maximum and explicit player limits apply in every profile.
+## Verified comparisons grow on demand up to the native VM execution limit.
+@export_range(0, 100000, 1, "or_greater") var max_particles_per_emitter: int = 100000:
+	set(value):
+		_explicit_particle_limit = true
+		max_particles_per_emitter = value
+	get:
+		if not _explicit_particle_limit and has_meta("_nb_execution_profile"):
+			var profile: Variant = get_meta("_nb_execution_profile")
+			if profile is Dictionary and profile.get("verified", false) == true:
+				return 1000000
+		return max_particles_per_emitter
 @export var playing: bool = true
 @export_group("Data Interfaces & Fluids")
 @export var skeleton_override: Skeleton3D
@@ -369,6 +388,17 @@ func _update_scene_refraction() -> void:
 func _ready() -> void:
 	restart()
 
+# A newly registered preview camera may not have its compositor resources
+# until the first frame. Refresh the selected draw bindings once at that boundary.
+func _refresh_selected_view() -> void:
+	if not RenderingServer.frame_pre_draw.is_connected(_bind_selected_view):
+		RenderingServer.frame_pre_draw.connect(_bind_selected_view, CONNECT_ONE_SHOT)
+
+func _bind_selected_view() -> void:
+	if is_inside_tree() and _authoring_preview and has_meta("_nb_preview_renderers") and get_viewport().get_camera_3d():
+		invalidate_render_cache()
+		_sync_renderers()
+
 func _set_skip_render_sync(skip: bool) -> void:
 	if _skip_render_sync != skip:
 		_skip_render_sync = skip
@@ -539,6 +569,9 @@ func _is_effectively_visible_on_screen() -> bool:
 	return true
 
 func _process(delta: float) -> void:
+	if _needs_rd_reinit and RenderingServer.get_rendering_device() != null:
+		_needs_rd_reinit = false
+		restart()
 	if _uses_collision and autoplay and playing: return
 	if autoplay and playing and not _authoring_preview and not _fluid_needs_scene_step and _attached_volume_sequences.is_empty():
 		_sync_audio_spectrum_if_needed()
@@ -737,6 +770,7 @@ func restart_with_compiled_plan(target_effect: Resource, prepared_plan: Dictiona
 		_apply_render_settings()
 
 func restart() -> void:
+	_needs_rd_reinit = (RenderingServer.get_rendering_device() == null)
 	_fluid_domain.clear()
 	_fluid_frame_colliders.clear()
 	_update_scene_refraction()
@@ -1019,8 +1053,12 @@ func get_user_parameter(parameter_name: String) -> Variant:
 
 ## Explicit advancement is allowed while paused (timeline single-step).
 func advance(seconds: float) -> void:
+	if _needs_rd_reinit and RenderingServer.get_rendering_device() != null:
+		_needs_rd_reinit = false
+		restart()
 	if _fluid_needs_scene_step:
 		_fluid_frame_colliders = _fluid_domain.collect(self,fluid_collider_nodes,seconds)
+	_sync_scene_distance_field_plane()
 	_sync_audio_spectrum_if_needed()
 	for emitter: Dictionary in _emitters:
 		if emitter.has("_exported_data"):
@@ -1384,6 +1422,80 @@ func get_fluid_telemetry() -> Array[Dictionary]:
 		})
 	return out
 
+var _auto_scene_df: Dictionary = {}
+
+func _sync_scene_distance_field_plane() -> void:
+	for key: String in _auto_scene_df:
+		if user_parameters.get(key) == _auto_scene_df[key]:
+			user_parameters.erase(key)
+	_auto_scene_df.clear()
+	if not is_inside_tree() or _emitters.is_empty():
+		return
+	if user_parameters.has("DistanceFieldSurfaceNormal") or user_parameters.has("User.DistanceFieldSurfaceNormal") or user_parameters.has("User.DistanceFieldGrid") or user_parameters.has("User.DistanceFieldSphereRadius"):
+		return
+	var needs_df := false
+	for emitter: Dictionary in _emitters:
+		var plan: Dictionary = emitter.get("plan", {})
+		for stage_key in ["spawn_ops", "update_ops"]:
+			for op in plan.get(stage_key, []):
+				if op is Resource:
+					var mname: String = str(op.get("module_name"))
+					if mname.begins_with("MoveToNearestDistanceFieldSurface_GPU"):
+						needs_df = true
+						break
+			if needs_df:
+				break
+		if needs_df:
+			break
+	if not needs_df:
+		return
+	var root := get_tree().current_scene
+	if root == null:
+		root = get_parent()
+	if root == null:
+		return
+	var best_mi: MeshInstance3D = null
+	var best_dist := INF
+	var origin_g := global_position
+	var stack: Array[Node] = [root]
+	while not stack.is_empty():
+		var cur: Node = stack.pop_back()
+		if cur == self or is_ancestor_of(cur):
+			continue
+		if cur is MeshInstance3D:
+			var mi := cur as MeshInstance3D
+			if mi.is_visible_in_tree() and mi.mesh != null and (mi.mesh is PlaneMesh or mi.mesh is BoxMesh or mi.mesh is SphereMesh):
+				var d := mi.global_position.distance_squared_to(origin_g)
+				if d < best_dist:
+					best_dist = d
+					best_mi = mi
+		for child in cur.get_children():
+			stack.append(child)
+	if best_mi == null:
+		return
+	var xf := best_mi.global_transform
+	if best_mi.mesh is SphereMesh:
+		var sphere := best_mi.mesh as SphereMesh
+		var scale_m := xf.basis.get_scale().abs()
+		var radius := sphere.radius * scale_m.x
+		if not is_equal_approx(radius, sphere.radius * scale_m.z) or not is_equal_approx(radius, sphere.height * scale_m.y * 0.5):
+			return
+		_auto_scene_df["User.DistanceFieldSphereCenter"] = Vector3(-xf.origin.z, xf.origin.x, xf.origin.y) * 100.0
+		_auto_scene_df["User.DistanceFieldSphereRadius"] = radius * 100.0
+		user_parameters.merge(_auto_scene_df, true)
+		return
+	var n_g := xf.basis.y.normalized()
+	if n_g.length_squared() < 1e-6:
+		return
+	var surface_g := xf.origin
+	if best_mi.mesh is BoxMesh:
+		surface_g += n_g * (0.5 * (best_mi.mesh as BoxMesh).size.y * xf.basis.y.length())
+	var n_ue := Vector3(-n_g.z, n_g.x, n_g.y).normalized()
+	var p_ue := Vector3(-surface_g.z, surface_g.x, surface_g.y) * 100.0
+	_auto_scene_df["User.DistanceFieldSurfaceNormal"] = n_ue
+	_auto_scene_df["User.DistanceFieldSurfaceOffset"] = n_ue.dot(p_ue)
+	user_parameters.merge(_auto_scene_df, true)
+
 func _sync_audio_spectrum_if_needed() -> void:
 	var bus_idx := AudioServer.get_bus_index(audio_spectrum_bus)
 	if bus_idx < 0:
@@ -1541,8 +1653,50 @@ func _mark_partial_bounds() -> void:
 func _sync_primitive_material_bounds() -> void:
 	NBNativeEffectController.sync_primitive_bounds(self)
 
+func _stamp_player_diagnostic_id(row: Dictionary) -> Dictionary:
+	var sys := ""
+	if effect != null:
+		var ex = effect.get("source_execution")
+		if ex is Dictionary:
+			sys = str(ex.get("source_system", "")).strip_edges()
+		if sys.is_empty() and effect.has_meta("source_system"):
+			sys = str(effect.get_meta("source_system", "")).strip_edges()
+		if sys.is_empty():
+			var eff_diags = effect.get("diagnostics")
+			if eff_diags is Array:
+				for d in eff_diags:
+					if d is Dictionary:
+						var cand := str(d.get("source_system", "")).strip_edges()
+						if not cand.is_empty():
+							sys = cand
+							break
+		if sys.is_empty():
+			var sp = effect.get("source_path")
+			if sp != null:
+				var cand := str(sp).strip_edges()
+				if cand.begins_with("/"):
+					sys = cand
+	if not sys.is_empty() and str(row.get("source_system", "")).strip_edges().is_empty():
+		row["source_system"] = sys
+	var em := str(row.get("source_emitter_guid", row.get("emitter_handle_guid", row.get("emitter", row.get("source_layer_guid", ""))))).strip_edges().to_lower()
+	var stg := str(row.get("source_stage", row.get("stage", ""))).strip_edges().trim_suffix("Script").to_lower()
+	var node := str(row.get("source_node_guid", row.get("node_guid", ""))).strip_edges().to_lower()
+	var mod := str(row.get("source_module", row.get("module", ""))).strip_edges().to_lower()
+	var ren := str(row.get("renderer_id", row.get("renderer_stable_id", row.get("source_renderer_guid", row.get("renderer_guid", row.get("source_renderer_object", "")))))).strip_edges().to_lower()
+	var slot_v = row.get("renderer_index", row.get("renderer_slot", null))
+	var slot: int = int(slot_v) if (typeof(slot_v) == TYPE_INT or typeof(slot_v) == TYPE_FLOAT) else -1
+	var loc := str(row.get("location", row.get("source_material", row.get("source_path", "")))).strip_edges()
+	var code := str(row.get("code", ""))
+	var reason := str(row.get("message", "")) if code.is_empty() else code
+	var mod_id := node if not node.is_empty() else mod
+	var key := [str(row.get("source_system", "")).strip_edges().to_lower(), em, stg, mod_id, ren, slot, loc, reason, int(row.get("line", 0)), row.get("scope", null)]
+	row["event_key"] = key
+	row["event_id"] = JSON.stringify(key).sha256_text()
+	return row
+
 func _sync_renderer_primitive_bounds(renderer: Dictionary) -> void:
-	diagnostics.append_array(NBNativeRendererGeometry.primitive_bounds(renderer,_native_bounds_result))
+	for row: Dictionary in NBNativeRendererGeometry.primitive_bounds(renderer,_native_bounds_result):
+		diagnostics.append(_stamp_player_diagnostic_id(row))
 
 func _dispose_composite() -> void:
 	NBNativeRendererGeometry.dispose_composite(self)
@@ -1612,3 +1766,22 @@ func _mesh_particle_transform(entry: Resource, particle: Dictionary, local_space
 
 func _sorted_particles(particles: Array, renderer: Resource, camera: Camera3D, space_transform: Transform3D) -> Array:
 	return NBNativeRendererGeometry.sorted_particles(particles,renderer,camera,space_transform)
+
+const MaskedOcclusion = preload("masked_occlusion.gd")
+
+func _bind_masked_occlusion(material: ShaderMaterial) -> void:
+	if not is_inside_tree() or RenderingServer.get_current_rendering_method() != "forward_plus":
+		return
+	var camera := get_viewport().get_camera_3d()
+	if not camera or not camera.compositor:
+		return
+	var effects := camera.compositor.compositor_effects
+	for pass_effect in effects:
+		if pass_effect is MaskedOcclusion:
+			material.set_shader_parameter("nb_base_ao", pass_effect.texture)
+			return
+	var ao := MaskedOcclusion.new()
+	ao.initialize_target(Vector2i(get_viewport().get_visible_rect().size))
+	effects.append(ao)
+	camera.compositor.compositor_effects = effects
+	material.set_shader_parameter("nb_base_ao",ao.texture)

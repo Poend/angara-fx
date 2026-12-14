@@ -25,8 +25,9 @@ class Builder {
         attribute_types, module_outputs, module_output_types, literal_outputs;
     Ref<Resource> operation;
     String stage_name;
+    bool curl_pending = false, gravity_after_curl = false;
     bool interpolated_spawn = false;
-    bool emitter_deterministic = false;
+    bool emitter_deterministic = false, subimage_blend = false;
     int64_t emitter_seed = 0, cache_limit = 16, stride = 48;
     explicit Builder(const Dictionary &contracts);
     Dictionary build(const Dictionary &plan, const Dictionary &parameters);
@@ -34,6 +35,9 @@ class Builder {
     String module();
     Dictionary reader_modules;
     Array reader_columns;
+    String default_reader_emitter;
+    int initial_velocity_slot = -1;
+    bool ring_frame = false;
     String assignment();
     String initialize();
     String shape();
@@ -52,6 +56,7 @@ class Builder {
     String native_range(const String &path, std::initializer_list<String> bounds, const String &type,
                         bool as_integer = false);
     String int_parameter(const String &name);
+    String torus_sample();
     String torus();
     String vortex();
     String line_force();

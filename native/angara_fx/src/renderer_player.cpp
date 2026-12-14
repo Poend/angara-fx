@@ -1,4 +1,5 @@
 #include "renderer_geometry.h"
+#include "decal_graph_eval.h"
 #include "effect_controller.h"
 #include "player_runtime_state.h"
 #include "component_bounds.h"
@@ -11,7 +12,11 @@
 #include "particle_context.h"
 #include "particle_lights.h"
 #include "value_evaluator.h"
+#include "vm_datasets.h"
 #include <godot_cpp/classes/engine.hpp>
+#include <godot_cpp/classes/image.hpp>
+#include <godot_cpp/classes/image_texture.hpp>
+#include <godot_cpp/classes/texture2d.hpp>
 #include <godot_cpp/classes/resource_loader.hpp>
 #include <godot_cpp/classes/mesh_instance3d.hpp>
 #include <godot_cpp/classes/multi_mesh_instance3d.hpp>
@@ -21,8 +26,11 @@
 #include <godot_cpp/classes/shader.hpp>
 #include <godot_cpp/classes/shader_material.hpp>
 #include <godot_cpp/classes/standard_material3d.hpp>
+#include <godot_cpp/classes/physics_direct_space_state3d.hpp>
+#include <godot_cpp/classes/physics_ray_query_parameters3d.hpp>
 #include <godot_cpp/classes/viewport.hpp>
 #include <godot_cpp/classes/world3d.hpp>
+#include <godot_cpp/variant/utility_functions.hpp>
 #include <algorithm>
 #include <chrono>
 #include <mutex>
@@ -30,6 +38,686 @@
 
 namespace godot {
 namespace {
+void bind_emitter_material_parameters(const Array &all_emitters, const Dictionary &base_params, const Dictionary &sys_vars) {
+    for (int e = 0; e < all_emitters.size(); ++e) {
+        Dictionary em = all_emitters[e];
+        Array em_renderers = em.get("renderers", Array());
+        if (em_renderers.is_empty())
+            continue;
+        bool any_bindings = false;
+        for (int r = 0; r < em_renderers.size(); ++r) {
+            Dictionary rd = em_renderers[r];
+            if (!rd.has("_cached_mat_param_bindings") || !Array(rd["_cached_mat_param_bindings"]).is_empty()) {
+                any_bindings = true;
+                break;
+            }
+        }
+        if (!any_bindings)
+            continue;
+        Dictionary em_vars = em.get("variables", Dictionary());
+        Dictionary em_cache = em.get("variable_cache", Dictionary());
+        Dictionary sys_flat;
+        Array sys_aliases;
+        if (bool(em.get("_vars_from_system_only", false))) {
+            Ref<NBNativeVMSystem> sys_ref = em.get("_system_ref", Variant());
+            if (sys_ref.is_valid()) {
+                sys_flat = sys_ref->flat_values_cached();
+                sys_aliases = em.get("system_variable_aliases", Array());
+            }
+        }
+        const bool need_merge = !sys_vars.is_empty() || !sys_flat.is_empty() || !em_vars.is_empty() || !em_cache.is_empty();
+        Dictionary merged = need_merge ? base_params.duplicate() : base_params;
+        if (!sys_vars.is_empty())
+            merged.merge(sys_vars, true);
+        if (!sys_flat.is_empty()) {
+            merged.merge(sys_flat, true);
+            for (int i = 0; i + 1 < sys_aliases.size(); i += 2) {
+                const Variant &src_key = sys_aliases[i];
+                if (sys_flat.has(src_key))
+                    merged[sys_aliases[i + 1]] = sys_flat[src_key];
+            }
+        }
+        if (!em_vars.is_empty())
+            merged.merge(em_vars, true);
+        if (!em_cache.is_empty())
+            merged.merge(em_cache, true);
+        for (int r = 0; r < em_renderers.size(); ++r)
+            NBNativeRendererGeometry::bind_renderer_material_parameters(em_renderers[r], merged);
+    }
+}
+
+// Stock decals cannot evaluate Niagara's material per pixel. Share quantized
+// opacity/UV variants across live projectors, bounded per renderer.
+Ref<Texture2D> decal_opacity_variant(Dictionary renderer, const Ref<Texture2D> &albedo,
+                                    const Ref<Texture2D> &mask, const Ref<Texture2D> &distortion,
+                                    const Dictionary &recipe, const Color &particle_color, double time) {
+    constexpr int threshold_steps = 32;
+    constexpr int rotation_steps = 24;
+    constexpr int phase_steps = 8;
+    constexpr int max_variants = 96;
+    constexpr int texture_size = 96;
+    const double softness = std::max(0.0001, double(recipe.get("softness", 0.1)));
+    const double alpha = double(recipe.get("alpha_multiplier", 1.0));
+    const double threshold = bool(recipe.get("dynamic_dissolve", false))
+        ? particle_color.a : double(recipe.get("static_threshold", 0.0));
+    const int threshold_bucket = int(std::round(std::clamp(threshold, -1.0, 1.0) * threshold_steps));
+    const int rotation_bucket = int(std::round(Math::fposmod(double(particle_color.r), 1.0) * rotation_steps)) % rotation_steps;
+    const double amplitude = double(recipe.get("distortion_intensity", 0.0));
+    const Vector2 speed = recipe.get("distortion_speed", Vector2());
+    const int phase_x = amplitude == 0.0 ? 0 : int(Math::fposmod(double(speed.x) * time, 1.0) * phase_steps);
+    const int phase_y = amplitude == 0.0 ? 0 : int(Math::fposmod(double(speed.y) * time, 1.0) * phase_steps);
+    const Vector4i key(threshold_bucket, rotation_bucket, phase_x, phase_y);
+
+    if (renderer.get("decal_variant_albedo", Variant()) != Variant(albedo) ||
+        renderer.get("decal_variant_mask", Variant()) != Variant(mask) ||
+        renderer.get("decal_variant_distortion", Variant()) != Variant(distortion) ||
+        renderer.get("decal_variant_recipe", Variant()) != Variant(recipe)) {
+        renderer["decal_variant_albedo"] = albedo;
+        renderer["decal_variant_mask"] = mask;
+        renderer["decal_variant_distortion"] = distortion;
+        renderer["decal_variant_recipe"] = recipe.duplicate();
+        renderer["decal_variants"] = Dictionary();
+        renderer["decal_albedo_image"] = albedo->get_image();
+        renderer["decal_mask_image"] = mask->get_image();
+        renderer["decal_distortion_image"] = distortion.is_valid() ? distortion->get_image() : Ref<Image>();
+        for (const char *slot : {"decal_albedo_image", "decal_mask_image", "decal_distortion_image"}) {
+            Ref<Image> image = renderer[slot];
+            if (image.is_valid() && image->is_compressed() && image->decompress() != OK)
+                renderer[slot] = Variant();
+        }
+    }
+
+    Dictionary variants = renderer["decal_variants"];
+    if (variants.has(key))
+        return variants[key];
+    Ref<Image> rgb = renderer["decal_albedo_image"], coverage = renderer["decal_mask_image"];
+    Ref<Image> noise = renderer["decal_distortion_image"];
+    if (rgb.is_null() || coverage.is_null() || rgb->is_empty() || coverage->is_empty())
+        return albedo;
+
+    auto sample = [](const Ref<Image> &image, const Vector2 &uv) {
+        return image->get_pixel(std::clamp(int(uv.x * image->get_width()), 0, image->get_width() - 1),
+                                std::clamp(int(uv.y * image->get_height()), 0, image->get_height() - 1));
+    };
+    const double tiling = double(recipe.get("distortion_tiling", 1.0));
+    const double rotation = -6.283185307179586 * rotation_bucket / rotation_steps;
+    const double cutoff = double(threshold_bucket) / threshold_steps;
+    Ref<Image> output = Image::create_empty(texture_size, texture_size, false, Image::FORMAT_RGBA8);
+    for (int y = 0; y < texture_size; ++y) {
+        for (int x = 0; x < texture_size; ++x) {
+            Vector2 uv = (Vector2(x + .5, y + .5) / texture_size - Vector2(.5, .5)).rotated(rotation) + Vector2(.5, .5);
+            if (amplitude != 0.0 && noise.is_valid() && !noise->is_empty()) {
+                Vector2 noise_uv = uv * tiling + Vector2(double(phase_x) / phase_steps, double(phase_y) / phase_steps);
+                noise_uv = Vector2(Math::fposmod(noise_uv.x, 1.0f), Math::fposmod(noise_uv.y, 1.0f));
+                const double offset = (sample(noise, noise_uv).r - .5) * amplitude;
+                uv += Vector2(offset, offset);
+            }
+            if (uv.x < 0 || uv.x > 1 || uv.y < 0 || uv.y > 1)
+                continue;
+            Color pixel = sample(rgb, uv);
+            const double ramp = std::clamp((double(sample(coverage, uv).r) - cutoff) / softness, 0.0, 1.0);
+            pixel.a = std::clamp(alpha * ramp, 0.0, 1.0);
+            output->set_pixel(x, y, pixel);
+        }
+    }
+    const Ref<ImageTexture> texture = ImageTexture::create_from_image(output);
+    if (variants.size() >= max_variants)
+        variants.erase(variants.keys()[0]);
+    variants[key] = texture;
+    return texture;
+}
+
+// Evaluate deferred-decal recipe v2 (schema_version >= 2) into paired albedo+coverage
+// and emissive projector textures with bounded per-renderer cache.
+Dictionary decal_deferred_variant(Dictionary renderer, const Ref<Texture2D> &albedo,
+                                  const Ref<Texture2D> &emission, const Ref<Texture2D> &mask,
+                                  const Ref<Texture2D> &distortion, const Dictionary &recipe,
+                                  const Color &particle_color, double fade, double time,
+                                  const Vector3 &decal_pos_ue = Vector3(),
+                                  const Vector3 &decal_size_ue = Vector3(100, 100, 100),
+                                  const Dictionary &live_params = Dictionary(),
+                                  const Transform3D &projector_world_godot = Transform3D(),
+                                  const Vector3 &projector_size_godot = Vector3(1, 1, 1),
+                                  int target_texture_size = 96,
+                                  const Dictionary &receiver_plane = Dictionary(),
+                                  PhysicsDirectSpaceState3D *phys_space = nullptr,
+                                  uint32_t phys_collision_mask = 0xffffffffu,
+                                  bool has_camera = false,
+                                  const Vector3 &camera_world_pos = Vector3(),
+                                  const Vector3 &camera_forward = Vector3(0, 0, -1)) {
+    if (String(recipe.get("type", "")) == "deferred_decal_graph") {
+        constexpr int max_variants = 96;
+        const int texture_size = std::clamp(
+            recipe.has("texture_size") ? int(recipe["texture_size"]) : target_texture_size, 32, 192);
+
+        nbdecal::CompiledGraph cg_graph;
+        cg_graph.build(recipe, live_params);
+        const bool surface_dependent = cg_graph.uses_receiver_surface;
+        const bool has_explicit_plane = receiver_plane.has("origin") && receiver_plane.has("normal");
+        const Vector3 proj_dir_godot = -projector_world_godot.basis.get_column(1).normalized();
+        // Shoot physics rays from the camera-facing side of the projector box (or top-down when no camera)
+        // so we hit the visible receiver face (matching deferred G-Buffer), not the underside of a floor slab.
+        Vector3 ray_dir_godot = proj_dir_godot;
+        if (has_camera) {
+            if ((camera_world_pos - projector_world_godot.origin).dot(ray_dir_godot) > 0.0f)
+                ray_dir_godot = -ray_dir_godot;
+        } else if (ray_dir_godot.y > 0.0f) {
+            ray_dir_godot = -ray_dir_godot;
+        }
+        const float half_depth = std::max(0.005f, projector_size_godot.y * 0.5f);
+
+        // Probe physics space (9-point 3x3 grid across projector footprint) so bent two-box seams
+        // and any movement of only the second receiver surface reliably invalidate the cache.
+        bool use_physics_per_texel = false;
+        String phys_probe_sig;
+        Ref<PhysicsRayQueryParameters3D> probe_rq;
+        if (surface_dependent && !has_explicit_plane && phys_space != nullptr) {
+            probe_rq = PhysicsRayQueryParameters3D::create(Vector3(), Vector3(), phys_collision_mask);
+            if (probe_rq.is_valid()) {
+                static const float kProbes[9][2] = {
+                    {0.0f, 0.0f}, {-0.4f, -0.4f}, {0.0f, -0.4f}, {0.4f, -0.4f},
+                    {-0.4f, 0.0f}, {0.4f, 0.0f}, {-0.4f, 0.4f}, {0.0f, 0.4f}, {0.4f, 0.4f}
+                };
+                for (int pi = 0; pi < 9; ++pi) {
+                    Vector3 lp(kProbes[pi][0] * projector_size_godot.x, 0.0f, kProbes[pi][1] * projector_size_godot.z);
+                    Vector3 wp = projector_world_godot.xform(lp);
+                    probe_rq->set_from(wp - ray_dir_godot * half_depth);
+                    probe_rq->set_to(wp + ray_dir_godot * half_depth);
+                    Dictionary hit = phys_space->intersect_ray(probe_rq);
+                    if (hit.has("position") && hit.has("normal")) {
+                        use_physics_per_texel = true;
+                        Vector3 hp = hit["position"];
+                        Vector3 hn = hit["normal"];
+                        phys_probe_sig += String::num_int64(int64_t(std::llround(hp.x * 100.0))) + "," +
+                                          String::num_int64(int64_t(std::llround(hp.y * 100.0))) + "," +
+                                          String::num_int64(int64_t(std::llround(hp.z * 100.0))) + "," +
+                                          String::num_int64(int64_t(std::llround(hn.x * 100.0))) + "," +
+                                          String::num_int64(int64_t(std::llround(hn.y * 100.0))) + "," +
+                                          String::num_int64(int64_t(std::llround(hn.z * 100.0))) + ";";
+                    } else {
+                        phys_probe_sig += "M;";
+                    }
+                }
+            }
+        }
+
+        String key;
+        {
+            const int time_bucket = cg_graph.uses_time ? int(std::llround(time * 60.0)) : 0;
+            const int fade_b = int(std::llround(std::clamp(fade, 0.0, 1.0) * 255.0));
+            const int cr = int(std::llround(double(particle_color.r) * 255.0));
+            const int cg = int(std::llround(double(particle_color.g) * 255.0));
+            const int cb = int(std::llround(double(particle_color.b) * 255.0));
+            const int ca = int(std::llround(double(particle_color.a) * 255.0));
+            const int sx_b = int(std::llround(decal_size_ue.x));
+            const int sy_b = int(std::llround(decal_size_ue.y));
+            const int sz_b = int(std::llround(decal_size_ue.z));
+            key = String::num_int64(texture_size) + ":" + String::num_int64(time_bucket) + ":" +
+                  String::num_int64(fade_b) + ":" + String::num_int64(cr) + ":" + String::num_int64(cg) + ":" +
+                  String::num_int64(cb) + ":" + String::num_int64(ca) + ":" + String::num_int64(sx_b) + ":" +
+                  String::num_int64(sy_b) + ":" + String::num_int64(sz_b);
+            if (!live_params.is_empty())
+                key += ":" + Variant(live_params).stringify().sha256_text().left(16);
+            if (surface_dependent) {
+                const Vector3 &po = projector_world_godot.origin;
+                const Vector3 bx = projector_world_godot.basis.get_column(0);
+                const Vector3 by = projector_world_godot.basis.get_column(1);
+                key += ":S:" + String::num_int64(int64_t(std::llround(po.x * 1000.0))) + "," +
+                       String::num_int64(int64_t(std::llround(po.y * 1000.0))) + "," +
+                       String::num_int64(int64_t(std::llround(po.z * 1000.0))) + ":" +
+                       String::num_int64(int64_t(std::llround(bx.x * 1000.0))) + "," +
+                       String::num_int64(int64_t(std::llround(bx.y * 1000.0))) + "," +
+                       String::num_int64(int64_t(std::llround(by.y * 1000.0))) + ":" +
+                       (has_explicit_plane ? Variant(receiver_plane).stringify().sha256_text().left(12)
+                                           : phys_probe_sig.sha256_text().left(12));
+                if (has_camera && cg_graph.uses_camera_depth) {
+                    key += ":C:" + String::num_int64(int64_t(std::llround(camera_world_pos.x * 100.0))) + "," +
+                           String::num_int64(int64_t(std::llround(camera_world_pos.y * 100.0))) + "," +
+                           String::num_int64(int64_t(std::llround(camera_world_pos.z * 100.0))) + ":" +
+                           String::num_int64(int64_t(std::llround(camera_forward.x * 1000.0))) + "," +
+                           String::num_int64(int64_t(std::llround(camera_forward.y * 1000.0))) + "," +
+                           String::num_int64(int64_t(std::llround(camera_forward.z * 1000.0)));
+                }
+            }
+
+            if (renderer.get("decal_v2_graph_sha", Variant()) != recipe.get("graph_sha256", Variant()) ||
+                renderer.get("decal_v2_source_mat", Variant()) != recipe.get("source_material", Variant())) {
+                renderer["decal_v2_graph_sha"] = recipe.get("graph_sha256", "");
+                renderer["decal_v2_source_mat"] = recipe.get("source_material", "");
+                renderer["decal_v2_variants"] = Dictionary();
+            }
+            Dictionary variants = renderer["decal_v2_variants"];
+            if (variants.has(key))
+                return variants[key];
+        }
+
+        nbdecal::CompiledGraph::EvalCtx eval(cg_graph);
+        eval.decal_color = particle_color;
+        eval.decal_fade = float(fade);
+        eval.sim_time = float(time);
+        eval.decal_pos_ue = decal_pos_ue;
+        eval.decal_size_ue = decal_size_ue;
+
+        const Vector3 plane_origin = has_explicit_plane ? Vector3(receiver_plane["origin"]) : Vector3();
+        const Vector3 plane_normal = has_explicit_plane ? Vector3(receiver_plane["normal"]).normalized() : Vector3(0, 1, 0);
+        const Vector3 col_y_godot = projector_world_godot.basis.get_column(1).normalized();
+        // A floor receiver faces upward even when the decal projector sits below the floor and projects upward.
+        const Vector3 default_norm_godot = col_y_godot.y < 0.0f ? -col_y_godot : col_y_godot;
+
+        bool base_disabled = false;
+        bool emis_disabled = false;
+        bool emis_additive = false;
+        bool emis_src_uses_alpha = true;
+        String base_src_factor = "src_alpha";
+        String base_dst_factor = "one_minus_src_alpha";
+        String emis_src_factor = "src_alpha";
+        String emis_dst_factor = "one";
+        {
+            Variant bv = cg_graph.blend_by_output.get("MP_BaseColor", Variant());
+            if (bv.get_type() == Variant::DICTIONARY) {
+                Dictionary bd = bv;
+                if (bd.has("active") && !bool(bd["active"]))
+                    base_disabled = true;
+                Dictionary eq = bd.get("equation", Dictionary());
+                if (eq.has("source_rgb_factor"))
+                    base_src_factor = String(eq["source_rgb_factor"]).to_lower();
+                if (eq.has("destination_rgb_factor"))
+                    base_dst_factor = String(eq["destination_rgb_factor"]).to_lower();
+                if (base_src_factor == "zero" && (base_dst_factor == "one" || base_dst_factor == "dst_color"))
+                    base_disabled = true;
+            } else if (bv.get_type() == Variant::STRING) {
+                String bs = String(bv).to_lower();
+                base_disabled = (bs == "none" || bs == "disabled");
+            }
+            Variant ev = cg_graph.blend_by_output.get("MP_EmissiveColor", Variant());
+            if (ev.get_type() == Variant::DICTIONARY) {
+                Dictionary ed = ev;
+                if (ed.has("active") && !bool(ed["active"]))
+                    emis_disabled = true;
+                Dictionary eq = ed.get("equation", Dictionary());
+                if (eq.has("source_rgb_factor"))
+                    emis_src_factor = String(eq["source_rgb_factor"]).to_lower();
+                if (eq.has("destination_rgb_factor"))
+                    emis_dst_factor = String(eq["destination_rgb_factor"]).to_lower();
+                if (emis_src_factor == "zero" && emis_dst_factor == "one")
+                    emis_disabled = true;
+                if (emis_dst_factor == "one")
+                    emis_additive = true;
+                if (emis_src_factor == "one")
+                    emis_src_uses_alpha = false;
+            } else if (ev.get_type() == Variant::STRING) {
+                String es = String(ev).to_lower();
+                if (es == "none" || es == "disabled") {
+                    emis_disabled = true;
+                } else if (es == "premultiplied") {
+                    emis_additive = true;
+                    emis_src_factor = "one";
+                    emis_src_uses_alpha = false;
+                } else if (es == "additive" || es == "add") {
+                    emis_additive = true;
+                }
+            }
+        }
+        const float cov_cutoff = cg_graph.coverage_cutoff;
+        const float fade_mult = cg_graph.uses_fade ? 1.0f : std::clamp(float(fade), 0.0f, 1.0f);
+
+        const int n_px = texture_size * texture_size;
+        std::vector<float> base_buf(size_t(n_px) * 4, 0.0f);
+        std::vector<float> emis_buf(size_t(n_px) * 4, 0.0f);
+        float peak_emis = 0.0f;
+        Dictionary sample_trace;
+        bool has_active_trace = false;
+        const int mid_xy = texture_size / 2;
+        for (int y = 0; y < texture_size; ++y) {
+            for (int x = 0; x < texture_size; ++x) {
+                const float u_cur = (float(x) + 0.5f) / float(texture_size);
+                const float v_cur = (float(y) + 0.5f) / float(texture_size);
+                if (surface_dependent) {
+                    Vector3 local_pt((u_cur - 0.5f) * projector_size_godot.x, 0.0f,
+                                     (v_cur - 0.5f) * projector_size_godot.z);
+                    Vector3 world_pt = projector_world_godot.xform(local_pt);
+                    Vector3 world_n = default_norm_godot;
+                    bool in_box = true;
+                    if (has_explicit_plane) {
+                        const float denom = plane_normal.dot(proj_dir_godot);
+                        if (std::abs(denom) > 1e-5f) {
+                            const float t_hit = plane_normal.dot(plane_origin - world_pt) / denom;
+                            if (std::abs(t_hit) <= half_depth) {
+                                world_pt = world_pt + proj_dir_godot * t_hit;
+                                world_n = plane_normal;
+                            } else {
+                                in_box = false;
+                            }
+                        } else {
+                            in_box = false;
+                        }
+                    } else if (use_physics_per_texel && probe_rq.is_valid()) {
+                        // Per-texel raycast against actual receiver geometry (handles bent two-box seams & tilted boxes).
+                        probe_rq->set_from(world_pt - ray_dir_godot * half_depth);
+                        probe_rq->set_to(world_pt + ray_dir_godot * half_depth);
+                        Dictionary hit = phys_space->intersect_ray(probe_rq);
+                        if (hit.has("position") && hit.has("normal")) {
+                            world_pt = hit["position"];
+                            world_n = Vector3(hit["normal"]).normalized();
+                        } else {
+                            in_box = false;
+                        }
+                    }
+                    if (!in_box)
+                        continue;
+                    // View-space receiver depth in UE cm: dot(P - C, camera_forward) * 100.0.
+                    const float depth_cm =
+                        has_camera ? std::max(0.0f, (world_pt - camera_world_pos).dot(camera_forward) * 100.0f) : -1.0f;
+                    if (!eval.set_receiver_fragment(world_pt, world_n, projector_world_godot, projector_size_godot, depth_cm))
+                        continue;
+                } else {
+                    eval.u = cg_graph.flip_u ? (1.0f - u_cur) : u_cur;
+                    eval.v = cg_graph.flip_v ? (1.0f - v_cur) : v_cur;
+                    eval.has_receiver_sample = false;
+                }
+                ++eval.cur_stamp;
+                nbdecal::Val op = eval.eval_pin(cg_graph.pin_opac, nbdecal::Val::s(1.0f));
+                const float raw_a = std::clamp(op.get(0), 0.0f, 1.0f);
+                const float final_a = (raw_a > cov_cutoff) ? (raw_a * fade_mult) : 0.0f;
+                nbdecal::Val bc = eval.eval_pin(cg_graph.pin_base, nbdecal::Val::v3(0.0f, 0.0f, 0.0f));
+                nbdecal::Val em = eval.eval_pin(cg_graph.pin_emis, nbdecal::Val::v3(0.0f, 0.0f, 0.0f));
+                size_t off = size_t(y * texture_size + x) * 4;
+                const float br = base_disabled ? 0.0f : std::max(0.0f, bc.get(0));
+                const float bg = base_disabled ? 0.0f : std::max(0.0f, bc.get(1));
+                const float bb = base_disabled ? 0.0f : std::max(0.0f, bc.get(2));
+                base_buf[off + 0] = br;
+                base_buf[off + 1] = bg;
+                base_buf[off + 2] = bb;
+                const float raw_er = emis_disabled ? 0.0f : std::max(0.0f, em.get(0));
+                const float raw_eg = emis_disabled ? 0.0f : std::max(0.0f, em.get(1));
+                const float raw_eb = emis_disabled ? 0.0f : std::max(0.0f, em.get(2));
+                float er = raw_er;
+                float eg = raw_eg;
+                float eb = raw_eb;
+                const bool has_raw_emis = (raw_er > 1e-5f || raw_eg > 1e-5f || raw_eb > 1e-5f);
+                const bool backend_applies_emis_alpha = bool(recipe.get("backend_applies_emission_alpha", false));
+                // Restore UE per-branch Csrc * Fs + Cdst * Fd: Godot's Decal node adds texture_emission
+                // directly without multiplying by albedo alpha, so src_alpha emissive branches must be
+                // weighted by final_a (opacity * fade) while src_one branches apply fade_mult only.
+                // When backend_applies_emis_alpha is true on a src_alpha branch, do NOT pre-multiply
+                // by final_a or fade_mult because the backend multiplies by out_cov (= raw_a * fade_mult).
+                if (emis_src_uses_alpha) {
+                    if (!backend_applies_emis_alpha) {
+                        er *= final_a;
+                        eg *= final_a;
+                        eb *= final_a;
+                    }
+                } else {
+                    er *= fade_mult;
+                    eg *= fade_mult;
+                    eb *= fade_mult;
+                }
+                const bool has_emis = (er > 1e-5f || eg > 1e-5f || eb > 1e-5f);
+                // Keep coverage cutoff separate from emission: for src_one additive emission with unconnected
+                // opacity, preserve coverage while keeping albedo_mix=0 so base color does not overwrite.
+                const float out_cov =
+                    (final_a > 0.0f) ? final_a : ((!emis_src_uses_alpha && has_raw_emis && cg_graph.pin_opac.node < 0) ? fade_mult : 0.0f);
+                base_buf[off + 3] = out_cov;
+                emis_buf[off + 0] = er;
+                emis_buf[off + 1] = eg;
+                emis_buf[off + 2] = eb;
+                emis_buf[off + 3] = out_cov;
+                if (out_cov > 0.0f || (emis_additive && has_emis))
+                    peak_emis = std::max({peak_emis, er, eg, eb});
+                if ((x == mid_xy && y == mid_xy) || (!has_active_trace && (out_cov > 0.0f || has_emis))) {
+                    Dictionary s;
+                    s["uv"] = Vector2(eval.u, eval.v);
+                    s["signed_depth_cm"] = double(eval.receiver_local_depth_cm);
+                    s["camera_depth_cm"] = eval.has_camera_depth ? Variant(double(eval.receiver_camera_depth_cm)) : Variant("unmeasured");
+                    s["camera_depth_measured"] = eval.has_camera_depth;
+                    s["camera_depth_unmeasured"] = eval.camera_depth_unmeasured;
+                    s["opacity_before_fade"] = double(raw_a);
+                    s["fade"] = double(fade_mult);
+                    s["final_alpha"] = double(final_a);
+                    s["out_coverage"] = double(out_cov);
+                    s["base_linear"] = Vector3(br, bg, bb);
+                    s["albedo_buf_rgba"] = Vector4(br, bg, bb, out_cov);
+                    s["raw_emissive_linear"] = Vector3(raw_er, raw_eg, raw_eb);
+                    s["emissive_linear"] = Vector3(er, eg, eb);
+                    s["emis_buf_rgba"] = Vector4(er, eg, eb, out_cov);
+                    s["emis_src_factor"] = emis_src_factor;
+                    s["emis_dst_factor"] = emis_dst_factor;
+                    s["base_src_factor"] = base_src_factor;
+                    s["base_dst_factor"] = base_dst_factor;
+                    s["backend_applies_emis_alpha"] = backend_applies_emis_alpha;
+                    if (x == mid_xy && y == mid_xy)
+                        sample_trace["center"] = s;
+                    if (!has_active_trace && (out_cov > 0.0f || has_emis)) {
+                        sample_trace["first_active"] = s;
+                        has_active_trace = true;
+                    }
+                }
+            }
+        }
+        auto lin_to_srgb_u8 = [](float x) -> uint8_t {
+            float c = std::clamp(x, 0.0f, 1.0f);
+            float s = c <= 0.0031308f ? c * 12.92f : 1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f;
+            return uint8_t(std::clamp(int(std::round(s * 255.0f)), 0, 255));
+        };
+        PackedByteArray albedo_bytes;
+        albedo_bytes.resize(n_px * 4);
+        uint8_t *adst = albedo_bytes.ptrw();
+        for (int i = 0; i < n_px; ++i) {
+            size_t off = size_t(i) * 4;
+            adst[off + 0] = lin_to_srgb_u8(base_buf[off + 0]);
+            adst[off + 1] = lin_to_srgb_u8(base_buf[off + 1]);
+            adst[off + 2] = lin_to_srgb_u8(base_buf[off + 2]);
+            adst[off + 3] = uint8_t(std::clamp(int(std::round(base_buf[off + 3] * 255.0f)), 0, 255));
+        }
+        Ref<Image> out_albedo = Image::create_from_data(texture_size, texture_size, false, Image::FORMAT_RGBA8, albedo_bytes);
+        Ref<ImageTexture> em_tex;
+        double em_energy = 0.0;
+        if (peak_emis > 1e-5f) {
+            const float scale = std::max(1.0f, peak_emis);
+            const float inv_scale = 1.0f / scale;
+            PackedByteArray emis_bytes;
+            emis_bytes.resize(n_px * 4);
+            uint8_t *edst = emis_bytes.ptrw();
+            for (int i = 0; i < n_px; ++i) {
+                size_t off = size_t(i) * 4;
+                edst[off + 0] = lin_to_srgb_u8(emis_buf[off + 0] * inv_scale);
+                edst[off + 1] = lin_to_srgb_u8(emis_buf[off + 1] * inv_scale);
+                edst[off + 2] = lin_to_srgb_u8(emis_buf[off + 2] * inv_scale);
+                edst[off + 3] = uint8_t(std::clamp(int(std::round(emis_buf[off + 3] * 255.0f)), 0, 255));
+            }
+            Ref<Image> out_em = Image::create_from_data(texture_size, texture_size, false, Image::FORMAT_RGBA8, emis_bytes);
+            em_tex = ImageTexture::create_from_image(out_em);
+            em_energy = double(scale);
+        }
+        Dictionary result;
+        result["albedo"] = ImageTexture::create_from_image(out_albedo);
+        result["emission"] = em_tex.is_valid() ? Variant(em_tex) : Variant();
+        result["emission_energy"] = em_energy;
+        result["albedo_mix"] = (!base_disabled && cg_graph.pin_base.node >= 0) ? 1.0 : 0.0;
+        result["fade_baked"] = true;
+        sample_trace["emission_energy"] = em_energy;
+        sample_trace["base_disabled"] = base_disabled;
+        sample_trace["emis_disabled"] = emis_disabled;
+        sample_trace["emis_src_uses_alpha"] = emis_src_uses_alpha;
+        result["sample_trace"] = sample_trace;
+        {
+            Dictionary variants = renderer["decal_v2_variants"];
+            if (variants.size() >= max_variants)
+                variants.erase(variants.keys()[0]);
+            variants[key] = result;
+        }
+        return result;
+    }
+    constexpr int threshold_steps = 32;
+    constexpr int rotation_steps = 24;
+    constexpr int phase_steps = 8;
+    constexpr int fade_steps = 16;
+    constexpr int max_variants = 96;
+    const int texture_size = std::clamp(int(recipe.get("texture_size", 128)), 32, 256);
+    const double softness = std::max(0.0001, double(recipe.get("softness", 0.1)));
+    const double alpha_mult = double(recipe.get("alpha_multiplier", 1.0));
+    const bool rot_from_red = bool(recipe.get("rotation_from_red", false));
+    const bool dynamic_dissolve = bool(recipe.get("dynamic_dissolve", false));
+    const bool bake_fade = bool(recipe.get("bake_fade", true));
+    const bool use_color_tint = bool(recipe.get("use_particle_color", !rot_from_red));
+    const double threshold = dynamic_dissolve ? double(particle_color.a)
+                                              : double(recipe.get("static_threshold", 0.0));
+    const int threshold_bucket = int(std::round(std::clamp(threshold, -1.0, 1.0) * threshold_steps));
+    const int rotation_bucket = rot_from_red
+        ? int(std::round(Math::fposmod(double(particle_color.r), 1.0) * rotation_steps)) % rotation_steps
+        : 0;
+    const double amplitude = double(recipe.get("distortion_intensity", 0.0));
+    const Vector2 speed = recipe.get("distortion_speed", Vector2());
+    const int phase_x = amplitude == 0.0 ? 0 : int(Math::fposmod(double(speed.x) * time, 1.0) * phase_steps);
+    const int phase_y = amplitude == 0.0 ? 0 : int(Math::fposmod(double(speed.y) * time, 1.0) * phase_steps);
+    const int fade_bucket = bake_fade ? int(std::round(std::clamp(fade, 0.0, 1.0) * fade_steps)) : fade_steps;
+    const int tint_r = use_color_tint ? int(std::round(std::clamp(double(particle_color.r), 0.0, 1.0) * 16.0)) : 16;
+    const int tint_g = use_color_tint ? int(std::round(std::clamp(double(particle_color.g), 0.0, 1.0) * 16.0)) : 16;
+    const int tint_b = use_color_tint ? int(std::round(std::clamp(double(particle_color.b), 0.0, 1.0) * 16.0)) : 16;
+    const String key = String::num_int64(threshold_bucket) + ":" + String::num_int64(rotation_bucket) + ":" +
+                       String::num_int64(phase_x) + ":" + String::num_int64(phase_y) + ":" +
+                       String::num_int64(fade_bucket) + ":" + String::num_int64(tint_r) + ":" +
+                       String::num_int64(tint_g) + ":" + String::num_int64(tint_b);
+
+    if (renderer.get("decal_v2_albedo", Variant()) != Variant(albedo) ||
+        renderer.get("decal_v2_emission", Variant()) != Variant(emission) ||
+        renderer.get("decal_v2_mask", Variant()) != Variant(mask) ||
+        renderer.get("decal_v2_distortion", Variant()) != Variant(distortion) ||
+        renderer.get("decal_v2_recipe", Variant()) != Variant(recipe)) {
+        renderer["decal_v2_albedo"] = albedo;
+        renderer["decal_v2_emission"] = emission;
+        renderer["decal_v2_mask"] = mask;
+        renderer["decal_v2_distortion"] = distortion;
+        renderer["decal_v2_recipe"] = recipe.duplicate();
+        renderer["decal_v2_variants"] = Dictionary();
+        renderer["decal_v2_albedo_image"] = albedo.is_valid() ? albedo->get_image() : Ref<Image>();
+        renderer["decal_v2_emission_image"] = emission.is_valid() ? emission->get_image() : Ref<Image>();
+        renderer["decal_v2_mask_image"] = mask.is_valid() ? mask->get_image() : Ref<Image>();
+        renderer["decal_v2_distortion_image"] = distortion.is_valid() ? distortion->get_image() : Ref<Image>();
+        for (const char *slot : {"decal_v2_albedo_image", "decal_v2_emission_image",
+                                 "decal_v2_mask_image", "decal_v2_distortion_image"}) {
+            Ref<Image> image = renderer[slot];
+            if (image.is_valid() && image->is_compressed() && image->decompress() != OK)
+                renderer[slot] = Variant();
+        }
+    }
+
+    Dictionary variants = renderer["decal_v2_variants"];
+    if (variants.has(key))
+        return variants[key];
+
+    Ref<Image> rgb = renderer["decal_v2_albedo_image"];
+    Ref<Image> em_img = renderer["decal_v2_emission_image"];
+    Ref<Image> coverage = renderer["decal_v2_mask_image"];
+    Ref<Image> noise = renderer["decal_v2_distortion_image"];
+
+    auto sample = [](const Ref<Image> &image, const Vector2 &uv) {
+        return image->get_pixel(std::clamp(int(uv.x * image->get_width()), 0, image->get_width() - 1),
+                                std::clamp(int(uv.y * image->get_height()), 0, image->get_height() - 1));
+    };
+    const double tiling = double(recipe.get("distortion_tiling", 1.0));
+    const double rotation = -6.283185307179586 * rotation_bucket / rotation_steps;
+    const double cutoff = double(threshold_bucket) / threshold_steps;
+    const double eff_fade = bake_fade ? (double(fade_bucket) / fade_steps) : 1.0;
+    const Color albedo_tint = NBNativeValues::color(recipe.get("albedo_color", Color(1, 1, 1, 1)));
+    const Color emissive_tint = NBNativeValues::color(recipe.get("emissive_color", Color(0, 0, 0, 1)));
+    const double base_energy = std::max(0.0, double(recipe.get("emission_energy", 1.0)));
+    const bool has_emissive = (em_img.is_valid() && !em_img->is_empty()) ||
+                              (emissive_tint.r > 0.0f || emissive_tint.g > 0.0f || emissive_tint.b > 0.0f);
+    const Color p_tint = use_color_tint
+        ? Color(float(tint_r) / 16.0f, float(tint_g) / 16.0f, float(tint_b) / 16.0f, 1.0f)
+        : Color(1, 1, 1, 1);
+
+    Ref<Image> out_albedo = Image::create_empty(texture_size, texture_size, false, Image::FORMAT_RGBA8);
+    Ref<Image> out_emissive = has_emissive
+        ? Image::create_empty(texture_size, texture_size, false, Image::FORMAT_RGBA8)
+        : Ref<Image>();
+
+    double peak_emissive = 1.0;
+    if (has_emissive) {
+        peak_emissive = std::max({1.0, double(emissive_tint.r) * double(p_tint.r),
+                                  double(emissive_tint.g) * double(p_tint.g),
+                                  double(emissive_tint.b) * double(p_tint.b)});
+    }
+    const double inv_peak = 1.0 / peak_emissive;
+
+    for (int y = 0; y < texture_size; ++y) {
+        for (int x = 0; x < texture_size; ++x) {
+            Vector2 uv = (Vector2(x + 0.5, y + 0.5) / texture_size - Vector2(0.5, 0.5)).rotated(rotation) + Vector2(0.5, 0.5);
+            if (amplitude != 0.0 && noise.is_valid() && !noise->is_empty()) {
+                Vector2 noise_uv = uv * tiling + Vector2(double(phase_x) / phase_steps, double(phase_y) / phase_steps);
+                noise_uv = Vector2(Math::fposmod(noise_uv.x, 1.0f), Math::fposmod(noise_uv.y, 1.0f));
+                const double offset = (sample(noise, noise_uv).r - 0.5) * amplitude;
+                uv += Vector2(offset, offset);
+            }
+            if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0)
+                continue;
+            Color base = (rgb.is_valid() && !rgb->is_empty()) ? sample(rgb, uv) : Color(1, 1, 1, 1);
+            double cov = (coverage.is_valid() && !coverage->is_empty()) ? double(sample(coverage, uv).r) : double(base.a);
+            if (dynamic_dissolve || cutoff > 0.0)
+                cov = std::clamp((cov - cutoff) / softness, 0.0, 1.0);
+            const double out_a = std::clamp(cov * alpha_mult * eff_fade, 0.0, 1.0);
+            Color px(
+                std::clamp(double(base.r) * double(albedo_tint.r) * double(p_tint.r), 0.0, 1.0),
+                std::clamp(double(base.g) * double(albedo_tint.g) * double(p_tint.g), 0.0, 1.0),
+                std::clamp(double(base.b) * double(albedo_tint.b) * double(p_tint.b), 0.0, 1.0),
+                out_a);
+            out_albedo->set_pixel(x, y, px);
+            if (out_emissive.is_valid()) {
+                Color em = (em_img.is_valid() && !em_img->is_empty()) ? sample(em_img, uv) : Color(1, 1, 1, 1);
+                Color em_px(
+                    std::clamp(double(em.r) * double(emissive_tint.r) * double(p_tint.r) * inv_peak * out_a, 0.0, 1.0),
+                    std::clamp(double(em.g) * double(emissive_tint.g) * double(p_tint.g) * inv_peak * out_a, 0.0, 1.0),
+                    std::clamp(double(em.b) * double(emissive_tint.b) * double(p_tint.b) * inv_peak * out_a, 0.0, 1.0),
+                    out_a);
+                out_emissive->set_pixel(x, y, em_px);
+            }
+        }
+    }
+    Dictionary result;
+    result["albedo"] = ImageTexture::create_from_image(out_albedo);
+    result["emission"] = out_emissive.is_valid() ? Variant(ImageTexture::create_from_image(out_emissive)) : Variant();
+    result["emission_energy"] = base_energy * peak_emissive;
+    result["fade_baked"] = bake_fade;
+    if (variants.size() >= max_variants)
+        variants.erase(variants.keys()[0]);
+    variants[key] = result;
+    return result;
+}
+
+struct DecalBindings {
+    String position, orientation, size, color, fade, visible, tag, sort_order;
+    explicit DecalBindings(const Ref<Resource> &source) {
+        auto binding = [&source](const String &property, const String &fallback) {
+            return NBNativeRendererFilter::binding_reference(source, property, property + String("Binding"), fallback);
+        };
+        position = binding("Position", "Particles.Position");
+        orientation = binding("DecalOrientation", "Particles.DecalOrientation");
+        size = binding("DecalSize", "Particles.DecalSize");
+        color = binding("DecalColor", "Particles.Color");
+        fade = binding("DecalFade", "Particles.DecalFade");
+        visible = binding("DecalVisible", "Particles.DecalVisible");
+        tag = binding("RendererVisibilityTag", "Particles.VisibilityTag");
+        sort_order = binding("DecalSortOrder", "Particles.DecalSortOrder");
+    }
+};
+
+Variant decal_bound_value(const Dictionary &particle, const Dictionary &parameters, const Dictionary &builtins,
+                          const String &name, const Variant &fallback = Variant()) {
+    Variant value = NBNativeRendererFilter::host(name) ? parameters.get(name, Variant())
+        : NBNativeRendererViews::read_particle(particle, name, builtins);
+    return value.get_type() == Variant::NIL ? fallback : value;
+}
+
+void clear_decal(Node3D *decal) {
+    decal->hide();
+    decal->set("texture_albedo", Variant());
+    decal->set("texture_normal", Variant());
+    decal->set("texture_orm", Variant());
+    decal->set("texture_emission", Variant());
+    decal->set("emission_energy", 1.0);
+}
+
 int standalone_facing_int(NBFacingMode mode) {
     switch (mode) {
         case NBFacingMode::Camera: return 0;
@@ -294,19 +982,14 @@ void NBNativeRendererGeometry::synchronize_player(Node3D *host, const Ref<Script
     const double early_sim_time = double(host->get("simulation_time"));
     double early_mat_time = early_sim_time;
     {
-        if (host->has_meta("_nb_material_time_override")) {
-            Variant mt_override = host->get_meta("_nb_material_time_override");
-            if (mt_override.get_type() == Variant::FLOAT || mt_override.get_type() == Variant::INT)
-                early_mat_time = double(mt_override);
-        } else if (Object *clock = host->get("_source_clock")) {
-            Variant sim_age = clock->get("simulation_age");
-            Variant eng_age = clock->get("engine_age");
-            if ((sim_age.get_type() == Variant::FLOAT || sim_age.get_type() == Variant::INT) &&
-                (eng_age.get_type() == Variant::FLOAT || eng_age.get_type() == Variant::INT) &&
-                std::abs(early_sim_time - double(sim_age)) <= 1e-6) {
-                early_mat_time = double(eng_age);
-            }
-        }
+        Ref<RefCounted> sc = host->get("_source_clock");
+        if (sc.is_valid())
+            early_mat_time = std::max(early_mat_time, double(sc->get("engine_age")));
+    }
+    if (host->has_meta("_nb_material_time_override")) {
+        Variant mt_override = host->get_meta("_nb_material_time_override");
+        if (mt_override.get_type() == Variant::FLOAT || mt_override.get_type() == Variant::INT)
+            early_mat_time = double(mt_override);
     }
     auto &pstate_sync = NBPlayerStateStore::get(host);
     const int64_t early_input_rev = pstate_sync.render_input_revision;
@@ -327,6 +1010,30 @@ void NBNativeRendererGeometry::synchronize_player(Node3D *host, const Ref<Script
             }
         }
         early_emitter_data_hash = h;
+    }
+    // Preview draw selections and view residency can become available while the
+    // simulation clock is paused. Rebind once on that transition, not per redraw.
+    if (authoring && early_camera && host->has_meta("_nb_preview_renderers")) {
+        const Array selected = host->get_meta("_nb_preview_renderers");
+        const Dictionary residency = host->get_meta("_nb_verified_residency", Dictionary());
+        Array key = Array::make(int64_t(cam_id), int64_t(comp_id), int64_t(selected.hash()));
+        Array paths = residency.keys();
+        paths.sort();
+        for (int i = 0; i < paths.size(); ++i) {
+            const Variant entry = residency[paths[i]];
+            if (entry.get_type() != Variant::DICTIONARY)
+                continue;
+            const Dictionary row = entry;
+            key.append(Array::make(paths[i], row.get("source_package_sha256", ""),
+                                   row.get("first_resident_asset_mip", -1), row.get("resident_mips", -1)));
+        }
+        if (!selected.is_empty() && key != Array(host->get_meta("_nb_bound_preview_view", Array()))) {
+            host->set_meta("_nb_bound_preview_view", key);
+            pstate_sync.scoped_sig_locked = false;
+            pstate_sync.force_sync = true;
+            if (host->has_method("_refresh_selected_view"))
+                host->call("_refresh_selected_view");
+        }
     }
     const bool force_sync = pstate_sync.force_sync;
     if (force_sync)
@@ -372,7 +1079,9 @@ void NBNativeRendererGeometry::synchronize_player(Node3D *host, const Ref<Script
         auto now=std::chrono::steady_clock::now();
         phases[name]=std::chrono::duration<double,std::micro>(now-phase_start).count();phase_start=now;
     };
-    host->set("_instance_parameters", NBNativeEffectRevision::parameters(host, compiler));
+    Dictionary early_inst_params = NBNativeEffectRevision::parameters(host, compiler);
+    host->set("_instance_parameters", early_inst_params);
+    bind_emitter_material_parameters(host->get("_emitters"), early_inst_params, host->get("_system_variables"));
     const bool static_synced = revision.is_valid() && revision->has_synced_state &&
                                !force_sync &&
                                pstate_sync.scoped_sig_locked &&
@@ -411,6 +1120,7 @@ void NBNativeRendererGeometry::synchronize_player(Node3D *host, const Ref<Script
         if (signature != 0 && (revision.is_valid() || !authoring))
             NBPlayerStateStore::get(host).scoped_sig_locked = true;
     }
+    NBNativeRendererGeometry::sync_material_views(host);
     mark("composition_signature_prepare");
     Object *composite = host->get("_composite");
     if (composite) {
@@ -598,10 +1308,38 @@ void NBNativeRendererGeometry::synchronize_player(Node3D *host, const Ref<Script
             }
         }
         Transform3D space = bool(plan["local_space"]) ? global_xform : Transform3D();
+        bool has_active_decal_renderer = false;
+        for (int de = 0; de < emitters.size() && !has_active_decal_renderer; ++de) {
+            Dictionary dem = emitters[de];
+            Dictionary dplan = dem["plan"];
+            Ref<Resource> dem_src = dplan["source"];
+            if (dem_src.is_valid() && !bool(dem_src->get("enabled")))
+                continue;
+            if (filter_enabled && dem_src.is_valid() && !emitter_filter.has(String(dem_src->get("display_name"))))
+                continue;
+            Array drens = dem.get("renderers", Array());
+            for (int dr = 0; dr < drens.size(); ++dr) {
+                Dictionary drd = drens[dr];
+                Ref<Resource> dsrc = drd.get("source", Variant());
+                if (dsrc.is_valid() && bool(dsrc->get("enabled")) &&
+                    String(dsrc->get("renderer_type")) == "DecalRenderer") {
+                    has_active_decal_renderer = true;
+                    break;
+                }
+            }
+        }
+        const uint32_t particle_layer_mask =
+            (has_active_decal_renderer && (!camera || ((camera->get_cull_mask() & (1u << 19)) != 0)))
+                ? (1u << 19)
+                : 1u;
         Array renderers = emitter["renderers"];
         for (int n = 0; n < renderers.size(); ++n) {
             Dictionary renderer = renderers[n];
             Node3D *instance = Object::cast_to<Node3D>(static_cast<Object *>(renderer["instance"]));
+            if (auto *vi = Object::cast_to<VisualInstance3D>(instance)) {
+                if (vi->get_layer_mask() != particle_layer_mask)
+                    vi->set_layer_mask(particle_layer_mask);
+            }
             if (composite && bool(renderer.get("scoped_hidden", false))) {
                 if (instance->is_visible())
                     instance->set_visible(false);
@@ -803,54 +1541,204 @@ void NBNativeRendererGeometry::synchronize_player(Node3D *host, const Ref<Script
                 continue;
             }
             if (type == "DecalRenderer") {
-                bool vis = bool(source->get("enabled")) &&
-                           bool(host->call("_render_emitter_visible", emitter)) &&
-                           !bool(emitter.get("curve_parameters_invalid", false));
-                instance->set_visible(vis);
+                const bool visible = bool(source->get("enabled")) &&
+                                     bool(host->call("_render_emitter_visible", emitter)) &&
+                                     !bool(emitter.get("curve_parameters_invalid", false));
+                instance->set_visible(visible);
                 Array pool = renderer.get("decal_pool", Array());
-                int64_t max_decals = std::clamp<int64_t>(int64_t(source->call("get_input", "MaxDecals", 64)), 1, 256);
-                int64_t active_n = vis ? std::min<int64_t>(draw_particles.size(), max_decals) : 0;
-                double proj_depth = std::max(0.01, double(source->call("get_input", "ProjectionDepth", 100.0)) * 0.01);
-                Variant tex_albedo = source->call("get_input", "AlbedoTexture", Variant());
-                Variant tex_normal = source->call("get_input", "NormalTexture", Variant());
-                Variant tex_orm = source->call("get_input", "ORMTexture", Variant());
-                while (pool.size() < active_n) {
-                    Variant d_var = ClassDB::instantiate("Decal");
-                    Node3D *d_node = Object::cast_to<Node3D>(d_var.get_validated_object());
-                    if (!d_node)
-                        break;
-                    instance->add_child(d_node);
-                    pool.append(d_node);
+                const int max_decals = std::clamp(int(source->call("get_input", "MaxDecals", 64)), 1, 256);
+                Ref<Texture2D> albedo = source->call("get_input", "AlbedoTexture", Variant());
+                const Ref<Texture2D> normal = source->call("get_input", "NormalTexture", Variant());
+                const Ref<Texture2D> orm = source->call("get_input", "ORMTexture", Variant());
+                const Ref<Texture2D> emission_tex = source->call("get_input", "EmissionTexture", Variant());
+                const Ref<Texture2D> mask = source->call("get_input", "DecalMaskTexture", Variant());
+                const Ref<Texture2D> noise = source->call("get_input", "DecalDistortionTexture", Variant());
+                const Dictionary recipe = source->call("get_input", "DecalProjection", Dictionary());
+                const int schema_version = int(recipe.get("schema_version", 0));
+                const bool typed_projection = schema_version == 1;
+                const bool deferred_v2 = schema_version >= 2;
+                const double default_emission_energy = double(source->call("get_input", "EmissionEnergy", recipe.get("emission_energy", 1.0)));
+                // Never synthesize an opaque white 64x64 radial blob when AlbedoTexture is missing;
+                // hide decals + record a diagnostic warning unless a deferred v2 graph provides textures.
+                if (visible && albedo.is_null() && !deferred_v2) {
+                    if (!bool(renderer.get("_missing_decal_albedo_warned", false))) {
+                        renderer["_missing_decal_albedo_warned"] = true;
+                        Array diagnostics = host->get("diagnostics");
+                        Dictionary w;
+                        w["severity"] = "warning";
+                        w["code"] = "decal_missing_albedo_texture";
+                        w["message"] = "DecalRenderer has no AlbedoTexture and no deferred decal projection recipe; decals hidden.";
+                        diagnostics.append(w);
+                    }
+                }
+                const DecalBindings bindings(source);
+                const int64_t visibility_tag = int64_t(source->call("get_input", "RendererVisibility", 0));
+                const double projection_depth = double(source->call("get_input", "ProjectionDepth", 100.0));
+                int active = 0;
+                if (visible && (albedo.is_valid() || deferred_v2)) {
+                    for (int64_t i = 0; i < draw_particles.size() && active < max_decals; ++i) {
+                        const Dictionary particle = draw_particles[i];
+                        auto value = [&](const String &name, const Variant &fallback = Variant()) {
+                            return decal_bound_value(particle, instance_params, builtins, name, fallback);
+                        };
+                        if (!bool(value(bindings.visible, recipe.get("default_visible", true))) ||
+                            int64_t(value(bindings.tag, visibility_tag)) != visibility_tag)
+                            continue;
+                        const double fade = std::clamp(double(value(bindings.fade, recipe.get("default_fade", 1.0))), 0.0, 1.0);
+                        if (fade <= 0.0)
+                            continue;
+                        const Vector3 position = NBNativeValues::vector3(value(bindings.position, particle.get("position", Vector3())));
+                        const Variant orientation = value(bindings.orientation);
+                        const Variant footprint = value(bindings.size);
+                        const Vector2 legacy_size = NBNativeValues::vector2(particle.get("size", Vector2(100, 100)));
+                        Basis basis;
+                        Vector3 size;
+                        if (typed_projection || deferred_v2 || orientation.get_type() != Variant::NIL || footprint.get_type() != Variant::NIL) {
+                            // Niagara projects along local +X. Godot projects along -Y, with X/Z as its footprint.
+                            // When DecalOrientation is unbound, UE5 projects straight down along -Z (FRotator(-90, 0, 0)).
+                            const Variant quaternion = orientation.get_type() == Variant::NIL
+                                ? Variant(Quaternion(0.0f, 0.70710678f, 0.0f, 0.70710678f))
+                                : (orientation.get_type() == Variant::VECTOR4
+                                    ? Variant(Quaternion(Vector4(orientation).x, Vector4(orientation).y,
+                                                         Vector4(orientation).z, Vector4(orientation).w)) : orientation);
+                            const Basis ue_rotation(NBNativeValues::quaternion(quaternion));
+                            auto axis = [&](int column) {
+                                const Vector3 vector = ue_rotation.get_column(column);
+                                return Vector3(vector.y, vector.z, -vector.x);
+                            };
+                            basis = Basis(axis(1), -axis(0), -axis(2));
+                            const Vector3 ue_size = NBNativeValues::vector3(footprint, Vector3(100, 100, 100)).abs();
+                            size = Vector3(ue_size.y, ue_size.x, ue_size.z) * 0.01;
+                        } else {
+                            basis = Basis(Vector3(0, 1, 0), double(particle.get("rotation", 0.)));
+                            size = Vector3(std::abs(legacy_size.x), projection_depth, std::abs(legacy_size.y)) * 0.01;
+                        }
+                        if (!position.is_finite() || !size.is_finite() || !basis.is_finite())
+                            continue;
+                        if (active == pool.size()) {
+                            Variant object = ClassDB::instantiate("Decal");
+                            auto *decal = Object::cast_to<Node3D>(object.get_validated_object());
+                            if (!decal)
+                                break;
+                            instance->add_child(decal);
+                            pool.append(decal);
+                        }
+                        auto *decal = Object::cast_to<Node3D>(pool[active].get_validated_object());
+                        ++active;
+                        if (!decal)
+                            continue;
+                        const Color color = NBNativeValues::color(value(bindings.color, particle.get("color", Color(1, 1, 1, 1))));
+                        Ref<Texture2D> projection = albedo;
+                        Ref<Texture2D> out_emission = emission_tex;
+                        double out_emission_energy = default_emission_energy;
+                        Color modulation = color;
+                        if (deferred_v2) {
+                            Dictionary live_decal_params;
+                            Dictionary mp_cfg = recipe.get("material_parameters", Dictionary());
+                            Array ab = mp_cfg.get("attributeBindings", Array());
+                            Dictionary em_vars = emitter.get("variables", Dictionary());
+                            Dictionary em_cache = emitter.get("variable_cache", Dictionary());
+                            for (int bi = 0; bi < ab.size(); ++bi) {
+                                Dictionary bind = ab[bi];
+                                String mname = bind.get("materialParameterName", "");
+                                if (mname.is_empty()) continue;
+                                String nvar = Dictionary(bind.get("niagaraVariable", Dictionary())).get("name", "");
+                                String rvar = Dictionary(bind.get("resolvedNiagaraVariable", Dictionary())).get("name", "");
+                                Variant v;
+                                if (!nvar.is_empty() && instance_params.has(nvar)) v = instance_params[nvar];
+                                else if (!rvar.is_empty() && instance_params.has(rvar)) v = instance_params[rvar];
+                                else if (!nvar.is_empty() && em_cache.has(nvar)) v = em_cache[nvar];
+                                else if (!rvar.is_empty() && em_cache.has(rvar)) v = em_cache[rvar];
+                                else if (!nvar.is_empty() && em_vars.has(nvar)) v = em_vars[nvar];
+                                else if (!rvar.is_empty() && em_vars.has(rvar)) v = em_vars[rvar];
+                                if (v.get_type() != Variant::NIL)
+                                    live_decal_params[mname] = v;
+                            }
+                            const Vector3 ue_sz = NBNativeValues::vector3(footprint, Vector3(100, 100, 100)).abs();
+                            const Transform3D proj_world(space.basis * basis,
+                                                         space.xform(NBNativeValues::unreal_to_godot(position)));
+                            const Vector3 proj_sz(std::max(0.01f, size.x), std::max(0.01f, size.y), std::max(0.01f, size.z));
+                            int target_res = 96;
+                            if (camera) {
+                                const float dist = std::max(0.1f, camera->get_global_position().distance_to(proj_world.origin));
+                                const float span = std::max(proj_sz.x, proj_sz.z);
+                                const float angular = span / dist;
+                                target_res = angular > 0.75f ? 192 : (angular > 0.25f ? 128 : 64);
+                            }
+                            Dictionary recv_plane;
+                            PhysicsDirectSpaceState3D *phys_space = nullptr;
+                            // Collision mask is strictly separate from visual cull_mask (never mix visual and collision layers).
+                            uint32_t phys_mask = host->has_meta("_nb_decal_physics_mask")
+                                                     ? uint32_t(int64_t(host->get_meta("_nb_decal_physics_mask")))
+                                                     : 0xffffffffu;
+                            if (host->has_meta("_nb_decal_receiver_plane")) {
+                                Variant rp = host->get_meta("_nb_decal_receiver_plane");
+                                if (rp.get_type() == Variant::DICTIONARY)
+                                    recv_plane = rp;
+                            } else if (host->is_inside_tree()) {
+                                Ref<World3D> w3d = host->get_world_3d();
+                                if (w3d.is_valid())
+                                    phys_space = w3d->get_direct_space_state();
+                            }
+                            const bool has_cam = (camera != nullptr);
+                            const Vector3 cam_pos = has_cam ? camera->get_global_position() : Vector3();
+                            const Vector3 cam_fwd =
+                                has_cam ? -camera->get_global_transform().basis.get_column(2).normalized()
+                                        : Vector3(0, 0, -1);
+                            Dictionary baked = decal_deferred_variant(renderer, albedo, emission_tex, mask, noise,
+                                                                      recipe, color, fade, sim_time,
+                                                                      position, ue_sz, live_decal_params,
+                                                                      proj_world, proj_sz, target_res, recv_plane,
+                                                                      phys_space, phys_mask, has_cam, cam_pos, cam_fwd);
+                            projection = baked.get("albedo", albedo);
+                            out_emission = baked.get("emission", Variant());
+                            out_emission_energy = double(baked.get("emission_energy", default_emission_energy));
+                            decal->set("albedo_mix", double(baked.get("albedo_mix", 1.0)));
+                            const bool fade_baked = bool(baked.get("fade_baked", true));
+                            modulation = fade_baked ? Color(1, 1, 1, 1) : Color(1, 1, 1, fade);
+                        } else if (typed_projection && mask.is_valid()) {
+                            projection = decal_opacity_variant(renderer, albedo, mask, noise, recipe, color, sim_time);
+                            // Pass white RGB for a baked projection because Niagara's red lane encodes UV rotation.
+                            modulation = Color(1, 1, 1, fade);
+                        } else {
+                            modulation = typed_projection ? Color(1, 1, 1, fade) : color;
+                            if (!typed_projection)
+                                modulation.a *= fade;
+                        }
+                        decal->set_global_transform(Transform3D(space.basis * basis,
+                                                               space.xform(NBNativeValues::unreal_to_godot(position))));
+                        decal->set("size", Vector3(std::max(0.01f, size.x), std::max(0.01f, size.y), std::max(0.01f, size.z)));
+                        decal->set("modulate", modulation);
+                        decal->set("texture_albedo", projection);
+                        decal->set("texture_normal", normal);
+                        decal->set("texture_orm", orm);
+                        decal->set("texture_emission", out_emission);
+                        decal->set("emission_energy", out_emission_energy);
+                        // Match UE5 hard projector box bounds (disable Godot's default 0.3 vertical box fade
+                        // unless explicitly overridden in recipe) so shifted/bent receivers do not lose fade.
+                        decal->set("upper_fade", recipe.has("upper_fade") ? std::max(1e-5, double(recipe["upper_fade"])) : 1e-5);
+                        decal->set("lower_fade", recipe.has("lower_fade") ? std::max(1e-5, double(recipe["lower_fade"])) : 1e-5);
+                        // Apply normal_fade ONLY for explicit angular normal_fade parameter;
+                        // height threshold (Z_Threshhold in cm) is evaluated inside the decal graph.
+                        if (recipe.has("normal_fade")) {
+                            const double nf = std::clamp(double(recipe["normal_fade"]), 0.0, 1.0);
+                            decal->set("normal_fade", nf);
+                        }
+                        decal->set("sorting_offset", double(value(bindings.sort_order, 0)) * 0.001);
+                        int64_t decal_cull_mask = int64_t(source->call("get_input", "CullMask", 0xfffff));
+                        // Match UE5 UNiagaraComponent::bReceivesDecals=false: exclude layer 20 (bit 19)
+                        // used by opaque Niagara particle renderers so decals project onto scene geometry only.
+                        decal_cull_mask &= ~int64_t(1u << 19);
+                        decal->set("cull_mask", decal_cull_mask);
+                        decal->show();
+                    }
+                }
+                for (int64_t i = active; i < pool.size(); ++i) {
+                    auto *decal = Object::cast_to<Node3D>(pool[i].get_validated_object());
+                    if (decal && decal->is_visible())
+                        clear_decal(decal);
                 }
                 renderer["decal_pool"] = pool;
-                for (int64_t i = 0; i < pool.size(); ++i) {
-                    Node3D *d_node = Object::cast_to<Node3D>(pool[i].get_validated_object());
-                    if (!d_node)
-                        continue;
-                    if (i >= active_n) {
-                        d_node->set_visible(false);
-                        continue;
-                    }
-                    Dictionary pt = draw_particles[i];
-                    Vector3 pos_g = space.xform(NBNativeValues::unreal_to_godot(
-                        NBNativeValues::vector3(pt.get("position", Vector3()))));
-                    Vector2 sz_cm = NBNativeValues::vector2(pt.get("size", Vector2(100, 100)));
-                    Vector3 d_size(std::max(0.01, std::abs(double(sz_cm.x)) * 0.01),
-                                   proj_depth,
-                                   std::max(0.01, std::abs(double(sz_cm.y)) * 0.01));
-                    double rot_rad = double(pt.get("rotation", 0.));
-                    Basis basis = space.basis.orthonormalized() * Basis(Vector3(0, 1, 0), rot_rad);
-                    d_node->set_global_transform(Transform3D(basis, pos_g));
-                    d_node->set("size", d_size);
-                    d_node->set("modulate", NBNativeValues::color(pt.get("color", Color(1, 1, 1, 1))));
-                    if (tex_albedo.get_type() == Variant::OBJECT)
-                        d_node->set("texture_albedo", tex_albedo);
-                    if (tex_normal.get_type() == Variant::OBJECT)
-                        d_node->set("texture_normal", tex_normal);
-                    if (tex_orm.get_type() == Variant::OBJECT)
-                        d_node->set("texture_orm", tex_orm);
-                    d_node->set_visible(true);
-                }
                 continue;
             }
             if (type == "ComponentRenderer") {
@@ -916,6 +1804,89 @@ void NBNativeRendererGeometry::synchronize_player(Node3D *host, const Ref<Script
                            bool(host->call("_render_emitter_visible", emitter)) &&
                            !bool(emitter.get("curve_parameters_invalid", false));
                 instance->set_visible(vis);
+                Array volume_materials = renderer.get("materials", Array());
+                Ref<ShaderMaterial> volume_mat;
+                if (!volume_materials.is_empty()) volume_mat = volume_materials[0];
+                if (vis && volume_mat.is_valid() && volume_mat->has_meta("_nb_grid_box")) {
+                    auto *proxy = Object::cast_to<MultiMeshInstance3D>(instance);
+                    Dictionary material_program = volume_mat->get_meta("angara_fx_material_program", Dictionary());
+                    Array bindings = material_program.get("bindings", Array());
+                    // Smoke and occupancy textures can follow the simulation
+                    // texture in compiler order. Only the latter owns the grid.
+                    Ref<Resource> tex;
+                    bool ambiguous_grid = false;
+                    for (int i = 0; i < bindings.size(); ++i) {
+                        Dictionary binding = bindings[i];
+                        if (String(binding.get("kind", "")) != "volume_texture")
+                            continue;
+                        Ref<Resource> bound = volume_mat->get_shader_parameter(binding["uniform"]);
+                        if (bound.is_null() || !bound->has_meta("_nb_grid_extent_cm"))
+                            continue;
+                        if (String(binding.get("parameter", "")) == "VolumeTex") {
+                            tex = bound;
+                            ambiguous_grid = false;
+                            break;
+                        }
+                        if (tex.is_null())
+                            tex = bound;
+                        else if (bound != tex)
+                            ambiguous_grid = true;
+                    }
+                    if (ambiguous_grid)
+                        tex.unref();
+                    if (proxy && tex.is_valid() && tex->has_meta("_nb_grid_extent_cm")) {
+                        if (volume_mat->has_meta("_nb_legacy_volume_sample"))
+                            volume_mat->set_shader_parameter("nb_paired_rg", tex->get_meta("_nb_grid_paired_rg", false));
+                        Vector3 extent = tex->get_meta("_nb_grid_extent_cm");
+                        Dictionary resolved = volume_mat->get_meta("_nb_volume_switches", Dictionary());
+                        const Vector3 pivot = tex->get_meta("_nb_grid_local_pivot", Vector3(0.5,0.5,0.5));
+                        const Vector3 origin_offset = (Vector3(0.5,0.5,0.5)-pivot)*extent;
+                        Vector4 rows[4];
+                        for (int i=0; i<4; ++i)
+                            rows[i] = tex->get_meta(String("_nb_grid_row") + String::num_int64(i));
+                        for (int i=0; i<bindings.size(); ++i) {
+                            Dictionary binding = bindings[i];
+                            String key = binding.get("parameter", "");
+                            if (key == "LocalPivot")
+                                volume_mat->set_shader_parameter(binding["uniform"], Vector4(pivot.x,pivot.y,pivot.z,1));
+                            if (key == "WorldGridExtents")
+                                volume_mat->set_shader_parameter(binding["uniform"], Vector4(extent.x,extent.y,extent.z,0));
+                            for (int j=0; j<4; ++j)
+                                if (key == String("WorldToLocal") + String::num_int64(j))
+                                    // A centered legacy graph adds 0.5 after normalization.
+                                    // Convert only its translation, leaving the proxy in the
+                                    // same world-space box as the selected grid transform.
+                                    volume_mat->set_shader_parameter(binding["uniform"],
+                                        j == 3 && bool(resolved.get("Use Legacy Transform", true))
+                                            ? rows[j] - Vector4(origin_offset.x,origin_offset.y,origin_offset.z,0)
+                                            : rows[j]);
+                        }
+                        // Godot constructs Basis from columns. UE evaluates row vectors
+                        // against these rows, so each row is one transformed basis axis.
+                        Basis w2l(Vector3(rows[0].x,rows[0].y,rows[0].z),Vector3(rows[1].x,rows[1].y,rows[1].z),
+                                  Vector3(rows[2].x,rows[2].y,rows[2].z));
+                        if (Math::abs(w2l.determinant()) > 1e-8 && extent.min_axis_index() >= 0 &&
+                            extent[extent.min_axis_index()] > 0) {
+                            Basis inverse = w2l.inverse();
+                            Basis ue_to_gd(Vector3(0,0,-1),Vector3(1,0,0),Vector3(0,1,0));
+                            Vector3 center = inverse.xform(origin_offset - Vector3(rows[3].x,rows[3].y,rows[3].z));
+                            Basis axes = ue_to_gd * inverse * ue_to_gd.transposed();
+                            Transform3D transform(axes.scaled_local(Vector3(extent.y,extent.z,extent.x)*0.01),
+                                                  ue_to_gd.xform(center)*0.01);
+                            Ref<MultiMesh> box = proxy->get_multimesh();
+                            if (box->get_instance_count() == 0) box->set_instance_count(1);
+                            box->set_instance_transform(0, transform);
+                            // Fragment MODEL_MATRIX can omit MultiMesh instance transforms.
+                            // This one-instance carrier owns its material and local unit box.
+                            const Transform3D world = proxy->get_global_transform() * transform;
+                            const bool invertible = world.is_finite() && world.basis.determinant() != 0.0f;
+                            if (invertible)
+                                volume_mat->set_shader_parameter("nb_volume_world_to_box", world.affine_inverse());
+                            volume_mat->set_shader_parameter("nb_volume_has_box", invertible);
+                            box->set_visible_instance_count(1);
+                        }
+                    }
+                }
                 Variant vseq = source->call("get_input", "VolumeSequence", Variant());
                 Object *vseq_obj = vseq.get_type() == Variant::OBJECT ? vseq.get_validated_object() : nullptr;
                 if (vis && vseq_obj && vseq_obj->has_method("set_time") && vseq_obj->has_method("get_texture")) {
@@ -952,8 +1923,8 @@ void NBNativeRendererGeometry::synchronize_player(Node3D *host, const Ref<Script
                 int64_t capacity = std::max<int64_t>(draw_particles.size(), std::min(limit, std::max<int64_t>(16, draw_particles.size() * 2)));
                 renderer["capacity"] = capacity;
                 multimesh->set_instance_count(capacity);
-                int64_t width = std::min(capacity * 5, int64_t(1024));
-                int64_t height = (capacity * 5 + width - 1) / width;
+                int64_t width = std::min(capacity * 6, int64_t(1024));
+                int64_t height = (capacity * 6 + width - 1) / width;
                 Ref<Image> image = Image::create_empty(width, height, false, Image::FORMAT_RGBAF);
                 renderer["attributes_image"] = image;
                 Ref<ImageTexture> texture = renderer["attributes_texture"];
@@ -1159,18 +2130,15 @@ bool NBNativeRendererGeometry::prepare_player_composite_pod(Node3D *host, Camera
     const int64_t early_tick = int64_t(host->get("_tick"));
     const double early_sim_time = double(host->get("simulation_time"));
     double early_mat_time = early_sim_time;
+    {
+        Ref<RefCounted> sc = host->get("_source_clock");
+        if (sc.is_valid())
+            early_mat_time = std::max(early_mat_time, double(sc->get("engine_age")));
+    }
     if (host->has_meta("_nb_material_time_override")) {
         Variant mt_override = host->get_meta("_nb_material_time_override");
         if (mt_override.get_type() == Variant::FLOAT || mt_override.get_type() == Variant::INT)
             early_mat_time = double(mt_override);
-    } else if (Object *clock = host->get("_source_clock")) {
-        Variant sim_age = clock->get("simulation_age");
-        Variant eng_age = clock->get("engine_age");
-        if ((sim_age.get_type() == Variant::FLOAT || sim_age.get_type() == Variant::INT) &&
-            (eng_age.get_type() == Variant::FLOAT || eng_age.get_type() == Variant::INT) &&
-            std::abs(early_sim_time - double(sim_age)) <= 1e-6) {
-            early_mat_time = double(eng_age);
-        }
     }
     const int64_t early_input_rev = pstate_pod->render_input_revision;
     const int64_t early_params_hash = Dictionary(host->get("user_parameters")).hash();
@@ -1285,6 +2253,7 @@ bool NBNativeRendererGeometry::prepare_player_composite_pod(Node3D *host, Camera
         revision->last_curves_frame = cur_frame;
     }
     NBNativeEffectController::sync_primitive_bounds(host);
+    bind_emitter_material_parameters(host->get("_emitters"), instance_params, host->get("_system_variables"));
     static const bool physical_light_units = bool(ProjectSettings::get_singleton()->get_setting_with_override(
         "rendering/lights_and_shadows/use_physical_light_units"));
     native_comp->material_view(camera, physical_light_units);
@@ -1425,7 +2394,7 @@ bool NBNativeRendererGeometry::prepare_player_composite_pod(Node3D *host, Camera
                        fcfg = filters.get(cc.source, Dictionary()),
                        acfg = layouts.get(cc.source, Dictionary());
             String en_name = fcfg.get("enabled_name", "None");
-            const bool needs_host_filter = (!en_name.is_empty() && en_name != "None") || bool(fcfg.get("host_tag", false));
+            const bool needs_host_filter = (!en_name.is_empty() && en_name != "None") || bool(fcfg.get("host_tag", false)) || bool(fcfg.get("static_disabled", false));
             const bool tagged = bool(fcfg.get("particle_tag", false));
             const bool has_fields = !Array(acfg.get("fields", Array())).is_empty();
             const bool has_attr_errs = !Array(acfg.get("errors", Array())).is_empty();
@@ -1716,7 +2685,7 @@ void NBNativeRendererGeometry::run_player_composite_pod(NBPlayerCompositeJob &jo
                     ctx.coverage_frame, sprite.size, ctx.space.xform(NBNativeValues::unreal_to_godot(sprite.position)));
                 transform = sprite_transform_row(ctx.sprite_frame, sprite, offset_value, footprint.size_ratio);
                 color_value *= footprint.color_scale;
-                attributes_value = Color(ctx.rows.field_native<double>(row, ctx.subimage_h),
+                attributes_value = Color(ctx.sprite_frame.atlas_coordinate(ctx.rows.field_native<double>(row, ctx.subimage_h)),
                                          ctx.rows.field_native<double>(row, ctx.random_h),
                                          sprite.uv_x * (sprite.size.x < 0 ? -1. : 1.),
                                          sprite.uv_y * (sprite.size.y < 0 ? -1. : 1.));
@@ -1782,7 +2751,7 @@ void NBNativeRendererGeometry::run_player_composite_pod(NBPlayerCompositeJob &jo
         if (count > 0) {
             im.out_instances.resize(size_t(count * im.stride));
             if (im.pack_attrs)
-                im.out_attr_floats.resize(size_t(count * 20));
+                im.out_attr_floats.resize(size_t(count * 24));
             float *inst_dst = im.out_instances.data();
             float *attr_dst = im.pack_attrs ? im.out_attr_floats.data() : nullptr;
             AABB b;
@@ -1820,7 +2789,7 @@ void NBNativeRendererGeometry::run_player_composite_pod(NBPlayerCompositeJob &jo
                 AABB current = transform.xform(im.mesh_aabb);
                 b = idx == 0 ? current : b.merge(current);
                 if (attr_dst) {
-                    float *pf = attr_dst + idx * 20;
+                    float *pf = attr_dst + idx * 24;
                     pf[0] = float(im.rview->read_native_or<double>(ch.subimage, lane, 0.));
                     pf[1] = float(im.rview->read_native_or<double>(ch.random, lane, 0.));
                     pf[2] = 1.f;
@@ -1833,6 +2802,7 @@ void NBNativeRendererGeometry::run_player_composite_pod(NBPlayerCompositeJob &jo
                     pf[12] = d3.r; pf[13] = d3.g; pf[14] = d3.b; pf[15] = d3.a;
                     pf[16] = float(im.rview->read_native_or<double>(ch.normalized_age, lane, 0.));
                     pf[17] = 0.f; pf[18] = 0.f; pf[19] = 0.f;
+                    pf[20] = color.r; pf[21] = color.g; pf[22] = color.b; pf[23] = color.a;
                 }
             }
             im.out_bounds = b;
@@ -1928,7 +2898,7 @@ void NBNativeRendererGeometry::commit_player_composite_pod(NBPlayerCompositeJob 
                                    acfg = layouts.get(cm.source, Dictionary());
                         String en_name = fcfg.get("enabled_name", "None");
                         const bool needs_host_f =
-                            (!en_name.is_empty() && en_name != "None") || bool(fcfg.get("host_tag", false));
+                            (!en_name.is_empty() && en_name != "None") || bool(fcfg.get("host_tag", false)) || bool(fcfg.get("static_disabled", false));
                         const bool tagged = bool(fcfg.get("particle_tag", false));
                         const bool has_fields = !Array(acfg.get("fields", Array())).is_empty();
                         const bool has_attr_errs = !Array(acfg.get("errors", Array())).is_empty();
@@ -2120,7 +3090,7 @@ void NBNativeRendererGeometry::commit_player_composite_pod(NBPlayerCompositeJob 
                 cm.cached_capacity = cap;
                 cm.renderer["capacity"] = cap;
                 cm.multimesh->set_instance_count(cap);
-                int64_t width = std::min(cap * 5, int64_t(1024)), height = (cap * 5 + width - 1) / width;
+                int64_t width = std::min(cap * 6, int64_t(1024)), height = (cap * 6 + width - 1) / width;
                 cm.attr_image = Image::create_empty(width, height, false, Image::FORMAT_RGBAF);
                 cm.renderer["attributes_image"] = cm.attr_image;
                 if (cm.attr_texture.is_valid())
@@ -2293,15 +3263,16 @@ void NBNativeRendererGeometry::commit_player_composite_pod(NBPlayerCompositeJob 
                 if (cm.attr_image.is_valid()) {
                     const Color attributes(float(rview->read_native_or<double>(ch.subimage, lane, 0.)),
                                            float(rview->read_native_or<double>(ch.random, lane, 0.)), 1.f, 1.f);
-                    const Color values[5] = {
+                    const Color values[6] = {
                         attributes,
                         rview->read_native_or<Color>(ch.dyn[1], lane, Color(0, 0, 0, 0)),
                         rview->read_native_or<Color>(ch.dyn[2], lane, Color(0, 0, 0, 0)),
                         rview->read_native_or<Color>(ch.dyn[3], lane, Color(0, 0, 0, 0)),
-                        Color(float(rview->read_native_or<double>(ch.normalized_age, lane, 0.)), 0.f, 0.f, 0.f)};
-                    if (pixel_data && (idx * 5 + 5) * 16 <= pixels_ptr->size()) {
-                        float *pf_dst = reinterpret_cast<float *>(pixel_data + idx * 5 * 16);
-                        for (int f = 0; f < 5; ++f) {
+                        Color(float(rview->read_native_or<double>(ch.normalized_age, lane, 0.)), 0.f, 0.f, 0.f),
+                        color};
+                    if (pixel_data && (idx * 6 + 6) * 16 <= pixels_ptr->size()) {
+                        float *pf_dst = reinterpret_cast<float *>(pixel_data + idx * 6 * 16);
+                        for (int f = 0; f < 6; ++f) {
                             pf_dst[f * 4 + 0] = values[f].r;
                             pf_dst[f * 4 + 1] = values[f].g;
                             pf_dst[f * 4 + 2] = values[f].b;
@@ -2309,8 +3280,8 @@ void NBNativeRendererGeometry::commit_player_composite_pod(NBPlayerCompositeJob 
                         }
                     } else {
                         int64_t width = cm.attr_image->get_width();
-                        for (int f = 0; f < 5; ++f) {
-                            int64_t px = idx * 5 + f;
+                        for (int f = 0; f < 6; ++f) {
+                            int64_t px = idx * 6 + f;
                             cm.attr_image->set_pixel(px % width, px / width, values[f]);
                         }
                     }

@@ -83,9 +83,9 @@ TypedArray<String> NBNativeRibbonGeometry::errors(const Ref<Resource> &source) {
         if (!bool(binding.get("enabled", true)))
             continue;
         String name = binding.get("name", ""), value = NBNativeValues::enum_name(binding.get("value", ""));
-        if (name == "RendererEnabled" || (name.begins_with("DynamicMaterial") && value == "None"))
+        if (name == "RendererEnabled" || value == "None" || value.is_empty())
             continue;
-        if (name == "RibbonLinkOrder" && value.begins_with("Particles."))
+        if (standard.has(name) && value.begins_with("Particles."))
             continue;
         if (!standard.has(name) || !equal(value, "Particles." + String(standard[name])))
             result.append("Unsupported custom ribbon binding: " + name);

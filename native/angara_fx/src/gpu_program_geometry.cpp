@@ -3,7 +3,7 @@
 
 namespace godot::nbgpu {
 using nbcompiler::reference;
-String Builder::torus() {
+String Builder::torus_sample() {
     String shader = contracts["torus_source"];
     if (!helpers.has(shader))
         helpers.append(shader);
@@ -30,11 +30,15 @@ String Builder::torus() {
     String shape = mode("TorusMode", "Torus");
     int m = shape == "Ring" ? 1 : shape == "TorusKnot" ? 2 : 0;
     String code =
-        cat({"float radial=", radius, ";float u=", u, ";float v=", v, ";vec3 position,tangent,normal;\n"});
-    code += cat({"nb_torus_geometry(", integer(m), ",radial,u,v,", input("LargeRadius", 100.0), ",",
+        cat({"float radial=", radius, ";float torus_u=", u, ";float torus_v=", v, ";vec3 position,tangent,normal;\n"});
+    code += cat({"nb_torus_geometry(", integer(m), ",radial,torus_u,torus_v,", input("LargeRadius", 100.0), ",",
                  input("HandleRadius", 25.0), ",", input("KnotHelixLoops", 2), ",", input("KnotRingLoops", 5),
                  ",", flag("EnableTorusKnotRadius", false) ? "true" : "false", ",",
                  input("TorusKnotTubeRadius", 10.0), ",position,tangent,normal);\n"});
+    return code;
+}
+String Builder::torus() {
+    String code = torus_sample();
     if (flag("EnableScale", false))
         code += cat({"vec3 scale=", input("NonUniformScale", Array::make(1, 1, 1), "vec3"),
                      ";position*=scale;tangent=normalize(tangent*scale);normal=normalize(normal*scale);\n"});
@@ -78,10 +82,11 @@ String Builder::vortex() {
              space("VortexAxisCoordinateSpace", "Simulation"), ",false,p,spawning);float influence=1.0;\n"});
     if (flag("UseInfluenceFalloff", false))
         code += cat({"float radius=", input("InfluenceFalloffRadius", 100.0),
-                     ";float range_value=min(distance,radius)/max(radius,0.0001); if(",
+                     ";float range_value=clamp(min(distance,radius)/max(radius,0.0001),0.0,1.0); if(",
                      input("InvertInfluenceFalloff", true, "bool"),
-                     ") range_value=1.0-range_value;influence=pow(range_value,",
-                     input("InfluenceFalloffExponent", 1.0), ");\n"});
+                     ") range_value=clamp(1.0-range_value,0.0,1.0); float _vf_exp=",
+                     input("InfluenceFalloffExponent", 1.0),
+                     "; influence=(range_value>0.0)?pow(range_value,max(_vf_exp,0.0)):(_vf_exp<=0.0?1.0:0.0);\n"});
     code += "vec3 pull=direction;\n";
     if (flag("OriginPullOnlyOnVortexAxis", true))
         code += "pull-=axis*dot(direction,axis);\n";

@@ -191,6 +191,11 @@ struct Arithmetic {
             Dictionary arg = expression(0);
             expect(")");
             value = expression_value("clamp(" + code(float_value(arg, width(arg))) + ", 0.0, 1.0)", width(arg));
+        } else if (token == "sign") {
+            expect("(");
+            Dictionary arg = expression(0);
+            expect(")");
+            value = expression_value("sign(" + code(float_value(arg, width(arg))) + ")", width(arg));
         } else if (scalar_type(token)) {
             expect("(");
             value = cast(expression(0), token);

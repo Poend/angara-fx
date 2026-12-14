@@ -1,4 +1,4 @@
-[gd_scene load_steps=16 format=3]
+[gd_scene load_steps=17 format=3]
 
 [ext_resource type="Script" path="res://addons/angara_fx/editor/workspace.gd" id="1"]
 [ext_resource type="Shader" path="res://addons/angara_fx/editor/preview_grid.gdshader" id="2"]
@@ -30,11 +30,20 @@ ambient_light_energy = 0.65
 tonemap_mode = 2
 
 [sub_resource type="ShaderMaterial" id="GridMaterial"]
+render_priority = -128
 shader = ExtResource("2")
 
 [sub_resource type="PlaneMesh" id="Ground"]
 material = SubResource("GridMaterial")
 size = Vector2(20, 20)
+
+[sub_resource type="StandardMaterial3D" id="OriginAxesMaterial"]
+render_priority = -127
+transparency = 1
+depth_draw_mode = 2
+shading_mode = 0
+vertex_color_use_as_albedo = true
+albedo_color = Color(1, 1, 1, 0.45)
 
 [sub_resource type="StyleBoxFlat" id="Background"]
 bg_color = Color(0.102, 0.118, 0.141, 1)
@@ -265,6 +274,7 @@ mesh = SubResource("Ground")
 
 [node name="OriginAxes" type="MeshInstance3D" parent="Layout/MainSplit/Columns/LeftColumn/LeftSplit/PreviewPanel/PreviewFrame/PreviewContainer/PreviewViewport/World"]
 unique_name_in_owner = true
+material_override = SubResource("OriginAxesMaterial")
 
 [node name="BoundsWireframe" type="MeshInstance3D" parent="Layout/MainSplit/Columns/LeftColumn/LeftSplit/PreviewPanel/PreviewFrame/PreviewContainer/PreviewViewport/World"]
 unique_name_in_owner = true

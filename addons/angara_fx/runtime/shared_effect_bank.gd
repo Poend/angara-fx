@@ -861,9 +861,9 @@ func _process(_delta: float) -> void:
 									entry["dst_mat"] = src_sh_mat.duplicate(false)
 								var dst_mat := entry["dst_mat"] as ShaderMaterial
 								var stride_param: Variant = src_sh_mat.get_shader_parameter("nb_particle_attribute_stride")
-								var stride_val: int = int(stride_param) if stride_param != null else 5
+								var stride_val: int = int(stride_param) if stride_param != null else 6
 								if stride_val <= 0:
-									stride_val = 5
+									stride_val = 6
 								entry["attr_img"] = NBNativeRendererGeometry.pack_shared_attributes(
 									entry["attr_tex"] as ImageTexture,
 									entry["attr_img"] as Image,

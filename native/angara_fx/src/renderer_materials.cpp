@@ -188,22 +188,28 @@ void NBNativeRendererGeometry::bind_renderer_material_parameters(Dictionary rend
         if (raw.get_type() == Variant::DICTIONARY) {
             Array attrs = Dictionary(raw).get("attributeBindings", Array());
             Dictionary param_to_key;
+            Dictionary param_to_resolved;
             Dictionary param_to_curve_kind;
             for (int a = 0; a < attrs.size(); ++a) {
                 Dictionary attr = attrs[a], variable = attr.get("niagaraVariable", Dictionary()),
+                           resolved = attr.get("resolvedNiagaraVariable", Dictionary()),
                            child = attr.get("niagaraChildVariable", Dictionary());
-                String key = variable.get("name", ""), child_name = child.get("name", "None");
+                String key = variable.get("name", ""), res_key = resolved.get("name", ""),
+                       child_name = child.get("name", "None");
                 String parameter = attr.get("materialParameterName", "");
                 if (parameter.is_empty())
                     continue;
                 if (child_name == "Color Curve") {
                     param_to_key[parameter] = key;
+                    param_to_resolved[parameter] = res_key;
                     param_to_curve_kind[parameter] = 1;
                 } else if (child_name == "Float Curve") {
                     param_to_key[parameter] = key;
+                    param_to_resolved[parameter] = res_key;
                     param_to_curve_kind[parameter] = 2;
                 } else if (child_name == "None") {
                     param_to_key[parameter] = key;
+                    param_to_resolved[parameter] = res_key;
                     param_to_curve_kind[parameter] = 0;
                 }
             }
@@ -226,6 +232,7 @@ void NBNativeRendererGeometry::bind_renderer_material_parameters(Dictionary rend
                         continue;
                     Dictionary entry;
                     entry["key"] = param_to_key[pname];
+                    entry["resolved_key"] = param_to_resolved.get(pname, "");
                     entry["mat_idx"] = m;
                     entry["uniform"] = uniform_name;
                     entry["ck"] = ck;
@@ -241,6 +248,7 @@ void NBNativeRendererGeometry::bind_renderer_material_parameters(Dictionary rend
     Array materials = renderer["materials"];
     Dictionary curve_luts = renderer.get("_baked_curve_luts", Dictionary());
     bool luts_dirty = false;
+    Array trace;
     for (int i = 0; i < cached.size(); ++i) {
         Dictionary entry = cached[i];
         int m = int(entry["mat_idx"]);
@@ -250,76 +258,241 @@ void NBNativeRendererGeometry::bind_renderer_material_parameters(Dictionary rend
         if (mat.is_null())
             continue;
         String key = entry["key"];
+        String resolved_key = entry.get("resolved_key", "");
         String uniform_name = entry["uniform"];
+        String pname = entry.get("param", "");
         int ck = int(entry["ck"]);
+        String active_key;
+        if (!key.is_empty() && values.has(key)) {
+            active_key = key;
+        } else if (!resolved_key.is_empty() && values.has(resolved_key)) {
+            active_key = resolved_key;
+        } else {
+            // Normalize Emitter.<Name> <-> <EmitterName>.<Name> / User.<Name> fallback
+            String suffix;
+            int dot = key.find(".");
+            if (dot >= 0)
+                suffix = key.substr(dot + 1);
+            else if (!resolved_key.is_empty() && resolved_key.find(".") >= 0)
+                suffix = resolved_key.substr(resolved_key.find(".") + 1);
+            if (!suffix.is_empty()) {
+                String em_candidate = "Emitter." + suffix;
+                String user_candidate = "User." + suffix;
+                if (values.has(em_candidate))
+                    active_key = em_candidate;
+                else if (values.has(user_candidate))
+                    active_key = user_candidate;
+            }
+        }
+        Dictionary trace_row;
+        trace_row["parameter"] = pname;
+        trace_row["authored_key"] = key;
+        trace_row["resolved_key"] = resolved_key;
+        trace_row["matched_key"] = active_key;
+        trace_row["uniform"] = uniform_name;
+        trace_row["material_index"] = m;
         if (ck > 0) {
-            String pname = entry["param"];
             if (!curve_luts.has(pname)) {
-                curve_luts[pname] = bake_curve_lut(values.get(key, Variant()), ck == 1);
+                curve_luts[pname] = bake_curve_lut(active_key.is_empty() ? Variant() : values.get(active_key, Variant()), ck == 1);
                 luts_dirty = true;
                 mat->set_shader_parameter(uniform_name, curve_luts[pname]);
             }
+            trace_row["source"] = active_key.is_empty() ? "curve_default" : "curve_override";
+            trace.append(trace_row);
             continue;
         }
-        if (!values.has(key))
+        if (active_key.is_empty()) {
+            trace_row["source"] = "material_default";
+            trace_row["uniform_value"] = mat->get_shader_parameter(uniform_name);
+            trace.append(trace_row);
             continue;
-        Variant val = values[key];
+        }
+        Variant val = values[active_key];
+        Variant applied;
         if (val.get_type() == Variant::ARRAY) {
             Array a = val;
             if (a.size() >= 4)
-                mat->set_shader_parameter(uniform_name,
-                    Vector4(float(double(a[0])), float(double(a[1])), float(double(a[2])), float(double(a[3]))));
+                applied = Vector4(float(double(a[0])), float(double(a[1])), float(double(a[2])), float(double(a[3])));
             else if (a.size() == 3)
-                mat->set_shader_parameter(uniform_name,
-                    Vector4(float(double(a[0])), float(double(a[1])), float(double(a[2])), 0.0f));
+                applied = Vector4(float(double(a[0])), float(double(a[1])), float(double(a[2])), 0.0f);
             else if (a.size() == 2)
-                mat->set_shader_parameter(uniform_name,
-                    Vector2(float(double(a[0])), float(double(a[1]))));
+                applied = Vector2(float(double(a[0])), float(double(a[1])));
         } else if (val.get_type() == Variant::VECTOR3) {
             Vector3 v = val;
-            mat->set_shader_parameter(uniform_name, Vector4(v.x, v.y, v.z, 0.0f));
+            applied = Vector4(v.x, v.y, v.z, 0.0f);
         } else if (val.get_type() == Variant::VECTOR4) {
-            mat->set_shader_parameter(uniform_name, val);
+            applied = val;
         } else if (val.get_type() == Variant::COLOR) {
             Color c = val;
-            mat->set_shader_parameter(uniform_name, Vector4(c.r, c.g, c.b, c.a));
+            applied = Vector4(c.r, c.g, c.b, c.a);
         } else if (val.get_type() == Variant::FLOAT || val.get_type() == Variant::INT) {
-            mat->set_shader_parameter(uniform_name, val);
+            applied = val;
         } else if (val.get_type() == Variant::BOOL) {
-            mat->set_shader_parameter(uniform_name, bool(val) ? 1.0f : 0.0f);
+            applied = bool(val) ? 1.0f : 0.0f;
         }
+        if (applied.get_type() != Variant::NIL) {
+            mat->set_shader_parameter(uniform_name, applied);
+            trace_row["source"] = "runtime_override";
+            trace_row["uniform_value"] = applied;
+        } else {
+            trace_row["source"] = "material_default";
+            trace_row["uniform_value"] = mat->get_shader_parameter(uniform_name);
+        }
+        trace.append(trace_row);
     }
+    renderer["_mat_param_trace"] = trace;
     if (luts_dirty)
         renderer["_baked_curve_luts"] = curve_luts;
 }
 
 Ref<ArrayMesh> NBNativeRendererGeometry::opaque_sections(const Dictionary &renderer, const Array &sections) {
     Ref<Mesh> original = renderer["full_mesh"];
-    Ref<ArrayMesh> source = original;
-    if (source.is_valid()) {
-        Ref<ArrayMesh> retained = source->duplicate();
-        for (int section = retained->get_surface_count() - 1; section >= 0; --section)
-            if (!sections.has(section))
-                retained->surface_remove(section);
-        return retained;
+    Array materials = renderer.get("materials", Array());
+    if (materials.is_empty() && renderer.has("mesh_binding") &&
+        renderer["mesh_binding"].get_type() == Variant::DICTIONARY) {
+        materials = Dictionary(renderer["mesh_binding"]).get("materials", Array());
     }
-    Ref<ArrayMesh> result;
-    result.instantiate();
-    Array materials = renderer["materials"];
+    Ref<Resource> src = renderer.get("source", Variant());
+    String renderer_id = src.is_valid() ? String(src->get("stable_id")) : String(renderer.get("renderer_id", ""));
+    if (renderer_id.is_empty())
+        renderer_id = String("renderer_slot_") + String::num_int64(int64_t(renderer.get("index", 0)));
+    String emitter_guid = String(renderer.get("emitter_guid", renderer.get("emitter_stable_id", "")));
+    int64_t lod = int64_t(renderer.get("lod", (original.is_valid() && original->has_meta("angara_fx_lod"))
+                                                  ? int64_t(original->get_meta("angara_fx_lod"))
+                                                  : 0));
+    Array material_slots = renderer.get("material_slots", Array());
+    if (material_slots.is_empty() && original.is_valid() && original->has_meta("angara_fx_material_slots"))
+        material_slots = original->get_meta("angara_fx_material_slots");
+
+    auto make_section_key = [&](int64_t orig_section, int64_t remapped_section, const Ref<Material> &mat) -> Dictionary {
+        int64_t mat_slot = orig_section;
+        if (orig_section >= 0 && orig_section < material_slots.size())
+            mat_slot = int64_t(material_slots[orig_section]);
+        Dictionary key;
+        key["emitter_guid"] = emitter_guid;
+        key["renderer_id"] = renderer_id;
+        key["lod"] = lod;
+        key["section"] = orig_section;
+        key["material_slot"] = mat_slot;
+        key["original_surface_index"] = orig_section;
+        key["remapped_surface_index"] = remapped_section;
+        if (mat.is_valid()) {
+            key["material_name"] = mat->get_name();
+            if (mat->has_meta("angara_fx_material_program")) {
+                Dictionary mp = mat->get_meta("angara_fx_material_program");
+                if (mp.has("shader_sha256"))
+                    key["shader_sha256"] = mp["shader_sha256"];
+                Ref<Resource> g = mp.get("graph", Variant());
+                if (g.is_valid()) {
+                    Dictionary mprops = g->get("material_properties");
+                    key["blend_mode"] = mprops.get("BlendMode", "BLEND_Opaque");
+                }
+            }
+        }
+        return key;
+    };
+
+    auto attach_section_key = [](const Ref<Material> &mat, const Dictionary &skey) {
+        if (mat.is_null())
+            return;
+        // Preserve per-section keys even when two sections share the exact same Material instance.
+        TypedArray<Dictionary> existing = mat->has_meta("angara_fx_section_keys")
+                                              ? TypedArray<Dictionary>(mat->get_meta("angara_fx_section_keys"))
+                                              : TypedArray<Dictionary>();
+        bool dup = false;
+        for (int i = 0; i < existing.size(); ++i) {
+            Dictionary e = existing[i];
+            if (int64_t(e.get("original_surface_index", -1)) == int64_t(skey.get("original_surface_index", -2)) &&
+                String(e.get("renderer_id", "")) == String(skey.get("renderer_id", ""))) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup)
+            existing.append(skey);
+        mat->set_meta("angara_fx_section_keys", existing);
+        if (!mat->has_meta("angara_fx_section_key"))
+            mat->set_meta("angara_fx_section_key", skey);
+    };
+
+    const int orig_surface_count = original.is_valid() ? original->get_surface_count() : 0;
+    Array valid_sections;
+    bool strictly_increasing = true;
+    int64_t prev_sec = -1;
     for (int n = 0; n < sections.size(); ++n) {
-        int section = sections[n];
-        // Mesh exposes these as virtuals; concrete primitives do not have
-        // ArrayMesh's public surface_get_format/primitive_type methods.
-        Dictionary surface = RenderingServer::get_singleton()->mesh_get_surface(original->get_rid(), section);
-        uint64_t flags = 0, format = surface.get("format", 0);
-        for (int shift : {Mesh::ARRAY_FORMAT_CUSTOM0_SHIFT, Mesh::ARRAY_FORMAT_CUSTOM1_SHIFT,
-                          Mesh::ARRAY_FORMAT_CUSTOM2_SHIFT, Mesh::ARRAY_FORMAT_CUSTOM3_SHIFT})
-            flags |= format & (uint64_t(Mesh::ARRAY_FORMAT_CUSTOM_MASK) << shift);
-        result->add_surface_from_arrays(
-            Mesh::PrimitiveType(int64_t(surface.get("primitive", Mesh::PRIMITIVE_TRIANGLES))),
-            original->surface_get_arrays(section), Array(), Dictionary(), flags);
-        result->surface_set_material(result->get_surface_count() - 1, materials[section]);
+        int64_t s = int64_t(sections[n]);
+        if (s < 0 || s >= orig_surface_count)
+            continue;
+        if (s <= prev_sec)
+            strictly_increasing = false;
+        prev_sec = s;
+        valid_sections.append(s);
     }
+
+    Ref<ArrayMesh> source = original;
+    Ref<ArrayMesh> result;
+    PackedInt32Array kept_indices;
+    TypedArray<Dictionary> section_keys;
+
+    if (source.is_valid() && strictly_increasing) {
+        result = source->duplicate();
+        for (int section = result->get_surface_count() - 1; section >= 0; --section)
+            if (!valid_sections.has(int64_t(section)))
+                result->surface_remove(section);
+        for (int n = 0; n < valid_sections.size() && n < result->get_surface_count(); ++n) {
+            int orig_section = int(int64_t(valid_sections[n]));
+            Ref<Material> mat;
+            if (orig_section >= 0 && orig_section < materials.size())
+                mat = materials[orig_section];
+            else
+                mat = result->surface_get_material(n);
+            Dictionary skey = make_section_key(orig_section, n, mat);
+            if (mat.is_valid()) {
+                attach_section_key(mat, skey);
+                result->surface_set_material(n, mat);
+            }
+            kept_indices.append(orig_section);
+            section_keys.append(skey);
+        }
+    } else {
+        result.instantiate();
+        for (int n = 0; n < valid_sections.size(); ++n) {
+            int orig_section = int(int64_t(valid_sections[n]));
+            // Mesh exposes these as virtuals; concrete primitives do not have
+            // ArrayMesh's public surface_get_format/primitive_type methods.
+            Dictionary surface = RenderingServer::get_singleton()->mesh_get_surface(original->get_rid(), orig_section);
+            uint64_t flags = 0, format = surface.get("format", 0);
+            for (int shift : {Mesh::ARRAY_FORMAT_CUSTOM0_SHIFT, Mesh::ARRAY_FORMAT_CUSTOM1_SHIFT,
+                              Mesh::ARRAY_FORMAT_CUSTOM2_SHIFT, Mesh::ARRAY_FORMAT_CUSTOM3_SHIFT})
+                flags |= format & (uint64_t(Mesh::ARRAY_FORMAT_CUSTOM_MASK) << shift);
+            result->add_surface_from_arrays(
+                Mesh::PrimitiveType(int64_t(surface.get("primitive", Mesh::PRIMITIVE_TRIANGLES))),
+                original->surface_get_arrays(orig_section), Array(), Dictionary(), flags);
+            int remapped = result->get_surface_count() - 1;
+            Ref<Material> mat;
+            if (orig_section >= 0 && orig_section < materials.size())
+                mat = materials[orig_section];
+            else if (original.is_valid())
+                mat = original->surface_get_material(orig_section);
+            Dictionary skey = make_section_key(orig_section, remapped, mat);
+            if (mat.is_valid()) {
+                attach_section_key(mat, skey);
+                result->surface_set_material(remapped, mat);
+            }
+            kept_indices.append(orig_section);
+            section_keys.append(skey);
+        }
+    }
+    PackedInt32Array kept_slots;
+    for (int i = 0; i < section_keys.size(); ++i) {
+        Dictionary sk = section_keys[i];
+        kept_slots.append(int(int64_t(sk.get("material_slot", i))));
+        result->set_meta("angara_fx_surface_slot_" + String::num_int64(i), sk);
+    }
+    result->set_meta("angara_fx_lod", lod);
+    result->set_meta("angara_fx_original_surface_indices", kept_indices);
+    result->set_meta("angara_fx_material_slots", kept_slots);
+    result->set_meta("angara_fx_section_keys", section_keys);
     return result;
 }
 Array NBNativeRendererGeometry::primitive_bounds(Dictionary renderer, const Dictionary &bounds) {
@@ -345,11 +518,39 @@ Array NBNativeRendererGeometry::primitive_bounds(Dictionary renderer, const Dict
     if (previous.get_type() != Variant::INT || int64_t(previous) != status) {
         renderer["primitive_bounds_status"] = status;
         if (!verified) {
+            Ref<Resource> src = renderer.get("source", Variant());
+            String renderer_id = src.is_valid() ? String(src->get("stable_id")) : String(renderer.get("renderer_id", ""));
+            String renderer_type = src.is_valid() ? String(src->get("renderer_type")) : String(renderer.get("renderer_type", ""));
+            if (renderer_id.is_empty())
+                renderer_id = src.is_null() ? String("composite") : String("renderer_slot_") + String::num_int64(int64_t(renderer.get("index", 0)));
+            if (renderer_type.is_empty() && src.is_null())
+                renderer_type = "CompositeRenderer";
+            int64_t slot_index = renderer.get("index", 0);
+            if (slot_index < 0)
+                slot_index = 0;
             Dictionary diagnostic;
             diagnostic["severity"] = "warning";
             diagnostic["code"] = "primitive_material_bounds_unverified";
-            diagnostic["message"] =
-                "Material component bounds are unverified: " + UtilityFunctions::str(reasons);
+            diagnostic["scope"] = "renderer";
+            diagnostic["source_bounds_unverified"] = true;
+            diagnostic["renderer_slot"] = slot_index;
+            if (!renderer_id.is_empty())
+                diagnostic["renderer_id"] = renderer_id;
+            if (!renderer_type.is_empty())
+                diagnostic["renderer_type"] = renderer_type;
+            diagnostic["material_count"] = selected.size();
+            String slot_tag =
+                renderer_id.is_empty()
+                    ? String("slot=") + String::num_int64(slot_index)
+                    : String("slot=") + String::num_int64(slot_index) + String(" renderer=") + renderer_id;
+            diagnostic["message"] = "Material component bounds are unverified (" + slot_tag +
+                                    String("): ") + UtilityFunctions::str(reasons);
+            diagnostic["source_condition_type"] = "primitive_material_bounds_unverified";
+            Dictionary sc;
+            sc["type"] = "primitive_material_bounds_unverified";
+            sc["detail"] = diagnostic["message"];
+            sc["slot"] = slot_index;
+            diagnostic["source_condition"] = sc;
             diagnostics.append(diagnostic);
         }
     }
@@ -380,8 +581,8 @@ Array NBNativeRendererGeometry::primitive_bounds(Dictionary renderer, const Dict
 void NBNativeRendererGeometry::ribbon_relative_times(Dictionary renderer, const PackedFloat32Array &times) {
     if (times.size() > int64_t(renderer.get("relative_time_capacity", 0))) {
         int64_t capacity = std::max(int64_t(16), times.size() * 2),
-                width = std::min(capacity * 5, int64_t(1024)),
-                height = int64_t(std::ceil(double(capacity * 5) / double(width)));
+                width = std::min(capacity * 6, int64_t(1024)),
+                height = int64_t(std::ceil(double(capacity * 6) / double(width)));
         renderer["relative_time_capacity"] = capacity;
         Ref<Image> image = Image::create_empty(width, height, false, Image::FORMAT_RGBAF);
         renderer["relative_time_image"] = image;
@@ -396,7 +597,7 @@ void NBNativeRendererGeometry::ribbon_relative_times(Dictionary renderer, const 
     if (image.is_null() || texture.is_null())
         return;
     for (int64_t index = 0; index < times.size(); ++index) {
-        int64_t offset = index * 5;
+        int64_t offset = index * 6;
         image->set_pixel(offset % image->get_width(), offset / image->get_width(), Color(0, 0, 1, 1));
         offset += 4;
         image->set_pixel(offset % image->get_width(), offset / image->get_width(),
@@ -410,7 +611,7 @@ void NBNativeRendererGeometry::ribbon_relative_times(Dictionary renderer, const 
             continue;
         material->set_shader_parameter("nb_particle_attributes", texture);
         material->set_shader_parameter("nb_particle_attributes_enabled", true);
-        material->set_shader_parameter("nb_particle_attribute_stride", 5);
+        material->set_shader_parameter("nb_particle_attribute_stride", 6);
     }
 }
 } // namespace godot

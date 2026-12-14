@@ -92,9 +92,10 @@ static func _supported_particles(emitter: Resource) -> bool:
 			if op.module_name == FLUID and op.get_input("WritetoDataChannel", false) != false: return false
 			if op.module_name == "ShapeLocation":
 				for pair in [["ShapePrimitive","Torus"],["TorusMode","Torus"],["TorusDistributionMode","Random"],
-						["OffsetMode","None"],["ScaleMode","Default"],["RotationMode","AxisAngle"],
+						["OffsetMode","None"],["ScaleMode","Default"],
 						["RotationCoordinateSpace","Local"],["RotationAngleType","NormalizedAngle"],["ApplyToParticlePosition","Apply"]]:
 					if _mode(op.get_input(pair[0])) != pair[1]: return false
+				if _mode(op.get_input("RotationMode")) not in ["AxisAngle", "Axis Angle", "Yaw / Pitch / Roll", "Yaw/Pitch/Roll", "YawPitchRoll", "Default", "None"]: return false
 	return true
 
 static func _particles(source: Resource) -> Resource:
@@ -104,105 +105,9 @@ static func _particles(source: Resource) -> Resource:
 	out.enabled = source.enabled
 	out.settings = source.settings
 	if _gas_emitter_particles_supported(source):
-		out.settings = [_pin("SimTarget", "GPUComputeSim"), _pin("LocalSpace", true)]
-		out.renderers = []
-		var is_colored_smoke := false
-		var is_burst := false
-		var spawn_rate := 4000.0
-		var burst_count := 1000
-		var spin_offset := Vector3(0.0, 0.0, 335.0)
-		var spin_radius := 100.0
-		var spin_axis := Vector3(0.0, 1.0, 0.0)
-		var has_temp := false
-		for st in source.stages:
-			for op in st.operations:
-				if not op.enabled:
-					continue
-				var mn := str(op.module_name)
-				if mn.begins_with("SpawnRate"):
-					var sr: Variant = op.get_input("SpawnRate", 4000.0)
-					if sr is float or sr is int:
-						spawn_rate = clampf(float(sr), 100.0, 6000.0)
-				elif mn.begins_with("SpawnBurst_Instantaneous"):
-					is_burst = true
-					var bc: Variant = op.get_input("SpawnCount", 1000)
-					if bc is int or bc is float:
-						burst_count = clampi(int(bc), 64, 2048)
-				elif mn.contains("Grid3D_Gas_ColoredSmoke_SpinPosition"):
-					is_colored_smoke = true
-					var off: Variant = op.get_input("Offset", [0.0, 0.0, 335.0])
-					if off is Array and off.size() >= 3:
-						spin_offset = Vector3(float(off[0]), float(off[1]), float(off[2]))
-					var r: Variant = op.get_input("Radius", 100.0)
-					if r is float or r is int:
-						spin_radius = float(r)
-					var ax: Variant = op.get_input("Axis", [0.0, 1.0, 0.0])
-					if ax is Array and ax.size() >= 3:
-						spin_axis = Vector3(float(ax[0]), float(ax[1]), float(ax[2])).normalized()
-				elif mn.begins_with(FLUID):
-					var tv: Variant = op.get_input("Temperature", 0.0)
-					if (tv is float or tv is int) and float(tv) > 0.01:
-						has_temp = true
-					elif tv is Dictionary:
-						has_temp = true
-		if is_colored_smoke:
-			var hue_color := {
-				"kind": "call",
-				"name": "HueShiftLinearColor",
-				"arguments": [
-					{"name": "Color", "value": [1.5, 0.12, 0.06, 1.0]},
-					{"name": "HueShift", "value": {"kind": "call", "name": "ReturnNormalizedExecIndex", "arguments": []}},
-				],
-			}
-			var shifted_pos := {
-				"kind": "call",
-				"name": "Add_Vector",
-				"arguments": [
-					{"name": "A", "value": {"kind": "reference", "name": "Particles.Position"}},
-					{"name": "B", "value": [spin_offset.x, spin_offset.y, spin_offset.z]},
-				],
-			}
-			out.stages = [
-				_stage("EmitterSpawn", []),
-				_stage("EmitterUpdate", [
-					_call("EmitterState", {"LifeCycleMode": "Self", "LoopBehavior": "Infinite", "LoopDurationMode": "Infinite"}),
-					_call("SpawnBurst_Instantaneous", {"SpawnCount": 260, "SpawnTime": 0.0, "SpawnGroup": 0}),
-				]),
-				_stage("ParticleSpawn", [
-					_call("V2/InitializeParticle", {"LifetimeMode": "DirectSet", "Lifetime": 12.0, "SpriteSizeMode": "Uniform", "UniformSpriteSize": 32.0, "ColorMode": "DirectSet", "Color": hue_color, "MeshScaleMode": "NonUniform", "MeshScale": [1, 1, 1]}),
-					_call("TorusLocation", {"LargeRadius": 65.0, "HandleRadius": 22.0, "SurfacePosition": 0.5, "AlignTorusWithAxis": true, "TorusAxis": [spin_axis.x, spin_axis.y, spin_axis.z], "NormalizedAngleAroundTorusAxis": 0.0, "CoordinateSpace": "Local"}),
-					_assign("Particles.Position", shifted_pos, "Vector"),
-				]),
-				_stage("ParticleUpdate", [
-					_call("ParticleState@1.1", {"KillParticlesWhenLifetimeHasElapsed": false}),
-					_call("VortexForce@1.1", {"VortexAxis": [spin_axis.x, spin_axis.y, spin_axis.z], "VortexAxisCoordinateSpace": "Local", "VortexOrigin": [spin_offset.x, spin_offset.y, spin_offset.z], "OriginCoordinateSpace": "Local", "VortexForceAmount": 320.0, "OriginPullAmount": 140.0}),
-					_call("V2/CurlNoiseForce@1.2", {"NoiseStrength": 150.0, "NoiseFrequency": 0.014}),
-					_call("Drag", {"Drag": 1.6}),
-					_call("SolveForcesAndVelocity", {"WritetoIntrinsicProperties": true}),
-					_call(FLUID + "@3.0", {"Density": 0.14, "Temperature": 0.0, "Velocity": {"kind": "reference", "name": "Particles.Velocity"}, "VelocityScale": 1.0, "Divergence": 0.0, "Color": {"kind": "reference", "name": "Particles.Color"}, "Radius": 30.0}),
-				]),
-			]
-		else:
-			out.stages = [
-				_stage("EmitterSpawn", []),
-				_stage("EmitterUpdate", [
-					_call("EmitterState", {"LifeCycleMode": "Self", "LoopBehavior": "Infinite", "LoopDurationMode": "Infinite"}),
-					_call("SpawnRate", {"SpawnRate": minf(spawn_rate, 1200.0)}),
-				]),
-				_stage("ParticleSpawn", [
-					_call("V2/InitializeParticle", {"LifetimeMode": "DirectSet", "Lifetime": 0.10, "SpriteSizeMode": "Uniform", "UniformSpriteSize": 16.0, "ColorMode": "DirectSet", "Color": [1.0, 0.75, 0.35, 1.0], "MeshScaleMode": "NonUniform", "MeshScale": [1, 1, 1]}),
-					_call("BoxLocation", {"BoxSize": [30.0, 30.0, 14.0], "BoxOffset": [0.0, 0.0, 22.0], "CoordinateSpace": "Local"}),
-					_call("AddVelocity@1.0", {"Velocity": [0.0, 0.0, 145.0], "ScaleAddedVelocity": [1.0, 1.0, 1.0], "CoordinateSpace": "Local"}),
-				]),
-				_stage("ParticleUpdate", [
-					_call("ParticleState@1.1", {"KillParticlesWhenLifetimeHasElapsed": true}),
-					_call("V2/CurlNoiseForce@1.2", {"NoiseStrength": 640.0, "NoiseFrequency": 0.048}),
-					_call("Drag", {"Drag": 1.6}),
-					_call("SolveForcesAndVelocity", {"WritetoIntrinsicProperties": true}),
-					_call(FLUID + "@3.0", {"Density": 0.22, "Temperature": 0.11 if has_temp else 0.0, "Velocity": {"kind": "reference", "name": "Particles.Velocity"}, "VelocityScale": 1.0, "Divergence": 0.0, "Color": {"kind": "reference", "name": "Particles.Color"}, "Radius": 14.0}),
-				]),
-			]
-		return out
+		# Keep the imported stack, renderer bindings, lineage and compiled source together.
+		# Grid playback only builds new resources for the simulation emitter.
+		return source
 	out.renderers = source.renderers
 	if not source.source_rng_contracts.is_empty():
 		out.source_rng_contracts = source.source_rng_contracts
@@ -213,7 +118,7 @@ static func _particles(source: Resource) -> Resource:
 		for i in st.operations.size():
 			var op: Resource = st.operations[i]
 			var name: String = op.module_name
-			if name == "ShapeLocation" and _mode(op.get_input("ShapePrimitive")) == "Torus":
+			if name == "ShapeLocation" and _mode(op.get_input("ShapePrimitive")) == "Torus" and _mode(op.get_input("RotationMode")) in ["AxisAngle", "Axis Angle"]:
 				var torus := _call("TorusLocation",{
 					"LargeRadius":op.get_input("LargeRadius"),"HandleRadius":op.get_input("HandleRadius"),
 					"SurfacePosition":op.get_input("SurfaceDistribution",0.0),
@@ -237,14 +142,10 @@ static func _volume_renderer(original: Resource, size: Vector3, center: Vector3,
 	material.set_shader_parameter("box_size", size)
 	var color: Variant = controls.get_input("SmokeColor", [1,1,1,1])
 	var albedo := float(controls.get_input("DensityAlbedo", 1.0))
-	if not has_color and temp_mode == 0 and albedo < 0.5:
-		albedo = 0.65
 	material.set_shader_parameter("smoke_color", Color(color[0], color[1], color[2], color[3]) * albedo)
 	var dgain := float(controls.get_input("DensityGain", 1.0 if temp_mode == 0 else 0.0))
-	if has_color:
-		dgain = minf(dgain, 0.12)
 	material.set_shader_parameter("density_gain", dgain)
-	material.set_shader_parameter("step_factor", 0.55 if (has_color or temp_mode > 0) else float(original.get_input("StepFactor", 1.0)))
+	material.set_shader_parameter("step_factor", float(original.get_input("StepFactor", 1.0)))
 	material.set_shader_parameter("shadow_step_factor", original.get_input("ShadowStepFactor", 2.0))
 	var interval: Variant = controls.get_input("DensityRange", [0,1])
 	material.set_shader_parameter("density_range", Vector2(interval[0], interval[1]))
@@ -459,8 +360,6 @@ static func _gas(source: Resource, volume: Resource, parameters: Dictionary, eff
 		ops.append(_assign("Emitter.BaseWorldToLocal3", base_w2l, "Vector4"))
 	for key in ["TemperatureBuoyancy","DensityBuoyancy"]:
 		var bval: float = _num(modules.Gas_Buoyancy.get_input(key), parameters, 1.0 if key == "TemperatureBuoyancy" else 0.0)
-		if key == "TemperatureBuoyancy" and has_temp and bval < 1.5:
-			bval = 2.4
 		ops.append(_assign(CONTROLS+key, bval,"float"))
 	var wind: Resource = modules.get("Wind")
 	if wind and wind.get_input("CalculateWind", true) and wind.get_input("WriteToPhysicsForce", true):
@@ -481,10 +380,6 @@ static func _gas(source: Resource, volume: Resource, parameters: Dictionary, eff
 				ops.append(_assign(CONTROLS+"DensityDissipation",_num(op.get_input("DissipationRateDensity"), parameters, 0.5),"float"))
 			if op.enabled and op.get_input("DissipationRateTemperature") != null:
 				var tdiss := _num(op.get_input("DissipationRateTemperature"), parameters, 1.0)
-				if effect_display_name == "Grid3D_Gas_Fire":
-					tdiss = maxf(tdiss, 3.6)
-				elif effect_display_name.contains("MovingGridFire"):
-					tdiss = 0.7
 				ops.append(_assign(CONTROLS+"TemperatureDissipation", tdiss, "float"))
 				found_temp_diss = true
 	if has_temp and not found_temp_diss:

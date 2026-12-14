@@ -20,6 +20,7 @@ String compile_gas3d(const Ref<Resource> &emitter, Dictionary &result);
 // publishing a zero-copy RGBA16F Texture3DRD (Density, Light0, Temperature, Light1) to ShaderMaterials.
 class Gas3DExecution {
     bool density_only = false;
+    bool paired_source = false;
     bool has_volume_carrier = false;
     bool has_color = false;
     bool has_prev_w2l3 = false;
@@ -44,6 +45,7 @@ class Gas3DExecution {
     RID pressure_rhs;  // Effective divergence and number of fluid/open neighbors.
     RID light_img;     // RGBA16F: Dual directional light cache or density_only InscatteringVolume
     RID occupancy_img; // RGBA16F: Brick occupancy mask + bounds for density_only
+    RID color_rt; // independent unpremultiplied ColorRT publication
     RID color_img[2];  // RGBA16F: optional advected particle RGB color for ColoredSmoke
     RID sim_rt_img;    // RGBA16F / R16F: published SimRT
     Ref<Texture3DRD> sim_rt_tex;
@@ -51,6 +53,7 @@ class Gas3DExecution {
     Ref<Texture3DRD> inscattering_tex;
     Ref<Texture3DRD> color_tex;
     RID sampler;
+    RID noise_lattice;
     RID default_white_2d;
     RID spot_proj_img;
     uint64_t spot_proj_id = 0;

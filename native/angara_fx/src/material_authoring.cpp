@@ -5,6 +5,8 @@
 #include <godot_cpp/classes/project_settings.hpp>
 #include <godot_cpp/classes/resource_saver.hpp>
 #include <godot_cpp/classes/shader.hpp>
+#include <godot_cpp/classes/image.hpp>
+#include <godot_cpp/classes/image_texture.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <filesystem>
 #include <cmath>
@@ -55,21 +57,69 @@ Ref<Material> NBNativeMaterialAuthoring::bind(const Ref<Material> &material, con
         Dictionary uniform = list[i];
         uniforms[Variant(uniform["name"]).stringify()] = true;
     }
+    bool uv1_fallback = false;
+    Ref<ImageTexture> extra_uv_texture;
+    int extra_uv_channel_count = 0;
     if (mesh.is_valid()) {
+        Array slot_map = mesh->get_meta("surface_slot_mapping", Array());
         for (int index = 0; index < mesh->get_surface_count(); ++index) {
             if (surface >= 0 && index != surface)
                 continue;
             Array arrays = mesh->surface_get_arrays(index);
+            PackedVector3Array vertices = arrays[Mesh::ARRAY_VERTEX];
             for (int channel = 0; channel < 2; ++channel) {
                 if (!requirements.has("uv_channel_" + String::num_int64(channel)))
                     continue;
                 Variant values = arrays[channel == 0 ? Mesh::ARRAY_TEX_UV : Mesh::ARRAY_TEX_UV2];
-                PackedVector3Array vertices = arrays[Mesh::ARRAY_VERTEX];
                 if (values.get_type() != Variant::PACKED_VECTOR2_ARRAY ||
-                    PackedVector2Array(values).size() != vertices.size())
-                    issue(diagnostics,
-                          "Required source mesh UV channel is absent: " + String::num_int64(channel),
-                          location);
+                    PackedVector2Array(values).size() != vertices.size()) {
+                    if (channel == 1 && arrays[Mesh::ARRAY_TEX_UV].get_type() == Variant::PACKED_VECTOR2_ARRAY &&
+                        PackedVector2Array(arrays[Mesh::ARRAY_TEX_UV]).size() == vertices.size()) {
+                        // UE FLocalVertexFactory clamps TexCoord[i] to min(i, NumTexCoords - 1), so UV1 falls back to UV0.
+                        uv1_fallback = true;
+                        diagnostics.append(dict({{"severity", "warning"},
+                                                 {"code", "material_context"},
+                                                 {"message",
+                                                  "Source mesh lacks UV1; falling back to UV0 to match UE FLocalVertexFactory."},
+                                                 {"location", location},
+                                                 {"blocks_execution", false}}));
+                    } else {
+                        issue(diagnostics,
+                              "Required source mesh UV channel is absent: " + String::num_int64(channel),
+                              location);
+                    }
+                }
+            }
+            if (uniforms.has("nb_extra_uv") && extra_uv_texture.is_null() && index < slot_map.size() &&
+                slot_map[index].get_type() == Variant::DICTIONARY) {
+                Dictionary slot_info = slot_map[index];
+                Dictionary extra = slot_info.get("additional_uv_channels", Dictionary());
+                int max_ch = 1;
+                for (int ch = 2; ch <= 7; ++ch) {
+                    String cstr = String::num_int64(ch);
+                    if (extra.has(cstr) && extra[cstr].get_type() == Variant::PACKED_VECTOR2_ARRAY &&
+                        PackedVector2Array(extra[cstr]).size() == vertices.size())
+                        max_ch = ch;
+                }
+                if (max_ch >= 2 && vertices.size() > 0) {
+                    extra_uv_channel_count = max_ch - 1;
+                    int64_t total_texels = int64_t(vertices.size()) * extra_uv_channel_count;
+                    int64_t width = MIN(total_texels, int64_t(1024));
+                    int64_t height = (total_texels + width - 1) / width;
+                    Ref<Image> img = Image::create_empty(int(width), int(height), false, Image::FORMAT_RGBAF);
+                    for (int ch = 2; ch <= max_ch; ++ch) {
+                        String cstr = String::num_int64(ch);
+                        if (!extra.has(cstr) || extra[cstr].get_type() != Variant::PACKED_VECTOR2_ARRAY)
+                            continue;
+                        PackedVector2Array uvs = extra[cstr];
+                        int slot = ch - 2;
+                        for (int64_t vi = 0; vi < uvs.size(); ++vi) {
+                            int64_t px = vi * extra_uv_channel_count + slot;
+                            img->set_pixel(int(px % width), int(px / width), Color(uvs[vi].x, uvs[vi].y, 0.0f, 1.0f));
+                        }
+                    }
+                    extra_uv_texture = ImageTexture::create_from_image(img);
+                }
             }
             if (requirements.has("ParticleColor_uses_COLOR_requires_white_mesh_vertex_colors")) {
                 Variant values = arrays[Mesh::ARRAY_COLOR];
@@ -113,13 +163,20 @@ Ref<Material> NBNativeMaterialAuthoring::bind(const Ref<Material> &material, con
                 NBNativeMaterialPrograms::validate(shader_material, prog_schema);
         }
     }
-    if (!needs && !object_center && !uniforms.has("nb_renderer_kind"))
+    if (!needs && !object_center && !uniforms.has("nb_renderer_kind") && !uv1_fallback && extra_uv_texture.is_null())
         return material;
     Ref<ShaderMaterial> authored = shader_material->duplicate();
     if (object_center && component_bounds.get_type()==Variant::AABB)
         authored->set_shader_parameter("nb_object_world_center",AABB(component_bounds).get_center());
     if (uniforms.has("nb_renderer_kind"))
         authored->set_shader_parameter("nb_renderer_kind", kind);
+    if (uv1_fallback && uniforms.has("nb_uv1_fallback_to_uv0"))
+        authored->set_shader_parameter("nb_uv1_fallback_to_uv0", true);
+    if (extra_uv_texture.is_valid() && uniforms.has("nb_extra_uv")) {
+        authored->set_shader_parameter("nb_extra_uv", extra_uv_texture);
+        authored->set_shader_parameter("nb_extra_uv_enabled", true);
+        authored->set_shader_parameter("nb_extra_uv_channels", extra_uv_channel_count);
+    }
     if (needs) {
         AABB bounds =
             component_bounds.get_type() == Variant::AABB ? AABB(component_bounds) : mesh->get_aabb();
@@ -209,8 +266,42 @@ Dictionary NBNativeMaterialAuthoring::build(const String &manifest, const String
                                             const Ref<Script> &schema) {
     Ref<Resource> graph = NBNativeMaterialGraphLoader::load_graph(manifest, material_path, schema);
     NBNativeTextureBuilder::apply_evidence(graph, evidence);
-    Dictionary trace;
-    Dictionary result = NBNativeMaterialCompiler::compile(graph, textures, Dictionary(), trace);
+    Dictionary trace, compile_options;
+    Dictionary vr_map;
+    auto merge_residency_meta = [&](const Ref<Resource> &res, const String &tk_opt = String()) {
+        if (res.is_null())
+            return;
+        TypedArray<StringName> mlist = res->get_meta_list();
+        for (int64_t mi = 0; mi < mlist.size(); ++mi) {
+            String mk = String(mlist[mi]);
+            if (!mk.ends_with("verified_residency"))
+                continue;
+            Variant mv = res->get_meta(mlist[mi]);
+            if (mv.get_type() != Variant::DICTIONARY || Dictionary(mv).is_empty())
+                continue;
+            Dictionary md = mv;
+            if (tk_opt.is_empty()) {
+                vr_map.merge(md, true);
+            } else {
+                vr_map[tk_opt] = md;
+                String psha = String(md.get("source_package_sha256", ""));
+                if (!psha.is_empty()) {
+                    vr_map[psha] = md;
+                    vr_map[tk_opt + String("|") + psha] = md;
+                }
+            }
+        }
+    };
+    merge_residency_meta(graph);
+    Array tex_keys = textures.keys();
+    for (int64_t ti = 0; ti < tex_keys.size(); ++ti) {
+        String tk = tex_keys[ti];
+        Ref<Resource> tres = textures[tk];
+        merge_residency_meta(tres, tk);
+    }
+    if (!vr_map.is_empty())
+        compile_options["verified_residency"] = vr_map;
+    Dictionary result = NBNativeMaterialCompiler::compile(graph, textures, compile_options, trace);
     result["graph"] = graph;
     result["material"] = Variant();
     String shader_code = result["shader_code"];

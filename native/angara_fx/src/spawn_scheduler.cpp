@@ -2,6 +2,8 @@
 #include "spawn_scheduler.h"
 #include "runtime_control.h"
 #include "value_evaluator.h"
+#include <godot_cpp/classes/json.hpp>
+#include <godot_cpp/classes/random_number_generator.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <algorithm>
 #include <cmath>
@@ -10,6 +12,37 @@ namespace godot {
 namespace {
 double f32(double v) {
     return double(float(v));
+}
+int64_t sibling_emitter_count(const Dictionary &emitter, const Variant &reader_raw) {
+    Dictionary counts = emitter.get("_sibling_emitter_counts", Dictionary());
+    if (counts.is_empty())
+        return 0;
+    Variant parsed = reader_raw;
+    if (parsed.get_type() == Variant::STRING) {
+        String s = parsed;
+        if (s.begins_with("{"))
+            parsed = JSON::parse_string(s);
+    }
+    String target;
+    if (parsed.get_type() == Variant::DICTIONARY) {
+        Dictionary d = parsed;
+        if (d.has("EmitterBinding") && d["EmitterBinding"].get_type() == Variant::DICTIONARY)
+            target = Dictionary(d["EmitterBinding"]).get("emitterName", "");
+        else if (d.has("emitterName"))
+            target = d.get("emitterName", "");
+    } else if (parsed.get_type() == Variant::STRING) {
+        target = parsed;
+    }
+    if (target.is_empty())
+        return 0;
+    if (counts.has(target))
+        return int64_t(counts[target]);
+    String lower = target.to_lower();
+    Array keys = counts.keys();
+    for (int i = 0; i < keys.size(); ++i)
+        if (String(keys[i]).to_lower() == lower)
+            return int64_t(counts[keys[i]]);
+    return 0;
 }
 struct Birth {
     double time;
@@ -61,6 +94,8 @@ Dictionary NBNativeSpawnScheduler::source(Dictionary emitter, const Dictionary &
         Dictionary state = emitter["lifecycle"];
         Array particles = emitter["particles"];
         if (name == "EmitterState") {
+            if (bool(emitter.get("_skip_emitter_state_tick", false)))
+                continue;
             String error = NBNativeLifecycle::emitter_tick(
                 state, plan["lifecycle"], system, NBNativeParticleView::particle_count(emitter), lifecycle_delta,
                 context.call(emitter, lifecycle_delta, time + delta));
@@ -84,20 +119,55 @@ Dictionary NBNativeSpawnScheduler::source(Dictionary emitter, const Dictionary &
             continue;
         double age = state["LoopedAge"], interval = 0., start = 0.;
         int64_t count = 0;
+        auto eval_scalar = [&](const Variant &raw, const Dictionary &ctx, double fallback) -> double {
+            Variant r = (raw.get_type() == Variant::DICTIONARY) ? NBNativeValues::evaluate(raw, ctx) : raw;
+            if ((r.get_type() == Variant::FLOAT || r.get_type() == Variant::INT) && std::isfinite(double(r)))
+                return double(r);
+            return fallback;
+        };
+        auto check_spawn_gates = [&](const Dictionary &ctx) -> bool {
+            if (bool(input(op, "UseLoopCountLimit", false))) {
+                int64_t limit = int64_t(std::floor(eval_scalar(input(op, "LoopCountLimit", 1), ctx, 1.0)));
+                int64_t loops = int64_t(state.get("LoopCount", 0));
+                if (limit <= 0 || loops >= limit)
+                    return false;
+            }
+            if (bool(input(op, "UseSpawnProbability", false))) {
+                double prob = eval_scalar(input(op, "SpawnProbability", 1.0), ctx, 1.0);
+                if (prob <= 0.0)
+                    return false;
+                if (prob < 1.0) {
+                    Ref<RandomNumberGenerator> rng = emitter.get("rng", Variant());
+                    double draw = rng.is_valid() ? double(rng->randf()) : 0.0;
+                    if (draw >= prob)
+                        return false;
+                }
+            }
+            return true;
+        };
         if (name == "SpawnBurst_Instantaneous@1.0") {
-            Dictionary event = burst_10(op, age, lifecycle_delta);
-            count = event["count"];
-            start = event["start_dt"];
-        } else if (name == "SpawnBurst_Instantaneous") {
-            double spawn = f32(input(op, "SpawnTime", 0.));
+            Dictionary ctx = context.call(emitter, lifecycle_delta, time + delta);
+            if (!check_spawn_gates(ctx))
+                continue;
+            double spawn = f32(eval_scalar(input(op, "SpawnTime", 0.), ctx, 0.0));
             start = f32(spawn - f32(age - lifecycle_delta));
             if (start >= 0. && f32(spawn - age) < 0.)
-                count = std::max(int64_t(input(op, "SpawnCount", 1)), int64_t(0));
+                count = std::max(int64_t(std::floor(eval_scalar(input(op, "SpawnCount", 0), ctx, 0.0))), int64_t(0));
+        } else if (name == "SpawnBurst_Instantaneous") {
+            Dictionary ctx = context.call(emitter, lifecycle_delta, time + delta);
+            if (!check_spawn_gates(ctx))
+                continue;
+            double spawn = f32(eval_scalar(input(op, "SpawnTime", 0.), ctx, 0.0));
+            start = f32(spawn - f32(age - lifecycle_delta));
+            if (start >= 0. && f32(spawn - age) < 0.)
+                count = std::max(int64_t(std::floor(eval_scalar(input(op, "SpawnCount", 1), ctx, 0.0))), int64_t(0));
         } else if (name == "SpawnRate") {
             if (age < 0.)
                 continue;
-            Variant resolved = NBNativeValues::evaluate(input(op, "SpawnRate", 0.),
-                                                        context.call(emitter, lifecycle_delta, time + delta));
+            Dictionary ctx = context.call(emitter, lifecycle_delta, time + delta);
+            if (!check_spawn_gates(ctx))
+                continue;
+            Variant resolved = NBNativeValues::evaluate(input(op, "SpawnRate", 0.), ctx);
             if ((resolved.get_type() != Variant::FLOAT && resolved.get_type() != Variant::INT) ||
                 !std::isfinite(double(resolved)) || double(resolved) <= 0.)
                 continue;
@@ -136,6 +206,48 @@ Dictionary NBNativeSpawnScheduler::source(Dictionary emitter, const Dictionary &
                 interval = f32(lifecycle_delta / double(count));
                 start = f32(interval * 0.5);
             }
+        } else if (name == "SpawnParticlesFromOtherEmitter") {
+            if (age < 0.)
+                continue;
+            Dictionary ctx = context.call(emitter, lifecycle_delta, time + delta);
+            if (!check_spawn_gates(ctx))
+                continue;
+            const bool enabled = bool(NBNativeValues::evaluate(input(op, "SpawningEnabled", true), ctx));
+            int64_t src_count = sibling_emitter_count(emitter, input(op, "AttributeReader", Variant()));
+            // Niagara accumulates the fractional rate once per source, even
+            // while the reader is empty. Only the integer count is replicated.
+            const bool per_particle = bool(input(op, "CalculateSpawnRatePerParticle", true));
+            const int64_t copies = per_particle ? src_count : 1;
+            double rate = eval_scalar(input(op, "SpawnRate", 0.), ctx, 0.);
+            if (rate <= 0.)
+                continue;
+            if (per_particle) {
+                double cap = eval_scalar(input(op, "SpawnRatePerParticleCap", 10000.), ctx, 10000.);
+                if (cap > 0.)
+                    rate = std::min(rate, cap);
+            }
+            rate = f32(rate);
+            Dictionary carry = emitter["rate_carry"];
+            String id = op->get("stable_id");
+            double previous = carry.get(id, 0.), total = f32(f32(rate * lifecycle_delta) + previous);
+            if (!std::isfinite(total) || total <= 0.)
+                continue;
+            if (total >= double(INT64_MAX)) {
+                errors.append("SpawnParticlesFromOtherEmitter exceeds the supported integer population range.");
+                return result;
+            }
+            const int64_t per_source = int64_t(std::floor(total));
+            carry[id] = f32(total - double(per_source));
+            if (!enabled || src_count <= 0)
+                continue;
+            if (per_source > INT64_MAX / copies) {
+                errors.append("SpawnParticlesFromOtherEmitter exceeds the supported integer population range.");
+                return result;
+            }
+            const double step = f32(1. / rate);
+            interval = f32(step / copies);
+            start = f32(f32(step * f32(1. - previous)) / copies);
+            count = per_source * copies;
         } else
             continue;
         Variant group = NBNativeValues::evaluate(input(op, "SpawnGroup", 0),
@@ -222,8 +334,31 @@ Dictionary NBNativeSpawnScheduler::legacy(Dictionary emitter, double time, doubl
             for (int64_t index = 0; index < std::min(count, maximum + 1); ++index)
                 append(time + double(event["start_dt"]), index, count);
         } else if (name == "SpawnBurst_Instantaneous") {
-            double spawn = input(operation, "SpawnTime", 0.);
-            int64_t count = std::max(int64_t(0), int64_t(input(operation, "SpawnCount", 1)));
+            Dictionary ctx =
+                context.is_valid() ? Dictionary(context.call(emitter, delta, finish)) : Dictionary();
+            Variant raw_spawn = input(operation, "SpawnTime", 0.);
+            Variant raw_count = input(operation, "SpawnCount", 1);
+            if (raw_spawn.get_type() == Variant::DICTIONARY)
+                raw_spawn = NBNativeValues::evaluate(raw_spawn, ctx);
+            if (raw_count.get_type() == Variant::DICTIONARY)
+                raw_count = NBNativeValues::evaluate(raw_count, ctx);
+            double spawn = (raw_spawn.get_type() == Variant::FLOAT || raw_spawn.get_type() == Variant::INT) ? double(raw_spawn) : 0.0;
+            int64_t count = (raw_count.get_type() == Variant::FLOAT || raw_count.get_type() == Variant::INT)
+                                ? std::max(int64_t(0), int64_t(std::floor(double(raw_count))))
+                                : int64_t(0);
+            if (bool(input(operation, "UseSpawnProbability", false))) {
+                Variant raw_p = input(operation, "SpawnProbability", 1.0);
+                if (raw_p.get_type() == Variant::DICTIONARY)
+                    raw_p = NBNativeValues::evaluate(raw_p, ctx);
+                double prob = (raw_p.get_type() == Variant::FLOAT || raw_p.get_type() == Variant::INT) ? double(raw_p) : 1.0;
+                if (prob <= 0.0)
+                    count = 0;
+                else if (prob < 1.0) {
+                    Ref<RandomNumberGenerator> rng = emitter.get("rng", Variant());
+                    if (rng.is_valid() && double(rng->randf()) >= prob)
+                        count = 0;
+                }
+            }
             if (!count)
                 continue;
             double first_cycle = loop ? std::max(0., std::floor((time - spawn) / duration)) : 0.,
@@ -300,6 +435,43 @@ Dictionary NBNativeSpawnScheduler::legacy(Dictionary emitter, double time, doubl
                     append(time + span * frac, index, count);
                 }
             }
+        } else if (name == "SpawnParticlesFromOtherEmitter") {
+            Dictionary ctx =
+                context.is_valid() ? Dictionary(context.call(emitter, delta, finish)) : Dictionary();
+            const bool enabled = bool(NBNativeValues::evaluate(input(operation, "SpawningEnabled", true), ctx));
+            int64_t src_count = sibling_emitter_count(emitter, input(operation, "AttributeReader", Variant()));
+            const bool per_particle = bool(input(operation, "CalculateSpawnRatePerParticle", true));
+            const int64_t copies = per_particle ? src_count : 1;
+            Variant resolved = NBNativeValues::evaluate(input(operation, "SpawnRate", 0.), ctx);
+            double rate = (resolved.get_type() == Variant::FLOAT || resolved.get_type() == Variant::INT)
+                              ? double(resolved)
+                              : 0.;
+            if (!std::isfinite(rate) || rate <= 0.)
+                continue;
+            if (per_particle) {
+                Variant cap_v = NBNativeValues::evaluate(input(operation, "SpawnRatePerParticleCap", 10000.), ctx);
+                double cap = (cap_v.get_type() == Variant::FLOAT || cap_v.get_type() == Variant::INT)
+                                 ? double(cap_v)
+                                 : 10000.;
+                if (std::isfinite(cap) && cap > 0.)
+                    rate = std::min(rate, cap);
+            }
+            Dictionary carry = emitter.get("rate_carry", Dictionary());
+            String id = operation->get("stable_id");
+            double previous = carry.get(id, 0.), total = f32(previous + f32(f32(rate) * f32(finish - time)));
+            if (!std::isfinite(total) || total <= 0. || total >= double(INT64_MAX))
+                continue;
+            const int64_t per_source = int64_t(std::floor(total));
+            carry[id] = f32(total - double(per_source));
+            emitter["rate_carry"] = carry;
+            if (!enabled || src_count <= 0 || per_source > INT64_MAX / copies)
+                continue;
+            const int64_t count = per_source * copies;
+            const double step = f32(1. / f32(rate));
+            const double start = f32(f32(step * f32(1. - previous)) / copies);
+            const double interval = f32(step / copies);
+            for (int64_t index = 0; index < std::min(count, maximum + 1); ++index)
+                append(std::min(finish, time + start + double(index) * interval), index, count);
         } else if (name == "ReceiveEvent") {
             Dictionary authored = emitter.get("_authored_events", Dictionary());
             if (authored.is_empty())

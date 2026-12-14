@@ -51,7 +51,9 @@ Dictionary NBNativeSpawnScheduler::append_events(Dictionary emitter, const Array
     result["capacity_reached"] = false;
     double time = frame.get("simulation_time", 0.);
     Dictionary plan = emitter["plan"], gpu_defaults;
-    bool native = emitter.has("native_vm");
+    const bool has_vm_spawn = emitter.has("native_vm") && Dictionary(emitter["native_vm"]).has("ParticleSpawn");
+    const bool vm_authored_spawn = bool(plan.get("vm_authored_spawn", false)) || (emitter.has("native_vm") && !has_vm_spawn);
+    bool native = has_vm_spawn && !vm_authored_spawn;
     Ref<NBNativeVMParticles> fast_spawn_adapter;
     bool fast_spawn_ready = false;
     if (native && bool(emitter.get("vm_births_only", false))) {
@@ -127,6 +129,13 @@ Dictionary NBNativeSpawnScheduler::append_events(Dictionary emitter, const Array
         }
         Dictionary birth_frame = frame.duplicate();
         birth_frame["spawn_group"] = event["group"];
+        // Preserve the original SpawnInfo operands. Subtracting absolute
+        // single-precision timestamps loses sub-frame precision on the GPU.
+        if (emitter.has("gpu") && bool(plan["interpolated_spawn"]) &&
+            String(plan.get("spawn_update_mode", "RunUpdateScript")) != "RunUpdateScript") {
+            birth_frame["gpu_spawn_start"] = start_dt;
+            birth_frame["gpu_spawn_interval"] = interval;
+        }
         auto f32 = [](double value) { return double(float(value)); };
         for (int64_t index = 0; index < created_count; ++index) {
             double offset = f32(start_dt + f32(interval * double(index))),
@@ -139,8 +148,16 @@ Dictionary NBNativeSpawnScheduler::append_events(Dictionary emitter, const Array
             if (!bool(emitter.get("host_volume_carrier", false)) && emitter.has("gpu"))
                 NBNativeParticleModules::spawn_with_defaults(emitter, birth, transform, index, created_count,
                                                             birth_frame, schema, gpu_defaults);
-            else
+            else {
                 NBNativeParticleModules::spawn(emitter, birth, transform, index, created_count, birth_frame, schema);
+                if (vm_authored_spawn && emitter.has("native_vm")) {
+                    Array pts = emitter["particles"];
+                    if (!pts.is_empty()) {
+                        Dictionary spawned_p = pts[pts.size() - 1];
+                        spawned_p["vm_authored_spawned"] = true;
+                    }
+                }
+            }
         }
     }
     return result;

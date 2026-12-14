@@ -53,6 +53,14 @@ void NBNativeVMReaders::_bind_methods() {
                  "", "get_previous");
 }
 void NBNativeVMReaders::begin_frame() {
+    if (has_meta("_nb_reader_probe")) {
+        Dictionary probe = get_meta("_nb_reader_probe");
+        probe["retired"] = previous.keys();
+        probe["advanced"] = current.keys();
+        if (!previous.is_empty()) probe["retired_generation"] = frame_generation - 1;
+        if (!current.is_empty()) probe["advanced_generation"] = frame_generation;
+    }
+    ++frame_generation;
     previous = current;
     current = Dictionary();
     phase = "system";
@@ -60,10 +68,14 @@ void NBNativeVMReaders::begin_frame() {
 void NBNativeVMReaders::publish(const String &name, const Array &particles, const Ref<NBNativeVMIDs> &ids,
                                 int spawned_count) {
     Dictionary value;
-    value["particles"] = particles.duplicate();
+    value["particles"] = particles.duplicate(true);
     value["ids"] = ids.is_valid() ? ids->snapshot() : Dictionary();
     value["spawned_count"] = spawned_count;
     current[name] = value;
+    if (has_meta("_nb_reader_probe")) {
+        Dictionary probe = get_meta("_nb_reader_probe");
+        probe[String("published/") + name] = frame_generation;
+    }
 }
 void NBNativeVMReaders::publish_buffer(const String &name,const Ref<NBNativeParticleBuffer> &buffer,
                                        const Ref<NBNativeVMIDs> &ids,int spawned_count) {
@@ -72,6 +84,10 @@ void NBNativeVMReaders::publish_buffer(const String &name,const Ref<NBNativePart
     else value["ids"]=Dictionary();
     value["spawned_count"]=spawned_count;
     current[name]=value;
+    if (has_meta("_nb_reader_probe")) {
+        Dictionary probe = get_meta("_nb_reader_probe");
+        probe[String("published/") + name] = frame_generation;
+    }
 }
 Dictionary NBNativeVMReaders::source(const Dictionary &binding, const String &scope) const {
     String name = binding.get("source_emitter", "");
@@ -80,6 +96,16 @@ Dictionary NBNativeVMReaders::source(const Dictionary &binding, const String &sc
     empty["particles"] = Array();
     empty["ids"] = Dictionary();
     empty["spawned_count"] = 0;
+    if (has_meta("_nb_reader_probe")) {
+        Dictionary probe = get_meta("_nb_reader_probe");
+        const String tag = String(phase) + String("/") + scope + String("/") + name +
+            String(phase == "system" || (phase == "particles" && scope == name) ? "/previous" : "/current") +
+            String(frames.has(name) ? "/read" : "/empty");
+        probe[tag] = int64_t(probe.get(tag, 0)) + 1;
+        if (frames.has(name))
+            probe[tag + String("/generation")] = frame_generation -
+                (phase == "system" || (phase == "particles" && scope == name) ? 1 : 0);
+    }
     return materialize_reader(frames.get(name,empty));
 }
 Dictionary NBNativeVMReaders::capture(const Dictionary &bindings, const String &scope) const {
@@ -96,6 +122,8 @@ Dictionary NBNativeVMReaders::capture(const Dictionary &bindings, const String &
             row["_vm_fields"] = Dictionary(p.get("_vm_fields", Dictionary())).duplicate(true);
             raw.append(row);
         }
+        if (data.has("gpu_estimate"))
+            snapshot["gpu_estimate"] = data["gpu_estimate"];
         snapshot["particles"] = raw;
         snapshot["ids"] = Dictionary(data.get("ids", Dictionary())).duplicate(true);
         snapshot["spawned_count"] = data.get("spawned_count", 0);
