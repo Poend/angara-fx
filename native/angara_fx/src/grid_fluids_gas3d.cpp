@@ -2567,6 +2567,7 @@ String Gas3DExecution::step(RenderingDevice *rd, const Dictionary &frame_data, b
         ubo.noise_settings[1] = dict_float(noise,"frequency",0.0f);
     }
     if (sim_rt_tex.is_valid() && !reader_emitter.is_empty()) {
+        sim_rt_tex->set_meta("_nb_grid_generation", int64_t(sim_rt_tex->get_meta("_nb_grid_generation", 0)) + 1);
         sim_rt_tex->set_meta("_nb_grid_extent_cm", ext);
         sim_rt_tex->set_meta("_nb_grid_max_axis", dict_float(params, "Emitter.NumCellsMaxAxisScalar",
             float(std::max({scalar_size.x, scalar_size.y, scalar_size.z}))));

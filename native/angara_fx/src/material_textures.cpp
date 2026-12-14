@@ -681,6 +681,8 @@ Dictionary Context::texture(const Dictionary &n, const Dictionary &scope, const 
             dict({{"kind", "texture"},
                   {"parameter", texture_parameter || !texture_object.is_empty() ? name : String()},
                   {"uniform", uniform},
+                  {"effective_filter", text(descriptor, "effective_sampler_filter")},
+                  {"max_anisotropy", descriptor.get("source_max_anisotropy", 0)},
                   {"source_path", key}}));
         if (!embedded)
             hashes[file] = descriptor["sha256"];
@@ -870,8 +872,9 @@ Dictionary Context::texture(const Dictionary &n, const Dictionary &scope, const 
         }
     }
     int64_t base_mip_offset = std::max<int64_t>(0, first_resident_mip - first_imported_mip);
-    // Mesh and ribbon UVs can stretch across oblique triangles. A scalar LOD
-    // clamp loses the minor axis. Bind the resident mip tail for both paths.
+    // Only anisotropic footprints need a physical mip tail. Isotropic
+    // samples use the explicit resident-LOD clamp below, preserving the
+    // original texture dimensions used by UV and atlas calculations.
     if (embedded && bool(options.get("geometry_uvs", false)) && bound.is_valid() &&
         base_mip_offset > 0 && view_mip_count + base_mip_offset == loaded_mips &&
         options.has("verified_residency") && bool(observed_res.get("resource_state_valid", false)) &&
@@ -961,7 +964,12 @@ Dictionary Context::texture(const Dictionary &n, const Dictionary &scope, const 
                                   number(double(max_view_lod)) + "), 0.0, " + number(double(max_loaded_lod)) + ")";
                 sample = "textureLod(" + uniform + ", " + coordinate + ", " + full_lod + ")";
             } else {
-                sample = "texture(" + uniform + ", " + coordinate + ", " + code(mip) + ")";
+                if (needs_uv_remap) {
+                    const String scale = " * exp2(" + code(mip) + ")";
+                    sample = "textureGrad(" + uniform + ", " + coordinate + ", dFdx(" + raw_coord + ")" + scale +
+                             ", dFdy(" + raw_coord + ")" + scale + ")";
+                } else
+                    sample = "texture(" + uniform + ", " + coordinate + ", " + code(mip) + ")";
             }
         } else if (has_explicit_residency && base_mip_offset > 0 && !tex_no_mips) {
             String tsz = "vec2(textureSize(" + uniform + ", " + String::num_int64(base_mip_offset) + "))";

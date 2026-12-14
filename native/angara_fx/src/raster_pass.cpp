@@ -270,7 +270,7 @@ RID NBNativeRasterPass::sampler(RenderingDevice *rd, const String &hints, int ma
                                                   : RenderingDevice::SAMPLER_FILTER_NEAREST;
     value->set_min_filter(filter);
     value->set_mag_filter(filter);
-    value->set_mip_filter(hints.contains("mipmap") ? RenderingDevice::SAMPLER_FILTER_LINEAR
+    value->set_mip_filter(hints.contains("mipmap") && !hints.contains("nb_mip_nearest") ? RenderingDevice::SAMPLER_FILTER_LINEAR
                                                    : RenderingDevice::SAMPLER_FILTER_NEAREST);
     if (!hints.contains("mipmap"))
         value->set_max_lod(0.);

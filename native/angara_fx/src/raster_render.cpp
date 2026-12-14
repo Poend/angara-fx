@@ -159,7 +159,7 @@ void NBNativeRasterPass::retire_geometry(Array &resources, bool all) {
 RID NBNativeRasterPass::draw_sampler(RenderingDevice *rd, const String &hints, int max_anisotropy) {
     // A verified source view may have a different limit from the viewport.
     max_anisotropy = hints.contains("anisotropic") ? CLAMP(max_anisotropy, 0, 16) : 0;
-    int key = (max_anisotropy << 4) | int(hints.contains("filter_linear")) | (int(hints.contains("mipmap")) << 1) |
+    int key = (int(hints.contains("nb_mip_nearest")) << 9) | (max_anisotropy << 4) | int(hints.contains("filter_linear")) | (int(hints.contains("mipmap")) << 1) |
               (int(hints.contains("repeat_enable")) << 2) | (int(hints.contains("anisotropic")) << 3);
     RID state = draw_samplers.get(key, RID());
     if (!state.is_valid()) {
@@ -218,7 +218,7 @@ Array NBNativeRasterPass::prepare_draws(RenderingDevice *rd, const Array &draws,
             if (lighting_textures.has(name))
                 texture = lighting_textures[name];
             String effective_hints = hints;
-            int max_anisotropy = 0;
+            int max_anisotropy = description.get("max_anisotropy", 0);
             if (textures.has(name)) {
                 Ref<Texture> live = textures[name];
                 // Use the compiled sampler view for the resolved instance. A linear

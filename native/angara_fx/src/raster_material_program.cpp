@@ -54,6 +54,15 @@ Dictionary NBNativeRasterProgram::lower(const Dictionary &compiled, bool batch, 
     branch.instantiate();
     branch->compile("(?s)#ifdef NB_PARTICLE_CONTEXT_FROM_GEOMETRY\\n(.*?)#else\\n(.*?)#endif");
     header = branch->sub(header, batch ? "$1" : "$2", true);
+    // A fully resident texture has no rebased ImageTexture carrying a
+    // sampler cap. Resolve by compiled uniform, never by texture path alone.
+    Dictionary states;
+    const Array parameters = compiled.get("parameter_bindings", Array());
+    for (int i = 0; i < parameters.size(); ++i) {
+        const Dictionary binding = parameters[i];
+        if (binding.has("effective_filter") && binding.has("uniform"))
+            states[binding["uniform"]] = binding;
+    }
     TypedArray<Dictionary> fields, samplers;
     Ref<RegEx> declarations;
     declarations.instantiate();
@@ -64,8 +73,13 @@ Dictionary NBNativeRasterProgram::lower(const Dictionary &compiled, bool batch, 
         String type = match->get_string(1), name = match->get_string(2);
         if (type == "sampler2D" || type == "sampler3D") {
             String hints = match->get_string(3).trim_prefix(" :").strip_edges();
+            const Dictionary state = states.get(name, Dictionary());
+            const String filter = state.get("effective_filter", "");
+            if (hints.contains("mipmap") && !hints.contains("anisotropic") &&
+                (filter.ends_with("Bilinear") || filter.ends_with("Point")))
+                hints += ", nb_mip_nearest";
             samplers.append(
-                dict({{"name", name}, {"type", type}, {"hints", hints}, {"binding", samplers.size() + 1}}));
+                dict({{"max_anisotropy", state.get("max_anisotropy", 0)}, {"name", name}, {"type", type}, {"hints", hints}, {"binding", samplers.size() + 1}}));
         } else {
             PackedStringArray supported = String("float,int,bool,vec2,vec3,vec4,mat3,mat4").split(",");
             if (!supported.has(type))

@@ -1,3 +1,4 @@
+#include <godot_cpp/classes/texture3d.hpp>
 #include "renderer_geometry.h"
 #include "decal_graph_eval.h"
 #include "effect_controller.h"
@@ -1852,6 +1853,17 @@ void NBNativeRendererGeometry::synchronize_player(Node3D *host, const Ref<Script
                             }
                         }
                         volume_mat->set_shader_parameter("nb_volume_voxels_step", march);
+                        // Never carry the previous publication's cache over to a new
+                        // grid. A missing or stale cache uses the live light pass.
+                        const Dictionary lighting = tex->get_meta("_nb_incident_lighting", Dictionary());
+                        Ref<Texture3D> cache = lighting.get("texture", Variant());
+                        const double exposure = lighting.get("pre_exposure", 0.0);
+                        const int64_t generation = tex->get_meta("_nb_grid_generation", -1);
+                        if (generation < 0 || int64_t(lighting.get("generation", -1)) != generation ||
+                            !std::isfinite(exposure) || exposure <= 0.0)
+                            cache.unref();
+                        volume_mat->set_shader_parameter("nb_incident_cache", cache);
+                        volume_mat->set_shader_parameter("nb_cache_inverse_exposure", cache.is_valid() ? 1.0 / exposure : 0.0);
                         Dictionary resolved = volume_mat->get_meta("_nb_volume_switches", Dictionary());
                         const Vector3 pivot = tex->get_meta("_nb_grid_local_pivot", Vector3(0.5,0.5,0.5));
                         const Vector3 origin_offset = (Vector3(0.5,0.5,0.5)-pivot)*extent;

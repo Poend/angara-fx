@@ -780,6 +780,10 @@ uniform sampler2D nb_volume_depth : hint_depth_texture, repeat_disable, filter_n
 uniform mat4 nb_volume_world_to_box;
 uniform bool nb_volume_has_box = false;
 uniform vec4 nb_volume_voxels_step = vec4(0.0);
+// Incident radiance is pre-exposed in the lighting volume, whereas the
+// density, extinction and emission graph is evaluated at camera samples.
+uniform sampler3D nb_incident_cache : repeat_disable, filter_linear;
+uniform float nb_cache_inverse_exposure = 0.0;
 void fragment() {
     vec3 eye = INV_VIEW_MATRIX[3].xyz;
     vec3 exit_point = (INV_VIEW_MATRIX * vec4(VERTEX,1.0)).xyz;
@@ -815,17 +819,48 @@ void fragment() {
     }
     // Local ray distances for Niagara's volume graph are in centimeters.
     float step_cm = step_m * 100.0;
+    // Cache samples span cache voxels, not camera voxels. Reconstruct the
+    // incident field between sample centers and integrate only visible gas.
+    float cache_stride = 0.0;
+    float cache_t = near_t;
+    vec3 cache_a = vec3(0.0);
+    vec3 cache_b = vec3(0.0);
+    if (nb_cache_inverse_exposure > 0.0) {
+        vec3 freq = abs(dir) * vec3(textureSize(nb_incident_cache,0));
+        cache_stride = 0.5 / max(max(freq.x,freq.y),max(freq.z,1e-8));
+        cache_a = textureLod(nb_incident_cache,origin + dir * near_t + vec3(0.5),0.0).rgb;
+        cache_b = textureLod(nb_incident_cache,origin + dir * min(near_t+cache_stride,far_t) + vec3(0.5),0.0).rgb;
+    }
     vec3 tr = vec3(1.0);
     vec3 scatter = vec3(0.0);
     vec3 radiance = vec3(0.0);
     for (int i=0;i<steps;i++) {
-        vec3 nb_world_sample = eye + ray*(near_t+(float(i)+0.5)*step_m);
+        float segment_start = near_t + float(i)*step_m;
+        if (segment_start >= far_t) break;
+        // As in RayMarchingUtils, subtract the unjittered start for the
+        // final segment. Keep the sampling lattice fixed across occluders.
+        step_cm = min(step_m,far_t-segment_start)*100.0;
+        float sample_t = segment_start+0.5*step_m;
+        vec3 nb_world_sample = eye + ray*sample_t;
 )VOL" + body + R"VOL(
         vec3 attenuation = exp(-nb_vol_ext * step_cm);
         radiance += tr * nb_emit * step_cm;
         // UE live shading integrates the scattering coefficient at the
         // current sample, then advances the Beer transmittance for the next.
-        scatter += tr * (nb_scatter * nb_vol_ext) * step_cm;
+        vec3 weight = tr * (nb_scatter * nb_vol_ext) * step_cm;
+        if (nb_cache_inverse_exposure > 0.0) {
+            float t = min(sample_t,far_t);
+            if (t >= cache_t + cache_stride) {
+                float count = floor((t-cache_t)/cache_stride);
+                cache_t += count*cache_stride;
+                cache_a = count == 1.0 ? cache_b : textureLod(nb_incident_cache,origin+dir*cache_t+vec3(0.5),0.0).rgb;
+                cache_b = textureLod(nb_incident_cache,origin+dir*min(cache_t+cache_stride,far_t)+vec3(0.5),0.0).rgb;
+            }
+            float fraction = clamp((t-cache_t)/max(min(far_t-cache_t,cache_stride),1e-8),0.0,1.0);
+            radiance += weight * mix(cache_a,cache_b,fraction) * (nb_cache_inverse_exposure/(4.0*PI));
+        } else {
+            scatter += weight;
+        }
         tr *= attenuation;
     }
     float coverage = max(1.0-dot(tr,vec3(1.0/3.0)),0.00001);
