@@ -755,6 +755,44 @@ Dictionary NBNativeRendererGeometry::create_renderer(Node3D *host, const Ref<Res
                 }
             }
         }
+        // The authored placeholder may be point-filtered. UE uses the bound
+        // render target's sampler, whose default group has linear min/mag.
+        // Resolve symbols after static folding as it can renumber both grids.
+        if (mat.is_valid() && renderer.is_valid()) {
+            const Dictionary contract = renderer->get_meta("source_renderer_contract", Dictionary());
+            const Dictionary params = contract.get("MaterialParameters", Dictionary());
+            Dictionary target_filters;
+            for (const Variant &raw : Array(params.get("attributeBindings", Array()))) {
+                const Dictionary site = raw;
+                const Dictionary child = site.get("niagaraChildVariable", Dictionary());
+                if (String(child.get("name", "")) == "RenderTarget")
+                    target_filters[site.get("materialParameterName", "")] = 3;
+            }
+            if (host) {
+                const Dictionary profile = host->get_meta("_nb_execution_profile", Dictionary());
+                if (bool(profile.get("verified", false))) {
+                    const Dictionary slots = profile.get("volume_renderer_overrides", Dictionary());
+                    const Dictionary receipt = slots.get(int64_t(renderer->get_instance_id()), Dictionary());
+                    for (const Variant &raw : Array(receipt.get("texture_parameters", Array()))) {
+                        const Dictionary param = raw;
+                        if (param.has("data_interface") && int(param.get("association", -1)) == 2)
+                            target_filters[param["parameter"]] = param.get("filter", 3);
+                    }
+                }
+            }
+            const Dictionary program = mat->get_meta("angara_fx_material_program", Dictionary());
+            for (const Variant &raw : Array(program.get("bindings", Array()))) {
+                const Dictionary binding = raw;
+                const String name = binding.get("parameter", "");
+                if (String(binding.get("kind", "")) != "volume_texture" || !target_filters.has(name)) continue;
+                const int filter = int(target_filters[name]);
+                if (filter < 0 || filter > 3) continue;
+                const String prefix = String("uniform sampler3D ") + String(binding["uniform"]) + " : ";
+                const String hint = filter == 0 ? "filter_nearest" : "filter_linear";
+                code = code.replace(prefix + String("filter_nearest,"), prefix + hint + ",")
+                           .replace(prefix + String("filter_linear,"), prefix + hint + ",");
+            }
+        }
         String integrated = NBNativeMaterialCompiler::integrate_volume(code, legacy_sampler);
         if (!integrated.is_empty()) {
             Ref<Shader> shader;
