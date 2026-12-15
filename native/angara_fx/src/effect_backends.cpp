@@ -2302,7 +2302,7 @@ void NBNativeEffectController::run_gpu(Node *player, Dictionary emitter, double 
                 }
             }
             for (int r = 0; r < renderers.size(); ++r) {
-                if (rebind_vol && !vols.is_empty())
+                if (rebind_vol)
                     NBNativeRendererGeometry::bind_renderer_volumes(renderers[r], vols);
                 if (any_bindings)
                     NBNativeRendererGeometry::bind_renderer_material_parameters(renderers[r], mat_params);

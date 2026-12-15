@@ -133,6 +133,24 @@ Ref<Material> NBNativeRendererGeometry::volume_material(const Ref<Material> &sou
 }
 
 void NBNativeRendererGeometry::bind_renderer_volumes(Dictionary renderer, const Dictionary &targets) {
+    // Live transient object paths are process-local. Resolve the signed
+    // Niagara variable against the current publication, never by texture order.
+    for (const Variant &raw_mat : Array(renderer.get("materials", Array()))) {
+        Ref<ShaderMaterial> mat = raw_mat;
+        if (mat.is_null() || !mat->has_meta("_nb_live_volume_sites")) continue;
+        const Dictionary sites = mat->get_meta("_nb_live_volume_sites");
+        Dictionary live;
+        for (const Variant &name : sites.keys()) {
+            const Dictionary site = sites[name];
+            const String resolved = site.get("resolved", "");
+            const String variable = site.get("variable", "");
+            live[name] = targets.get(resolved, targets.get(variable, Variant()));
+        }
+        renderer["grid_volume_targets"] = targets;
+        renderer["grid_volume_parameters"] = live;
+        volume_material(mat, live, false);
+        return;
+    }
     if (targets.is_empty())
         return;
     Dictionary volumes;

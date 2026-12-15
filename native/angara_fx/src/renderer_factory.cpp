@@ -646,6 +646,16 @@ Dictionary NBNativeRendererGeometry::create_renderer(Node3D *host, const Ref<Res
     // Keep its graph and uniforms and integrate it on the exit faces of a unit box.
     if (kind == "VolumeRenderer" && materials.size() == 1) {
         Ref<ShaderMaterial> mat = materials[0];
+        if (mat.is_valid() && host) {
+            const Dictionary profile = host->get_meta("_nb_execution_profile", Dictionary());
+            if (bool(profile.get("verified", false))) {
+                const Dictionary slots = profile.get("volume_renderer_overrides", Dictionary());
+                const Dictionary receipt = slots.get(int64_t(renderer->get_instance_id()), Dictionary());
+                const Dictionary sites = receipt.get("volume_targets", Dictionary());
+                if (!sites.is_empty())
+                    mat->set_meta("_nb_live_volume_sites", sites);
+            }
+        }
         Ref<Shader> original = mat.is_valid() ? mat->get_shader() : Ref<Shader>();
         String code = original.is_valid() ? original->get_code() : String();
         String legacy_sampler;

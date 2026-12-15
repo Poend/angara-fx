@@ -1841,6 +1841,16 @@ void NBNativeRendererGeometry::synchronize_player(Node3D *host, const Ref<Script
                     }
                     if (ambiguous_grid || declared_grid)
                         tex.unref();
+                    const Dictionary sites = volume_mat->get_meta("_nb_live_volume_sites", Dictionary());
+                    if (proxy && (declared_grid || sites.has("VolumeTex")) &&
+                        (tex.is_null() || !tex->has_meta("_nb_grid_extent_cm"))) {
+                        // A failed publication invalidates last frame's box and cache.
+                        volume_mat->set_shader_parameter("nb_volume_has_box", false);
+                        volume_mat->set_shader_parameter("nb_incident_cache", Variant());
+                        volume_mat->set_shader_parameter("nb_cache_inverse_exposure", 0.0);
+                        proxy->set_visible(false);
+                        continue;
+                    }
                     if (proxy && tex.is_valid() && tex->has_meta("_nb_grid_extent_cm")) {
                         if (volume_mat->has_meta("_nb_legacy_volume_sample"))
                             volume_mat->set_shader_parameter("nb_paired_rg", tex->get_meta("_nb_grid_paired_rg", false));
