@@ -85,7 +85,7 @@ Dictionary NBNativeRendererFilter::configuration(const Ref<Resource> &r, const D
             errors.append("RendererEnabled requires a bool variable: " + enabled);
     }
     String kind = r->get("renderer_type");
-    if (kind != "SpriteRenderer" && kind != "MeshRenderer")
+    if (kind != "SpriteRenderer" && kind != "MeshRenderer" && kind != "VolumeRenderer")
         return c;
     Variant tag = input(r, "RendererVisibility", 0);
     if (!int32(tag))
@@ -102,7 +102,7 @@ Dictionary NBNativeRendererFilter::configuration(const Ref<Resource> &r, const D
         return c;
     }
     if (name.begins_with("Particles.")) {
-        if (NBNativeValues::enum_name(input(r, "SourceMode", "Particles")) == "Emitter")
+        if (kind == "VolumeRenderer" || NBNativeValues::enum_name(input(r, "SourceMode", "Particles")) == "Emitter")
             return c;
         Variant raw = input(r, "RendererVisibilityTagBinding");
         bool exists = false;

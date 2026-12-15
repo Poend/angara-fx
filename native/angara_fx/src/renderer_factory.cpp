@@ -775,8 +775,18 @@ Dictionary NBNativeRendererGeometry::create_renderer(Node3D *host, const Ref<Res
                     const Dictionary receipt = slots.get(int64_t(renderer->get_instance_id()), Dictionary());
                     for (const Variant &raw : Array(receipt.get("texture_parameters", Array()))) {
                         const Dictionary param = raw;
-                        if (param.has("data_interface") && int(param.get("association", -1)) == 2)
-                            target_filters[param["parameter"]] = param.get("filter", 3);
+                        if (!param.has("data_interface") || int(param.get("association", -1)) != 2) continue;
+                        const Dictionary di = param["data_interface"];
+                        const Array sites = di.get("sample_sites", Array());
+                        const String parameter = param["parameter"];
+                        if (!sites.is_empty() && int(Dictionary(sites[0]).get("sampler_source", 0)) != 0) {
+                            // A shared graph sampler ignores the texture resource filter.
+                            target_filters.erase(parameter);
+                            continue;
+                        }
+                        const int resource_filter = int(param.get("profile_sampler_filter", -1));
+                        target_filters[parameter] = resource_filter < 0 ? int(param.get("filter", 3))
+                                                                        : (resource_filter == 0 ? 0 : 1);
                     }
                 }
             }

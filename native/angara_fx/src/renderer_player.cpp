@@ -39,6 +39,36 @@
 
 namespace godot {
 namespace {
+static Dictionary renderer_host_values(const Dictionary &em, const Dictionary &base_params, const Dictionary &sys_vars) {
+    Dictionary em_vars = em.get("variables", Dictionary());
+    Dictionary em_cache = em.get("variable_cache", Dictionary());
+    Dictionary sys_flat;
+    Array sys_aliases;
+    if (bool(em.get("_vars_from_system_only", false))) {
+        Ref<NBNativeVMSystem> sys_ref = em.get("_system_ref", Variant());
+        if (sys_ref.is_valid()) {
+            sys_flat = sys_ref->flat_values_cached();
+            sys_aliases = em.get("system_variable_aliases", Array());
+        }
+    }
+    const bool need_merge = !sys_vars.is_empty() || !sys_flat.is_empty() || !em_vars.is_empty() || !em_cache.is_empty();
+    Dictionary merged = need_merge ? base_params.duplicate() : base_params;
+    if (!sys_vars.is_empty())
+        merged.merge(sys_vars, true);
+    if (!sys_flat.is_empty()) {
+        merged.merge(sys_flat, true);
+        for (int i = 0; i + 1 < sys_aliases.size(); i += 2) {
+            const Variant &src_key = sys_aliases[i];
+            if (sys_flat.has(src_key))
+                merged[sys_aliases[i + 1]] = sys_flat[src_key];
+        }
+    }
+    if (!em_vars.is_empty())
+        merged.merge(em_vars, true);
+    if (!em_cache.is_empty())
+        merged.merge(em_cache, true);
+    return merged;
+}
 void bind_emitter_material_parameters(const Array &all_emitters, const Dictionary &base_params, const Dictionary &sys_vars) {
     for (int e = 0; e < all_emitters.size(); ++e) {
         Dictionary em = all_emitters[e];
@@ -55,33 +85,7 @@ void bind_emitter_material_parameters(const Array &all_emitters, const Dictionar
         }
         if (!any_bindings)
             continue;
-        Dictionary em_vars = em.get("variables", Dictionary());
-        Dictionary em_cache = em.get("variable_cache", Dictionary());
-        Dictionary sys_flat;
-        Array sys_aliases;
-        if (bool(em.get("_vars_from_system_only", false))) {
-            Ref<NBNativeVMSystem> sys_ref = em.get("_system_ref", Variant());
-            if (sys_ref.is_valid()) {
-                sys_flat = sys_ref->flat_values_cached();
-                sys_aliases = em.get("system_variable_aliases", Array());
-            }
-        }
-        const bool need_merge = !sys_vars.is_empty() || !sys_flat.is_empty() || !em_vars.is_empty() || !em_cache.is_empty();
-        Dictionary merged = need_merge ? base_params.duplicate() : base_params;
-        if (!sys_vars.is_empty())
-            merged.merge(sys_vars, true);
-        if (!sys_flat.is_empty()) {
-            merged.merge(sys_flat, true);
-            for (int i = 0; i + 1 < sys_aliases.size(); i += 2) {
-                const Variant &src_key = sys_aliases[i];
-                if (sys_flat.has(src_key))
-                    merged[sys_aliases[i + 1]] = sys_flat[src_key];
-            }
-        }
-        if (!em_vars.is_empty())
-            merged.merge(em_vars, true);
-        if (!em_cache.is_empty())
-            merged.merge(em_cache, true);
+        Dictionary merged = renderer_host_values(em, base_params, sys_vars);
         for (int r = 0; r < em_renderers.size(); ++r)
             NBNativeRendererGeometry::bind_renderer_material_parameters(em_renderers[r], merged);
     }
@@ -1804,6 +1808,17 @@ void NBNativeRendererGeometry::synchronize_player(Node3D *host, const Ref<Script
                 bool vis = bool(source->get("enabled")) &&
                            bool(host->call("_render_emitter_visible", emitter)) &&
                            !bool(emitter.get("curve_parameters_invalid", false));
+                if (vis) {
+                    // Volume carriers bypass particle filtering, but still obey live host bindings.
+                    Dictionary config = NBNativeRendererFilter::configuration(source, Dictionary());
+                    const Dictionary values = renderer_host_values(emitter, instance_params, host->get("_system_variables"));
+                    const String enabled = config.get("enabled_name", "None");
+                    // Legacy payloads can omit the compiled host column. Keep the authored default then.
+                    if (!values.has(enabled) && enabled.contains(".") && !NBNativeRendererFilter::host(enabled) &&
+                        !values.has(String("Emitter.") + enabled.substr(enabled.find(".") + 1)))
+                        config["enabled_name"] = "None";
+                    vis = bool(NBNativeRendererFilter::apply(config, Array(), values).get("all_visible", false));
+                }
                 instance->set_visible(vis);
                 Array volume_materials = renderer.get("materials", Array());
                 Ref<ShaderMaterial> volume_mat;

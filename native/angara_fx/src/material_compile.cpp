@@ -823,16 +823,6 @@ void fragment() {
     // incident field between sample centers and integrate only visible gas.
     vec3 grid_origin = vec3(-origin.z,origin.x,origin.y);
     vec3 grid_dir = vec3(-dir.z,dir.x,dir.y);
-    float cache_stride = 0.0;
-    float cache_t = near_t;
-    vec3 cache_a = vec3(0.0);
-    vec3 cache_b = vec3(0.0);
-    if (nb_cache_inverse_exposure > 0.0) {
-        vec3 freq = abs(grid_dir) * vec3(textureSize(nb_incident_cache,0));
-        cache_stride = 0.5 / max(max(freq.x,freq.y),max(freq.z,1e-8));
-        cache_a = textureLod(nb_incident_cache,grid_origin+grid_dir * near_t + vec3(0.5),0.0).rgb;
-        cache_b = textureLod(nb_incident_cache,grid_origin+grid_dir * min(near_t+cache_stride,far_t) + vec3(0.5),0.0).rgb;
-    }
     vec3 tr = vec3(1.0);
     vec3 scatter = vec3(0.0);
     vec3 radiance = vec3(0.0);
@@ -851,15 +841,10 @@ void fragment() {
         // current sample, then advances the Beer transmittance for the next.
         vec3 weight = tr * (nb_scatter * nb_vol_ext) * step_cm;
         if (nb_cache_inverse_exposure > 0.0) {
-            float t = min(sample_t,far_t);
-            if (t >= cache_t + cache_stride) {
-                float count = floor((t-cache_t)/cache_stride);
-                cache_t += count*cache_stride;
-                cache_a = count == 1.0 ? cache_b : textureLod(nb_incident_cache,grid_origin+grid_dir*cache_t+vec3(0.5),0.0).rgb;
-                cache_b = textureLod(nb_incident_cache,grid_origin+grid_dir*min(cache_t+cache_stride,far_t)+vec3(0.5),0.0).rgb;
-            }
-            float fraction = clamp((t-cache_t)/max(min(far_t-cache_t,cache_stride),1e-8),0.0,1.0);
-            radiance += weight * mix(cache_a,cache_b,fraction) * (nb_cache_inverse_exposure/(4.0*PI));
+            // Fetch the lighting cache at the same jittered location as extinction.
+            vec3 uvw = clamp(grid_origin + grid_dir * sample_t + vec3(0.5), vec3(0.0), vec3(1.0));
+            vec3 incident = textureLod(nb_incident_cache, uvw, 0.0).rgb;
+            radiance += weight * incident * (nb_cache_inverse_exposure / (4.0 * PI));
         } else {
             scatter += weight;
         }
