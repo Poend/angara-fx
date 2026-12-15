@@ -1403,7 +1403,10 @@ float march_scene_shadow(vec3 p_local_m, vec3 ray_dir, vec3 occ_low, vec3 occ_hi
         float t = offset + float(s) * step_m;
         if (t >= len_m || optical_depth > 4.60517) break;
         float ds = min(step_m, len_m - t);
-        optical_depth += eval_density_ext(p_local_m + ray_dir * (t + ds * 0.5), box_size_m) * ds * 100.0;
+        // For the volume graph only the optical path is clipped. Keep the
+        // sample phase tied to the grid even on the final partial segment.
+        float spacing = F.scene_light_meta.z == 1 ? step_m : ds;
+        optical_depth += eval_density_ext(p_local_m + ray_dir * (t + spacing * 0.5), box_size_m) * ds * 100.0;
     }
     return exp(-optical_depth);
 }
