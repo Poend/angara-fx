@@ -821,15 +821,17 @@ void fragment() {
     float step_cm = step_m * 100.0;
     // Cache samples span cache voxels, not camera voxels. Reconstruct the
     // incident field between sample centers and integrate only visible gas.
+    vec3 grid_origin = vec3(-origin.z,origin.x,origin.y);
+    vec3 grid_dir = vec3(-dir.z,dir.x,dir.y);
     float cache_stride = 0.0;
     float cache_t = near_t;
     vec3 cache_a = vec3(0.0);
     vec3 cache_b = vec3(0.0);
     if (nb_cache_inverse_exposure > 0.0) {
-        vec3 freq = abs(dir) * vec3(textureSize(nb_incident_cache,0));
+        vec3 freq = abs(grid_dir) * vec3(textureSize(nb_incident_cache,0));
         cache_stride = 0.5 / max(max(freq.x,freq.y),max(freq.z,1e-8));
-        cache_a = textureLod(nb_incident_cache,origin + dir * near_t + vec3(0.5),0.0).rgb;
-        cache_b = textureLod(nb_incident_cache,origin + dir * min(near_t+cache_stride,far_t) + vec3(0.5),0.0).rgb;
+        cache_a = textureLod(nb_incident_cache,grid_origin+grid_dir * near_t + vec3(0.5),0.0).rgb;
+        cache_b = textureLod(nb_incident_cache,grid_origin+grid_dir * min(near_t+cache_stride,far_t) + vec3(0.5),0.0).rgb;
     }
     vec3 tr = vec3(1.0);
     vec3 scatter = vec3(0.0);
@@ -853,8 +855,8 @@ void fragment() {
             if (t >= cache_t + cache_stride) {
                 float count = floor((t-cache_t)/cache_stride);
                 cache_t += count*cache_stride;
-                cache_a = count == 1.0 ? cache_b : textureLod(nb_incident_cache,origin+dir*cache_t+vec3(0.5),0.0).rgb;
-                cache_b = textureLod(nb_incident_cache,origin+dir*min(cache_t+cache_stride,far_t)+vec3(0.5),0.0).rgb;
+                cache_a = count == 1.0 ? cache_b : textureLod(nb_incident_cache,grid_origin+grid_dir*cache_t+vec3(0.5),0.0).rgb;
+                cache_b = textureLod(nb_incident_cache,grid_origin+grid_dir*min(cache_t+cache_stride,far_t)+vec3(0.5),0.0).rgb;
             }
             float fraction = clamp((t-cache_t)/max(min(far_t-cache_t,cache_stride),1e-8),0.0,1.0);
             radiance += weight * mix(cache_a,cache_b,fraction) * (nb_cache_inverse_exposure/(4.0*PI));

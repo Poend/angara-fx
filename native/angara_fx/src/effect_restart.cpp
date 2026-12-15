@@ -309,6 +309,15 @@ void NBNativeEffectController::restart(Node3D *player, const Ref<Script> &compil
         selected_profile = Dictionary(source_execution["selected_profile"]);
     if (selected_profile.is_empty() && String(source_execution.get("seed_mode", "")) == "transient_deterministic")
         selected_profile = source_execution;
+    if (player->has_meta("_nb_host_step")) player->remove_meta("_nb_host_step");
+    if (bool(selected_profile.get("verified", false)) && selected_profile.has("host_step_parameters")) {
+        const Array samples = selected_profile["host_step_parameters"];
+        if (!samples.is_empty()) {
+            Dictionary inputs = player->get("user_parameters");
+            inputs.merge(samples[0], true);
+            player->set_meta("_nb_host_step", int64_t(0));
+        }
+    }
     Dictionary profile_body =
         selected_profile.get("profile", Variant()).get_type() == Variant::DICTIONARY
             ? Dictionary(selected_profile["profile"])

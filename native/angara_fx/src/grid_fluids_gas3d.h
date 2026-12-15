@@ -22,6 +22,8 @@ class Gas3DExecution {
     bool density_only = false;
     bool paired_source = false;
     bool has_volume_carrier = false;
+    bool incident_cache = false;
+    float lighting_divisor = 2.f, shadow_step = 2.f, shadow_bias = 0.5f;
     bool has_color = false;
     bool has_prev_w2l3 = false;
     Vector3 prev_w2l3;

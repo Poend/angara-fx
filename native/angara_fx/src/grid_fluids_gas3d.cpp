@@ -1388,9 +1388,16 @@ float march_scene_shadow(vec3 p_local_m, vec3 ray_dir, vec3 occ_low, vec3 occ_hi
     float min_cell = min(cell_m.x, min(cell_m.y, cell_m.z));
     float shadow_sf = 1.0 / max(shadow_qual, 0.05);
     float step_m = max(min_cell * max(shadow_sf, 0.25), len_m / 96.0);
+    float offset = 0.0;
+    if (F.scene_light_meta.z == 1) {
+        vec3 rate = abs(ray_dir) / cell_m;
+        float voxel = 1.0 / max(max(rate.x,rate.y),max(rate.z,1e-6));
+        step_m = max(0.5 * voxel * shadow_sf, len_m / 512.0);
+        offset = voxel * float(F.scene_light_meta.w) / 65536.0;
+    }
     float optical_depth = 0.0;
-    for (int s = 0; s < 96; ++s) {
-        float t = float(s) * step_m;
+    for (int s = 0; s < 512; ++s) {
+        float t = offset + float(s) * step_m;
         if (t >= len_m || optical_depth > 4.60517) break;
         float ds = min(step_m, len_m - t);
         optical_depth += eval_density_ext(p_local_m + ray_dir * (t + ds * 0.5), box_size_m) * ds * 100.0;
@@ -1974,9 +1981,15 @@ String compile_gas3d(const Ref<Resource> &emitter, Dictionary &result) {
     result["gas3d"] = true;
     result["has_volume_carrier"] = vol_carrier;
     bool color_target = false;
+    int volume_count = 0;
     for (const Variant &v : Array(emitter->get("renderers"))) {
         Ref<Resource> r = v;
         if (String(r->get("renderer_type")) != "VolumeRenderer") continue;
+        ++volume_count;
+        for (const char *key : {"LightingDownsampleFactor", "ShadowStepFactor", "ShadowBiasFactor"}) {
+            const double fallback = String(key) == "ShadowBiasFactor" ? 0.5 : 2.0;
+            result[key] = r->call("get_input", String(key), fallback);
+        }
         Dictionary contract = r->get_meta("source_renderer_contract", Dictionary());
         Dictionary material = contract.get("MaterialParameters", Dictionary());
         for (const Variant &raw : Array(material.get("attributeBindings", Array()))) {
@@ -1985,6 +1998,9 @@ String compile_gas3d(const Ref<Resource> &emitter, Dictionary &result) {
                 color_target = true;
         }
     }
+    // A renderer without a baked carrier still needs scene lighting. Keep
+    // scalar packing and the legacy density renderer independent of that decision.
+    result["incident_cache"] = volume_count == 1 && !reader_emitter.is_empty() && !vol_carrier;
     result["has_color"] = gas_col;
     result["density_only"] = vol_carrier && !gas_temp && !gas_col;
     result["rt_name"] = rt_name;
@@ -2341,7 +2357,11 @@ String Gas3DExecution::initialize(RenderingDevice *rd, const Dictionary &program
     clear(rd);
     density_only = bool(program.get("density_only", false));
     paired_source = bool(program.get("paired_source", false));
-    has_volume_carrier = bool(program.get("has_volume_carrier", false));
+    incident_cache = bool(program.get("incident_cache", false));
+    has_volume_carrier = bool(program.get("has_volume_carrier", false)) || incident_cache;
+    lighting_divisor = std::clamp(dict_float(program,"LightingDownsampleFactor",2.f),1.f,16.f);
+    shadow_step = std::clamp(dict_float(program,"ShadowStepFactor",2.f),0.05f,64.f);
+    shadow_bias = std::max(0.f,dict_float(program,"ShadowBiasFactor",0.5f));
     has_color = bool(program.get("has_color", false));
     has_prev_w2l3 = false;
     auto usage = RenderingDevice::TEXTURE_USAGE_STORAGE_BIT | RenderingDevice::TEXTURE_USAGE_SAMPLING_BIT |
@@ -2449,6 +2469,10 @@ String Gas3DExecution::step(RenderingDevice *rd, const Dictionary &frame_data, b
     }
     if (density_only || has_volume_carrier)
         req_light = Vector3i(std::max(8, (req_scalar.x + 1) / 2), std::max(8, (req_scalar.y + 1) / 2), std::max(8, (req_scalar.z + 1) / 2));
+    if (incident_cache) {
+        for (int axis = 0; axis < 3; ++axis)
+            req_light[axis] = std::max(1, int(std::ceil(req_scalar[axis] / lighting_divisor)));
+    }
     if (req_scalar.x >= 4 && req_scalar.y >= 4 && req_scalar.z >= 4 &&
         req_sim.x >= 4 && req_sim.y >= 4 && req_sim.z >= 4 &&
         req_light.x >= 1 && req_light.y >= 1 && req_light.z >= 1 &&
@@ -2726,6 +2750,11 @@ String Gas3DExecution::step(RenderingDevice *rd, const Dictionary &frame_data, b
     ubo.scene_ambient[3] = render_density_gain;
     ubo.scene_light_meta[0] = 0;
     ubo.scene_light_meta[1] = -1;
+    if (incident_cache) {
+        ubo.lgt1_shadow[3] = 1.f / shadow_step;
+        ubo.scene_light_meta[2] = 1;
+        ubo.scene_light_meta[3] = int(std::round(std::min(shadow_bias,512.f) * 65536.f));
+    }
     Ref<Texture2D> wanted_proj;
     Variant sl_var = params.get("_NB.FluidSceneLights", Variant());
     if (sl_var.get_type() == Variant::DICTIONARY) {
@@ -3354,6 +3383,16 @@ String Gas3DExecution::step(RenderingDevice *rd, const Dictionary &frame_data, b
     if (local) {
         rd->submit();
         rd->sync();
+    }
+    // Publish only after the lighting dispatch for this exact scalar generation.
+    if (incident_cache && sim_rt_tex.is_valid()) {
+        Dictionary light;
+        if (inscattering_tex.is_valid() && sl_var.get_type() == Variant::DICTIONARY) {
+            light["texture"] = inscattering_tex;
+            light["generation"] = sim_rt_tex->get_meta("_nb_grid_generation", -1);
+            light["pre_exposure"] = 1.0; // Scene lights are linear and unexposed.
+        }
+        sim_rt_tex->set_meta("_nb_incident_lighting", light);
     }
     if (trace) trace_channels("advected");
     static_collision_snapshot = cache_boundary ? cols : Array();

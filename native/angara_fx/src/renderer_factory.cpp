@@ -668,6 +668,33 @@ Dictionary NBNativeRendererGeometry::create_renderer(Node3D *host, const Ref<Res
                     Dictionary values = NBNativeMaterialPrograms::current_values(mat);
                     Dictionary volumes;
                     Dictionary named_parameters;
+                    Dictionary overrides;
+                    if (host) {
+                        const Dictionary profile = host->get_meta("_nb_execution_profile", Dictionary());
+                        if (bool(profile.get("verified", false))) {
+                            Dictionary slots = profile.get("volume_renderer_overrides", Dictionary());
+                            Dictionary receipt = slots.get(int64_t(renderer->get_instance_id()), Dictionary());
+                            for (const Variant &raw : Array(receipt.get("texture_parameters", Array()))) {
+                                Dictionary entry = raw;
+                                if (bool(entry.get("overridden", false)) && int(entry.get("association", -1)) == 2)
+                                    overrides[entry["parameter"]] = entry["texture"];
+                            }
+                        }
+                    }
+                    // Select only already imported textures with the exact package path.
+                    for (const Variant &raw : Array(program.get("bindings", Array()))) {
+                        Dictionary slot = raw;
+                        const String name = slot.get("parameter", "");
+                        if (!overrides.has(name)) continue;
+                        for (const Variant &candidate : Array(program.get("bindings", Array()))) {
+                            Dictionary match = candidate;
+                            if (match.get("kind", "") == slot.get("kind", "") &&
+                                match.get("source_path", "") == overrides[name] && values.has(match["uniform"])) {
+                                values[slot["uniform"]] = values[match["uniform"]];
+                                break;
+                            }
+                        }
+                    }
                     for (const Variant &raw : Array(program.get("bindings", Array()))) {
                         Dictionary slot = raw;
                         const String kind = slot.get("kind", "");

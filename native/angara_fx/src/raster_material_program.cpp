@@ -43,6 +43,15 @@ Dictionary NBNativeRasterProgram::lower(const Dictionary &compiled, bool batch, 
     TypedArray<String> errors;
     Dictionary parts = compiled["parts"], support = parts["support"];
     String header = text(support, "header") + "\n" + join(parts["declarations"], "\n") + "\n" + extra_header;
+    // Sealed pre-migration materials contain the earlier frame helper.
+    // Match only that generated sprite expression, never mesh or authored UVs.
+    if (header.contains("vec2 nb_source_sprite_uv(")) {
+        for (const String &source : {String("nb_attributes.x"), String("nb_subimage_size.z")}) {
+            header = header.replace(String("float total=max(grid.x*grid.y,1.0); float frame=mod(max(floor(") +
+                                    source + ")+float(channel),0.0),total);",
+                                    String("float frame=floor(") + source + ")+float(channel)+0.5;");
+        }
+    }
     for (const char *name : {"particle_attributes", "vertex_colors"}) {
         String path = String("res://addons/angara_fx/materials/") + name + String(".gdshaderinc");
         header = header.replace("#include \"" + path + String("\""), FileAccess::get_file_as_string(path));

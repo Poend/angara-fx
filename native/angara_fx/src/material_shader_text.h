@@ -20,7 +20,9 @@ inline constexpr const char *unlit_limit = R"NB_SHADER(vec3 nb_limit_unlit_color
 inline constexpr const char *particle_include = R"NB_SHADER(#include "res://addons/angara_fx/materials/particle_attributes.gdshaderinc")NB_SHADER";
 inline constexpr const char *dynamic_uniforms = R"NB_SHADER(uniform bool nb_use_vertex_custom = false;
 varying vec4 nb_dynamic_values;)NB_SHADER";
-inline constexpr const char *sprite_uv = R"NB_SHADER(vec2 nb_source_sprite_uv(vec2 uv,int channel) { vec2 grid=max(nb_subimage_size.xy,vec2(1.0)); float total=max(grid.x*grid.y,1.0); float frame=mod(max(floor(nb_attributes.x)+float(channel),0.0),total); float x=floor(mod(frame,grid.x)); float y=floor(frame/grid.x); return (vec2(x,y)+nb_sprite_uv(uv))/grid; })NB_SHADER";
+// NiagaraSpriteVertexFactory biases the column calculation by half a cell.
+// Leave the row unwrapped for the texture address mode, including frame B.
+inline constexpr const char *sprite_uv = R"NB_SHADER(vec2 nb_source_sprite_uv(vec2 uv,int channel) { vec2 grid=max(nb_subimage_size.xy,vec2(1.0)); float frame=floor(nb_attributes.x)+float(channel)+0.5; float x=floor(mod(frame,grid.x)); float y=floor(frame/grid.x); return (vec2(x,y)+nb_sprite_uv(uv))/grid; })NB_SHADER";
 inline constexpr const char *source_subuv = R"NB_SHADER(vec2 nb_source_subuv(vec2 uv,int frame_offset) { if(nb_renderer_kind == 1) return nb_source_sprite_uv(uv,frame_offset); if(nb_renderer_kind == 3) { vec2 grid=max(nb_subimage_size.xy,vec2(1.0)); float total=max(grid.x*grid.y,1.0); float frame=mod(max(floor(nb_attributes.x)+float(frame_offset),0.0),total); return (vec2(floor(mod(frame,grid.x)),floor(frame/grid.x))+uv)/grid; } return nb_renderer_kind == 2 ? vec2(0.0) : uv; })NB_SHADER";
 inline constexpr const char *subuv_lerp = R"NB_SHADER(float nb_source_subuv_lerp() { return (nb_renderer_kind == 1 || nb_renderer_kind == 3) && nb_subimage_blend ? fract(nb_attributes.x) : 0.0; })NB_SHADER";
 inline constexpr const char *particle_color_read = R"NB_SHADER(nb_particle_color = nb_read_attribute_record(int(CUSTOM1.y),4);)NB_SHADER";

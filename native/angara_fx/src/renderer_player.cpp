@@ -1859,7 +1859,7 @@ void NBNativeRendererGeometry::synchronize_player(Node3D *host, const Ref<Script
                         Ref<Texture3D> cache = lighting.get("texture", Variant());
                         const double exposure = lighting.get("pre_exposure", 0.0);
                         const int64_t generation = tex->get_meta("_nb_grid_generation", -1);
-                        if (generation < 0 || int64_t(lighting.get("generation", -1)) != generation ||
+                        if (generation < 0 || cache.is_null() || cache->get_depth() < 1 || int64_t(lighting.get("generation", -1)) != generation ||
                             !std::isfinite(exposure) || exposure <= 0.0)
                             cache.unref();
                         volume_mat->set_shader_parameter("nb_incident_cache", cache);

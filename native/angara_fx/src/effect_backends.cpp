@@ -104,7 +104,10 @@ Dictionary collect_fluid_scene_lights(Node3D *player, const Dictionary &plan) {
                     ld["type"] = 0;
                     ld["pos"] = Vector3();
                     ld["range"] = 0.0;
-                    ld["vol_shadow"] = !l3->has_meta("volumetric_shadow") || bool(l3->get_meta("volumetric_shadow"));
+                    // The material lighting cache follows the light's shadow switch.
+                    // Keep the legacy density path's default for older baked carriers.
+                    const bool incident = Dictionary(plan.get("grid_stages", Dictionary())).get("incident_cache", false);
+                    ld["vol_shadow"] = bool(l3->get_meta("volumetric_shadow", incident ? bool(l3->get("shadow_enabled")) : true));
                     cands.push_back({0, 0.0f, ld});
                 } else if (is_spot) {
                     float range_m = float(double(l3->get("spot_range")));
@@ -2182,9 +2185,19 @@ void NBNativeEffectController::run_gpu(Node *player, Dictionary emitter, double 
             volume_state = sys->get_interface_state();
         Dictionary gprog = plan.get("grid_stages", Dictionary());
         if (bool(gprog.get("gas3d", false)) &&
-            (bool(gprog.get("density_only", false)) || bool(gprog.get("has_volume_carrier", false)))) {
+            (bool(gprog.get("density_only", false)) || bool(gprog.get("has_volume_carrier", false)) || bool(gprog.get("incident_cache", false)))) {
             Node3D *p3 = Object::cast_to<Node3D>(player);
-            parameters["_NB.FluidSceneLights"] = collect_fluid_scene_lights(p3, plan);
+            Dictionary illumination = collect_fluid_scene_lights(p3, plan);
+            if (bool(gprog.get("incident_cache", false))) {
+                // The legacy density shader receives phase-weighted light. The
+                // material integrator applies 1/(4*pi) itself, once per sample.
+                for (const Variant &value : Array(illumination.get("lights", Array()))) {
+                    Dictionary light = value;
+                    light["col"] = Vector3(light["col"]) * (4.f * 3.14159265358979323846f);
+                }
+                illumination["ambient"] = Vector3(illumination.get("ambient", Vector3())) * (4.f * 3.14159265358979323846f);
+            }
+            parameters["_NB.FluidSceneLights"] = illumination;
             if (p3 && float(double(parameters.get("Emitter.MovingGridWorldSpace", 0.0))) > 0.5f) {
                 Vector3 gpos_m = p3->get_global_position();
                 Vector3 gpos_ue(-gpos_m.z * 100.0f, gpos_m.x * 100.0f, gpos_m.y * 100.0f);

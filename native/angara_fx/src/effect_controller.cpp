@@ -136,6 +136,16 @@ void NBNativeEffectController::simulate(Node *player, double delta) {
     Variant rev_v = player->get("_saved_revision");
     Ref<NBNativeEffectRevision> revision = rev_v.get_type() == Variant::OBJECT ? Ref<NBNativeEffectRevision>(rev_v) : Ref<NBNativeEffectRevision>();
     NBNativeEffectRevision::RevisionScope revision_scope(revision.ptr());
+    if (delta > 0 && player->has_meta("_nb_host_step")) {
+        const Dictionary profile = player->get_meta("_nb_execution_profile", Dictionary());
+        const Array samples = profile.get("host_step_parameters", Array());
+        const int64_t tick = player->get_meta("_nb_host_step");
+        if (tick >= 0 && tick < samples.size()) {
+            Dictionary inputs = player->get("user_parameters");
+            inputs.merge(samples[tick], true);
+            player->set_meta("_nb_host_step", tick + 1);
+        }
+    }
     StepCacheScope step_cache(player, delta);
     const bool profile=bool(player->get_meta("angara_fx_profile_renderer",false));
     Dictionary phases;
