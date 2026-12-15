@@ -1,4 +1,6 @@
 #include <godot_cpp/classes/script.hpp>
+#include <godot_cpp/classes/project_settings.hpp>
+#include <godot_cpp/classes/shader_material.hpp>
 #include <godot_cpp/classes/array_mesh.hpp>
 #include <godot_cpp/classes/camera3d.hpp>
 #include <godot_cpp/classes/mesh_instance3d.hpp>
@@ -107,6 +109,13 @@ Dictionary collect_fluid_scene_lights(Node3D *player, const Dictionary &plan) {
                     // The material lighting cache follows the light's shadow switch.
                     // Keep the legacy density path's default for older baked carriers.
                     const bool incident = Dictionary(plan.get("grid_stages", Dictionary())).get("incident_cache", false);
+                    // The cache converts phase-weighted energy back to irradiance.
+                    // Physical directional sources supply lux directly.
+                    if (incident && bool(ProjectSettings::get_singleton()->get_setting(
+                            "rendering/lights_and_shadows/use_physical_light_units", false))) {
+                        const double lux = l3->get("light_intensity_lux");
+                        ld["col"] = lcol * float(std::isfinite(lux) && lux > 0.0 ? lux / 3.141592653589793 : 0.0);
+                    }
                     ld["vol_shadow"] = bool(l3->get_meta("volumetric_shadow", incident ? bool(l3->get("shadow_enabled")) : true));
                     cands.push_back({0, 0.0f, ld});
                 } else if (is_spot) {
@@ -2189,6 +2198,27 @@ void NBNativeEffectController::run_gpu(Node *player, Dictionary emitter, double 
             Node3D *p3 = Object::cast_to<Node3D>(player);
             Dictionary illumination = collect_fluid_scene_lights(p3, plan);
             if (bool(gprog.get("incident_cache", false))) {
+                // Resolve the selected graph by parameter name. Recompiling a
+                // static switch may change every shader uniform ordinal.
+                Dictionary transfer;
+                for (const Variant &item : Array(emitter.get("renderers", Array()))) {
+                    const Dictionary draw = item;
+                    const Array materials = draw.get("materials", Array());
+                    if (materials.is_empty()) continue;
+                    Ref<ShaderMaterial> mat = materials[0];
+                    if (mat.is_null() || !mat->has_meta("_nb_grid_box")) continue;
+                    const Dictionary program = mat->get_meta("angara_fx_material_program", Dictionary());
+                    for (const Variant &binding : Array(program.get("bindings", Array()))) {
+                        const Dictionary row = binding;
+                        const String key = row.get("parameter", "");
+                        if (key != "DensityOffset" && key != "DensityRange" &&
+                            key != "DensityGain" && key != "ConstantExtinction") continue;
+                        const Variant value = mat->get_shader_parameter(row["uniform"]);
+                        if (value.get_type() == Variant::FLOAT && std::isfinite(double(value)))
+                            transfer[key] = value;
+                    }
+                }
+                parameters["_NB.VolumeTransfer"] = transfer;
                 // The legacy density shader receives phase-weighted light. The
                 // material integrator applies 1/(4*pi) itself, once per sample.
                 for (const Variant &value : Array(illumination.get("lights", Array()))) {

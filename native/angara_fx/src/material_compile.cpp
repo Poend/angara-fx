@@ -842,7 +842,7 @@ void fragment() {
         // As in RayMarchingUtils, subtract the unjittered start for the
         // final segment. Keep the sampling lattice fixed across occluders.
         step_cm = min(step_m,far_t-segment_start)*100.0;
-        float sample_t = segment_start+0.5*step_m;
+        float sample_t = segment_start + 0.5 * min(step_m, far_t - segment_start);
         vec3 nb_world_sample = eye + ray*sample_t;
 )VOL" + body + R"VOL(
         vec3 attenuation = exp(-nb_vol_ext * step_cm);

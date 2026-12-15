@@ -1816,14 +1816,20 @@ void NBNativeRendererGeometry::synchronize_player(Node3D *host, const Ref<Script
                     // texture in compiler order. Only the latter owns the grid.
                     Ref<Resource> tex;
                     bool ambiguous_grid = false;
+                    bool declared_grid = false;
                     for (int i = 0; i < bindings.size(); ++i) {
                         Dictionary binding = bindings[i];
                         if (String(binding.get("kind", "")) != "volume_texture")
                             continue;
+                        // A missing VolumeTex must not silently alias a second
+                        // emitter's auxiliary color or occupancy grid.
+                        const bool primary = String(binding.get("parameter", "")) == "VolumeTex";
+                        declared_grid |= primary;
                         Ref<Resource> bound = volume_mat->get_shader_parameter(binding["uniform"]);
                         if (bound.is_null() || !bound->has_meta("_nb_grid_extent_cm"))
                             continue;
-                        if (String(binding.get("parameter", "")) == "VolumeTex") {
+                        if (primary) {
+                            declared_grid = false;
                             tex = bound;
                             ambiguous_grid = false;
                             break;
@@ -1833,7 +1839,7 @@ void NBNativeRendererGeometry::synchronize_player(Node3D *host, const Ref<Script
                         else if (bound != tex)
                             ambiguous_grid = true;
                     }
-                    if (ambiguous_grid)
+                    if (ambiguous_grid || declared_grid)
                         tex.unref();
                     if (proxy && tex.is_valid() && tex->has_meta("_nb_grid_extent_cm")) {
                         if (volume_mat->has_meta("_nb_legacy_volume_sample"))

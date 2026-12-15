@@ -1378,7 +1378,10 @@ float eval_density_ext(vec3 p_local_m, vec3 box_size_m) {
     float raw = textureLod(scalar_samp, uvw, 0.0).r;
     float r0 = F.lgt1_sh_off_rng_q.y;
     float r1 = max(F.lgt1_sh_off_rng_q.z, 1e-5);
-    return F.scene_ambient.w * clamp((raw - r0) / r1, 0.0, 1.0);
+    float sigma = F.scene_ambient.w * clamp((raw - r0) / r1, 0.0, 1.0);
+    if (F.scene_light_meta.z == 1 && sigma > 2e-5)
+        sigma += F.lgt1_sh_off_rng_q.x;
+    return max(sigma, 0.0);
 }
 float march_scene_shadow(vec3 p_local_m, vec3 ray_dir, vec3 occ_low, vec3 occ_high, vec3 box_size_m, vec3 cell_m, float shadow_qual) {
     vec3 inv_d = mix(vec3(-1.0), vec3(1.0), greaterThanEqual(ray_dir, vec3(0.0))) / max(abs(ray_dir), vec3(1e-6));
@@ -1411,7 +1414,9 @@ void main() {
     ivec3 dims = max(F.scalar_sz.xyz, ivec3(1));
     ivec3 bricks = (dims + 7) / 8;
     ivec3 brick = clamp(ivec3(((vec3(p) + 0.5) / vec3(sz)) * vec3(dims) / 8.0), ivec3(0), bricks - 1);
-    if (texelFetch(occ_samp, brick, 0).r == 0.0) {
+    // Trilinear filtering of incident irradiance samples neighboring empty
+    // bricks. Only the legacy, density-weighted output is zero there.
+    if (F.scene_light_meta.z != 1 && texelFetch(occ_samp, brick, 0).r == 0.0) {
         imageStore(light_out, p, vec4(0.0));
         return;
     }
@@ -2000,7 +2005,7 @@ String compile_gas3d(const Ref<Resource> &emitter, Dictionary &result) {
     }
     // A renderer without a baked carrier still needs scene lighting. Keep
     // scalar packing and the legacy density renderer independent of that decision.
-    result["incident_cache"] = volume_count == 1 && !reader_emitter.is_empty() && !vol_carrier;
+    result["incident_cache"] = volume_count == 1 && !vol_carrier;
     result["has_color"] = gas_col;
     result["density_only"] = vol_carrier && !gas_temp && !gas_col;
     result["rt_name"] = rt_name;
@@ -2547,7 +2552,7 @@ String Gas3DExecution::step(RenderingDevice *rd, const Dictionary &frame_data, b
     dict_vec4(params, "Emitter.WorldToLocal1", ubo.w2l1, id1);
     dict_vec4(params, "Emitter.WorldToLocal2", ubo.w2l2, id2);
     dict_vec4(params, "Emitter.WorldToLocal3", ubo.w2l3, id3);
-    const Vector3 pivot = paired_source ? dict_vec3(params, "Emitter.LocalPivot",
+    const Vector3 pivot = (paired_source || incident_cache) ? dict_vec3(params, "Emitter.LocalPivot",
         dict_vec3(params, "Emitter.Grid3D_CreateUnitToWorldTransform.LocalPivot",
                   dict_vec3(params, "Emitter.Grid3D_GAS_CONTROLS_SPAWN.GridLocalPivot", Vector3(0.5,0.5,0.5))))
         : Vector3(0.5,0.5,0.5);
@@ -2590,7 +2595,7 @@ String Gas3DExecution::step(RenderingDevice *rd, const Dictionary &frame_data, b
         ubo.noise_settings[0] = dict_float(noise,"gain",0.0f);
         ubo.noise_settings[1] = dict_float(noise,"frequency",0.0f);
     }
-    if (sim_rt_tex.is_valid() && !reader_emitter.is_empty()) {
+    if (sim_rt_tex.is_valid() && (incident_cache || !reader_emitter.is_empty())) {
         sim_rt_tex->set_meta("_nb_grid_generation", int64_t(sim_rt_tex->get_meta("_nb_grid_generation", 0)) + 1);
         sim_rt_tex->set_meta("_nb_grid_extent_cm", ext);
         sim_rt_tex->set_meta("_nb_grid_max_axis", dict_float(params, "Emitter.NumCellsMaxAxisScalar",
@@ -2751,6 +2756,12 @@ String Gas3DExecution::step(RenderingDevice *rd, const Dictionary &frame_data, b
     ubo.scene_light_meta[0] = 0;
     ubo.scene_light_meta[1] = -1;
     if (incident_cache) {
+        const Dictionary transfer = params.get("_NB.VolumeTransfer", Dictionary());
+        ubo.lgt1_shadow[0] = dict_float(transfer, "ConstantExtinction", 0.f);
+        ubo.lgt1_shadow[1] = dict_float(transfer, "DensityOffset", ubo.lgt1_shadow[1]);
+        const float range = dict_float(transfer, "DensityRange", ubo.lgt1_shadow[2]);
+        ubo.lgt1_shadow[2] = range > 1e-5f ? range : 1.f;
+        ubo.scene_ambient[3] = dict_float(transfer, "DensityGain", render_density_gain);
         ubo.lgt1_shadow[3] = 1.f / shadow_step;
         ubo.scene_light_meta[2] = 1;
         ubo.scene_light_meta[3] = int(std::round(std::min(shadow_bias,512.f) * 65536.f));
