@@ -1013,7 +1013,13 @@ String Builder::module() {
         if (flag("bKillByDistance", false))
             code += cat({"  float _df_kd=", input("KillbyDistance", 9999999.0), "; if(abs(_df_d)>_df_kd) p.alive=0.0;\n"});
         if (flag("WritetoIntrinsicProperties", true)) {
-            String rad_expr = flag("OffsetParticleByRadius", false) ? "p.size.x*0.5" : "0.0";
+            String rad_expr = "0.0";
+            if (flag("OffsetParticleByRadius", false)) {
+                // Radius is a distance in source centimeters, independent of sprite size.
+                rad_expr = operation->call("get_input", "Radius", Variant(), 0).get_type() == Variant::NIL
+                               ? String("p.size.x*0.5")
+                               : input("Radius", 0.0);
+            }
             code += "  float _df_r=" + rad_expr + "; worldPos+=_df_nu*(_df_r-_df_d);p.position=nb_transform_between(worldPos,2,0,true,true,p,spawning);\n"
                     "  vec3 worldVel=nb_transform_between(p.velocity,0,2,true,false,p,spawning); worldVel-=_df_nu*dot(worldVel,_df_nu);p.velocity=nb_transform_between(worldVel,2,0,true,false,p,spawning);\n";
         }

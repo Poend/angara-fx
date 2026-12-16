@@ -2,6 +2,10 @@
 
 This file records user-visible changes to the Angara FX core. Planned work lives in the [roadmap](ROADMAP.md).
 
+## 0.2.97
+
+- Use the authored radius in centimeters when projecting particles onto a distance field. Retain the half-width fallback for modules without a radius input.
+
 ## 0.2.96
 
 - Honor explicit texture mip levels in previously imported opaque and masked mesh materials, including the first level of a streamed texture view.

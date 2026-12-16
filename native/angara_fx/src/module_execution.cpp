@@ -454,9 +454,11 @@ bool NBNativeParticleModules::execute(const Ref<Resource> &op, Dictionary p, Dic
                 return true;
             }
             double kill_dist = double(v("KillbyDistance", 9999999.0));
-            double radius_off = bool(raw("OffsetParticleByRadius", false))
-                                    ? double(NBNativeValues::vector2(p.get("size", Vector2(0, 0))).x) * 0.5
-                                    : 0.0;
+            double radius_off = 0.0;
+            if (bool(raw("OffsetParticleByRadius", false))) {
+                const double fallback = NBNativeValues::vector2(p.get("size", Vector2(0, 0))).x * 0.5;
+                radius_off = double(v("Radius", fallback));
+            }
             attrs["Particles.DistanceFieldValid"] = true;
             attrs["Particles.SignedDistanceToSurface"] = signed_dist;
             attrs["Particles.DistanceToSurface"] = std::abs(signed_dist - radius_off);
