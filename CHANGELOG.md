@@ -2,6 +2,10 @@
 
 This file records user-visible changes to the Angara FX core. Planned work lives in the [roadmap](ROADMAP.md).
 
+## 0.2.92
+
+- Honor zero-initialized Niagara renderer scalar bindings when an explicitly bound User float is absent.
+
 ## 0.2.91
 
 - Use the imported mesh tangent handedness for deferred refraction as well as surface shading.

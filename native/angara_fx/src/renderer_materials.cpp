@@ -192,8 +192,6 @@ void NBNativeRendererGeometry::bind_renderer_volumes(Dictionary renderer, const 
 }
 
 void NBNativeRendererGeometry::bind_renderer_material_parameters(Dictionary renderer, const Dictionary &values) {
-    if (values.is_empty())
-        return;
     // Cache parsed MaterialParameters -> (niagara_key, material_index, uniform_name, kind_code) once per renderer!
     // kind_code: 0 = scalar/vector, 1 = color_curve_lut, 2 = float_curve_lut
     Array cached;
@@ -255,6 +253,7 @@ void NBNativeRendererGeometry::bind_renderer_material_parameters(Dictionary rend
                     entry["uniform"] = uniform_name;
                     entry["ck"] = ck;
                     entry["param"] = pname;
+                    entry["scalar"] = kind == "scalar";
                     cached.append(entry);
                 }
             }
@@ -316,6 +315,17 @@ void NBNativeRendererGeometry::bind_renderer_material_parameters(Dictionary rend
                 mat->set_shader_parameter(uniform_name, curve_luts[pname]);
             }
             trace_row["source"] = active_key.is_empty() ? "curve_default" : "curve_override";
+            trace.append(trace_row);
+            continue;
+        }
+        // Niagara allocates a renderer-store slot even when the system no
+        // longer exposes its User float. The zeroed slot overrides the MIC
+        // default. Keep unbound material parameters and DI children intact.
+        if (active_key.is_empty() && bool(entry.get("scalar", false)) &&
+            key.begins_with("User.") && key.length() > 5 && resolved_key == key) {
+            mat->set_shader_parameter(uniform_name, 0.0);
+            trace_row["source"] = "renderer_store_zero";
+            trace_row["uniform_value"] = 0.0;
             trace.append(trace_row);
             continue;
         }
