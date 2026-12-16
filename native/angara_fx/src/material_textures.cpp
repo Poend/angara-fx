@@ -1005,8 +1005,10 @@ Dictionary Context::texture(const Dictionary &n, const Dictionary &scope, const 
         // bias reproduces the latter on this sampler signature. Leave explicit
         // levels, unrecognized devices and the viewport sampler untouched.
         // A second sample can already be bound to the rebased mip tail.
-        const bool sprite_view = bool(options.get("native_sprite", false)) && has_explicit_residency &&
-                                 first_resident_mip > 0 && view_mip_count > 1;
+        // The sampler transition also applies when the full mip chain
+        // starts at level zero. Keep single-level atlas views unchanged.
+        const bool sprite_view = bool(options.get("native_sprite", false)) && !tex_no_mips &&
+                                 view_mip_count > 1;
         if (!in_vertex && (bool(options.get("native_refractive_ribbon", false)) || sprite_view) &&
             text(descriptor, "effective_sampler_filter").contains("Anisotropic") &&
             int(descriptor.get("source_max_anisotropy", 0)) == 8 &&

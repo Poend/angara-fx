@@ -616,13 +616,22 @@ Dictionary NBNativeMaterialComposer::build(const TypedArray<Dictionary> &context
                             {"render_modes", modes}});
     result["uniforms"] = uniforms;
     result["shader_code"] = shader_code;
-    Array source_blends;
+    Array source_blends, texture_bindings;
     for (int64_t i = 0; i < compiled.size(); ++i) {
         Dictionary component = compiled[i], parts = component["parts"];
         source_blends.append(parts["source_blend"]);
+        // Each component already uses its context prefix. Preserve that exact
+        // uniform name so raster lowering can resolve its UE sampler state.
+        const Array bindings = component.get("parameter_bindings", Array());
+        for (const Variant &entry : bindings) {
+            const Dictionary binding = entry;
+            if (binding.has("effective_filter") && binding.has("uniform"))
+                texture_bindings.append(binding);
+        }
     }
     result["source_blends"] = source_blends;
     if (render_pass == "distortion" || render_pass == "native_surface") {
+        result["parameter_bindings"] = texture_bindings;
         result["supported"] = true;
         return result;
     }

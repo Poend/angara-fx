@@ -2,6 +2,10 @@
 
 This file records user-visible changes to the Angara FX core. Planned work lives in the [roadmap](ROADMAP.md).
 
+## 0.2.95
+
+- Preserve per-texture sampler overrides when composing native surface and distortion passes. Apply native sprite anisotropic LOD correction to full and streamed mip chains.
+
 ## 0.2.94
 
 - Apply verified host constants and the first timeline sample before simulation setup. Restore prior inputs on restart when switching profiles.
