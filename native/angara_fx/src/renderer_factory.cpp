@@ -99,10 +99,24 @@ void bind_mesh_frame(Node3D *host, const Ref<ShaderMaterial> &material) {
     }
     if (blend != "BLEND_Masked" && blend != "BLEND_Opaque")
         return;
-    // Recompile legacy sealed cube programs using their bound resources. Avoid
-    // rewriting user shaders or mutating the shared import.
-    if (code.contains("uniform samplerCube ")) {
+    // Older sealed mesh shaders used derivatives for an unwired UE MipLevel.
+    // Reuse the graph compiler so the requested level is relative to the
+    // resident view, including when the bound texture is already a mip tail.
+    bool explicit_level = false;
+    if (!String(graph->get("source_manifest")).is_empty() && code.contains("uniform sampler2D ")) {
+        for (const Variant &raw : Array(graph->get("nodes"))) {
+            const Dictionary node = raw;
+            const Dictionary props = node.get("properties", Dictionary());
+            if (props.get("MipValueMode", "") == Variant("TMVM_MipLevel")) {
+                explicit_level = true;
+                break;
+            }
+        }
+    }
+    if (explicit_level || code.contains("uniform samplerCube ")) {
         Dictionary opts;
+        // renderer_composite binds a sliced texture to opaque mesh instances.
+        // Its mip zero already includes the current residency offset.
         opts["embedded"] = true;
         opts["implicit_fresnel_pixel_normal"] = true;
         opts["batch"] = false;
@@ -112,7 +126,8 @@ void bind_mesh_frame(Node3D *host, const Ref<ShaderMaterial> &material) {
         opts["native_texture_formats"] = program.get("native_texture_formats", Dictionary());
         Dictionary rebuilt = NBNativeMaterialCompiler::compile(graph, Dictionary(), opts, Dictionary());
         String candidate = rebuilt.get("shader_code", "");
-        if (!candidate.is_empty() && Array(rebuilt.get("diagnostics", Array())).is_empty())
+        if (!candidate.is_empty() && Array(rebuilt.get("diagnostics", Array())).is_empty() &&
+            (!explicit_level || candidate.contains("textureLod(")))
             code = candidate;
     }
     const String start = "void vertex() {";

@@ -2,6 +2,10 @@
 
 This file records user-visible changes to the Angara FX core. Planned work lives in the [roadmap](ROADMAP.md).
 
+## 0.2.96
+
+- Honor explicit texture mip levels in previously imported opaque and masked mesh materials, including the first level of a streamed texture view.
+
 ## 0.2.95
 
 - Preserve per-texture sampler overrides when composing native surface and distortion passes. Apply native sprite anisotropic LOD correction to full and streamed mip chains.
