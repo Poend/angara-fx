@@ -2,6 +2,10 @@
 
 This file records user-visible changes to the Angara FX core. Planned work lives in the [roadmap](ROADMAP.md).
 
+## 0.2.89
+
+- Correct anisotropic mip selection on rotated sprite samples from streamed texture views when the native sampler exhibits a shifted mip transition.
+
 ## 0.2.27
 
 - Filter compositor draws consistently with preview slot selection.

@@ -1004,7 +1004,10 @@ Dictionary Context::texture(const Dictionary &n, const Dictionary &scope, const 
         // transition from the D3D12 source response. A quarter-level sample
         // bias reproduces the latter on this sampler signature. Leave explicit
         // levels, unrecognized devices and the viewport sampler untouched.
-        if (!in_vertex && bool(options.get("native_refractive_ribbon", false)) &&
+        // A second sample can already be bound to the rebased mip tail.
+        const bool sprite_view = bool(options.get("native_sprite", false)) && has_explicit_residency &&
+                                 first_resident_mip > 0 && view_mip_count > 1;
+        if (!in_vertex && (bool(options.get("native_refractive_ribbon", false)) || sprite_view) &&
             text(descriptor, "effective_sampler_filter").contains("Anisotropic") &&
             int(descriptor.get("source_max_anisotropy", 0)) == 8 &&
             sample == "texture(" + uniform + ", " + raw_coord + ")") {
@@ -1014,6 +1017,15 @@ Dictionary Context::texture(const Dictionary &n, const Dictionary &scope, const 
             body.append("float " + bias + " = (textureQueryLod(" + uniform + ", " + scale +
                         " * vec2(16.0)).y == 1.859375 && textureQueryLod(" + uniform + ", " + scale +
                         " * vec2(32.0,16.0)).y == 2.4609375) ? -0.25 : 0.0;");
+            if (sprite_view) {
+                // Screen-aligned footprints already match. Use the projected
+                // sample UVs so rotated sprites and panners share one rule.
+                const String dx = scale + String("_dx"), dy = scale + String("_dy");
+                body.append("vec2 " + dx + " = abs(dFdx(" + raw_coord + "));");
+                body.append("vec2 " + dy + " = abs(dFdy(" + raw_coord + "));");
+                body.append("if (max(min(" + dx + ".x," + dx + ".y), min(" + dy + ".x," + dy +
+                            ".y)) <= 1e-6) " + bias + " = 0.0;");
+            }
             sample = "texture(" + uniform + ", " + raw_coord + ", " + bias + ")";
         }
         const int spatial_limit = int(options.get("spatial_anisotropy", 0));
