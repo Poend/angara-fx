@@ -2,6 +2,10 @@
 
 This file records user-visible changes to the Angara FX core. Planned work lives in the [roadmap](ROADMAP.md).
 
+## 0.2.91
+
+- Use the imported mesh tangent handedness for deferred refraction as well as surface shading.
+
 ## 0.2.90
 
 - Match UE 5.9 VectorVM reciprocal precision for spawn intervals and interpolated particle ages.

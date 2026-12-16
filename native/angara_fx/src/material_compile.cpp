@@ -250,10 +250,14 @@ Dictionary Context::run() {
         // MP_Normal is a float3 property. Unreal appends zero when the input is a float2.
         normal = width(normal) == 2 ? expression("vec3(" + code(normal) + ", 0.0)", 3) : cast(normal, 3);
         String value = code(normal);
-        if (bool(properties.get("bTangentSpaceNormal", true)))
-            outputs.append("NORMAL = normalize(nb_view_tangent * (" + value + ").x + nb_view_binormal * (" +
+        if (bool(properties.get("bTangentSpaceNormal", true))) {
+            // Deferred distortion compiles directly from the graph, bypassing the
+            // spatial mesh adapter. Recover UE tangent Y only for imported meshes.
+            const String bitangent = distortion ? "(nb_renderer_kind == 3 ? -nb_view_binormal : nb_view_binormal)"
+                                                : "nb_view_binormal";
+            outputs.append("NORMAL = normalize(nb_view_tangent * (" + value + ").x + " + bitangent + " * (" +
                            value + ").y + nb_view_normal * (" + value + ").z);");
-        else
+        } else
             outputs.append("NORMAL = normalize(mat3(VIEW_MATRIX) * vec3((" + value + ").y, (" + value +
                            ").z, -(" + value + ").x));");
     }
