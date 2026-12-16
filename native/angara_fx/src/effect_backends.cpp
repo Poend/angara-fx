@@ -1422,7 +1422,7 @@ bool NBNativeEffectController::try_prepare_vm_pod(Node *player, Dictionary emitt
     }
     if (readers.is_null() || readers->needs_raw_fields())
         return false;
-    // Ultra-fast early exit: 0 existing particles and 0 spawn batches -> nothing for POD to run!
+    // Empty ticks skip execution but still advance interpolated spawn parameters.
     Ref<NBNativeParticleBuffer> vbuf =
         (lc_fast && lc_fast->hot_ready) ? Ref<NBNativeParticleBuffer>(lc_fast->hot_vm_buffer)
                                         : Ref<NBNativeParticleBuffer>(emitter.get("vm_buffer", Variant()));
@@ -1430,8 +1430,7 @@ bool NBNativeEffectController::try_prepare_vm_pod(Node *player, Dictionary emitt
     const bool has_hot_spawns = (lc_fast && !lc_fast->hot_pod_spawns.empty());
     Array batches = (lc_fast && lc_fast->hot_ready) ? lc_fast->hot_spawn_batches
                                                     : Array(emitter.get("vm_spawn_batches", Array()));
-    if (existing_n == 0 && !has_hot_spawns && batches.is_empty())
-        return false;
+    const bool idle = existing_n == 0 && !has_hot_spawns && batches.is_empty();
 
     // Zero-Dictionary fast POD path when StepCache has packed/raw system state & stock emitter.
     if (active_step_cache && active_step_cache->player == player && active_step_cache->has_system_packed &&
@@ -1712,12 +1711,30 @@ bool NBNativeEffectController::try_prepare_vm_pod(Node *player, Dictionary emitt
                 ef.lc_exec_state = int32_t(int64_t(lc.get("ExecutionState", 0)));
                 ef.lc_exec_source = int32_t(int64_t(lc.get("ExecutionStateSource", 0)));
             }
+            if (idle) {
+                // The next birth interpolates from the preceding tick, even if no
+                // particle VM ran then. Keep age and loop parameters together.
+                if (revision) {
+                    Ref<Resource> source = Dictionary(emitter["plan"])["source"];
+                    auto &slot = revision->cached_prev_ef[source->get_instance_id()];
+                    slot.tick = tick;
+                    slot.frame = ef;
+                } else {
+                    PackedByteArray bytes;
+                    bytes.resize(sizeof(ef));
+                    std::memcpy(bytes.ptrw(), &ef, sizeof(ef));
+                    emitter["_pod_prev_ef"] = bytes;
+                }
+                return false;
+            }
             if (NBNativeVMParticleStep::prepare_pod_step_fast(
                     player, emitter, active_step_cache->player_fast_frame, ef, eprefix, readers, tick, out_step, lc_cache))
                 return true;
         }
     }
 
+    if (idle)
+        return false;
     Dictionary current = frame(player, emitter, delta, time);
     Dictionary previous = emitter["vm_previous_parameters"];
     if (previous.is_empty())

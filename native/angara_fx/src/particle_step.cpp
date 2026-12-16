@@ -1122,9 +1122,9 @@ bool NBNativeVMParticleStep::commit_pod_step(NBEmitterPodStep &step, TypedArray<
             PackedByteArray prev_bytes = step.emitter.get("_pod_prev_ef", PackedByteArray());
             if (prev_bytes.size() != int64_t(sizeof(NBEmitterFastFrame))) {
                 prev_bytes.resize(int64_t(sizeof(NBEmitterFastFrame)));
-                step.emitter["_pod_prev_ef"] = prev_bytes;
             }
             std::memcpy(prev_bytes.ptrw(), &step.saved_fast_frame, sizeof(NBEmitterFastFrame));
+            step.emitter["_pod_prev_ef"] = prev_bytes; // ptrw() may detach the array.
         }
     } else {
         step.emitter["vm_previous_parameters"] = step.current_frame;

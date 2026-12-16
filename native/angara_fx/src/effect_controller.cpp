@@ -719,19 +719,19 @@ void NBNativeEffectController::simulate_collect_pods(Node *player, double delta,
         if (hot_vm_fast) {
             Ref<NBNativeParticleBuffer> vbuf = lc->hot_vm_buffer;
             const int64_t existing_n = vbuf.is_valid() ? vbuf->get_count() : 0;
-            if (existing_n == 0 && lc->hot_pod_spawns.empty() && lc->hot_spawn_batches.is_empty() && !has_readers &&
-                count == 0 && Array(emitter.get("particles", Array())).is_empty()) {
-                lc->hot_particle_count = 0;
-                lc->hot_particle_count_valid = true;
-                ++n_skip;
-                continue;
-            }
             NBEmitterPodStep pod_step;
             auto tp0 = p1_now();
             if (NBNativeEffectController::try_prepare_vm_pod(player, emitter, delta, time + delta, pod_step, orig_idx)) {
                 out_pods.push_back(std::move(pod_step));
                 t_prep += p1_dt(tp0, p1_now());
                 ++n_pod;
+                continue;
+            }
+            if (existing_n == 0 && lc->hot_pod_spawns.empty() && lc->hot_spawn_batches.is_empty() && !has_readers &&
+                count == 0 && Array(emitter.get("particles", Array())).is_empty()) {
+                lc->hot_particle_count = 0;
+                lc->hot_particle_count_valid = true;
+                ++n_skip;
                 continue;
             }
             // Fallback path: materialize hot_pod_spawns back into emitter["vm_spawn_batches"] if needed.
@@ -836,6 +836,14 @@ void NBNativeEffectController::simulate_collect_pods(Node *player, double delta,
             Ref<NBNativeParticleBuffer> vbuf = emitter.get("vm_buffer", Variant());
             const int64_t existing_n = vbuf.is_valid() ? vbuf->get_count() : 0;
             Array batches = emitter.get("vm_spawn_batches", Array());
+            NBEmitterPodStep pod_step;
+            auto tp0 = p1_now();
+            if (NBNativeEffectController::try_prepare_vm_pod(player, emitter, delta, time + delta, pod_step, orig_idx)) {
+                out_pods.push_back(std::move(pod_step));
+                t_prep += p1_dt(tp0, p1_now());
+                ++n_pod;
+                continue;
+            }
             if (existing_n == 0 && batches.is_empty() && !has_readers && count == 0) {
                 emitter["bounds_post_tick_completed"] = true;
                 if (lc) {
@@ -843,14 +851,6 @@ void NBNativeEffectController::simulate_collect_pods(Node *player, double delta,
                     lc->hot_particle_count_valid = true;
                 }
                 ++n_skip;
-                continue;
-            }
-            NBEmitterPodStep pod_step;
-            auto tp0 = p1_now();
-            if (NBNativeEffectController::try_prepare_vm_pod(player, emitter, delta, time + delta, pod_step, orig_idx)) {
-                out_pods.push_back(std::move(pod_step));
-                t_prep += p1_dt(tp0, p1_now());
-                ++n_pod;
                 continue;
             }
             auto tf0 = p1_now();
