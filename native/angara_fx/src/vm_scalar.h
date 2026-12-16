@@ -167,7 +167,12 @@ inline uint32_t VVMf2i(uint32_t a) {
 inline uint32_t VVMi2f(uint32_t a) {
     return VectorIntToFloat(a);
 }
+// UE 5.9 SSE VectorReciprocalEstimate delegates to a full float divide.
+// The VM opcode handles near-zero operands separately.
 inline uint32_t VectorReciprocalEstimate(uint32_t a) {
+    return VectorDivide(bits(1.f), a);
+}
+inline uint32_t HardwareReciprocalEstimate(uint32_t a) {
     return bits(_mm_cvtss_f32(_mm_rcp_ss(_mm_set_ss(number(a)))));
 }
 inline uint32_t VectorReciprocalSqrt(uint32_t a) {
@@ -251,7 +256,7 @@ inline uint32_t VectorPow(uint32_t a, uint32_t b) {
     uint32_t raw = bits(x), fraction = raw & 0x7fffff, carry = (fraction + 0x4afb10) & 0x800000;
     float m = number(fraction | (0x3f800000 ^ carry));
     int e = int((raw >> 23) & 255) - 127 + int(carry >> 23);
-    double estimate = number(VectorReciprocalEstimate(bits(1.f + m))), total = 1. + double(m);
+    double estimate = number(HardwareReciprocalEstimate(bits(1.f + m))), total = 1. + double(m);
     double reciprocal = estimate * (total * estimate - 2.),
            z = (total * reciprocal + 2.) * ((2. - total) * reciprocal), z2 = z * z;
     double p = .23801162294990488;

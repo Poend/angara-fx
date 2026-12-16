@@ -2564,7 +2564,7 @@ String Gas3DExecution::step(RenderingDevice *rd, const Dictionary &frame_data, b
         // reciprocal estimate is also visible at voxel transitions on the GPU.
         for (int axis = 0; axis < 3; ++axis) {
             float extent = std::max(float(ext[axis]), 1e-3f);
-            ubo.source_unit_scale[axis] = nbvm::number(nbvm::VectorReciprocalEstimate(nbvm::bits(extent)));
+            ubo.source_unit_scale[axis] = nbvm::number(nbvm::HardwareReciprocalEstimate(nbvm::bits(extent)));
             ubo.source_unit_offset[axis] = pivot[axis] + ubo.w2l3[axis] / extent;
         }
     }
