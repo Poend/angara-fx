@@ -246,6 +246,51 @@ void NBNativeEffectController::restart(Node3D *player, const Ref<Script> &compil
     player->set("_step_source_start", transform);
     player->set("_step_source_end", transform);
     Ref<Resource> effect = player->get("effect");
+    Dictionary source_execution =
+        effect.is_valid() ? Dictionary(effect->get("source_execution")) : Dictionary();
+    Dictionary selected_profile;
+    if (player->has_meta("_nb_execution_profile")) {
+        Variant mp = player->get_meta("_nb_execution_profile");
+        if (mp.get_type() == Variant::DICTIONARY)
+            selected_profile = Dictionary(mp);
+    }
+    if (selected_profile.is_empty() && source_execution.get("selected_profile", Variant()).get_type() == Variant::DICTIONARY)
+        selected_profile = Dictionary(source_execution["selected_profile"]);
+    if (selected_profile.is_empty() && String(source_execution.get("seed_mode", "")) == "transient_deterministic")
+        selected_profile = source_execution;
+    if (player->has_meta("_nb_host_step")) player->remove_meta("_nb_host_step");
+    // Resolve the host before constructing instance defaults or compiling the
+    // plan. Undo only our own writes when a player changes comparison profiles.
+    Dictionary inputs = player->get("user_parameters");
+    if (player->has_meta("_nb_host_restore")) {
+        const Dictionary restore = player->get_meta("_nb_host_restore");
+        const Dictionary applied = restore["applied"];
+        const Dictionary previous = restore["previous"];
+        for (const Variant &key : applied.keys()) {
+            if (!inputs.has(key) || inputs[key] != applied[key]) continue;
+            if (previous.has(key)) inputs[key] = previous[key];
+            else inputs.erase(key);
+        }
+        player->remove_meta("_nb_host_restore");
+    }
+    Dictionary host;
+    if (bool(selected_profile.get("verified", false))) {
+        host = selected_profile.get("host_user_parameters", Dictionary());
+        const Array samples = selected_profile.get("host_step_parameters", Array());
+        if (!samples.is_empty()) {
+            host = samples[0];
+            player->set_meta("_nb_host_step", int64_t(0));
+        }
+    }
+    if (!host.is_empty()) {
+        Dictionary restore, previous;
+        for (const Variant &key : host.keys())
+            if (inputs.has(key)) previous[key] = inputs[key];
+        restore["previous"] = previous;
+        restore["applied"] = host;
+        player->set_meta("_nb_host_restore", restore);
+        inputs.merge(host, true);
+    }
     Dictionary parameters = NBNativeEffectRevision::parameters(player, compiler);
     player->set("_instance_parameters", parameters);
     Dictionary options;
@@ -264,7 +309,7 @@ void NBNativeEffectController::restart(Node3D *player, const Ref<Script> &compil
         Dictionary(comparison.get("profile", Dictionary())).get("seed_mode", "") == Variant("transient_deterministic");
     if (comparison_gpu)
         options["comparison_programs"] = comparison.get("programs", Dictionary());
-    Dictionary compiled = comparison_gpu ? Dictionary() : prepared;
+    Dictionary compiled = (comparison_gpu || !host.is_empty()) ? Dictionary() : prepared;
     if (compiled.is_empty()) {
         const bool cacheable =
             !comparison_gpu && !opt_authoring_preview && opt_saved && effect.is_valid() && user_params.is_empty() &&
@@ -297,27 +342,6 @@ void NBNativeEffectController::restart(Node3D *player, const Ref<Script> &compil
     player->set("_event_execution_order", compiled.get("event_execution_order", Array()));
     player->set("_system_state", NBNativeLifecycle::initial());
     player->set("_system_updated", false);
-    Dictionary source_execution =
-        effect.is_valid() ? Dictionary(effect->get("source_execution")) : Dictionary();
-    Dictionary selected_profile;
-    if (player->has_meta("_nb_execution_profile")) {
-        Variant mp = player->get_meta("_nb_execution_profile");
-        if (mp.get_type() == Variant::DICTIONARY)
-            selected_profile = Dictionary(mp);
-    }
-    if (selected_profile.is_empty() && source_execution.get("selected_profile", Variant()).get_type() == Variant::DICTIONARY)
-        selected_profile = Dictionary(source_execution["selected_profile"]);
-    if (selected_profile.is_empty() && String(source_execution.get("seed_mode", "")) == "transient_deterministic")
-        selected_profile = source_execution;
-    if (player->has_meta("_nb_host_step")) player->remove_meta("_nb_host_step");
-    if (bool(selected_profile.get("verified", false)) && selected_profile.has("host_step_parameters")) {
-        const Array samples = selected_profile["host_step_parameters"];
-        if (!samples.is_empty()) {
-            Dictionary inputs = player->get("user_parameters");
-            inputs.merge(samples[0], true);
-            player->set_meta("_nb_host_step", int64_t(0));
-        }
-    }
     Dictionary profile_body =
         selected_profile.get("profile", Variant()).get_type() == Variant::DICTIONARY
             ? Dictionary(selected_profile["profile"])

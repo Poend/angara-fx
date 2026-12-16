@@ -143,6 +143,8 @@ void NBNativeEffectController::simulate(Node *player, double delta) {
         if (tick >= 0 && tick < samples.size()) {
             Dictionary inputs = player->get("user_parameters");
             inputs.merge(samples[tick], true);
+            Dictionary restore = player->get_meta("_nb_host_restore", Dictionary());
+            restore["applied"] = samples[tick];
             player->set_meta("_nb_host_step", tick + 1);
         }
     }
