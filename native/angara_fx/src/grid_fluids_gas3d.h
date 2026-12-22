@@ -8,6 +8,11 @@
 
 namespace godot::nbgrid {
 
+// Four std430 vectors: position/radius, velocity/density, temperature/tint
+// and the independent Niagara fluid source RGBA value.
+inline constexpr int gas_particle_words = 16;
+inline constexpr int gas_particle_bytes = gas_particle_words * sizeof(float);
+
 // Detects whether an emitter uses the Niagara Fluids 3D Gas pipeline
 // (e.g. Grid3D_GAS_CONTROLS_SPAWN / Grid3D_Turbulence / Grid3D_AdvectVector / Grid3D_SetRTValues).
 bool is_gas3d_emitter(const Ref<Resource> &emitter);

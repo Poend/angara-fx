@@ -892,11 +892,12 @@ bool NBNativeGPUBackend::step_grids(const Dictionary &parameters, const Array &e
                         int64_t dens_h = view->attribute_handle("Particles.fluids_source_density");
                         int64_t temp_h = view->attribute_handle("Particles.fluids_source_temperature");
                         int64_t vel_h = view->attribute_handle("Particles.fluids_source_velocity");
+                        const int64_t rgba_h = view->attribute_handle("Particles.fluids_source_color");
                         int64_t cnt = view->get_count();
                         PackedFloat32Array words;
-                        words.resize(cnt * 12); // 3 x vec4 = 48 bytes/particle
+                        words.resize(cnt * nbgrid::gas_particle_words);
                         float *out = words.ptrw();
-                        for (int64_t i = 0; i < cnt; ++i, out += 12) {
+                        for (int64_t i = 0; i < cnt; ++i, out += nbgrid::gas_particle_words) {
                             Vector3 pt = view->read(pos_h, i);
                             Vector3 v = view->attribute_or(vel_h, i, Vector3());
                             Color col = (col_h >= 0) ? Color(view->read(col_h, i)) : Color(1, 1, 1, 1);
@@ -906,6 +907,10 @@ bool NBNativeGPUBackend::step_grids(const Dictionary &parameters, const Array &e
                             out[7] = float(double(view->attribute_or(dens_h, i, 0.0)));
                             out[8] = float(double(view->attribute_or(temp_h, i, 0.0)));
                             out[9] = col.r; out[10] = col.g; out[11] = col.b;
+                            // GetColorByIndex returns the module's white default
+                            // for a missing source attribute. Tint can be unrelated.
+                            const Color rgba = NBNativeValues::color(view->attribute_or(rgba_h, i, Variant()), Color(1, 1, 1, 1));
+                            out[12] = rgba.r; out[13] = rgba.g; out[14] = rgba.b; out[15] = rgba.a;
                         }
                         frame_data["particles"] = words.to_byte_array();
                     }
@@ -928,7 +933,7 @@ bool NBNativeGPUBackend::step_grids(const Dictionary &parameters, const Array &e
             trace["scatter_cfg"] = frame_data.get("scatter_cfg", Dictionary());
             trace["dispatch"] = last_source_dispatch_counter;
             trace["gpu_source_layout"] = frame_data.get("gpu_source_layout", Variant());
-            trace["cpu_source_count"] = PackedByteArray(frame_data.get("particles", PackedByteArray())).size() / 48;
+            trace["cpu_source_count"] = PackedByteArray(frame_data.get("particles", PackedByteArray())).size() / nbgrid::gas_particle_bytes;
             trace["scalar_size"] = frame_data.get("scalar_size", Variant());
             trace["sim_size"] = frame_data.get("sim_size", Variant());
             trace["textures"] = get_volume_textures().keys();

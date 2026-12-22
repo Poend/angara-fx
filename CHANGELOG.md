@@ -2,6 +2,10 @@
 
 This file records user-visible changes to the Angara FX core. Planned work lives in the [roadmap](ROADMAP.md).
 
+## 0.2.103
+
+- Preserve the independent fluid source RGBA attribute for particles transferred to paired Gas3D grids. Keep color-only writers and apply the Niagara particle reader's default for a missing GPU color attribute.
+
 ## 0.2.102
 
 - Resolve live decal material parameters from the Niagara system dataset, emitter aliases, and per-instance inputs. Keep four-component vector values in the projected material.

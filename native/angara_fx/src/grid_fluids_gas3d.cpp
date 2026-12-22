@@ -497,7 +497,7 @@ void splat_source(int owner, vec3 uvw, float radius_cm, float density, float tem
 String make_scatter_glsl(bool publish = false, bool has_color = false) {
     return String("#version 450\n") + (has_color ? "#define HAS_COLOR\n" : "") +
            String("layout(local_size_x=64,local_size_y=1,local_size_z=1) in;\n"
-                  "struct Particle { vec4 pos_rad; vec4 vel_dens; vec4 temp_pad; };\n"
+                  "struct Particle { vec4 pos_rad; vec4 vel_dens; vec4 temp_pad; vec4 source_rgba; };\n"
                   "layout(set=0,binding=0,std430) buffer Raster { int v[]; } raster;\n"
                   "layout(set=1,binding=0,std430) readonly buffer Parts { Particle p[]; } parts;\n") +
            kUBOHeader + (publish ? "const bool publish_source = true;\n" : "const bool publish_source = false;\n") + kRasterSource +
@@ -512,7 +512,7 @@ void main() {
     vec3 vel = pt.vel_dens.xyz;
     float dens = pt.vel_dens.w;
     float temp = pt.temp_pad.x;
-    if (abs(dens) < 1e-7 && abs(temp) < 1e-7 && dot(vel, vel) < 1e-7) return;
+    if (F.source_color.x < 0 && abs(dens) < 1e-7 && abs(temp) < 1e-7 && dot(vel, vel) < 1e-7) return;
 
     // UE WorldToLocal row-major multiplication: mul(float4(wpos, 1), WorldToLocal)
     vec3 lpos = vec3(
@@ -523,7 +523,7 @@ void main() {
     vec3 ext = max(F.extents_t1.xyz, vec3(1e-3));
     vec3 unit_p = (lpos / ext) + 0.5;
     if (abs(F.source_wind.w) > 0.5) {
-        vec4 source_rgba = vec4(0);
+        vec4 source_rgba = pt.source_rgba;
         unit_p = source_grid_unit(wpos);
         splat_source(int(idx)+1, unit_p, radius, dens*F.scatter_mults.x, temp*F.scatter_mults.y, vel*F.scatter_mults.z, false, source_rgba);
         splat_source(int(idx)+1, unit_p, radius, dens*F.scatter_mults.x, temp*F.scatter_mults.y, vel*F.scatter_mults.z, true, source_rgba);
@@ -619,7 +619,7 @@ void main() {
     float temp = F.gpu_src_meta.w >= 0 ? src.data[pbase + uint(F.gpu_src_meta.w)].x : 0.0;
     int vel_slot = int(round(F.scatter_splats.w));
     vec3 vel = vel_slot >= 0 ? src.data[pbase + uint(vel_slot)].xyz : src.data[pbase + 1u].xyz;
-    if (abs(dens) < 1e-7 && abs(temp) < 1e-7 && dot(vel, vel) < 1e-7) return;
+    if (F.source_color.x < 0 && abs(dens) < 1e-7 && abs(temp) < 1e-7 && dot(vel, vel) < 1e-7) return;
 
     vec3 lpos = vec3(
         dot(vec4(wpos, 1.0), vec4(F.w2l0.x, F.w2l1.x, F.w2l2.x, F.w2l3.x)),
@@ -629,7 +629,7 @@ void main() {
     vec3 ext = max(F.extents_t1.xyz, vec3(1e-3));
     vec3 unit_p = (lpos / ext) + 0.5;
     if (abs(F.source_wind.w) > 0.5) {
-        vec4 source_rgba = F.source_color.x >= 0 ? src.data[pbase + uint(F.source_color.x)] : vec4(0);
+        vec4 source_rgba = F.source_color.x > 0 ? src.data[pbase + uint(F.source_color.x)] : vec4(1);
         unit_p = source_grid_unit(wpos);
         splat_source(int(idx)+1, unit_p, radius, dens*F.scatter_mults.x, temp*F.scatter_mults.y, vel*F.scatter_mults.z, false, source_rgba);
         splat_source(int(idx)+1, unit_p, radius, dens*F.scatter_mults.x, temp*F.scatter_mults.y, vel*F.scatter_mults.z, true, source_rgba);
@@ -2505,7 +2505,9 @@ String Gas3DExecution::step(RenderingDevice *rd, const Dictionary &frame_data, b
         return "";
     }
     PackedByteArray particles_bytes = frame_data.get("particles", PackedByteArray());
-    int particle_count = particles_bytes.size() / 48; // 3 x vec4 = 48 bytes/particle
+    if (particles_bytes.size() % gas_particle_bytes != 0)
+        return "Incomplete Gas3D source particle record.";
+    int particle_count = particles_bytes.size() / gas_particle_bytes;
 
     Ref<NBNativeGPUPersistent> gpu_src;
     PackedInt32Array gpu_src_layout;
@@ -2667,7 +2669,10 @@ String Gas3DExecution::step(RenderingDevice *rd, const Dictionary &frame_data, b
     ubo.scatter_splats[0] = float(double(scfg.get("SplatSizeDensity", 1)));
     ubo.scatter_splats[1] = float(double(scfg.get("SplatSizeTemperature", 1)));
     ubo.scatter_splats[2] = float(double(scfg.get("SplatSizeVelocity", 2)));
-    ubo.source_color[0] = paired_source && has_color && gpu_src.is_valid() && gpu_src_layout.size() >= 7 ? gpu_src_layout[6] : -1;
+    // -1 disables the RGBA stage. 0 selects the CPU record or the GPU
+    // attribute reader's default. GPU attribute slots start after fixed fields.
+    const int color_slot = gpu_src.is_valid() && gpu_src_layout.size() >= 7 ? gpu_src_layout[6] : -1;
+    ubo.source_color[0] = paired_source && has_color ? std::max(0, color_slot) : -1;
     const float color_radius_scale = dict_float(scfg, "SplatSizeRGBA", 1.0f);
     std::memcpy(&ubo.source_color[3], &color_radius_scale, sizeof(float));
     ubo.source_color[1] = scalar_size.x * scalar_size.y * scalar_size.z + 4 * sim_size.x * sim_size.y * sim_size.z;
