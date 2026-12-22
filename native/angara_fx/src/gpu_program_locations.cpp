@@ -4,8 +4,10 @@ namespace godot::nbgpu {
 using nbcompiler::reference;
 String Builder::box_point() {
     String code = cat({"vec3 size=", input("BoxSize", Array::make(100,100,100), "vec3"), ";\n"});
+    String midpoint = String(operation->get("module_name")) == "ShapeLocation"
+        ? input("BoxMidpoint", Array::make(0.5,0.5,0.5), "vec3") : String("vec3(0.5)");
     if (!flag("SurfaceOnly", false))
-        return code + cat({"vec3 point=", intrinsic("BoxPoint/0", {"vec3(0)", "vec3(1)"}, "vec3", 1), "*size-size*0.5;\n"});
+        return code + cat({"vec3 point=", intrinsic("BoxPoint/0", {"vec3(0)", "vec3(1)"}, "vec3", 1), "*size-size*",midpoint,";\n"});
     String expansion = mode("SurfaceExpansionMode", "Inside");
     String multiplier = expansion == "Outside" ? "2.0" : expansion == "Centered" ? "1.0" : "0.0";
     return code + cat({"float band=", input("SurfaceOnlyBandThickness", 0.0), ";size+=vec3(", multiplier, "*band);\n",
@@ -16,7 +18,7 @@ String Builder::box_point() {
         "if(area<top){offset=vec3(0,0,side*(size.z-t));extent=vec3(size.xy,t);}\n",
         "else if(area<sides){offset=vec3(0,side*(size.y-t),t);extent=vec3(size.x,t,iz);}\n",
         "else{offset=vec3(side*(size.x-t),t,t);extent=vec3(t,iy,iz);}\n",
-        "vec3 point=offset+extent*draw.yzw-size*0.5;\n"});
+        "vec3 point=offset+extent*draw.yzw-size*",midpoint,";\n"});
 }
 
 String Builder::kill_volume() {
@@ -91,11 +93,7 @@ String Builder::shape() {
                 "; v=vec3(cos(ang)*rr,sin(ang)*rr,0.0);\n"});
         }
     } else if (prim == "Box/Plane" || prim == "Box" || prim == "Plane") {
-        code += cat({"vec3 bsz=", input("BoxSize", Array::make(100, 100, 100), "vec3"),
-                     "; v=(",
-                     source_rng.is_empty() ? String("vec3(nb_random(p),nb_random(p),nb_random(p))")
-                                           : native_range(id + "/$ShapeBox/0", {"vec3(0.0)", "vec3(1.0)"}, "vec3"),
-                     "-0.5)*bsz;\n"});
+        code += "{\n" + box_point() + "v=point;\n}\n";
     } else if (mode("CylinderDistribution", "Random") == "Direct") {
         code += cat({"float radius=", input("CylinderRadius", 100.0),
                      "; float height=", input("CylinderHeight", 100.0),

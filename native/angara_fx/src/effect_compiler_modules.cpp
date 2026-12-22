@@ -56,34 +56,40 @@ void Compiler::validate_operation(const Ref<Resource> &emitter, const Ref<Resour
     }
     if (name == "KillParticles" && type(input(op, "KillParticles", true), types) != "bool")
         error("KillParticles requires a supported Boolean expression.");
-    if (named(name, {"BoxLocation", "KillParticlesInVolume", "WindForce@1.0"})) {
+    bool box_draw = uses_box_point(op);
+    if (box_draw || named(name, {"KillParticlesInVolume", "WindForce@1.0"})) {
         auto check = [&](const String &pin, const Variant &fallback, const String &kind) {
             String actual = type(input(op, pin, fallback), types);
             bool valid = kind == "vec3" ? named(actual, {"vec3", "position"}) :
                          kind == "float" ? named(actual, {"int", "float"}) : actual == kind;
             if (!valid) error(name + " requires " + kind + " for " + pin);
         };
-        if (name == "BoxLocation") {
+        if (box_draw) {
             check("BoxSize", Array::make(100,100,100), "vec3");
-            check("BoxOrigin", reference("Particles.Position"), "vec3");
-            check("BoxOffset", Array::make(0,0,0), "vec3");
-            if (!named(mode(op, "CoordinateSpace", "Local"), {"Local","World","Simulation","SimulationSpace"}))
-                error("Unsupported BoxLocation coordinate space.");
-            for (const char *pin : {"MaskSpawnGroup","OverrideRandomness","OverrideSeed","FixedRandomSeed"})
-                if (input(op, pin, false).get_type() != Variant::BOOL) error(String("BoxLocation requires a constant boolean for ") + pin);
-            check_signed_pin("SpawnGroupMask");
+            for (const char *pin : {"SurfaceOnly","OverrideRandomness","OverrideSeed","FixedRandomSeed"})
+                if (input(op, pin, false).get_type() != Variant::BOOL) error(name + " requires a constant boolean for " + pin);
             check_signed_pin("RandomSeed");
             if (bool(input(op, "OverrideRandomness", false)) &&
                 !named(mode(op, "RandomnessMode", "SimulationDefaults"), {"SimulationDefaults", "NewEnumerator0", "Deterministic", "Determinisitic", "NewEnumerator1"}))
-                error("Unsupported BoxLocation randomness mode.");
+                error("Unsupported " + name + " randomness mode.");
             if (bool(input(op, "SurfaceOnly", false))) {
                 check("SurfaceOnlyBandThickness", 0.0, "float");
                 if (!named(mode(op, "SurfaceExpansionMode", "Inside"), {"Inside","Centered","Outside","NewEnumerator0"}))
-                    error("Unsupported BoxLocation surface expansion mode.");
+                    error("Unsupported " + name + " surface expansion mode.");
             }
-            if (input(op, "RotateBox", false).get_type() != Variant::BOOL) error("RotateBox requires a constant switch.");
-            check("RotateBoxOnAxis", Array::make(0,0,1), "vec3");
-            check("NormalizedBoxRotationAngle", 0.0, "float");
+            if (name == "ShapeLocation") {
+                check("BoxMidpoint", Array::make(0.5,0.5,0.5), "vec3");
+            } else {
+                check("BoxOrigin", reference("Particles.Position"), "vec3");
+                check("BoxOffset", Array::make(0,0,0), "vec3");
+                if (!named(mode(op, "CoordinateSpace", "Local"), {"Local","World","Simulation","SimulationSpace"}))
+                    error("Unsupported BoxLocation coordinate space.");
+                if (input(op, "MaskSpawnGroup", false).get_type() != Variant::BOOL) error("BoxLocation requires a constant boolean for MaskSpawnGroup");
+                check_signed_pin("SpawnGroupMask");
+                if (input(op, "RotateBox", false).get_type() != Variant::BOOL) error("RotateBox requires a constant switch.");
+                check("RotateBoxOnAxis", Array::make(0,0,1), "vec3");
+                check("NormalizedBoxRotationAngle", 0.0, "float");
+            }
         } else if (name == "KillParticlesInVolume") {
             String shape = mode(op, "KillShape", "Sphere");
             if (shape == "Box") check("BoxSize", Array::make(100,100,100), "vec3");

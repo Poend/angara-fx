@@ -25,6 +25,7 @@ class Compiler {
     String type(const Variant &value, const Dictionary &known) const;
     static Variant input(const Ref<Resource> &object, const String &key, const Variant &fallback = Variant());
     static String mode(const Ref<Resource> &object, const String &key, const Variant &fallback = Variant());
+    static bool uses_box_point(const Ref<Resource> &op);
     static void issue(Dictionary result, const Ref<Resource> &emitter, const Ref<Resource> &operation,
                       const String &severity, const String &message, const String &code = String(),
                       const String &scope = String(), const String &source_condition = String());

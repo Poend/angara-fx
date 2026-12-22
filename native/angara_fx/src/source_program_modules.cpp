@@ -160,6 +160,7 @@ Dictionary module_programs(const Dictionary &plan, const Dictionary &packet, Dic
                 bind(calls, used, bindings, id + "/$CylinderPoint", "Local." + alias + ".RandomVector01", 3, errors);
                 bind(calls, used, bindings, id + "/$CylinderChoice", "Local." + alias + ".RandomFloat01", 1, errors);
             }
+            bool box_draw = Compiler::uses_box_point(op);
             if (module == "ShapeLocation") {
                 String shape = Compiler::mode(op, "ShapePrimitive", "Sphere");
                 if (shape == "Cylinder") {
@@ -180,12 +181,12 @@ Dictionary module_programs(const Dictionary &plan, const Dictionary &packet, Dic
                         bind(calls, used, bindings, id + "/$ShapeRing/0", "Local." + alias + ".RandomRadius", 1, errors);
                         bind(calls, used, bindings, id + "/$ShapeRing/1", "Local." + alias + ".RandomU", 1, errors);
                     }
-                } else if (shape != "Torus")
+                } else if (!box_draw && shape != "Torus")
                     emit_error("Intrinsic geometric RNG mapping is not implemented for this ShapeLocation "
                                "primitive.",
                                "shape_location_rng_unimplemented");
             }
-            if (module == "BoxLocation") {
+            if (box_draw) {
                 if (bool(Compiler::input(op, "SurfaceOnly", false))) {
                     bind_intrinsic(calls, used, bindings, id + "/$BoxShellPoint", alias, "RandomPointInBox_", 4, 1, errors);
                     bind_intrinsic(calls, used, bindings, id + "/$BoxShellFace", alias, "RandomPointInBox_", 1, 1, errors);

@@ -88,12 +88,18 @@ TypedArray<String> Compiler::torus_errors(const Ref<Resource> &op, const Diction
     }
     return errors;
 }
+bool Compiler::uses_box_point(const Ref<Resource> &op) {
+    String name = op->get("module_name");
+    return name == "BoxLocation" ||
+           (name == "ShapeLocation" && named(mode(op, "ShapePrimitive", "Sphere"), {"Box/Plane", "Box", "Plane"}));
+}
 TypedArray<String> Compiler::shape_errors(const Ref<Resource> &op, const Dictionary &p) {
     TypedArray<String> errors;
     Dictionary defaults;
     defaults["ApplyToParticlePosition"] = "Apply";
     defaults["TransformMethod"] = "Default";
-    defaults["RandomnessMode"] = "SimulationDefaults";
+    if (!uses_box_point(op))
+        defaults["RandomnessMode"] = "SimulationDefaults";
     String smode = mode(op, "ScaleMode", "Default");
     if (!named(smode, {"Default", "None", "Uniform", "NonUniform"}))
         errors.append("ShapeLocation supports the documented Default/Local transform branch only: ScaleMode");

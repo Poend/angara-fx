@@ -748,7 +748,7 @@ Dictionary Compiler::compile(const Ref<Resource> &effect, Dictionary p, Dictiona
                     Ref<Resource> item = inputs[i];
                     String key = item->get("input_name");
                     Variant value = item->get("value");
-                    if (!(name == "BoxLocation" && key == "RandomnessMode") && key.ends_with("RandomnessMode") &&
+                    if (key.ends_with("RandomnessMode") && !(key == "RandomnessMode" && uses_box_point(op)) &&
                         NBNativeValues::enum_name(value) != "SimulationDefaults") {
                         issue(result, emitter, op, "error",
                               "Randomness override mode is not implemented: " + key);

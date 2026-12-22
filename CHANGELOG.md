@@ -2,6 +2,10 @@
 
 This file records user-visible changes to the Angara FX core. Planned work lives in the [roadmap](ROADMAP.md).
 
+## 0.2.105
+
+- Match Shape Location's box and plane samples to Niagara's random draws, including noncentral pivots, shell bands and fixed seeds on CPU and GPU.
+
 ## 0.2.104
 
 - Keep the material's component transform separate from the raymarch box, and render live gas volumes alongside the ordered translucent particle pass.

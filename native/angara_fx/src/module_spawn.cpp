@@ -66,7 +66,26 @@ double dot32(const Vector3 &v) {
     auto f = NBNativeCPUMath::f32;
     return f(f(f(double(v.x) * v.x) + f(double(v.y) * v.y)) + f(double(v.z) * v.z));
 }
-Vector3 box_shell_point(const Ref<Resource> &op, Vector3 size, const Dictionary &ctx, const Vector3i *seeds) {
+Vector3 box_point(const Ref<Resource> &op, const Dictionary &p, const Dictionary &ctx, const Vector3 &midpoint) {
+    auto v = [&](const String &key, const Variant &fallback) { return value(op, key, fallback, ctx); };
+    Vector3i module_seed;
+    const Vector3i *seeds = nullptr;
+    bool override_mode = raw(op, "OverrideRandomness", false);
+    bool fixed = raw(op, "FixedRandomSeed", false);
+    if (!ctx.has("source_rng") && (override_mode || fixed)) {
+        String selected = override_mode ? NBNativeValues::enum_name(raw(op, "RandomnessMode", "SimulationDefaults")) : String("SimulationDefaults");
+        if (selected == "Deterministic" || selected == "Determinisitic" || selected == "NewEnumerator1" ||
+            bool(ctx.get("Emitter.Determinism", false))) {
+            int32_t seed = override_mode && bool(raw(op, "OverrideSeed", false)) ?
+                int32_t(v("RandomSeed", 0)) : int32_t(ctx.get("Emitter.RandomSeed", 0));
+            module_seed = fixed ? Vector3i(seed, 0, 0) :
+                                  Vector3i(int32_t(p["id"]), int32_t(ctx.get("Engine.System.TickCount", 0)), seed);
+            seeds = &module_seed;
+        }
+    }
+    Vector3 size = NBNativeValues::vector3(v("BoxSize", Vector3(100, 100, 100)));
+    if (!bool(raw(op, "SurfaceOnly", false)))
+        return Vector3(random_range(op, "BoxPoint/0", Vector3(), size, ctx, false, seeds)) - size * midpoint;
     float thickness = value(op, "SurfaceOnlyBandThickness", 0.0, ctx);
     String expansion = NBNativeValues::enum_name(raw(op, "SurfaceExpansionMode", "Inside"));
     int steps = expansion == "Outside" ? 2 : expansion == "Centered" ? 1 : 0;
@@ -89,7 +108,7 @@ Vector3 box_shell_point(const Ref<Resource> &op, Vector3 size, const Dictionary 
         origin = Vector3(side * (size.x - t), t, t);
         extent = Vector3(t, inner_y, inner_z);
     }
-    return origin + extent * Vector3(sample.y, sample.z, sample.w) - size * 0.5f;
+    return origin + extent * Vector3(sample.y, sample.z, sample.w) - size * midpoint;
 }
 
 bool inside_kill_volume(const Ref<Resource> &op, const Vector3 &relative, const Dictionary &ctx) {
@@ -231,6 +250,8 @@ Vector3 shape_position(const Ref<Resource> &op, const Ref<RandomNumberGenerator>
     String primitive = NBNativeValues::enum_name(raw(op, "ShapePrimitive", "Sphere"));
     if (primitive == "Torus")
         return sample_torus(op, p, ctx)["vector"];
+    if (primitive == "Box/Plane" || primitive == "Box" || primitive == "Plane")
+        return box_point(op, p, ctx, NBNativeValues::vector3(v("BoxMidpoint", Vector3(0.5, 0.5, 0.5))));
     if (primitive == "Ring/Disc" || primitive == "Ring" || primitive == "Disc") {
         const double radius = double(v("RingRadius", v("DiscRadius", v("LargeRadius", 100.))));
         const String mode = NBNativeValues::enum_name(raw(op, "Ring/DiscDistributionMode",
@@ -605,24 +626,7 @@ bool NBNativeParticleModules::execute_advanced(const Ref<Resource> &op, Dictiona
     };
     auto f = NBNativeCPUMath::f32;
     if (name == "BoxLocation") {
-        Vector3i module_seed;
-        const Vector3i *seeds = nullptr;
-        bool override_mode = raw(op, "OverrideRandomness", false);
-        bool fixed = raw(op, "FixedRandomSeed", false);
-        if (!ctx.has("source_rng") && (override_mode || fixed)) {
-            String selected = override_mode ? mode("RandomnessMode", "SimulationDefaults") : String("SimulationDefaults");
-            if (selected == "Deterministic" || selected == "Determinisitic" || selected == "NewEnumerator1" ||
-                bool(ctx.get("Emitter.Determinism", false))) {
-                int32_t seed = override_mode && bool(raw(op, "OverrideSeed", false)) ?
-                    int32_t(v("RandomSeed", 0)) : int32_t(ctx.get("Emitter.RandomSeed", 0));
-                module_seed = fixed ? Vector3i(seed, 0, 0) :
-                                      Vector3i(int32_t(p["id"]), int32_t(ctx.get("Engine.System.TickCount", 0)), seed);
-                seeds = &module_seed;
-            }
-        }
-        Vector3 size = NBNativeValues::vector3(v("BoxSize", Vector3(100, 100, 100)));
-        Vector3 point = bool(raw(op, "SurfaceOnly", false)) ? box_shell_point(op, size, ctx, seeds) :
-                        Vector3(random_range(op, "BoxPoint/0", Vector3(), size, ctx, false, seeds)) - size * 0.5f;
+        Vector3 point = box_point(op, p, ctx, Vector3(0.5, 0.5, 0.5));
         Vector3 a = point.abs(), normal = point;
         if (a.x > a.y && a.x > a.z) normal = Vector3(point.x, 0, 0);
         if (a.y > a.x && a.y > a.z) normal = Vector3(0, point.y, 0);
