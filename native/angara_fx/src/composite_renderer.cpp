@@ -486,7 +486,10 @@ void NBNativeCompositeRenderer::update_packet(const std::vector<NBGeometryRecord
                 c0_out[dst * 4 + 3] = r.dynamic.a;
                 c1_out[dst * 4] = float(r.context_slot);
                 c1_out[dst * 4 + 1] = float(attribute_index);
-                c1_out[dst * 4 + 2] = c1_out[dst * 4 + 3] = 0;
+                // UV2..7 are indexed within the source surface, even when
+                // this instance starts midway through a composite draw.
+                c1_out[dst * 4 + 2] = float(index);
+                c1_out[dst * 4 + 3] = 0;
             }
         } else {
             const auto determinant = r.transform.basis.determinant();
@@ -543,7 +546,8 @@ void NBNativeCompositeRenderer::update_packet(const std::vector<NBGeometryRecord
                 c0_out[dst * 4 + 3] = dynamic.a;
                 c1_out[dst * 4] = float(r.context_slot);
                 c1_out[dst * 4 + 1] = float(attribute_index);
-                c1_out[dst * 4 + 2] = c1_out[dst * 4 + 3] = 0;
+                c1_out[dst * 4 + 2] = float(index);
+                c1_out[dst * 4 + 3] = 0;
                 if (r.per_vertex)
                     attribute_index++;
             }
@@ -610,7 +614,8 @@ void NBNativeCompositeRenderer::update_packet(const std::vector<NBGeometryRecord
             c0_out[dst * 4 + 3] = dyn.a;
             c1_out[dst * 4] = slot_f;
             c1_out[dst * 4 + 1] = attr_f;
-            c1_out[dst * 4 + 2] = c1_out[dst * 4 + 3] = 0;
+            c1_out[dst * 4 + 2] = float(index);
+            c1_out[dst * 4 + 3] = 0;
         }
     };
     auto *pool = (records.size() >= 64 || vertex_count >= 4096) ? WorkerThreadPool::get_singleton() : nullptr;
@@ -1127,7 +1132,8 @@ void NBNativeCompositeRenderer::build_pod_upload(const std::vector<NBGeometryRec
                 c0_out[dst * 4 + 3] = r.dynamic.a;
                 c1_out[dst * 4] = float(r.context_slot);
                 c1_out[dst * 4 + 1] = float(attribute_index);
-                c1_out[dst * 4 + 2] = c1_out[dst * 4 + 3] = 0;
+                c1_out[dst * 4 + 2] = float(index);
+                c1_out[dst * 4 + 3] = 0;
             }
         } else {
             const auto determinant = r.transform.basis.determinant();
@@ -1172,7 +1178,8 @@ void NBNativeCompositeRenderer::build_pod_upload(const std::vector<NBGeometryRec
                 c0_out[dst * 4 + 3] = r.dynamic.a;
                 c1_out[dst * 4] = float(r.context_slot);
                 c1_out[dst * 4 + 1] = float(attribute_index);
-                c1_out[dst * 4 + 2] = c1_out[dst * 4 + 3] = 0;
+                c1_out[dst * 4 + 2] = float(index);
+                c1_out[dst * 4 + 3] = 0;
             }
         }
         const int icount = int(g.index_count);

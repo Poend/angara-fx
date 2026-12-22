@@ -306,7 +306,10 @@ Dictionary Context::node_scene(const String &op, const Dictionary &n, const Dict
         Dictionary ratio = cast(input(n, "HeightRatioInput", scope, constant(p.get("HeightRatio", 0.05))), 1);
         String ref_plane = number(p.get("ReferencePlane", 0.5));
         String view_dir = vertex ? "normalize(-(MODELVIEW_MATRIX * vec4(VERTEX, 1.0)).xyz)" : "normalize(-VERTEX)";
-        String cam_ts_xy = "vec2(dot(nb_view_tangent, " + view_dir + "), -dot(nb_view_binormal, " + view_dir + "))";
+        // Use the same tangent Y as a world-to-tangent Transform. The sprite
+        // factory's signed Up is already carried by the reconstructed basis.
+        String cam_ts_xy = "vec2(dot(nb_view_tangent, " + view_dir + "), "
+                           "dot((nb_renderer_kind == 3 ? -nb_view_binormal : nb_view_binormal), " + view_dir + "))";
         value = expression("(" + code(coordinates) + " + ((" + code(height) + " - " + ref_plane + ") * " +
                                code(ratio) + " * " + cam_ts_xy + "))",
                            2);

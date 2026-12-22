@@ -369,7 +369,12 @@ TypedArray<String> NBNativeMaterialPrograms::cached_validate(const Ref<ShaderMat
     return result;
 }
 Dictionary NBNativeMaterialPrograms::current_values(const Ref<ShaderMaterial> &material) {
-    return live_values(material, program_meta, false);
+    Dictionary values = live_values(material, program_meta, false);
+    // The authoring step binds the mesh UV texture after compilation. Earlier
+    // seals only recorded its enable flag and channel count in the defaults.
+    if (values.has("nb_extra_uv_channels") && !values.has("nb_extra_uv"))
+        values["nb_extra_uv"] = material->get_shader_parameter("nb_extra_uv");
+    return values;
 }
 Dictionary NBNativeMaterialPrograms::system_values(const Ref<ShaderMaterial> &material) {
     return live_values(material, system_meta, true);

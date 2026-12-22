@@ -867,9 +867,20 @@ Dictionary Context::texture(const Dictionary &n, const Dictionary &scope, const 
     // distortion passes. Its live uniform then already owns the mip tail.
     // Keep the source offset in metadata, but address the view from LOD 0.
     if (has_explicit_residency && bound.is_valid() && bound->has_meta("_nb_view_source") &&
-        bound->has_meta("_nb_view_level") && loaded_mips == view_mip_count &&
-        int64_t(bound->get_meta("_nb_view_level")) == first_resident_mip - first_imported_mip)
-        first_imported_mip = first_resident_mip;
+        bound->has_meta("_nb_view_level") && loaded_mips == view_mip_count) {
+        // _nb_view_level is relative to the imported texture. Its parent
+        // may itself start below asset mip zero because of the UE LOD group.
+        Ref<Texture2D> parent = bound->get_meta("_nb_view_source");
+        const int64_t level = bound->get_meta("_nb_view_level");
+        if (parent.is_valid() && level >= 0 && level < 31 &&
+            bound->get_width() == std::max(1, parent->get_width() >> level) &&
+            bound->get_height() == std::max(1, parent->get_height() >> level)) {
+            const Dictionary origin = parent->get_meta("angara_fx_native_texture", Dictionary());
+            const int64_t imported = origin.get("first_source_mip", first_imported_mip);
+            if (imported >= 0 && imported == first_resident_mip - level)
+                first_imported_mip = first_resident_mip;
+        }
+    }
     // If the bound Texture2D is already a pre-sliced resident view (e.g. niagara-bridge 0.3.19
     // persisted 64x64 7-mip view texture for observe), align first_imported_mip so we do not double-shift.
     if (has_explicit_residency && bound.is_valid() && observed_res.has("first_view_size")) {

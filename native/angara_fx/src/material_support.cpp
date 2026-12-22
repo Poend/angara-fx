@@ -113,14 +113,39 @@ Dictionary Context::shader_support() {
                     "nb_read_attribute_record(nb_inst_id, 5) : COLOR);");
             }
         }
+        const bool composed_uv = batch && features.has("mesh_uv_contexts");
+        const Dictionary uv_contexts = features.get("mesh_uv_contexts", Dictionary());
+        const Dictionary values = options.get("values", Dictionary());
         if (features.has("uv1_fallback")) {
-            uniforms["nb_uv1_fallback_to_uv0"] = false;
-            header.append("uniform bool nb_uv1_fallback_to_uv0 = false;");
+            if (composed_uv) {
+                String fallback = "false";
+                for (const Variant &slot : uv_contexts.keys()) {
+                    const String name = "nb_c" + String(slot) + "_uv1_fallback_to_uv0";
+                    header.append("uniform bool " + name + " = false;");
+                    fallback += " || (nb_context_slot == " + String(slot) + " && " + name + ")";
+                }
+                header.append("#define nb_uv1_fallback_to_uv0 (" + fallback + ")");
+            } else {
+                uniforms["nb_uv1_fallback_to_uv0"] = values.get("nb_uv1_fallback_to_uv0", false);
+                header.append("uniform bool nb_uv1_fallback_to_uv0 = false;");
+            }
         }
         if (features.has("extra_uv")) {
-            uniforms["nb_extra_uv_enabled"] = false;
-            uniforms["nb_extra_uv_channels"] = 0;
-            header.append(shader_text::extra_uv_header);
+            if (composed_uv) {
+                for (const Variant &slot : uv_contexts.keys()) {
+                    if (!bool(uv_contexts[slot]))
+                        continue;
+                    const String prefix = "nb_c" + String(slot) + "_";
+                    header.append(String(shader_text::extra_uv_header).replace("nb_extra_uv", prefix + String("extra_uv"))
+                                      .replace("nb_read_extra_uv", prefix + String("read_extra_uv")));
+                }
+            } else {
+                uniforms["nb_extra_uv_enabled"] = values.get("nb_extra_uv_enabled", false);
+                uniforms["nb_extra_uv_channels"] = values.get("nb_extra_uv_channels", 0);
+                if (values.has("nb_extra_uv"))
+                    uniforms["nb_extra_uv"] = values["nb_extra_uv"];
+                header.append(shader_text::extra_uv_header);
+            }
             // Pack any fragment-used extra UVs in pairs into shared varying vec4s; demote vertex-only extra UVs to locals.
             int frag_pack_count = 0;
             for (int ch = 2; ch <= 7; ++ch) {
@@ -128,9 +153,20 @@ Dictionary Context::shader_support() {
                 String uname = "nb_extra_uv_" + cstr;
                 if (!features.has("extra_uv_" + cstr) || !in_vert(uname))
                     continue;
-                String rhs = "(nb_extra_uv_enabled && " + String::num_int64(ch - 2) +
-                             " < nb_extra_uv_channels) ? nb_read_extra_uv(VERTEX_ID, " + cstr +
-                             ") : (nb_uv1_fallback_to_uv0 ? UV : UV2)";
+                String rhs = "(nb_uv1_fallback_to_uv0 ? UV : UV2)";
+                if (composed_uv) {
+                    for (const Variant &slot : uv_contexts.keys()) {
+                        if (!bool(uv_contexts[slot]))
+                            continue;
+                        const String prefix = "nb_c" + String(slot) + "_";
+                        rhs = "(nb_context_slot == " + String(slot) + " && " + prefix +
+                              "extra_uv_enabled && " + String::num_int64(ch - 2) + " < " + prefix +
+                              "extra_uv_channels) ? " + prefix + "read_extra_uv(int(CUSTOM1.z), " + cstr + ") : " + rhs;
+                    }
+                } else {
+                    rhs = "(nb_extra_uv_enabled && " + String::num_int64(ch - 2) +
+                          " < nb_extra_uv_channels) ? nb_read_extra_uv(VERTEX_ID, " + cstr + ") : " + rhs;
+                }
                 if (in_frag(uname)) {
                     int pack_idx = frag_pack_count / 2;
                     bool second = (frag_pack_count % 2) == 1;
@@ -148,32 +184,16 @@ Dictionary Context::shader_support() {
                 }
             }
         }
-        bool pir_vert = features.has("per_instance_random") && in_vert("nb_per_instance_random");
-        bool pir_frag = pir_vert && in_frag("nb_per_instance_random");
-        bool rt_vert_pre = features.has("particle_relative_time") && in_vert("nb_particle_relative_time");
-        bool rt_frag_pre = rt_vert_pre && in_frag("nb_particle_relative_time");
-        bool pack_scalars = pir_frag && rt_frag_pre;
-        if (pack_scalars) {
-            header.append("varying vec2 nb_particle_scalars;");
-            header.append("#define nb_per_instance_random nb_particle_scalars.x");
-            header.append("#define nb_particle_relative_time nb_particle_scalars.y");
-        }
-        if (pir_vert) {
-            if (pir_frag && !pack_scalars)
-                header.append("varying float nb_per_instance_random;");
-            vertex.append(
-                String(pir_frag ? "" : "float ") +
-                "nb_per_instance_random = nb_particle_attributes_enabled ? fract(abs(nb_attributes.y)) : "
-                "fract(sin(float(INSTANCE_ID) * 12.9898 + 78.233) * 43758.5453);");
-        }
+        // Niagara's vertex factories write Particle.Random and leave the
+        // separate material PerInstanceRandom at its zero initializer.
+        if (features.has("per_instance_random") && in_vert("nb_per_instance_random"))
+            header.append("const float nb_per_instance_random = 0.0;");
     }
     if (features.has("particle_relative_time") && in_vert("nb_particle_relative_time")) {
         int record = batch ? 9 : 4;
         uniforms["nb_particle_relative_time_record"] = record;
         bool rt_frag = in_frag("nb_particle_relative_time");
-        bool pack_scalars = features.has("particle") && features.has("per_instance_random") &&
-                            in_vert("nb_per_instance_random") && in_frag("nb_per_instance_random") && rt_frag;
-        if (rt_frag && !pack_scalars)
+        if (rt_frag)
             header.append(String(shader_text::relative_time_header).replace("%d", String::num_int64(record)));
         else
             header.append("uniform int nb_particle_relative_time_record = " + String::num_int64(record) + ";");

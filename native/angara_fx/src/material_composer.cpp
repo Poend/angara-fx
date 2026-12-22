@@ -103,7 +103,7 @@ Dictionary NBNativeMaterialComposer::build(const TypedArray<Dictionary> &context
         errors.append("System composition requires between1 and64 renderer contexts.");
         return result;
     }
-    Dictionary features = dict({{"particle", true}}), blend_modes, uniforms,
+    Dictionary features = dict({{"particle", true}}), blend_modes, uniforms, mesh_uv_contexts,
                sampler_states = dict({{"filter_nearest, repeat_disable", true}}), global_values;
     Array modes, first_culling, lighting_modes;
     bool mixed_depth = false;
@@ -391,6 +391,27 @@ Dictionary NBNativeMaterialComposer::build(const TypedArray<Dictionary> &context
             global_values[key] = value;
         }
         String c = "nb_c" + String::num_int64(index);
+        // A composed draw can contain several unrelated mesh surfaces. The
+        // UV texture, stride and fallback must travel with each source slot.
+        const Dictionary component_features = parts["features"];
+        if (kind == 3 && component_features.has("uv1_fallback")) {
+            const bool extra = component_features.has("extra_uv") && values.get("nb_extra_uv", Variant()).get_type() == Variant::OBJECT;
+            mesh_uv_contexts[String::num_int64(index)] = extra;
+            Dictionary slot_aliases = aliases[index];
+            auto bind_uv = [&](const String &suffix, const Variant &initial) {
+                const String key = c + "_" + suffix;
+                const String original = "nb_" + suffix;
+                slot_aliases[key] = original;
+                uniforms[key] = values.get(original, initial);
+            };
+            bind_uv("uv1_fallback_to_uv0", false);
+            if (extra) {
+                bind_uv("extra_uv", Variant());
+                bind_uv("extra_uv_enabled", false);
+                bind_uv("extra_uv_channels", 0);
+                ++texture_count;
+            }
+        }
         declarations.append("uniform vec2 " + c + "_grid = vec2(1.0);\nuniform int " + c +
                             "_mask = 0;\nuniform int " + c + "_blend = 0;\nuniform int " + c + "_kind = 1;");
         uniforms[c + "_grid"] = grid;
@@ -481,6 +502,7 @@ Dictionary NBNativeMaterialComposer::build(const TypedArray<Dictionary> &context
     }
     if (mixed_depth)
         composed_frag_refs.append("nb_depth_texture");
+    features["mesh_uv_contexts"] = mesh_uv_contexts;
     Dictionary support = NBNativeMaterialCompiler::support_for_features_pruned(
         features, true, join(composed_frag_refs, "\n"), join(composed_vert_refs, "\n"));
     uniforms.merge(support["uniforms"], true);

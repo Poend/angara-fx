@@ -655,7 +655,14 @@ void NBNativeRendererGeometry::apply_surface_switches(Node3D *host, const Ref<Re
             selected = slots.get(int64_t(renderer->get_instance_id()), Dictionary());
         }
     }
-    if (selected.is_empty())
+    // Existing authored materials keep their original shader until reimport.
+    // Refresh only verified generated expressions on the private renderer copy
+    // so direct draws agree with the graph recompiled for a composite pass.
+    const String prior_code = material->get_shader()->get_code();
+    const bool refresh_coordinates =
+        prior_code.contains("nb_per_instance_random = nb_particle_attributes_enabled ?") ||
+        (prior_code.contains("vec2(dot(nb_view_tangent, ") && prior_code.contains(", -dot(nb_view_binormal, "));
+    if (selected.is_empty() && !refresh_coordinates)
         return;
     const Dictionary program = material->get_meta("angara_fx_material_program");
     Ref<Resource> source = program.get("graph", Variant());
@@ -675,7 +682,7 @@ void NBNativeRendererGeometry::apply_surface_switches(Node3D *host, const Ref<Re
             changed = true;
         }
     }
-    if (!changed)
+    if (!changed && !refresh_coordinates)
         return;
     params["static_switch"] = switches;
     Ref<Resource> graph = source->duplicate(false);

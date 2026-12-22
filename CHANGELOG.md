@@ -2,6 +2,12 @@
 
 This file records user-visible changes to the Angara FX core. Planned work lives in the [roadmap](ROADMAP.md).
 
+## 0.2.101
+
+- Keep each mesh surface's extra UV texture and original vertex indices when batching particles. Vertex animation textures now follow the same mesh coordinates in direct and composite draws.
+- Use the renderer's signed tangent basis for BumpOffset and keep Niagara ParticleRandom separate from the material PerInstanceRandom initializer.
+- Resolve LODs relative to a bound texture view even when the source LOD group removed leading mips before import.
+
 ## 0.2.100
 
 2026-12-23
