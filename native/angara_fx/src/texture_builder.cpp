@@ -6,6 +6,68 @@
 #include <cmath>
 namespace godot {
 namespace nbtexture {
+// Schema 1 permits read-only extraction only. Schema 2 also records a
+// cache miss, the level positions it affected and all original fingerprints.
+static bool verified_recovery(const Dictionary &row) {
+    if (row.get("force_rebuild_invoked", Variant()) != Variant(true) ||
+        row.get("byte_encoding", Variant()) != Variant("raw_mip_stream_v1") ||
+        row.get("status", Variant()) != Variant("exported") ||
+        row.get("source_package_unchanged", Variant()) != Variant(true) ||
+        row.get("before_recovery_mip_sha1", Variant()).get_type() != Variant::ARRAY ||
+        row.get("mips", Variant()).get_type() != Variant::ARRAY)
+        return false;
+    const Array before = row["before_recovery_mip_sha1"], after = row["mips"];
+    if (before.size() != after.size() || !nbdocument::equal(row.get("requested_mip_count", Variant()), after.size()) ||
+        !nbdocument::equal(row.get("available_mip_count", Variant()), after.size()))
+        return false;
+    int64_t retained = 0;
+    for (int64_t i = 0; i < before.size(); ++i) {
+        if (before[i].get_type() != Variant::STRING || after[i].get_type() != Variant::DICTIONARY)
+            return false;
+        const Dictionary mip = after[i];
+        const String hash = before[i];
+        if (!nbdocument::equal(mip.get("level", Variant()), i) ||
+            mip.get("size_matches_block_layout", Variant()) != Variant(true))
+            return false;
+        if (!hash.is_empty()) {
+            if (hash.length() != 40 || !hash.is_valid_hex_number(false) ||
+                mip.get("encoded_sha1", Variant()) != before[i])
+                return false;
+            ++retained;
+        }
+    }
+    return retained > 0 && retained < after.size() &&
+           nbdocument::equal(row.get("previously_loaded_mips", Variant()), retained) &&
+           nbdocument::equal(row.get("unchanged_mips_after_recovery", Variant()), retained);
+}
+bool valid_cache_manifest(const Dictionary &manifest) {
+    const Variant schema = manifest.get("schema_version", Variant());
+    const Variant rebuilt = manifest.get("force_rebuild_invoked", Variant());
+    if (manifest.get("textures", Variant()).get_type() != Variant::ARRAY)
+        return false;
+    const Array entries = manifest["textures"];
+    bool recovered = false;
+    for (int64_t i = 0; i < entries.size(); ++i) {
+        if (entries[i].get_type() != Variant::DICTIONARY)
+            return false;
+        const Dictionary entry = entries[i];
+        if (entry.get("force_rebuild_invoked", false) != Variant(false)) {
+            if (!verified_recovery(entry))
+                return false;
+            recovered = true;
+        }
+    }
+    return rebuilt == Variant(recovered) && nbdocument::equal(schema, recovered ? 2 : 1);
+}
+bool valid_cache_payload(const Dictionary &payload, const Dictionary &entry) {
+    if (nbdocument::equal(payload.get("schema_version", Variant()), 1))
+        return payload.get("force_rebuild_invoked", Variant()) == Variant(false) &&
+               entry.get("force_rebuild_invoked", false) == Variant(false);
+    return nbdocument::equal(payload.get("schema_version", Variant()), 2) &&
+           verified_recovery(payload) && verified_recovery(entry) &&
+           payload["before_recovery_mip_sha1"] == entry["before_recovery_mip_sha1"] &&
+           payload["mips"] == entry["mips"];
+}
 bool format(const String &name, Format &out) {
     if (name == "PF_DXT1")
         out = {Image::FORMAT_DXT1, 8, 4};
@@ -189,13 +251,12 @@ Dictionary NBNativeTextureBuilder::index_sources(const PackedStringArray &paths,
         Variant packet_v = json(path);
         Dictionary packet = packet_v.get_type() == Variant::DICTIONARY ? Dictionary(packet_v) : Dictionary();
         if (packet_v.get_type() != Variant::DICTIONARY ||
-            !nbdocument::equal(packet.get("schema_version", Variant()), 1) ||
+            !valid_cache_manifest(packet) ||
             packet.get("producer", Variant()) != Variant("NiagaraBridgeSourceLibrary.ReadBuiltTextureMips") ||
-            !nbdocument::equal(packet.get("producer_schema_version", Variant()), 1) ||
+            !nbdocument::equal(packet.get("producer_schema_version", Variant()), packet["schema_version"]) ||
             bool(packet.get("source_packages_saved", true)) ||
-            bool(packet.get("force_rebuild_invoked", true)) ||
             packet.get("textures", Variant()).get_type() != Variant::ARRAY) {
-            error(result, "Native texture manifest must be a successful read-only schema1 packet.", path);
+            error(result, "Native texture manifest requires read-only extraction or verified cache recovery.", path);
             continue;
         }
         hashes[path] = FileAccess::get_sha256(path);

@@ -255,9 +255,8 @@ Dictionary NBNativeTextureBuilder::read_packet(const String &path, const Ref<Res
 }
 Dictionary NBNativeTextureBuilder::built_packet(const String &path, const Dictionary &manifest,
                                                 const Ref<Resource> &graph) {
-    if (!nbdocument::equal(manifest.get("schema_version", Variant()), 1) ||
+    if (!valid_cache_manifest(manifest) ||
         manifest.get("source_packages_saved", Variant()) != Variant(false) ||
-        manifest.get("force_rebuild_invoked", Variant()) != Variant(false) ||
         manifest.get("textures", Variant()).get_type() != Variant::ARRAY) {
         issue(graph, "Invalid original built-texture export: " + path);
         return Dictionary();
@@ -291,7 +290,7 @@ Dictionary NBNativeTextureBuilder::built_packet(const String &path, const Dictio
             native.get("status", Variant()) != Variant("exported") ||
             native.get("object_path", Variant()) != entry.get("path", Variant()) ||
             native.get("source_packages_saved", Variant()) != Variant(false) ||
-            native.get("force_rebuild_invoked", Variant()) != Variant(false)) {
+            !valid_cache_payload(native, entry)) {
             issue(graph, "Native texture payload producer/source mismatch: " + file);
             return Dictionary();
         }

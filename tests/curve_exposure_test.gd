@@ -88,6 +88,18 @@ void fragment() { ALBEDO = texture(spectrum, UV).rgb * texture(density, UV).r; }
 	player.advance(1.0/60.0)
 	check_texel(live.get_shader_parameter("density"), 255, Color(0.625,1,1,1), "Mutating an existing key refreshes the binding")
 	check_texel(live.get_shader_parameter("spectrum"), 85, Color(7.0/27.0,0.25,2.0/3.0,0.625), "Normalized interface retains cubic interpolation")
+	# Exercise both sides of zero and both even halfway cases in FP16.
+	var rounding := {"RedCurve":curve(1.0 + 0.75/1024.0, 1.0), "GreenCurve":curve(-1.0 - 0.75/1024.0, -1.0),
+		"BlueCurve":curve(1.0 + 0.5/1024.0, 1.0), "AlphaCurve":curve(1.0 + 1.5/1024.0, 1.0), "bExposeCurve":true}
+	params["Shell.Spectrum"] = rounding
+	player.advance(1.0/60.0)
+	var rounded := live.get_shader_parameter("spectrum") as Texture2D
+	if rounded:
+		var data := rounded.get_image().get_data()
+		check(data.decode_u16(0) == 0x3c01 and data.decode_u16(2) == 0xbc01, "Exposed curve rounds both signs to nearest half")
+		check(data.decode_u16(4) == 0x3c00 and data.decode_u16(6) == 0x3c02, "Halfway values round to even")
+	else:
+		check(false, "Missing exposed curve texture for half conversion")
 	params.erase("Shell.Spectrum")
 	player.advance(1.0/60.0)
 	check(default_texture == live.get_shader_parameter("spectrum"), "Detaching the interface restores the authored material default")

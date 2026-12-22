@@ -38,6 +38,8 @@ struct Format {
     int block;
 };
 bool format(const String &name, Format &output);
+bool valid_cache_manifest(const Dictionary &manifest);
+bool valid_cache_payload(const Dictionary &payload, const Dictionary &entry);
 Variant json(const String &path);
 void error(Dictionary result, const String &message, const String &path);
 } // namespace nbtexture

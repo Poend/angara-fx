@@ -23,13 +23,12 @@ Dictionary NBNativeTextureBuilder::build(const Dictionary &indexed, const Dictio
     String byte_encoding = Variant(payload.get("byte_encoding", "")).stringify();
     const bool is_raw_stream = (byte_encoding == "raw_mip_stream_v1");
     if (raw.get_type() != Variant::DICTIONARY ||
-        !nbdocument::equal(payload.get("schema_version", Variant()), 1) ||
+        !valid_cache_payload(payload, entry) ||
         payload.get("producer", Variant()) != Variant("NiagaraBridgeSourceLibrary.ReadBuiltTextureMips") ||
         payload.get("status", Variant()) != Variant("exported") ||
         payload.get("object_path", Variant()) != Variant(source) ||
         (byte_encoding != "uint8_decimal_array" && !is_raw_stream) ||
         bool(payload.get("source_packages_saved", true)) ||
-        bool(payload.get("force_rebuild_invoked", true)) ||
         !bool(payload.get("source_package_unchanged", false)) ||
         payload.get("source_package_sha256", Variant()) != Variant(package) ||
         payload.get("source_package_sha256_before", Variant()) != Variant(package) ||
@@ -266,6 +265,8 @@ Dictionary NBNativeTextureBuilder::build(const Dictionary &indexed, const Dictio
                                   {"visual_parity", "unverified"}});
     provenance["descriptor_contract"] = descriptor_contract(descriptor);
     provenance["capture_evidence"] = evidence;
+    if (payload.get("force_rebuild_invoked", false) == Variant(true))
+        provenance["before_recovery_mip_sha1"] = Array(payload["before_recovery_mip_sha1"]).duplicate();
     if(!resource.is_empty()) {
         provenance["source_resource_mips"]=resource;
         provenance["first_source_mip"]=first_level;

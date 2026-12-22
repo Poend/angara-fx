@@ -1601,14 +1601,16 @@ void NBNativeRendererGeometry::synchronize_player(Node3D *host, const Ref<Script
                         const Vector3 position = NBNativeValues::vector3(value(bindings.position, particle.get("position", Vector3())));
                         const Variant orientation = value(bindings.orientation);
                         const Variant footprint = value(bindings.size);
+                        const Vector3 ue_size = NBNativeValues::vector3(footprint, Vector3(50, 50, 50)).abs();
                         const Vector2 legacy_size = NBNativeValues::vector2(particle.get("size", Vector2(100, 100)));
                         Basis basis;
                         Vector3 size;
                         if (typed_projection || deferred_v2 || orientation.get_type() != Variant::NIL || footprint.get_type() != Variant::NIL) {
                             // Niagara projects along local +X. Godot projects along -Y, with X/Z as its footprint.
-                            // When DecalOrientation is unbound, UE5 projects straight down along -Z (FRotator(-90, 0, 0)).
+                            // UNiagaraDecalRendererProperties::GetDefaultOrientation uses
+                            // FRotator(-90, 0, 90). Roll controls the two in-plane UV axes.
                             const Variant quaternion = orientation.get_type() == Variant::NIL
-                                ? Variant(Quaternion(0.0f, 0.70710678f, 0.0f, 0.70710678f))
+                                ? Variant(Quaternion(-0.5f, 0.5f, 0.5f, 0.5f))
                                 : (orientation.get_type() == Variant::VECTOR4
                                     ? Variant(Quaternion(Vector4(orientation).x, Vector4(orientation).y,
                                                          Vector4(orientation).z, Vector4(orientation).w)) : orientation);
@@ -1618,7 +1620,6 @@ void NBNativeRendererGeometry::synchronize_player(Node3D *host, const Ref<Script
                                 return Vector3(vector.y, vector.z, -vector.x);
                             };
                             basis = Basis(axis(1), -axis(0), -axis(2));
-                            const Vector3 ue_size = NBNativeValues::vector3(footprint, Vector3(100, 100, 100)).abs();
                             size = Vector3(ue_size.y, ue_size.x, ue_size.z) * 0.01;
                         } else {
                             basis = Basis(Vector3(0, 1, 0), double(particle.get("rotation", 0.)));
@@ -1665,7 +1666,6 @@ void NBNativeRendererGeometry::synchronize_player(Node3D *host, const Ref<Script
                                 if (v.get_type() != Variant::NIL)
                                     live_decal_params[mname] = v;
                             }
-                            const Vector3 ue_sz = NBNativeValues::vector3(footprint, Vector3(100, 100, 100)).abs();
                             const Transform3D proj_world(space.basis * basis,
                                                          space.xform(NBNativeValues::unreal_to_godot(position)));
                             const Vector3 proj_sz(std::max(0.01f, size.x), std::max(0.01f, size.y), std::max(0.01f, size.z));
@@ -1698,7 +1698,7 @@ void NBNativeRendererGeometry::synchronize_player(Node3D *host, const Ref<Script
                                         : Vector3(0, 0, -1);
                             Dictionary baked = decal_deferred_variant(renderer, albedo, emission_tex, mask, noise,
                                                                       recipe, color, fade, sim_time,
-                                                                      position, ue_sz, live_decal_params,
+                                                                      position, ue_size, live_decal_params,
                                                                       proj_world, proj_sz, target_res, recv_plane,
                                                                       phys_space, phys_mask, has_cam, cam_pos, cam_fwd);
                             projection = baked.get("albedo", albedo);

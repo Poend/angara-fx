@@ -2,6 +2,7 @@
 #include "renderer_filter.h"
 #include "effect_revision.h"
 #include "curve_evaluator.h"
+#include "gpu_backend.h"
 #include <godot_cpp/classes/json.hpp>
 #include <godot_cpp/classes/shader_material.hpp>
 #include <godot_cpp/classes/image_texture.hpp>
@@ -9,6 +10,7 @@
 #include <godot_cpp/variant/utility_functions.hpp>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 namespace godot {
 namespace {
 Ref<ImageTexture> bake_curve_lut(const Variant &source) {
@@ -58,13 +60,20 @@ Ref<ImageTexture> bake_curve_lut(const Variant &source) {
     const PackedFloat32Array samples = NBNativeCurves::build_lut(curve, width);
     if (samples.size() != width * count) return {};
     PackedByteArray bytes;
-    bytes.resize(width * 4 * sizeof(float));
-    float *dst = reinterpret_cast<float *>(bytes.ptrw());
-    for (int x = 0; x < width; ++x)
-        for (int c = 0; c < 4; ++c)
-            dst[4*x+c] = c < count ? samples[x*count+c] : 1.0f;
-    Ref<Image> image = Image::create_from_data(width, 1, false, Image::FORMAT_RGBAF, bytes);
-    image->convert(Image::FORMAT_RGBAH);
+    // FFloat16Color rounds to nearest, ties to even. Image::convert truncates
+    // mantissas and biases every interpolated channel towards zero.
+    bytes.resize(width * 4 * sizeof(uint16_t));
+    uint8_t *dst = bytes.ptrw();
+    for (int x = 0; x < width; ++x) {
+        for (int c = 0; c < 4; ++c) {
+            const float value = c < count ? samples[x * count + c] : 1.0f;
+            uint32_t bits;
+            std::memcpy(&bits, &value, sizeof(bits));
+            const uint16_t half = uint16_t(NBNativeVectorFieldGPU::float32_to_half(bits));
+            std::memcpy(dst + (4 * x + c) * sizeof(half), &half, sizeof(half));
+        }
+    }
+    Ref<Image> image = Image::create_from_data(width, 1, false, Image::FORMAT_RGBAH, bytes);
     return ImageTexture::create_from_image(image);
 }
 } // namespace

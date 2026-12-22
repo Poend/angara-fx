@@ -2,6 +2,14 @@
 
 This file records user-visible changes to the Angara FX core. Planned work lives in the [roadmap](ROADMAP.md).
 
+## 0.2.100
+
+2026-12-23
+
+- Match the source projector roll and 50 cm size when a Niagara decal has no orientation or size binding. Keep explicit projector inputs and legacy rotation controls.
+- Round exposed curve texture samples to the nearest half float, including the even tie rule.
+- Validate new texture recovery records against the original mip fingerprints and source package. Schema 1 still requires a read-only export.
+
 ## 0.2.99
 
 2026-12-23
