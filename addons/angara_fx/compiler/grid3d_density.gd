@@ -168,6 +168,9 @@ static func _volume_renderer(original: Resource, size: Vector3, center: Vector3,
 	entry.pivot_offset = center
 	var renderer := Renderer.new()
 	renderer.stable_id = original.stable_id
+	# The preview selects authored resources before the gas adapter replaces
+	# the volume with a mesh. Keep the actual source even when IDs coincide.
+	renderer.set_meta("_nb_authored_renderer", original)
 	renderer.renderer_type = "MeshRenderer"
 	renderer.material = material
 	renderer.mesh_entries = [entry]

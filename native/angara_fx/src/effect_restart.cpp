@@ -1161,8 +1161,15 @@ void NBNativeEffectController::restart(Node3D *player, const Ref<Script> &compil
         Array sources = plan["renderers"];
         for (int slot = 0; slot < sources.size(); ++slot) {
             Ref<Resource> renderer = sources[slot];
-            if (filter_draws && !visible_renderers.has(renderer))
-                continue;
+            if (filter_draws && !visible_renderers.has(renderer)) {
+                // A compiled volume carrier holds the exact authored resource.
+                // An ID alone cannot distinguish slots in duplicated emitters.
+                if (!renderer->has_meta("_nb_authored_renderer"))
+                    continue;
+                Ref<Resource> authored = renderer->get_meta("_nb_authored_renderer");
+                if (authored.is_null() || !visible_renderers.has(authored))
+                    continue;
+            }
             String kind = renderer->get("renderer_type");
             if (kind == "LightRenderer")
                 continue;
@@ -1175,6 +1182,8 @@ void NBNativeEffectController::restart(Node3D *player, const Ref<Script> &compil
                                  compiler->call("renderer_dynamic_parameter_mask", plan, renderer));
                 created["sprite_modes"] =
                     Dictionary(plan.get("sprite_modes", Dictionary())).get(renderer, Dictionary());
+                if (plan.has("renderer_curve_inputs"))
+                    created["curve_inputs"] = plan["renderer_curve_inputs"];
                 renderers.append(created);
             }
         }

@@ -88,6 +88,14 @@ For a field exported in Unreal coordinates, set `DistanceFieldGrid` to a diction
 
 Scene boxes approximate Unreal's default non-Lumen global distance field. Use `DistanceFieldVoxelSizeCm` to set the finest spacing for a different source configuration. A sheared box uses the finite top face. Automatic fields do not reproduce arbitrary mesh detail or camera-dependent GPU page residency.
 
+### Renderer material inputs
+
+Renderers can select different shader branches on a shared material. The player uses a private copy of the imported graph for each distinct static override. An explicit false overrides the material default. Conflicting bindings leave the default in place.
+
+Exposed Niagara curves are sampled over their source key times into 256 × 1 half-float textures. An absent or disabled interface preserves the material's existing texture. A change to the source keys refreshes the binding.
+
+Grid3D materials use the local box size, voxel dimensions and renderer step factor. New volume exports include view sampling settings and the source scalar blue-noise texture when jitter is enabled. Legacy imports use the midpoint of each step. Reimport from a current bundle to obtain the original view resource.
+
 ## Build from source
 
 Install Git, Python 3, CMake 3.24 or later, and Visual Studio 2022 with the **Desktop development with C++** workload and a Windows SDK. Run these commands from the repository root in PowerShell.
@@ -114,6 +122,7 @@ godot --script res://tests/distance_field_receivers_test.gd
 godot --script res://tests/receiver_material_test.gd
 godot --script res://tests/mesh_color_test.gd
 godot --script res://tests/curve_atlas_test.gd
+godot --script res://tests/curve_exposure_test.gd
 godot --script res://tests/custom_view_test.gd
 python tools/generate_curl_fields.py --check
 ```

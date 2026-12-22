@@ -35,10 +35,20 @@ func seal(nodes: Array) -> ShaderMaterial:
 	material.set_meta("angara_fx_material_program", NBNativeMaterialPrograms.seal(result))
 	return material
 
-func create(material: Material) -> Dictionary:
+func create(material: Material, switches: Dictionary = {}, profile: Dictionary = {}, conflict: bool = false) -> Dictionary:
 	var source := Renderer.new()
 	source.renderer_type = "MeshRenderer"
+	if not switches.is_empty():
+		source.set_meta("source_material_static_switches", switches)
+	if conflict:
+		source.set_meta("source_material_static_conflicts", {"Branch":true})
+	if not profile.is_empty():
+		var slots := {}
+		slots[source.get_instance_id()] = {"Branch":true}
+		player.set_meta("_nb_execution_profile", {"verified":profile.verified, "renderer_static_switches":slots})
 	var renderer: Dictionary = NBNativeRendererGeometry.create_renderer(player, source, 0, {"mesh":mesh, "materials":[material]}, 0)
+	if not profile.is_empty():
+		player.remove_meta("_nb_execution_profile")
 	var multimesh: MultiMesh = renderer.instance.multimesh
 	multimesh.instance_count = 1
 	multimesh.set_instance_transform(0, Transform3D(Basis.IDENTITY, Vector3(0.1, 0, 0)))
@@ -67,6 +77,48 @@ func position_material(target: String) -> ShaderMaterial:
 		{"id":"scale", "op":"Constant", "properties":{"R":0.01}, "inputs":{}},
 		{"id":"out", "op":"Multiply", "properties":{}, "inputs":{"A":{"source":"local"}, "B":{"source":"scale"}}}
 	])
+
+func test_switches() -> void:
+	var material := seal([
+		{"id":"flag", "op":"StaticBoolParameter", "properties":{"ParameterName":"Branch", "DefaultValue":false}, "inputs":{}},
+		{"id":"red", "op":"Constant3Vector", "properties":{"Constant":[1.0, 0.0, 0.0]}, "inputs":{}},
+		{"id":"green", "op":"Constant3Vector", "properties":{"Constant":[0.0, 1.0, 0.0]}, "inputs":{}},
+		{"id":"out", "op":"StaticSwitch", "properties":{}, "inputs":{"Value":{"source":"flag"}, "A":{"source":"red"}, "B":{"source":"green"}}}
+	])
+	var shared: Dictionary = material.get_meta("angara_fx_material_program")
+	var direct: Dictionary = NBNativeMaterialCompiler.compile(shared.graph, {}, {"embedded":true, "renderer_switches":{"Branch":true}}, {})
+	check(direct.diagnostics.is_empty() and direct.shader_code != material.shader.code, "StaticBoolParameter consumes the renderer options")
+	for example in [
+		[{"Branch":true}, {}, false, true, "Renderer static true"],
+		[{"Branch":false}, {"verified":true}, false, false, "Explicit false has precedence over profile true"],
+		[{}, {"verified":true}, false, true, "Only the verified renderer slot supplies its missing switch"],
+		[{}, {"verified":false}, false, false, "An unverified profile supplies no switch"],
+		[{}, {"verified":true}, true, false, "Conflicting bindings reject the profile fallback"],
+		[{}, {}, false, false, "A separate renderer keeps the default"]
+	]:
+		var renderer := create(material, example[0], example[1], example[2])
+		var local: ShaderMaterial = renderer.materials[0]
+		var program: Dictionary = local.get_meta("angara_fx_material_program")
+		check(program.shader_sha256 == NBNativeMaterialPrograms.shader_code_sha256(local.shader), "Renderer shader matches its seal")
+		check(program.graph_sha256 == NBNativeMaterialPrograms.graph_hash(program.graph), "Renderer graph matches its seal")
+		if example[3]:
+			check(program.graph != shared.graph and program.graph.parameters.static_switch.get("Branch") == true, "Independent static permutation")
+		await draw(Vector3(1, 0, 0) if example[3] else Vector3(0, 1, 0), example[4])
+		clear_renderer(renderer)
+	check(shared.graph.parameters.static_switch.is_empty() and shared.shader_sha256 == NBNativeMaterialPrograms.shader_code_sha256(material.shader), "The shared graph and shader remain unchanged")
+	var reordered := seal([
+		{"id":"added", "op":"ScalarParameter", "properties":{"ParameterName":"Added", "DefaultValue":0.25}, "inputs":{}},
+		{"id":"retained", "op":"ScalarParameter", "properties":{"ParameterName":"Retained", "DefaultValue":0.05}, "inputs":{}},
+		{"id":"sum", "op":"Add", "properties":{}, "inputs":{"A":{"source":"added"}, "B":{"source":"retained"}}},
+		{"id":"out", "op":"StaticSwitchParameter", "properties":{"ParameterName":"Branch", "DefaultValue":false}, "inputs":{"A":{"source":"sum"}, "B":{"source":"retained"}}}
+	])
+	var original: Dictionary = reordered.get_meta("angara_fx_material_program")
+	check(original.bindings.size() == 1 and original.bindings[0].parameter == "Retained", "Inactive parameters are folded out")
+	if original.bindings.size() == 1:
+		reordered.set_shader_parameter(original.bindings[0].uniform, 0.35)
+		var extra := create(reordered, {"Branch":true})
+		await draw(Vector3(0.6, 0.6, 0.6), "A new scalar uses its own default and the existing override follows its name")
+		clear_renderer(extra)
 
 func run() -> void:
 	viewport = SubViewport.new()
@@ -110,6 +162,7 @@ func run() -> void:
 	renderer = create(StandardMaterial3D.new())
 	check(renderer.instance.multimesh.use_colors, "Unsealed materials retain Godot instance colors")
 	clear_renderer(renderer)
+	await test_switches()
 	player.position = Vector3(0.2, 0.3, -0.1)
 	renderer = create(position_material(""))
 	NBNativeEffectController.sync_primitive_bounds(player)

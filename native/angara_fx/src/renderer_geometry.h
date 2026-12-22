@@ -173,6 +173,7 @@ class NBNativeRendererGeometry : public RefCounted {
     static void _bind_methods();
 
   public:
+    static void apply_surface_switches(Node3D *host, const Ref<Resource> &renderer, const Ref<Material> &copy);
     static Dictionary create_renderer(Node3D *host, const Ref<Resource> &renderer, int64_t index,
                                       const Dictionary &binding, int64_t dynamic_mask);
     static Ref<ArrayMesh> opaque_sections(const Dictionary &renderer, const Array &sections);

@@ -134,7 +134,9 @@ Dictionary Context::node(const Dictionary &n, const Dictionary &scope, int outpu
         bool boolean =
             op == "StaticBool"
                 ? bool(p.get("Value", false))
-                : bool(switches.get(text(p, "ParameterName", "Param"), p.get("DefaultValue", false)));
+                : bool(Dictionary(options.get("renderer_switches", Dictionary())).get(
+                      text(p, "ParameterName", "Param"),
+                      switches.get(text(p, "ParameterName", "Param"), p.get("DefaultValue", false))));
         value = dict({{"code", boolean ? "true" : "false"}, {"channels", 0}, {"constant", boolean}});
     } else if (op == "StaticSwitch" || op == "StaticSwitchParameter") {
         Dictionary switches = parameters["static_switch"];

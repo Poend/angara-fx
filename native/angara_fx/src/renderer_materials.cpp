@@ -11,62 +11,61 @@
 #include <cmath>
 namespace godot {
 namespace {
-Ref<ImageTexture> bake_curve_lut(const Variant &curve_def, bool is_color) {
-    Dictionary curve;
-    if (curve_def.get_type() == Variant::STRING) {
-        Variant parsed = JSON::parse_string(String(curve_def));
-        if (parsed.get_type() == Variant::DICTIONARY)
-            curve = parsed;
-    } else if (curve_def.get_type() == Variant::DICTIONARY) {
-        curve = curve_def;
+Ref<ImageTexture> bake_curve_lut(const Variant &source) {
+    Variant value = source;
+    if (value.get_type() == Variant::STRING) {
+        const String text = value;
+        if (!text.strip_edges().begins_with("{")) return {};
+        value = JSON::parse_string(text);
     }
-    const int W = 256;
+    if (value.get_type() != Variant::DICTIONARY) return {};
+    Dictionary data = value;
+    if (!bool(data.get("bExposeCurve", true))) return {};
+    // A child name is chosen by the author. Determine the interface from
+    // its value so renamed exposed textures retain their channel layout.
+    const String kind = data.get("kind", "");
+    String type;
+    if (data.has("RedCurve") || kind == "color_curve_di")
+        type = "DI<ColorCurve>";
+    else if (data.has("ZCurve") || kind == "vector3_curve_di")
+        type = "DI<VectorCurve>";
+    else if (data.has("YCurve") || kind == "vector2_curve_di")
+        type = "DI<Vector2DCurve>";
+    else if (data.has("Curve") || kind == "curve_di" || kind == "curve")
+        type = "DI<Curve>";
+    else if (data.has("FloatCurve") || data.has("keys")) {
+        Dictionary converted;
+        converted["Curve"] = data.get("FloatCurve", data);
+        data = converted;
+        type = "DI<Curve>";
+    } else {
+        return {};
+    }
+    Dictionary curve = data;
+    // Preparing normalized channels a second time would lose their tangents.
+    if (!data.has("channels") || !data.has("min_time") || !data.has("inv_range")) {
+        data = data.duplicate(false);
+        data["bUseLUT"] = false;
+        data["uses_lut"] = false;
+        curve = NBNativeCurves::prepare(data, type);
+    }
+    const int count = Array(curve.get("channels", Array())).size();
+    if (count < 1 || count > 4 || !Array(curve.get("errors", Array())).is_empty())
+        return {};
+    // UpdateExposedTexture builds its own full-width RGBA16F texture. The
+    // smaller optimized simulation LUT has different sample positions.
+    constexpr int width = 256;
+    const PackedFloat32Array samples = NBNativeCurves::build_lut(curve, width);
+    if (samples.size() != width * count) return {};
     PackedByteArray bytes;
-    bytes.resize(W * 4 * 4); // RGBAF
+    bytes.resize(width * 4 * sizeof(float));
     float *dst = reinterpret_cast<float *>(bytes.ptrw());
-    auto sample_channel = [](const Dictionary &ch, float t, float def_val) -> float {
-        Array keys = ch.get("keys", Array());
-        if (keys.is_empty())
-            return def_val;
-        int n = keys.size();
-        if (n == 1)
-            return float(double(Dictionary(keys[0]).get("value", def_val)));
-        float t0 = float(double(Dictionary(keys[0]).get("time", 0.0)));
-        if (t <= t0)
-            return float(double(Dictionary(keys[0]).get("value", def_val)));
-        float tn = float(double(Dictionary(keys[n - 1]).get("time", 1.0)));
-        if (t >= tn)
-            return float(double(Dictionary(keys[n - 1]).get("value", def_val)));
-        for (int i = 0; i < n - 1; ++i) {
-            Dictionary k0 = keys[i], k1 = keys[i + 1];
-            float a = float(double(k0.get("time", 0.0)));
-            float b = float(double(k1.get("time", 1.0)));
-            if (t >= a && t <= b) {
-                float u = (b - a) > 1e-6f ? (t - a) / (b - a) : 0.0f;
-                float v0 = float(double(k0.get("value", def_val)));
-                float v1 = float(double(k1.get("value", def_val)));
-                return v0 + (v1 - v0) * u;
-            }
-        }
-        return def_val;
-    };
-    for (int x = 0; x < W; ++x) {
-        float t = float(x) / float(W - 1);
-        if (is_color) {
-            dst[x * 4 + 0] = sample_channel(curve.get("RedCurve", Dictionary()), t, t);
-            dst[x * 4 + 1] = sample_channel(curve.get("GreenCurve", Dictionary()), t, t);
-            dst[x * 4 + 2] = sample_channel(curve.get("BlueCurve", Dictionary()), t, t);
-            dst[x * 4 + 3] = sample_channel(curve.get("AlphaCurve", Dictionary()), t, t);
-        } else {
-            float v = sample_channel(curve.get("FloatCurve", curve), t, t);
-            dst[x * 4 + 0] = v;
-            dst[x * 4 + 1] = v;
-            dst[x * 4 + 2] = v;
-            dst[x * 4 + 3] = v;
-        }
-    }
-    Ref<Image> img = Image::create_from_data(W, 1, false, Image::FORMAT_RGBAF, bytes);
-    return ImageTexture::create_from_image(img);
+    for (int x = 0; x < width; ++x)
+        for (int c = 0; c < 4; ++c)
+            dst[4*x+c] = c < count ? samples[x*count+c] : 1.0f;
+    Ref<Image> image = Image::create_from_data(width, 1, false, Image::FORMAT_RGBAF, bytes);
+    image->convert(Image::FORMAT_RGBAH);
+    return ImageTexture::create_from_image(image);
 }
 } // namespace
 Ref<Material> NBNativeRendererGeometry::volume_material(const Ref<Material> &source, const Dictionary &volumes, bool copy) {
@@ -192,8 +191,7 @@ void NBNativeRendererGeometry::bind_renderer_volumes(Dictionary renderer, const 
 }
 
 void NBNativeRendererGeometry::bind_renderer_material_parameters(Dictionary renderer, const Dictionary &values) {
-    // Cache parsed MaterialParameters -> (niagara_key, material_index, uniform_name, kind_code) once per renderer!
-    // kind_code: 0 = scalar/vector, 1 = color_curve_lut, 2 = float_curve_lut
+    // Cache binding sites independently of the live values they reference.
     Array cached;
     if (renderer.has("_cached_mat_param_bindings")) {
         cached = renderer["_cached_mat_param_bindings"];
@@ -205,7 +203,7 @@ void NBNativeRendererGeometry::bind_renderer_material_parameters(Dictionary rend
             Array attrs = Dictionary(raw).get("attributeBindings", Array());
             Dictionary param_to_key;
             Dictionary param_to_resolved;
-            Dictionary param_to_curve_kind;
+            Dictionary param_to_child;
             for (int a = 0; a < attrs.size(); ++a) {
                 Dictionary attr = attrs[a], variable = attr.get("niagaraVariable", Dictionary()),
                            resolved = attr.get("resolvedNiagaraVariable", Dictionary()),
@@ -215,19 +213,9 @@ void NBNativeRendererGeometry::bind_renderer_material_parameters(Dictionary rend
                 String parameter = attr.get("materialParameterName", "");
                 if (parameter.is_empty())
                     continue;
-                if (child_name == "Color Curve") {
-                    param_to_key[parameter] = key;
-                    param_to_resolved[parameter] = res_key;
-                    param_to_curve_kind[parameter] = 1;
-                } else if (child_name == "Float Curve") {
-                    param_to_key[parameter] = key;
-                    param_to_resolved[parameter] = res_key;
-                    param_to_curve_kind[parameter] = 2;
-                } else if (child_name == "None") {
-                    param_to_key[parameter] = key;
-                    param_to_resolved[parameter] = res_key;
-                    param_to_curve_kind[parameter] = 0;
-                }
+                param_to_key[parameter] = key;
+                param_to_resolved[parameter] = res_key;
+                param_to_child[parameter] = !child_name.is_empty() && child_name != "None";
             }
             Array materials = renderer["materials"];
             for (int m = 0; m < materials.size(); ++m) {
@@ -243,15 +231,23 @@ void NBNativeRendererGeometry::bind_renderer_material_parameters(Dictionary rend
                     String uniform_name = binding.get("uniform", "");
                     if (kind == "volume_texture" || uniform_name.is_empty() || !param_to_key.has(pname))
                         continue;
-                    int ck = int(param_to_curve_kind[pname]);
-                    if ((ck > 0) != (kind == "texture"))
+                    const bool texture_child = param_to_child[pname];
+                    if (texture_child != (kind == "texture"))
                         continue;
                     Dictionary entry;
                     entry["key"] = param_to_key[pname];
                     entry["resolved_key"] = param_to_resolved.get(pname, "");
                     entry["mat_idx"] = m;
                     entry["uniform"] = uniform_name;
-                    entry["ck"] = ck;
+                    entry["texture_child"] = texture_child;
+                    if (texture_child) {
+                        entry["material_default"] = mat->get_shader_parameter(uniform_name);
+                        const Dictionary pins = renderer.get("curve_inputs", Dictionary());
+                        if (pins.has(entry["key"]))
+                            entry["curve_input"] = pins[entry["key"]];
+                        else if (pins.has(entry["resolved_key"]))
+                            entry["curve_input"] = pins[entry["resolved_key"]];
+                    }
                     entry["param"] = pname;
                     entry["scalar"] = kind == "scalar";
                     cached.append(entry);
@@ -263,8 +259,6 @@ void NBNativeRendererGeometry::bind_renderer_material_parameters(Dictionary rend
     if (cached.is_empty())
         return;
     Array materials = renderer["materials"];
-    Dictionary curve_luts = renderer.get("_baked_curve_luts", Dictionary());
-    bool luts_dirty = false;
     Array trace;
     for (int i = 0; i < cached.size(); ++i) {
         Dictionary entry = cached[i];
@@ -278,7 +272,6 @@ void NBNativeRendererGeometry::bind_renderer_material_parameters(Dictionary rend
         String resolved_key = entry.get("resolved_key", "");
         String uniform_name = entry["uniform"];
         String pname = entry.get("param", "");
-        int ck = int(entry["ck"]);
         String active_key;
         if (!key.is_empty() && values.has(key)) {
             active_key = key;
@@ -308,13 +301,31 @@ void NBNativeRendererGeometry::bind_renderer_material_parameters(Dictionary rend
         trace_row["matched_key"] = active_key;
         trace_row["uniform"] = uniform_name;
         trace_row["material_index"] = m;
-        if (ck > 0) {
-            if (!curve_luts.has(pname)) {
-                curve_luts[pname] = bake_curve_lut(active_key.is_empty() ? Variant() : values.get(active_key, Variant()), ck == 1);
-                luts_dirty = true;
-                mat->set_shader_parameter(uniform_name, curve_luts[pname]);
+        if (bool(entry.get("texture_child", false))) {
+            // Runtime parameter overrides take precedence over the authored
+            // assignment. Re-read the pin when an override is detached.
+            Ref<Resource> input = entry.get("curve_input", Variant());
+            Variant definition;
+            if (!active_key.is_empty())
+                definition = values.get(active_key, Variant());
+            else if (input.is_valid())
+                definition = input->get("value");
+            Ref<ImageTexture> previous = entry.get("curve_texture", Variant());
+            if (entry.get("curve_definition", Variant()) != definition) {
+                // Track source edits, including mutations of nested keys in place.
+                entry["curve_definition"] = definition.get_type() == Variant::DICTIONARY
+                                                ? Variant(Dictionary(definition).duplicate(true)) : definition;
+                entry["curve_texture"] = bake_curve_lut(definition);
             }
-            trace_row["source"] = active_key.is_empty() ? "curve_default" : "curve_override";
+            Ref<ImageTexture> baked = entry.get("curve_texture", Variant());
+            Variant current = mat->get_shader_parameter(uniform_name);
+            if (baked.is_valid()) {
+                if (current != Variant(baked)) mat->set_shader_parameter(uniform_name, baked);
+            } else if (previous.is_valid() && current == Variant(previous)) {
+                mat->set_shader_parameter(uniform_name, entry["material_default"]);
+            }
+            trace_row["source"] = baked.is_null() ? "material_default" :
+                                  (active_key.is_empty() ? "curve_default" : "curve_override");
             trace.append(trace_row);
             continue;
         }
@@ -369,8 +380,6 @@ void NBNativeRendererGeometry::bind_renderer_material_parameters(Dictionary rend
         trace.append(trace_row);
     }
     renderer["_mat_param_trace"] = trace;
-    if (luts_dirty)
-        renderer["_baked_curve_luts"] = curve_luts;
 }
 
 Ref<ArrayMesh> NBNativeRendererGeometry::opaque_sections(const Dictionary &renderer, const Array &sections) {

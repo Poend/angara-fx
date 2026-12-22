@@ -602,7 +602,103 @@ static Ref<Mesh> get_or_build_auto_lod_mesh(const Ref<Mesh> &original) {
     original->set_meta(kAutoLodMeta, rebuilt);
     return rebuilt;
 }
+// Switching a static branch can change every uniform ordinal. Restore values by
+// parameter type and name, and textures by their source plus binding name.
+Dictionary permutation_options(const Dictionary &program, const Dictionary &values) {
+    Dictionary named, textures, volumes;
+    for (const Variant &raw : Array(program.get("bindings", Array()))) {
+        const Dictionary slot = raw;
+        const String kind = slot.get("kind", "");
+        const String parameter = slot.get("parameter", "");
+        const String symbol = slot.get("uniform", "");
+        if (!values.has(symbol))
+            continue;
+        if (!parameter.is_empty() && symbol.begins_with("p"))
+            named[kind + String(":") + parameter] = values[symbol];
+        if (kind != "texture" && kind != "cube_texture" && kind != "volume_texture")
+            continue;
+        const String path = slot.get("source_path", "");
+        if (path.is_empty())
+            continue;
+        Dictionary table = kind == "volume_texture" ? volumes : textures;
+        const Variant texture = values[symbol];
+        table[path + String(":") + parameter] = texture;
+        // A new parameter can reuse a source only if all its original
+        // bindings point at the same resource. Preserve distinct overrides.
+        if (!table.has(path))
+            table[path] = texture;
+        else if (table[path] != texture)
+            table[path] = Variant();
+    }
+    Dictionary opts;
+    opts["embedded"] = true;
+    opts["values"] = values;
+    opts["renderer_volumes"] = volumes;
+    opts["renderer_textures"] = textures;
+    opts["renderer_named_parameters"] = named;
+    opts["native_texture_formats"] = program.get("native_texture_formats", Dictionary());
+    return opts;
+}
 } // namespace
+void NBNativeRendererGeometry::apply_surface_switches(Node3D *host, const Ref<Resource> &renderer,
+                                                       const Ref<Material> &copy) {
+    Ref<ShaderMaterial> material = copy;
+    if (material.is_null() || material->get_shader().is_null() ||
+        !material->has_meta("angara_fx_material_program"))
+        return;
+    Dictionary selected = renderer->get_meta("source_material_static_switches", Dictionary());
+    if (selected.is_empty() && !renderer->has_meta("source_material_static_conflicts") && host &&
+        host->has_meta("_nb_execution_profile")) {
+        const Dictionary profile = host->get_meta("_nb_execution_profile");
+        if (bool(profile.get("verified", false))) {
+            const Dictionary slots = profile.get("renderer_static_switches", Dictionary());
+            selected = slots.get(int64_t(renderer->get_instance_id()), Dictionary());
+        }
+    }
+    if (selected.is_empty())
+        return;
+    const Dictionary program = material->get_meta("angara_fx_material_program");
+    Ref<Resource> source = program.get("graph", Variant());
+    if (source.is_null() || program.get("shader_sha256", Variant()) !=
+                                Variant(NBNativeMaterialPrograms::shader_code_sha256(material->get_shader())) ||
+        program.get("graph_sha256", Variant()) != Variant(NBNativeMaterialPrograms::graph_hash(source)))
+        return;
+    // A renderer can select a different permutation of a shared material.
+    // Seal a private graph so composite, distortion and raster recompiles
+    // all evaluate the same static inputs without mutating the import.
+    Dictionary params = Dictionary(source->get("parameters")).duplicate();
+    Dictionary switches = Dictionary(params.get("static_switch", Dictionary())).duplicate();
+    bool changed = false;
+    for (const Variant &key : selected.keys()) {
+        if (selected[key].get_type() == Variant::BOOL && switches.get(key, Variant()) != selected[key]) {
+            switches[key] = selected[key];
+            changed = true;
+        }
+    }
+    if (!changed)
+        return;
+    params["static_switch"] = switches;
+    Ref<Resource> graph = source->duplicate(false);
+    graph->set("parameters", params);
+    Dictionary opts = permutation_options(program, NBNativeMaterialPrograms::current_values(material));
+    Dictionary result = NBNativeMaterialCompiler::compile(graph, Dictionary(), opts, Dictionary());
+    const String code = result.get("shader_code", "");
+    if (code.is_empty() || !Array(result.get("diagnostics", Array())).is_empty()) {
+        material->set_meta("_nb_switch_compile_diagnostics", result.get("diagnostics", Array()));
+        return;
+    }
+    result["graph"] = graph;
+    result["native_texture_formats"] = opts["native_texture_formats"];
+    Ref<Shader> shader;
+    shader.instantiate();
+    shader->set_code(code);
+    material->set_shader(shader);
+    const Dictionary uniforms = result["uniforms"];
+    for (const Variant &name : uniforms.keys())
+        material->set_shader_parameter(name, uniforms[name]);
+    material->set_meta("angara_fx_material_program", NBNativeMaterialPrograms::seal(result));
+}
+
 Dictionary NBNativeRendererGeometry::create_renderer(Node3D *host, const Ref<Resource> &renderer,
                                                      int64_t index, const Dictionary &binding,
                                                      int64_t dynamic_mask) {
@@ -643,8 +739,11 @@ Dictionary NBNativeRendererGeometry::create_renderer(Node3D *host, const Ref<Res
     Ref<Mesh> mesh;
     TypedArray<Material> materials;
     auto material_copy = [&](const Ref<Material> &selected) -> Ref<Material> {
-        return selected.is_valid() ? Ref<Material>(selected->duplicate())
-                                   : Ref<Material>(host->call("_diagnostic_material"));
+        Ref<Material> copy = selected.is_valid() ? Ref<Material>(selected->duplicate())
+                                                 : Ref<Material>(host->call("_diagnostic_material"));
+        if (kind == "MeshRenderer" || kind == "SpriteRenderer")
+            apply_surface_switches(host, renderer, copy);
+        return copy;
     };
     bool use_mesh_override = false;
     if (kind == "MeshRenderer") {
@@ -689,10 +788,13 @@ Dictionary NBNativeRendererGeometry::create_renderer(Node3D *host, const Ref<Res
         String code = original.is_valid() ? original->get_code() : String();
         String legacy_sampler;
         Dictionary selected_uniforms;
+        Dictionary volume_sampling;
         if (mat.is_valid() && mat->has_meta("angara_fx_material_program")) {
             Dictionary program = mat->get_meta("angara_fx_material_program");
             Ref<Resource> graph = program.get("graph", Variant());
             if (graph.is_valid()) {
+                Dictionary properties = graph->get("material_properties");
+                volume_sampling = properties.get("volume_sampling", Dictionary());
                 Dictionary params = graph->get("parameters");
                 Dictionary switches = params.get("static_switch", Dictionary());
                 Dictionary selected = renderer->get_meta("source_material_static_switches", Dictionary());
@@ -705,8 +807,6 @@ Dictionary NBNativeRendererGeometry::create_renderer(Node3D *host, const Ref<Res
                 }
                 if (!selected.is_empty()) {
                     Dictionary values = NBNativeMaterialPrograms::current_values(mat);
-                    Dictionary volumes;
-                    Dictionary named_parameters;
                     Dictionary overrides;
                     if (host) {
                         const Dictionary profile = host->get_meta("_nb_execution_profile", Dictionary());
@@ -734,29 +834,8 @@ Dictionary NBNativeRendererGeometry::create_renderer(Node3D *host, const Ref<Res
                             }
                         }
                     }
-                    for (const Variant &raw : Array(program.get("bindings", Array()))) {
-                        Dictionary slot = raw;
-                        const String kind = slot.get("kind", "");
-                        const String parameter = slot.get("parameter", "");
-                        const String symbol = slot.get("uniform", "");
-                        // Switching branches can change every ordinal. Preserve the
-                        // semantic key used by Context::parameter, including its kind.
-                        if (!parameter.is_empty() && symbol.begins_with("p") && values.has(symbol))
-                            named_parameters[kind + String(":") + parameter] = values[symbol];
-                        if (kind != "volume_texture") continue;
-                        String path = slot.get("source_path", "");
-                        Variant texture = values.get(slot["uniform"], Variant());
-                        volumes[path + String(":") + String(slot.get("parameter", ""))] = texture;
-                        if (path.contains("DefaultVolumeTexture") || path.contains("VolumeToRender"))
-                            volumes[path] = texture;
-                    }
-                    Dictionary opts;
-                    opts["embedded"] = true;
-                    opts["values"] = values;
-                    opts["renderer_volumes"] = volumes;
-                    opts["renderer_named_parameters"] = named_parameters;
+                    Dictionary opts = permutation_options(program, values);
                     opts["renderer_switches"] = selected;
-                    opts["native_texture_formats"] = program.get("native_texture_formats", Dictionary());
                     Dictionary rebuilt = NBNativeMaterialCompiler::compile(graph, Dictionary(), opts, Dictionary());
                     String candidate = rebuilt.get("shader_code", "");
                     if (!candidate.is_empty() && Array(rebuilt.get("diagnostics", Array())).is_empty()) {
@@ -841,6 +920,17 @@ Dictionary NBNativeRendererGeometry::create_renderer(Node3D *host, const Ref<Res
             for (const Variant &key : selected_uniforms.keys())
                 mat->set_shader_parameter(String(key), selected_uniforms[key]);
             mat->set_meta("_nb_grid_box", true);
+            if (!volume_sampling.is_empty()) {
+                mat->set_shader_parameter("nb_volume_max_steps", int64_t(volume_sampling.get("max_steps", 256)));
+                mat->set_shader_parameter("nb_volume_max_trace_cm", double(volume_sampling.get("max_trace_cm", 30000.0)));
+                mat->set_shader_parameter("nb_volume_step_cm", double(volume_sampling.get("step_cm", -1.0)));
+                mat->set_shader_parameter("nb_volume_downsample", int64_t(volume_sampling.get("downsample", 1)));
+                mat->set_shader_parameter("nb_volume_upsample", int64_t(volume_sampling.get("upsample", 2)));
+                mat->set_shader_parameter("nb_volume_filter", int64_t(volume_sampling.get("filter", 2)));
+                const Array weights = volume_sampling.get("luminance", Array());
+                if (weights.size() == 3)
+                    mat->set_shader_parameter("nb_volume_luminance", Vector3(double(weights[0]), double(weights[1]), double(weights[2])));
+            }
             if (integrated.contains("uniform bool nb_paired_rg"))
                 mat->set_meta("_nb_legacy_volume_sample", true);
             mesh = ClassDB::instantiate("BoxMesh");

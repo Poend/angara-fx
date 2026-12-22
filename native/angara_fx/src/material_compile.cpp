@@ -35,6 +35,33 @@ Dictionary Context::run() {
         require("deferred_decal_material_domain_compiled_as_surface");
     if (volume_domain)
         require("volume_material_domain_compiled_as_translucent_proxy");
+    if (volume_domain && properties.has("volume_sampling")) {
+        const Dictionary policy = properties["volume_sampling"];
+        // Register the view resource before graph traversal so folding static
+        // material branches cannot change its embedded texture slot.
+        if (int64_t(policy.get("jitter", 0)) != 0) {
+            Dictionary sample = dict({
+                {"op", "TextureSample"}, {"raw_sampler", true}, {"inputs", Dictionary()},
+                {"properties", dict({{"Texture", text(policy, "blue_noise")},
+                                     {"SamplerType", "SAMPLERTYPE_LinearGrayscale"}})}
+            });
+            Dictionary noise = texture(sample, Dictionary());
+            if (width(noise) != -1 || text(noise, "texture_type") != "Texture2D") {
+                error("volume_jitter", "The scalar blue-noise texture must be a bound 2D texture.");
+            } else {
+                declarations.append("uniform int nb_volume_frame = 0;\n"
+                                    "float nb_volume_jitter(ivec2 pixel) {\n"
+                                    "    ivec2 size_xy = textureSize(" + code(noise) + ", 0);\n"
+                                    "    int layers = max(size_xy.y / size_xy.x, 1);\n"
+                                    "    ivec2 address = pixel % ivec2(size_xy.x);\n"
+                                    "    address.y += ((nb_volume_frame & 7) % layers) * size_xy.x;\n"
+                                    "    return texelFetch(" + code(noise) + ", address, 0).r;\n"
+                                    "}");
+            }
+        } else {
+            declarations.append("float nb_volume_jitter(ivec2 pixel) { return 0.0; }");
+        }
+    }
     if (shading != "MSM_Unlit" && shading != "MSM_DefaultLit" && !single_layer_water)
         error("shading_model", "Unsupported shading model: " + shading);
     if (blend != "BLEND_Opaque" && blend != "BLEND_Masked" && blend != "BLEND_Translucent" &&
@@ -752,7 +779,7 @@ String NBNativeMaterialCompiler::integrate_volume(const String &code, const Stri
         code.contains("render_mode cull_back, blend_add, depth_draw_never, specular_disabled;")) {
         String head = code.substr(0, start).replace(
             "render_mode cull_back, blend_add, depth_draw_never, specular_disabled;",
-            "render_mode cull_front, blend_mix, depth_draw_never, depth_test_disabled, ambient_light_disabled, specular_disabled;");
+            "render_mode cull_front, blend_premul_alpha, depth_draw_never, depth_test_disabled, ambient_light_disabled, specular_disabled;");
         String body = code.substr(start + 17, end - start - 17).replace(position, "nb_world_sample")
             .replace("EMISSION =", "vec3 nb_emit =")
             .replace("ALBEDO =", "vec3 nb_scatter =");
@@ -779,85 +806,143 @@ vec4 nb_legacy_volume_read(sampler3D volume_map, vec3 coord) {
 )VOL";
             body = body.replace("texture(" + legacy_sampler + ",", "nb_legacy_volume_read(" + legacy_sampler + ",");
         }
+        // Legacy graphs do not carry the original view texture. Preserve
+        // midpoint sampling for these imports without generating synthetic noise.
+        if (!head.contains("float nb_volume_jitter("))
+            head += "\nfloat nb_volume_jitter(ivec2 pixel) { return 0.5; }\n";
         return head + R"VOL(
 uniform sampler2D nb_volume_depth : hint_depth_texture, repeat_disable, filter_nearest;
 uniform mat4 nb_volume_world_to_box;
 uniform bool nb_volume_has_box = false;
 uniform vec4 nb_volume_voxels_step = vec4(0.0);
+uniform vec3 nb_volume_local_size_cm = vec3(0.0);
+uniform int nb_volume_max_steps = 256;
+uniform float nb_volume_step_cm = -1.0;
+uniform float nb_volume_max_trace_cm = 30000.0;
+uniform int nb_volume_downsample = 2;
+uniform int nb_volume_upsample = 2;
+uniform int nb_volume_filter = 2;
+uniform vec3 nb_volume_luminance = vec3(0.2126390059, 0.7151686788, 0.0721923154);
 // Incident radiance is pre-exposed in the lighting volume, whereas the
 // density, extinction and emission graph is evaluated at camera samples.
 uniform sampler3D nb_incident_cache : repeat_disable, filter_linear;
 uniform float nb_cache_inverse_exposure = 0.0;
+vec2 nb_volume_taps(vec2 relative) {
+    if (nb_volume_upsample == 2)
+        return max(vec2(1.0) - abs(relative), vec2(0.0));
+    return step(vec2(0.0), relative) - step(vec2(1.0), relative);
+}
 void fragment() {
-    vec3 eye = INV_VIEW_MATRIX[3].xyz;
-    vec3 exit_point = (INV_VIEW_MATRIX * vec4(VERTEX,1.0)).xyz;
-    vec3 ray = normalize(exit_point - eye);
     mat4 world_to_box = nb_volume_has_box ? nb_volume_world_to_box : inverse(MODEL_MATRIX);
-    vec3 origin = (world_to_box * vec4(eye,1.0)).xyz;
-    vec3 dir = mat3(world_to_box) * ray;
-    vec3 invdir = 1.0 / nb_safe_divisor(dir);
-    vec3 lo = (-vec3(0.5)-origin)*invdir;
-    vec3 hi = (vec3(0.5)-origin)*invdir;
-    vec3 bounds_min = min(lo,hi);
-    vec3 bounds_max = max(lo,hi);
-    float near_t = max(0.0,max(bounds_min.x,max(bounds_min.y,bounds_min.z)));
-    float far_t = min(bounds_max.x,min(bounds_max.y,bounds_max.z));
-    // The exit face can be occluded while the near part of the medium is visible.
-    float device_z = textureLod(nb_volume_depth, SCREEN_UV, 0.0).r;
-    if (device_z > 0.0) {
-        vec4 hit = INV_PROJECTION_MATRIX * vec4(SCREEN_UV * 2.0 - 1.0, device_z, 1.0);
-        if (hit.w > 0.0) far_t = min(far_t, length(hit.xyz / hit.w));
-    }
-    if (far_t <= near_t) discard;
-    float step_m = (far_t-near_t)/96.0;
-    int steps = 96;
-    if (nb_volume_has_box && nb_volume_voxels_step.w > 0.0) {
-        // UE CalcStepSize intersects a half voxel along the ray. dir is
-        // measured in unit-box coordinates per world meter.
-        vec3 rate = abs(dir) * nb_volume_voxels_step.xyz;
-        float voxel_step = 0.5 * nb_volume_voxels_step.w / max(max(rate.x,rate.y),max(rate.z,1e-8));
-        mat3 box = inverse(mat3(world_to_box));
-        float diagonal = length(vec3(length(box[0]),length(box[1]),length(box[2])));
-        step_m = max(max(voxel_step,0.0001),diagonal / 512.0);
-        steps = clamp(int(ceil((far_t-near_t)/step_m)),1,512);
-    }
-    // Local ray distances for Niagara's volume graph are in centimeters.
-    float step_cm = step_m * 100.0;
-    // Cache samples span cache voxels, not camera voxels. Reconstruct the
-    // incident field between sample centers and integrate only visible gas.
-    vec3 grid_origin = vec3(-origin.z,origin.x,origin.y);
-    vec3 grid_dir = vec3(-dir.z,dir.x,dir.y);
-    vec3 tr = vec3(1.0);
-    vec3 scatter = vec3(0.0);
-    vec3 radiance = vec3(0.0);
-    for (int i=0;i<steps;i++) {
-        float segment_start = near_t + float(i)*step_m;
-        if (segment_start >= far_t) break;
-        // As in RayMarchingUtils, subtract the unjittered start for the
-        // final segment. Keep the sampling lattice fixed across occluders.
-        step_cm = min(step_m,far_t-segment_start)*100.0;
-        float sample_t = segment_start + 0.5 * step_m;
-        vec3 nb_world_sample = eye + ray*sample_t;
-)VOL" + body + R"VOL(
-        vec3 attenuation = exp(-nb_vol_ext * step_cm);
-        radiance += tr * nb_emit * step_cm;
-        // UE live shading integrates the scattering coefficient at the
-        // current sample, then advances the Beer transmittance for the next.
-        vec3 weight = tr * (nb_scatter * nb_vol_ext) * step_cm;
-        if (nb_cache_inverse_exposure > 0.0) {
-            // Fetch the lighting cache at the same jittered location as extinction.
-            vec3 uvw = clamp(grid_origin + grid_dir * sample_t + vec3(0.5), vec3(0.0), vec3(1.0));
-            vec3 incident = textureLod(nb_incident_cache, uvw, 0.0).rgb;
-            radiance += weight * incident * (nb_cache_inverse_exposure / (4.0 * PI));
-        } else {
-            scatter += weight;
+    vec2 nb_pixel = floor(SCREEN_UV * VIEWPORT_SIZE);
+    float nb_stride = float(clamp(nb_volume_downsample, 1, 8));
+    vec2 nb_cell = floor(nb_pixel / nb_stride);
+    vec2 nb_phase = nb_pixel / nb_stride - nb_cell;
+    vec2 nb_last = ceil(VIEWPORT_SIZE / nb_stride) - vec2(1.0);
+    vec3 nb_radiance = vec3(0.0);
+    vec3 nb_scatter_sum = vec3(0.0);
+    float nb_opacity = 0.0;
+    int nb_count = nb_stride > 1.0 && nb_volume_upsample != 0 ? 9 : 1;
+    for (int nb_tap = 0; nb_tap < nb_count; ++nb_tap) {
+        vec2 nb_offset = nb_count > 1 ? vec2(float(nb_tap%3), float(nb_tap/3))-vec2(1.0) : vec2(0.0);
+        vec2 nb_weights = nb_volume_taps(nb_phase - nb_offset);
+        if (nb_count > 1 && nb_volume_filter == 2) {
+            // Combine the bilinear/nearest upsample and separable 3x3 Gaussian
+            // in the low-resolution lattice before evaluating expensive rays.
+            nb_weights = 0.5 * nb_weights + 0.25 * (
+                nb_volume_taps(nb_phase - nb_offset - vec2(1.0/nb_stride)) +
+                nb_volume_taps(nb_phase - nb_offset + vec2(1.0/nb_stride)));
         }
-        tr *= attenuation;
+        float nb_weight = nb_weights.x * nb_weights.y;
+        if (nb_weight <= 0.0) continue;
+        ivec2 nb_coord = ivec2(clamp(nb_cell + nb_offset, vec2(0.0), nb_last) * nb_stride);
+        vec2 nb_ndc = vec2(nb_coord) * (2.0 / VIEWPORT_SIZE) - vec2(1.0);
+        vec4 nb_view_point = INV_PROJECTION_MATRIX * vec4(nb_ndc, 1.0, 1.0);
+        bool nb_orthographic = PROJECTION_MATRIX[3][3] == 1.0;
+        vec3 nb_view_ray = nb_orthographic ? vec3(0.0,0.0,-1.0) : normalize(nb_view_point.xyz);
+        vec3 eye = INV_VIEW_MATRIX[3].xyz;
+        if (nb_orthographic)
+            eye += mat3(INV_VIEW_MATRIX) * vec3(nb_view_point.xy / nb_view_point.w, 0.0);
+        vec3 ray = normalize(mat3(INV_VIEW_MATRIX) * nb_view_ray);
+        vec3 origin = (world_to_box * vec4(eye,1.0)).xyz;
+        vec3 dir = mat3(world_to_box) * ray;
+        vec3 invdir = 1.0 / nb_safe_divisor(dir);
+        vec3 lo = (-vec3(0.5)-origin)*invdir;
+        vec3 hi = (vec3(0.5)-origin)*invdir;
+        vec3 bounds_min = min(lo,hi);
+        vec3 bounds_max = max(lo,hi);
+        float near_t = max(0.0,max(bounds_min.x,max(bounds_min.y,bounds_min.z)));
+        float far_t = min(bounds_max.x,min(bounds_max.y,bounds_max.z));
+        // Unreal clamps linear view depth before unprojecting the end point.
+        float nb_axial_m = nb_volume_max_trace_cm * 0.01;
+        float device_z = texelFetch(nb_volume_depth, nb_coord, 0).r;
+        if (device_z > 0.0) {
+            vec4 hit = INV_PROJECTION_MATRIX * vec4(nb_ndc, device_z, 1.0);
+            if (hit.w > 0.0) nb_axial_m = min(nb_axial_m, -hit.z / hit.w);
+        }
+        far_t = min(far_t, nb_axial_m / max(-nb_view_ray.z, 1e-8));
+        if (far_t <= near_t) continue;
+        bool nb_has_size = nb_volume_has_box && all(greaterThan(nb_volume_local_size_cm, vec3(0.0)));
+        float nb_cm_per_m = nb_has_size ? length(dir * nb_volume_local_size_cm) : 100.0;
+        float step_m = (far_t-near_t)/96.0;
+        int steps = 96;
+        if (nb_volume_has_box && (nb_volume_voxels_step.w > 0.0 || nb_volume_step_cm > 0.0)) {
+            // One local half-voxel in the fastest crossing dimension.
+            vec3 rate = abs(dir) * nb_volume_voxels_step.xyz;
+            float voxel_step = 0.5 * nb_volume_voxels_step.w / max(max(rate.x,rate.y),max(rate.z,1e-8));
+            float candidate_cm = nb_volume_step_cm > 0.0 ? nb_volume_step_cm : voxel_step * nb_cm_per_m;
+            float diagonal_cm = length(nb_volume_local_size_cm);
+            if (!nb_has_size) {
+                mat3 box = inverse(mat3(world_to_box));
+                diagonal_cm = 100.0 * length(vec3(length(box[0]),length(box[1]),length(box[2])));
+            }
+            candidate_cm = max(candidate_cm, 0.01);
+            int budget = max(nb_volume_max_steps, 1);
+            if (int(diagonal_cm / candidate_cm) > budget)
+                candidate_cm = diagonal_cm / float(budget);
+            step_m = candidate_cm / nb_cm_per_m;
+            steps = max(int(ceil((far_t-near_t)/step_m)),1);
+        }
+        float nb_jitter = nb_volume_jitter(nb_coord);
+        vec3 grid_origin = vec3(-origin.z,origin.x,origin.y);
+        vec3 grid_dir = vec3(-dir.z,dir.x,dir.y);
+        vec3 tr = vec3(1.0);
+        vec3 scatter = vec3(0.0);
+        vec3 radiance = vec3(0.0);
+        for (int i=0;i<steps;i++) {
+            float segment_start = near_t + float(i)*step_m;
+            if (segment_start >= far_t) break;
+            // Clip only the unjittered integration span at the last segment.
+            float step_cm = min(step_m,far_t-segment_start) * nb_cm_per_m;
+            float sample_t = segment_start + nb_jitter * step_m;
+            vec3 nb_world_sample = eye + ray*sample_t;
+)VOL" + body + R"VOL(
+            vec3 attenuation = exp(-nb_vol_ext * step_cm);
+            radiance += tr * nb_emit * step_cm;
+            // UE live shading integrates the scattering coefficient at the
+            // current sample, then advances the Beer transmittance for the next.
+            vec3 weight = tr * (nb_scatter * nb_vol_ext) * step_cm;
+            if (nb_cache_inverse_exposure > 0.0) {
+                // Fetch the lighting cache at the same jittered location as extinction.
+                vec3 uvw = clamp(grid_origin + grid_dir * sample_t + vec3(0.5), vec3(0.0), vec3(1.0));
+                vec3 incident = textureLod(nb_incident_cache, uvw, 0.0).rgb;
+                radiance += weight * incident * (nb_cache_inverse_exposure / (4.0 * PI));
+            } else {
+                scatter += weight;
+            }
+            tr *= attenuation;
+            if (all(lessThan(tr,vec3(1e-7)))) break;
+        }
+        nb_radiance += nb_weight * radiance;
+        nb_scatter_sum += nb_weight * scatter;
+        nb_opacity += nb_weight * dot(vec3(1.0)-tr, nb_volume_luminance);
     }
-    float coverage = max(1.0-dot(tr,vec3(1.0/3.0)),0.00001);
-    ALPHA = coverage;
-    EMISSION = radiance / coverage;
-    ALBEDO = scatter / coverage;
+    // The integrated source already includes transmittance. Premultiplied
+    // composition also represents emission with zero extinction exactly.
+    ALPHA = nb_opacity;
+    PREMUL_ALPHA_FACTOR = 1.0;
+    EMISSION = nb_radiance;
+    ALBEDO = nb_scatter_sum;
 }
 void light() {
     // Isotropic phase function. Surface normals do not affect in-scattering.

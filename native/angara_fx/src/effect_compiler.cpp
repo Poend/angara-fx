@@ -634,8 +634,14 @@ Dictionary Compiler::compile(const Ref<Resource> &effect, Dictionary p, Dictiona
                         Array di_inputs = op->get("inputs");
                         if (di_inputs.size() == 1) {
                             Ref<Resource> di_in = di_inputs[0];
-                            if (di_in.is_valid())
+                            if (di_in.is_valid()) {
                                 stage_values[name] = NBNativeCurves::prepare(di_in->get("value"), op_target_type);
+                                // The VM parameter store only retains numeric fields. A renderer can
+                                // still read the texture exposed by an emitter data interface.
+                                Dictionary pins = plan.get("renderer_curve_inputs", Dictionary());
+                                pins[name] = di_in;
+                                plan["renderer_curve_inputs"] = pins;
+                            }
                         }
                     }
                     continue;

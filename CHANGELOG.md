@@ -2,6 +2,15 @@
 
 This file records user-visible changes to the Angara FX core. Planned work lives in the [roadmap](ROADMAP.md).
 
+## 0.2.99
+
+2026-12-23
+
+- Apply renderer static switches to private material graphs for mesh, sprite and ribbon draws. Preserve shared resources and respect explicit false values.
+- Build exposed curve textures from Niagara key times, channel counts and interpolation modes. Preserve the existing material texture when the data interface is absent.
+- Integrate Grid3D volumes in local centimeters. Respect source step lengths, view depth limits, blue-noise jitter, reconstruction filters and luminance. Use premultiplied composition so light can be emitted even when extinction is zero.
+- Retain the authored renderer identity when isolating an adapted Grid3D volume in the editor.
+
 ## 0.2.98
 
 2026-12-22

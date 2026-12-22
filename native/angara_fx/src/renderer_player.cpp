@@ -40,6 +40,9 @@
 namespace godot {
 namespace {
 static Dictionary renderer_host_values(const Dictionary &em, const Dictionary &base_params, const Dictionary &sys_vars) {
+    const Dictionary plan = em.get("plan", Dictionary());
+    const Dictionary grid = plan.get("grid_stages", Dictionary());
+    const Dictionary curves = grid.get("render_curves", Dictionary());
     Dictionary em_vars = em.get("variables", Dictionary());
     Dictionary em_cache = em.get("variable_cache", Dictionary());
     Dictionary sys_flat;
@@ -51,7 +54,8 @@ static Dictionary renderer_host_values(const Dictionary &em, const Dictionary &b
             sys_aliases = em.get("system_variable_aliases", Array());
         }
     }
-    const bool need_merge = !sys_vars.is_empty() || !sys_flat.is_empty() || !em_vars.is_empty() || !em_cache.is_empty();
+    const bool need_merge = !sys_vars.is_empty() || !sys_flat.is_empty() || !em_vars.is_empty() ||
+                            !em_cache.is_empty() || !curves.is_empty();
     Dictionary merged = need_merge ? base_params.duplicate() : base_params;
     if (!sys_vars.is_empty())
         merged.merge(sys_vars, true);
@@ -67,6 +71,8 @@ static Dictionary renderer_host_values(const Dictionary &em, const Dictionary &b
         merged.merge(em_vars, true);
     if (!em_cache.is_empty())
         merged.merge(em_cache, true);
+    if (!curves.is_empty())
+        merged.merge(curves, true);
     return merged;
 }
 void bind_emitter_material_parameters(const Array &all_emitters, const Dictionary &base_params, const Dictionary &sys_vars) {
@@ -1870,6 +1876,7 @@ void NBNativeRendererGeometry::synchronize_player(Node3D *host, const Ref<Script
                         if (volume_mat->has_meta("_nb_legacy_volume_sample"))
                             volume_mat->set_shader_parameter("nb_paired_rg", tex->get_meta("_nb_grid_paired_rg", false));
                         Vector3 extent = tex->get_meta("_nb_grid_extent_cm");
+                        volume_mat->set_shader_parameter("nb_volume_local_size_cm", Vector3(extent.y, extent.z, extent.x));
                         const Dictionary resolution_binding = source->call("get_input", "VolumeResolutionMaxAxisBinding", Dictionary());
                         Vector4 march;
                         if (String(resolution_binding.get("dataSetName", "")) == "NumCellsMaxAxisScalar" &&

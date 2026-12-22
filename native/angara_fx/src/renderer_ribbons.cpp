@@ -74,6 +74,7 @@ void synchronize_ribbon_impl(Node3D *host, Dictionary emitter, Dictionary render
     if (materials.is_empty() || previous != selected) {
         Ref<Material> material = selected.is_valid() ? Ref<Material>(selected->duplicate())
                                                      : Ref<Material>(host->call("_diagnostic_material"));
+        NBNativeRendererGeometry::apply_surface_switches(host, source, material);
         renderer["float_vertex_colors"] = false;
         renderer["relative_time_supported"] = false;
         Ref<ShaderMaterial> shader_material = material;

@@ -133,7 +133,7 @@ Dictionary Context::volume_texture(const Dictionary &node, const Dictionary &sco
             // A newly reachable volume parameter has no sealed sampler ordinal.
             // Bind by source and name so inserting ColorTexture cannot shift SimRT.
             Dictionary volumes = options.get("renderer_volumes", Dictionary());
-            Ref<Texture3D> texture = volumes.is_empty() ? values.get(base, Variant())
+            Ref<Texture3D> texture = !options.has("renderer_volumes") ? values.get(base, Variant())
                 : volumes.get(source + String(":") + parameter, volumes.get(source, Variant()));
             if (texture.is_null())
                 error("volume_uniform", "Missing embedded volume: " + source);
@@ -443,7 +443,12 @@ Dictionary Context::cube_texture(const Dictionary &n, const Dictionary &scope,
         }
         if (embedded) {
             Dictionary values = options.get("values", Dictionary());
-            uniforms[uniform] = values.get(base, Variant());
+            Dictionary remap = options.get("renderer_textures", Dictionary());
+            uniforms[uniform] = options.has("renderer_textures")
+                                    ? remap.get(key + String(":") + parameter, remap.get(key, Variant()))
+                                    : values.get(base, Variant());
+            if (options.has("renderer_textures") && uniforms[uniform].get_type() == Variant::NIL)
+                error("cube_uniform", "Missing embedded cube texture: " + key);
         } else if (loaded.is_valid()) {
             uniforms[uniform] = loaded;
         }
@@ -639,7 +644,11 @@ Dictionary Context::texture(const Dictionary &n, const Dictionary &scope, const 
         declarations.append("uniform sampler2D " + uniform + " : " + join(hints, ", ") + ";");
         if (embedded) {
             Dictionary values = options.get("values", Dictionary());
-            uniforms[uniform] = values.get(base, Variant());
+            Dictionary remap = options.get("renderer_textures", Dictionary());
+            const String param = texture_parameter || !texture_object.is_empty() ? name : String();
+            uniforms[uniform] = options.has("renderer_textures")
+                                    ? remap.get(key + String(":") + param, remap.get(key, Variant()))
+                                    : values.get(base, Variant());
         } else if (native.is_valid())
             uniforms[uniform] = native;
         else
