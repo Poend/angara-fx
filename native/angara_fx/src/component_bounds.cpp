@@ -424,7 +424,7 @@ Dictionary NBNativeComponentBounds::collect_for_policy(const Array &emitters, co
       for (int j = 0; j < inventory.size(); ++j)
         if (String(Dictionary(inventory[j]).get("kind", "")) == "decal") collect_decal_size = true;
       needs_particles = completed && !entry.is_empty() && String(entry["simulation_target"]) != "GPUComputeSim" &&
-                        !bool(bounds->fixed_bounds(entry)["valid"]);
+                        String(entry["calculate_bounds_mode"]) == "Dynamic" && !bool(bounds->fixed_bounds(entry)["valid"]);
     }
     TypedArray<Vector3> positions, scales, decal_sizes;
     TypedArray<Vector2> sizes;
@@ -713,9 +713,11 @@ Dictionary NBNativeComponentBounds::configure(const Dictionary &supplied) {
           if (!diagnostic.is_empty())
             return configuration_error(diagnostic);
         }
-      } else if (mode == "Programmable" && valid_box(item.get("programmable_bounds_local", Variant())) &&
-                 bool(Dictionary(item["programmable_bounds_local"])["valid"])) {
-        // The projected gas program supplied its local simulation domain.
+      } else if (mode == "Programmable") {
+        // Until SetFixedBounds runs, Niagara leaves this emitter's box invalid.
+        // A programmable source need not provide a projected simulation domain.
+        if (item.has("programmable_bounds_local") && !valid_box(item["programmable_bounds_local"]))
+          return configuration_error("Malformed programmable emitter bounds.");
       } else
         return configuration_error("Unimplemented emitter bounds mode: " +
                                    UtilityFunctions::str(item.get(
@@ -756,7 +758,7 @@ NBNativeComponentBounds::emitter_bounds(const Dictionary &source,
                                         const Transform3D &owner) const {
   Dictionary fixed = fixed_bounds(source);
   Dictionary result;
-  if (bool(fixed["valid"])) {
+  if (bool(fixed["valid"]) || String(source["calculate_bounds_mode"]) == "Programmable") {
     result["dynamic"] = false;
     result["box"] = fixed.duplicate(true);
     return result;
@@ -1086,7 +1088,7 @@ Dictionary NBNativeComponentBounds::step_from_emitters(const Array &runtime_emit
             "Local-space edit differs from the verified bounds source."));
 
       Dictionary fixed = fixed_bounds(source);
-      if (bool(fixed["valid"])) {
+      if (bool(fixed["valid"]) || String(source["calculate_bounds_mode"]) == "Programmable") {
         Dictionary entry;
         entry["dynamic"] = false;
         entry["box"] = fixed.duplicate(true);

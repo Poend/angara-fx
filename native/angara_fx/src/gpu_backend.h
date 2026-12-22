@@ -85,6 +85,9 @@ class NBNativeGPUBackend : public RefCounted {
         }
         return volume_textures.duplicate();
     }
+    bool align_volume_cache(const Ref<Resource> &texture, const Transform3D &box, const Transform3D &field) {
+        return published_grids.is_valid() && published_grids->align_volume_cache(texture, box, field);
+    }
     bool consume_volumes_dirty() {
         return published_grids.is_valid() && published_grids->consume_gas3d_textures_dirty();
     }

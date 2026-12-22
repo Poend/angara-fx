@@ -854,6 +854,20 @@ String NBNativeMaterialCompiler::integrate_volume(const String &code, const Stri
         String body = code.substr(start + 17, end - start - 17).replace(position, "nb_world_sample")
             .replace("EMISSION =", "vec3 nb_emit =")
             .replace("ALBEDO =", "vec3 nb_scatter =");
+        // The unit cube is raster geometry. Niagara's material local space is
+        // the scene proxy's unscaled component space in centimeter units.
+        // A second inverse of the proxy box would shrink and recenter UVW.
+        if (head.contains("mat4 nb_transported_instance_matrix = ")) {
+            head = head.replace("void vertex() {",
+                "uniform mat4 nb_volume_component_to_world = mat4(1.0);\n"
+                "uniform bool nb_volume_has_component = false;\n"
+                "void vertex() {\n"
+                "\tmat4 nb_material_matrix = nb_volume_has_component ? nb_volume_component_to_world : MODEL_MATRIX;")
+                .replace("nb_transported_instance_matrix = inverse(MODEL_MATRIX);",
+                         "nb_transported_instance_matrix = inverse(nb_material_matrix);")
+                .replace("nb_transported_instance_matrix = MODEL_MATRIX;",
+                         "nb_transported_instance_matrix = nb_material_matrix;");
+        }
         // The ray/box intersection needs safe division even if static folding
         // removed every graph node that requested the regular math helpers.
         if (!head.contains("vec3 nb_safe_divisor(")) {
@@ -885,6 +899,8 @@ vec4 nb_legacy_volume_read(sampler3D volume_map, vec3 coord) {
 uniform sampler2D nb_volume_depth : hint_depth_texture, repeat_disable, filter_nearest;
 uniform mat4 nb_volume_world_to_box;
 uniform bool nb_volume_has_box = false;
+uniform mat4 nb_volume_world_to_cache;
+uniform bool nb_volume_has_cache_box = false;
 uniform vec4 nb_volume_voxels_step = vec4(0.0);
 uniform vec3 nb_volume_local_size_cm = vec3(0.0);
 uniform int nb_volume_max_steps = 256;
@@ -995,7 +1011,12 @@ void fragment() {
             vec3 weight = tr * (nb_scatter * nb_vol_ext) * step_cm;
             if (nb_cache_inverse_exposure > 0.0) {
                 // Fetch the lighting cache at the same jittered location as extinction.
-                vec3 uvw = clamp(grid_origin + grid_dir * sample_t + vec3(0.5), vec3(0.0), vec3(1.0));
+                vec3 grid = grid_origin + grid_dir * sample_t;
+                if (nb_volume_has_cache_box) {
+                    vec3 cache_local = (nb_volume_world_to_cache * vec4(nb_world_sample, 1.0)).xyz;
+                    grid = vec3(-cache_local.z, cache_local.x, cache_local.y);
+                }
+                vec3 uvw = clamp(grid + vec3(0.5), vec3(0.0), vec3(1.0));
                 vec3 incident = textureLod(nb_incident_cache, uvw, 0.0).rgb;
                 radiance += weight * incident * (nb_cache_inverse_exposure / (4.0 * PI));
             } else {

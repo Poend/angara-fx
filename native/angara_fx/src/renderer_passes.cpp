@@ -5,6 +5,7 @@
 #include <godot_cpp/classes/world3d.hpp>
 #include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/mesh_instance3d.hpp>
+#include <godot_cpp/classes/multi_mesh_instance3d.hpp>
 #include <godot_cpp/classes/shader_material.hpp>
 #include <godot_cpp/classes/viewport.hpp>
 #include <godot_cpp/core/object.hpp>
@@ -200,6 +201,8 @@ void NBNativeRendererGeometry::synchronize_lights(Node3D *host, Camera3D *camera
 }
 void NBNativeRendererGeometry::release_surface(Node *host) {
     Ref<RefCounted> previous = referenced(host, "_native_surface_pass");
+    if (auto *pass = Object::cast_to<NBNativeRasterPass>(previous.ptr()))
+        pass->set_late_volume(host, false);
     if (previous.is_valid())
         previous->call("remove_surface", host);
     host->set("_native_surface_pass", Variant());
@@ -215,8 +218,11 @@ void NBNativeRendererGeometry::synchronize_surface(Node3D *host, Camera3D *camer
     auto *rev = NBNativeEffectRevision::current_revision;
     if (selected.is_null() && previous.is_null() && rev && rev->native_surface_clean)
         return;
-    if (previous.is_valid() && previous != selected)
+    if (previous.is_valid() && previous != selected) {
+        if (auto *pass = Object::cast_to<NBNativeRasterPass>(previous.ptr()))
+            pass->set_late_volume(host, false);
         previous->call("remove_surface", host);
+    }
     if (previous != selected)
         host->set("_native_surface_pass", selected.is_valid() ? UtilityFunctions::weakref(selected) : Variant());
     Dictionary status;
@@ -230,6 +236,19 @@ void NBNativeRendererGeometry::synchronize_surface(Node3D *host, Camera3D *camer
     }
     if (rev)
         rev->native_surface_clean = false;
+    if (auto *pass = Object::cast_to<NBNativeRasterPass>(selected.ptr())) {
+        bool late_volume = false;
+        const Dictionary scoped = host->get("_scoped_status");
+        for (const Variant &id : Array(scoped.get("late_volume_instances", Array()))) {
+            auto *proxy = Object::cast_to<MultiMeshInstance3D>(ObjectDB::get_instance(uint64_t(id)));
+            if (proxy && proxy->is_visible_in_tree() && (proxy->get_layer_mask() & camera->get_cull_mask())) {
+                late_volume = true;
+                break;
+            }
+        }
+        pass->set_late_volume(host, late_volume);
+        status["volume_after_translucency"] = late_volume;
+    }
     Ref<RefCounted> composite = host->get("_composite");
     MeshInstance3D *node =
         composite.is_valid()

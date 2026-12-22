@@ -217,7 +217,7 @@ static func _dispatch_counts(source: Resource, pressure: Variant, debug_collisio
 			if stage.update: counts.y += dispatches
 	return counts
 
-static func _gas(source: Resource, volume: Resource, parameters: Dictionary, effect_display_name: String = "") -> Resource:
+static func _gas(source: Resource, volume: Resource, parameters: Dictionary) -> Resource:
 	var modules := {}
 	var sim: Array[Resource] = []
 	var splat: Resource
@@ -249,7 +249,15 @@ static func _gas(source: Resource, volume: Resource, parameters: Dictionary, eff
 	if is_stock_density_only:
 		for renderer in source.renderers:
 			if renderer.enabled and renderer != volume:
-				if renderer.renderer_type != "MeshRenderer" or not str(renderer.get_input("OverrideMaterials","")).contains("/MI_DebugVolumeSlice."): return null
+				if renderer.has_meta("source_compiled_static_enabled"):
+					if renderer.get_meta("source_compiled_static_enabled") == false:
+						continue
+					return null
+				# Older captures omit the compiled switch. The initialization
+				# above explicitly requires the debug slice to be off.
+				var enabled := NBNativeRendererFilter.binding_reference(renderer, "RendererEnabled", "RendererEnabledBinding", "None")
+				if renderer.renderer_type != "MeshRenderer" or enabled not in ["Emitter.UseDebugSlice", str(source.display_name) + ".UseDebugSlice"]:
+					return null
 	var ext: Variant = _resolve(init.get_input("WorldSize"), parameters, [200.0, 200.0, 400.0])
 	var dim: Variant = _resolve(quality.get_input("ResolutionMaxAxis"), parameters, 96)
 	var requested: Variant = parameters.get("User.ResolutionMaxAxis",0)
@@ -304,10 +312,14 @@ static func _gas(source: Resource, volume: Resource, parameters: Dictionary, eff
 	var drange: Variant = controls.get_input("DensityRange", [0, 1])
 	var r0 := float(drange[0]) if drange is Array and drange.size() >= 2 else 0.0
 	var r1 := float(drange[1]) if drange is Array and drange.size() >= 2 else 1.0
-	if has_color:
-		r0 = 0.0
-		r1 = 1.0
-	var base_w2l := [-center.x, -center.y, -center.z, 1.0]
+	# With an imported graph the pivot is a material input. Translating the
+	# grid as well would apply the same displacement twice. Legacy meshes
+	# still use a centered field and a translated world-to-local matrix.
+	var program: Dictionary = volume.material.get_meta("angara_fx_material_program", {}) if volume.material is ShaderMaterial else {}
+	var graph: Resource = program.get("graph")
+	var properties: Dictionary = graph.material_properties if graph != null else {}
+	var use_graph: bool = is_stock_density_only and properties.get("MaterialDomain", properties.get("domain", "")) == "MD_Volume"
+	var base_w2l := [0.0, 0.0, 0.0, 1.0] if use_graph else [-center.x, -center.y, -center.z, 1.0]
 	var ops := [_assign("Emitter.SimRT", "{}", "DI<RenderTargetVolume>"),
 		_assign("Emitter.WorldRenderGridScale",ext,"Vector"),
 		_assign("Emitter.WorldToLocal3",base_w2l,"Vector4"),
@@ -323,14 +335,20 @@ static func _gas(source: Resource, volume: Resource, parameters: Dictionary, eff
 		_assign("Emitter.OVERRIDE.PressureSolveIterations",quality.get_input("PressureSolveIterations", 10),"float"),
 		_assign(CONTROLS+"Gravity",_resolve(modules.Gas_UpdateEmitter.get_input("Gravity"), parameters, [0.0, 0.0, -980.0]),"Vector"),
 		_assign(CONTROLS+"VorticityConfinement",_resolve(modules.VorticityConfinementForce.get_input("VorticityMult"), parameters, 10.0),"float")]
+	if use_graph:
+		ops.append_array([
+			_assign("Emitter.LocalPivot", [0.5 - pivot[0], 0.5 - pivot[1], 0.5 - pivot[2]], "Vector"),
+			_assign("Emitter.RenderDensityOffset", r0, "float"),
+			_assign("Emitter.RenderDensityRange", r1 - r0, "float"),
+			_assign("Emitter.RenderDensityGain", _num(controls.get_input("DensityGain"), parameters, 1.0) if render_density_mode == "Linear" else 0.0, "float"),
+			_assign("Emitter.RenderDensityAlbedo", _num(controls.get_input("DensityAlbedo"), parameters, 1.0), "float"),
+			_assign("Emitter.RenderSmokeColor", _resolve(controls.get_input("SmokeColor"), parameters, [1,1,1,1]), "LinearColor"),
+			_assign("Emitter.RenderTempColorGain", 0.0, "float"),
+			_assign("Emitter.RenderTempOpacityGain", 0.0, "float"),
+			_assign("Emitter.RenderTemperatureOffset", 0.0, "float"),
+			_assign("Emitter.RenderTemperatureRange", 0.0, "float")])
 	if use_emitter_source:
 		ops.append(_assign("Emitter.ParticleReader",reader.get_input("ParticleReader"),"DI<ParticleRead>"))
-		if has_color or has_temp:
-			ops.append(_assign("Emitter.Grid3D_GAS_CONTROLS_UPDATE.UseTurbulence1", 1.0, "float"))
-			ops.append(_assign("Emitter.Grid3D_GAS_CONTROLS_UPDATE.Turbulence1DensityGain", 28.0 if has_color else 32.0, "float"))
-			ops.append(_assign("Emitter.Grid3D_GAS_CONTROLS_UPDATE.Turbulence1TemperatureGain", 85.0 if has_temp else 0.0, "float"))
-			ops.append(_assign("Emitter.Grid3D_GAS_CONTROLS_UPDATE.Turbulence1Scale", 0.022 if has_color else 0.032, "float"))
-			ops.append(_assign("Emitter.Grid3D_GAS_CONTROLS_UPDATE.Turbulence1Speed", 4.5 if has_color else 7.5, "float"))
 	elif modules.has("Gas_SphereSource") and modules.Gas_SphereSource.get_input("Enable", true) != false:
 		var ss: Resource = modules.Gas_SphereSource
 		var ep_raw: Variant = _resolve(ss.get_input("EmitPosition"), parameters, [0.0, 0.0, 100.0])
@@ -342,23 +360,13 @@ static func _gas(source: Resource, volume: Resource, parameters: Dictionary, eff
 		var stemp := float(_resolve(ss.get_input("Temperature"), parameters, 0.0))
 		var svel: Variant = _resolve(ss.get_input("Velocity"), parameters, [0.0, 0.0, 0.0])
 		var sv_arr: Array = [svel.x, svel.y, svel.z] if svel is Vector3 else (svel if svel is Array else [0.0, 0.0, 0.0])
-		if absf(float(sv_arr[2])) < 10.0:
-			sv_arr = [float(sv_arr[0]), float(sv_arr[1]), 260.0]
-		if effect_display_name.contains("MovingGridFire"):
-			stemp = maxf(stemp, 24.0)
-			srad = 64.0
 		ops.append(_assign("Emitter.SphereSourcePosition", sp_lcm, "Vector"))
 		ops.append(_assign("Emitter.SphereSourceRadius", srad, "float"))
 		ops.append(_assign("Emitter.SphereSourceDensity", sdens, "float"))
 		ops.append(_assign("Emitter.SphereSourceTemperature", stemp, "float"))
 		ops.append(_assign("Emitter.SphereSourceVelocity", sv_arr, "Vector"))
-		ops.append(_assign("Emitter.Grid3D_GAS_CONTROLS_UPDATE.UseTurbulence1", 1.0, "float"))
-		ops.append(_assign("Emitter.Grid3D_GAS_CONTROLS_UPDATE.Turbulence1DensityGain", 40.0, "float"))
-		ops.append(_assign("Emitter.Grid3D_GAS_CONTROLS_UPDATE.Turbulence1TemperatureGain", 75.0, "float"))
-		ops.append(_assign("Emitter.Grid3D_GAS_CONTROLS_UPDATE.Turbulence1Scale", 0.022 if effect_display_name.contains("Fire") else 0.014, "float"))
-		ops.append(_assign("Emitter.Grid3D_GAS_CONTROLS_UPDATE.Turbulence1Speed", 5.5 if effect_display_name.contains("Fire") else 4.0, "float"))
-	var comp_motion: bool = modules.Gas_UpdateEmitter.get_input("CompensateForActorMotion", false) == true
-	if comp_motion or effect_display_name.contains("MovingGrid"):
+	var comp_motion: bool = _resolve(modules.Gas_UpdateEmitter.get_input("CompensateForActorMotion"), parameters, false) == true
+	if comp_motion:
 		ops.append(_assign("Emitter.MovingGridWorldSpace", 1.0, "float"))
 		ops.append(_assign("Emitter.BaseWorldToLocal3", base_w2l, "Vector4"))
 	for key in ["TemperatureBuoyancy","DensityBuoyancy"]:
@@ -398,18 +406,13 @@ static func _gas(source: Resource, volume: Resource, parameters: Dictionary, eff
 			"DensityMult":splat.get_input("DensityScale",1.0) if splat else 1.0,
 			"TemperatureMult":splat.get_input("TemperatureScale",1.0) if splat else 1.0,
 			"VelocityMult":splat.get_input("VelocityScale",1.0) if splat else 1.0,
-			"UseFalloff":true if (has_color or has_temp) else reader.get_input("UseRadiusFalloff",true),
+			"UseFalloff":reader.get_input("UseRadiusFalloff",true),
 			"ScaleEmissionbydt":false,
 			"SplatSizeDensity":splat.get_input("DensityRadiusScale",1.0) if splat else 1.0,
 			"SplatSizeVelocity":splat.get_input("VelocityRadiusScale",1.0) if splat else 1.0})])
 	out.stages.append(source_settings)
-	var temp_mode := 0
-	if has_temp and render_temp_mode != "None":
-		# Keep Grid3D_Gas_Smoke looking primarily like a dense lit smoke plume while still adding subtle warm base ignition,
-		# and give Fire / MovingGridFire full bright incandescent blackbody emission.
-		if effect_display_name.contains("Fire") or render_density_mode == "None":
-			temp_mode = 1
-	out.renderers = [_volume_renderer(volume, size_m, center_m, controls, has_color, temp_mode)]
+	var temp_mode := int(has_temp and render_temp_mode != "None")
+	out.renderers = [volume if use_graph else _volume_renderer(volume, size_m, center_m, controls, has_color, temp_mode)]
 	return out
 
 static func playback(effect: Resource, overrides: Dictionary = {}) -> Resource:
@@ -423,7 +426,7 @@ static func playback(effect: Resource, overrides: Dictionary = {}) -> Resource:
 			for p in effect.user_parameters:
 				params[p.input_name] = p.value
 			params.merge(overrides,true)
-			var gas := _gas(emitter, renderer, params, str(effect.display_name))
+			var gas := _gas(emitter, renderer, params)
 			if not gas: return effect
 			translated[emitter] = gas
 	if translated.is_empty(): return effect

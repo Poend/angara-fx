@@ -1905,6 +1905,8 @@ void NBNativeRendererGeometry::synchronize_player(Node3D *host, const Ref<Script
                         (tex.is_null() || !tex->has_meta("_nb_grid_extent_cm"))) {
                         // A failed publication invalidates last frame's box and cache.
                         volume_mat->set_shader_parameter("nb_volume_has_box", false);
+                        volume_mat->set_shader_parameter("nb_volume_has_cache_box", false);
+                        volume_mat->set_shader_parameter("nb_volume_has_component", false);
                         volume_mat->set_shader_parameter("nb_incident_cache", Variant());
                         volume_mat->set_shader_parameter("nb_cache_inverse_exposure", 0.0);
                         proxy->set_visible(false);
@@ -1923,7 +1925,7 @@ void NBNativeRendererGeometry::synchronize_player(Node3D *host, const Ref<Script
                             const double step = source->call("get_input", "StepFactor", 1.0);
                             const double longest = extent[extent.max_axis_index()];
                             if (cells > 0 && longest > 0 && step > 0) {
-                                const Vector3 dims = (extent * (cells / longest)).ceil();
+                                const Vector3 dims = ((extent * (1.0f / float(longest))) * float(cells)).ceil();
                                 // The proxy box uses Godot axes Y,Z,X of the UE grid.
                                 march = Vector4(dims.y, dims.z, dims.x, step);
                             }
@@ -1975,15 +1977,50 @@ void NBNativeRendererGeometry::synchronize_player(Node3D *host, const Ref<Script
                             Basis axes = ue_to_gd * inverse * ue_to_gd.transposed();
                             Transform3D transform(axes.scaled_local(Vector3(extent.y,extent.z,extent.x)*0.01),
                                                   ue_to_gd.xform(center)*0.01);
+                            // NiagaraRendererVolumes marches the scene proxy's local
+                            // bounds. The published field and cache keep their own UVW.
+                            const Transform3D grid_transform = transform;
+                            const Dictionary policy = host->get("_native_bounds_result");
+                            const Dictionary bounds = policy.get("primitive_local_bounds_cm", Dictionary());
+                            if (bool(policy.get("verified", false)) && bool(bounds.get("valid", false)) &&
+                                NBNativeComponentBounds::valid_box(bounds)) {
+                                const AABB local = NBNativeComponentBounds::aabb(bounds);
+                                const Vector3 size(local.size.y, local.size.z, local.size.x);
+                                if (size[size.min_axis_index()] > 0) {
+                                    transform = Transform3D(Basis().scaled(size * 0.01), ue_to_gd.xform(local.get_center()) * 0.01);
+                                    volume_mat->set_shader_parameter("nb_volume_local_size_cm", size);
+                                }
+                            }
                             Ref<MultiMesh> box = proxy->get_multimesh();
                             if (box->get_instance_count() == 0) box->set_instance_count(1);
                             box->set_instance_transform(0, transform);
                             // Fragment MODEL_MATRIX can omit MultiMesh instance transforms.
                             // This one-instance carrier owns its material and local unit box.
-                            const Transform3D world = proxy->get_global_transform() * transform;
+                            const Transform3D component = proxy->get_global_transform();
+                            const Transform3D world = component * transform;
+                            Transform3D cache_world = component * grid_transform;
+                            Ref<NBNativeGPUBackend> backend = emitter.get("gpu", Variant());
+                            if (backend.is_valid() && cache.is_valid() && !transform.is_equal_approx(grid_transform)) {
+                                const Transform3D box_to_grid = grid_transform.affine_inverse() * transform;
+                                // Scene light positions were collected relative to the
+                                // emitter's authored domain, in local Godot meters.
+                                const Dictionary volume_plan = emitter["plan"];
+                                Ref<Resource> owner = volume_plan["source"];
+                                const AABB domain = owner->get_meta("gas_domain", AABB());
+                                const Transform3D lighting_box(transform.basis, transform.origin - domain.get_center());
+                                if (box_to_grid.is_finite() && backend->align_volume_cache(tex, lighting_box, box_to_grid))
+                                    cache_world = world;
+                            }
+                            const bool cache_valid = cache_world.is_finite() && cache_world.basis.determinant() != 0.0f;
+                            if (cache_valid)
+                                volume_mat->set_shader_parameter("nb_volume_world_to_cache", cache_world.affine_inverse());
+                            volume_mat->set_shader_parameter("nb_volume_has_cache_box", cache_valid);
                             const bool invertible = world.is_finite() && world.basis.determinant() != 0.0f;
-                            if (invertible)
+                            if (invertible) {
                                 volume_mat->set_shader_parameter("nb_volume_world_to_box", world.affine_inverse());
+                                volume_mat->set_shader_parameter("nb_volume_component_to_world", component);
+                            }
+                            volume_mat->set_shader_parameter("nb_volume_has_component", invertible);
                             volume_mat->set_shader_parameter("nb_volume_has_box", invertible);
                             box->set_visible_instance_count(1);
                         }

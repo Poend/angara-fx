@@ -728,6 +728,10 @@ void NBNativeRendererGeometry::prepare_composite(Node3D *host, const Ref<Script>
                      "ordering evidence.");
                 return;
             }
+            // Retain the source-order check above, but never seal a material
+            // that the source compiler removed. Dynamic bindings still draw.
+            if (NBNativeRendererFilter::static_disabled(renderer))
+                continue;
             if (bool(host->get("_authoring_preview")) && host->has_meta("_nb_preview_renderers") &&
                 !Array(host->get_meta("_nb_preview_renderers")).has(renderer))
                 continue;
@@ -744,7 +748,7 @@ void NBNativeRendererGeometry::prepare_composite(Node3D *host, const Ref<Script>
             String expected = kind == "SpriteRenderer"   ? "NiagaraSpriteRendererProperties"
                               : kind == "MeshRenderer"   ? "NiagaraMeshRendererProperties"
                               : kind == "RibbonRenderer" ? "NiagaraRibbonRendererProperties"
-                              : volume && kind == "VolumeRenderer" ? "NiagaraVolumeRendererProperties"
+                              : kind == "VolumeRenderer" ? "NiagaraVolumeRendererProperties"
                                                          : "";
             if (expected.is_empty() || !equal(record.get("renderer_class", Variant()), expected)) {
                 fail("The visible composite group requires verified sprite, mesh or ribbon renderer "
@@ -807,6 +811,23 @@ void NBNativeRendererGeometry::prepare_composite(Node3D *host, const Ref<Script>
             }
             Ref<Resource> source = renderer["source"];
             String type = source->get("renderer_type");
+            if (type == "VolumeRenderer") {
+                // Retain the validated record and its independent raymarch
+                // mesh. Treating a volume as a sprite emits an empty pass.
+                const Array materials = renderer.get("materials", Array());
+                Ref<ShaderMaterial> integrated;
+                if (!materials.is_empty()) integrated = materials[0];
+                if (integrated.is_null() || !integrated->has_meta("_nb_grid_box")) {
+                    fail("The active volume has no integrated material.");
+                    return;
+                }
+                if (bool(integrated->get_meta("_nb_volume_after_translucency", false))) {
+                    Array proxies = status.get("late_volume_instances", Array());
+                    proxies.append(instance(renderer)->get_instance_id());
+                    status["late_volume_instances"] = proxies;
+                }
+                continue;
+            }
             int kind = type == "MeshRenderer" ? 3 : type == "RibbonRenderer" ? 2 : 1;
             Array selected = kind == 3
                                  ? Array(Dictionary(renderer["mesh_binding"])["materials"])
@@ -1314,7 +1335,8 @@ void NBNativeRendererGeometry::prepare_composite(Node3D *host, const Ref<Script>
         for (int slot = 0; slot < renderers.size(); ++slot) {
             Ref<Resource> src = Dictionary(renderers[slot])["source"];
             String rtype = src.is_valid() ? String(src->get("renderer_type")) : String();
-            if (rtype == "LightRenderer" || rtype == "DecalRenderer" || rtype == "ComponentRenderer")
+            if (rtype == "LightRenderer" || rtype == "DecalRenderer" || rtype == "ComponentRenderer" ||
+                rtype == "VolumeRenderer")
                 continue;
             instance(renderers[slot])->set_visible(false);
         }

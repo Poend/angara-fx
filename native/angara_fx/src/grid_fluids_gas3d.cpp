@@ -236,9 +236,12 @@ struct Gas3DFrameUBO {
     float sphere_src_pos_rad[4];   // [127] xyz=local pos (cm), w=radius (cm), <=0 off
     float sphere_src_vel_dens[4];  // [128] xyz=vel (cm/s), w=density rate
     float noise_settings[4];
-    float sphere_src_temp_shift[4];// [129] x=temp rate, yzw=grid_shift_uvw
+    float sphere_src_temp_shift[4];// x=temp rate, yzw=grid_shift_uvw
+    // The lighting domain can change after the simulation, when the owner
+    // finishes collecting bounds from every emitter in the component.
+    float cache_domain[6][4];
 };
-static_assert(sizeof(Gas3DFrameUBO) == 135 * 16, "UBO size mismatch");
+static_assert(sizeof(Gas3DFrameUBO) == 141 * 16, "UBO size mismatch");
 
 const char *kUBOHeader = R"GLSL(
 layout(set=0,binding=6,std140) uniform Frame {
@@ -295,6 +298,7 @@ layout(set=0,binding=6,std140) uniform Frame {
     vec4 sphere_src_vel_dens;
     vec4 noise_settings;
     vec4 sphere_src_temp_shift;
+    vec4 cache_size, cache_center, cache_x, cache_y, cache_z, cache_offset;
 } F;
 bool near_colliders(vec3 position,float margin) {
     return F.collider_meta.x>0 && all(greaterThanEqual(position,F.collider_min.xyz-vec3(margin))) &&
@@ -1373,6 +1377,8 @@ String make_density_lighting_glsl() {
            R"GLSL(
 float eval_density_ext(vec3 p_local_m, vec3 box_size_m) {
     vec3 unit = p_local_m / box_size_m;
+    if (F.cache_size.w > 0.0)
+        unit = mat3(F.cache_x.xyz, F.cache_y.xyz, F.cache_z.xyz) * unit + F.cache_offset.xyz;
     vec3 uvw = vec3(-unit.z, unit.x, unit.y) + 0.5;
     if (any(lessThan(uvw, vec3(0.0))) || any(greaterThan(uvw, vec3(1.0)))) return 0.0;
     float raw = textureLod(scalar_samp, uvw, 0.0).r;
@@ -1395,18 +1401,22 @@ float march_scene_shadow(vec3 p_local_m, vec3 ray_dir, vec3 occ_low, vec3 occ_hi
     if (F.scene_light_meta.z == 1) {
         vec3 rate = abs(ray_dir) / cell_m;
         float voxel = 1.0 / max(max(rate.x,rate.y),max(rate.z,1e-6));
-        step_m = max(0.5 * voxel * shadow_sf, len_m / 512.0);
-        offset = voxel * float(F.scene_light_meta.w) / 65536.0;
+        step_m = max(0.5 * voxel * shadow_sf, 0.0001);
+        float diagonal = length(box_size_m);
+        if (int(diagonal / step_m) > F.light_sz.w)
+            step_m = diagonal / float(F.light_sz.w);
+        vec3 cache_cell = box_size_m / vec3(max(F.light_sz.yzx, ivec3(1)));
+        offset = length(cache_cell) * float(F.scene_light_meta.w) / 65536.0;
     }
     float optical_depth = 0.0;
-    for (int s = 0; s < 512; ++s) {
+    bool incident = F.scene_light_meta.z == 1;
+    int budget = incident ? F.light_sz.w : 512;
+    for (int s = 0; s < budget; ++s) {
         float t = offset + float(s) * step_m;
-        if (t >= len_m || optical_depth > 4.60517) break;
-        float ds = min(step_m, len_m - t);
-        // For the volume graph only the optical path is clipped. Keep the
-        // sample phase tied to the grid even on the final partial segment.
-        float spacing = F.scene_light_meta.z == 1 ? step_m : ds;
-        optical_depth += eval_density_ext(p_local_m + ray_dir * (t + spacing * 0.5), box_size_m) * ds * 100.0;
+        if (t >= len_m || optical_depth > (incident ? 16.118095 : 4.60517)) break;
+        // UE's shadow path integrates full steps, including the final sample.
+        float ds = incident ? step_m : min(step_m, len_m - t);
+        optical_depth += eval_density_ext(p_local_m + ray_dir * (t + ds * 0.5), box_size_m) * ds * 100.0;
     }
     return exp(-optical_depth);
 }
@@ -1417,20 +1427,32 @@ void main() {
     ivec3 dims = max(F.scalar_sz.xyz, ivec3(1));
     ivec3 bricks = (dims + 7) / 8;
     ivec3 brick = clamp(ivec3(((vec3(p) + 0.5) / vec3(sz)) * vec3(dims) / 8.0), ivec3(0), bricks - 1);
-    // Trilinear filtering of incident irradiance samples neighboring empty
-    // bricks. Only the legacy, density-weighted output is zero there.
+    // The occupancy texture is indexed in field space. Lighting may be
+    // evaluated over larger scene bounds, with a different origin.
     if (F.scene_light_meta.z != 1 && texelFetch(occ_samp, brick, 0).r == 0.0) {
         imageStore(light_out, p, vec4(0.0));
         return;
     }
     vec3 uvw = (vec3(p) + 0.5) / vec3(sz);
     vec3 box_size_m = max(vec3(F.extents_t1.y, F.extents_t1.z, F.extents_t1.x) * 0.01, vec3(1e-4));
+    if (F.cache_size.w > 0.0)
+        box_size_m = F.cache_size.xyz;
     vec3 p_local_m = vec3(uvw.y - 0.5, uvw.z - 0.5, 0.5 - uvw.x) * box_size_m;
+    // RenderLightingCacheWithLiveShadingCS clears empty voxels before the
+    // trilinear cache lookup in the primary raymarch.
+    if (F.scene_light_meta.z == 1 && eval_density_ext(p_local_m, box_size_m) < 1e-7) {
+        imageStore(light_out, p, vec4(0.0));
+        return;
+    }
     vec3 cell_m = box_size_m / vec3(dims.yzx);
     vec3 low = texelFetch(occ_samp, ivec3(bricks.x, 0, 0), 0).xyz * 8.0 / vec3(dims);
     vec3 high = min(vec3(1.0), texelFetch(occ_samp, ivec3(bricks.x + 1, 0, 0), 0).xyz * 8.0 / vec3(dims));
     vec3 occ_low = (vec3(low.y, low.z, 1.0 - high.x) - 0.5) * box_size_m;
     vec3 occ_high = (vec3(high.y, high.z, 1.0 - low.x) - 0.5) * box_size_m;
+    if (F.scene_light_meta.z == 1) {
+        occ_low = -0.5 * box_size_m;
+        occ_high = 0.5 * box_size_m;
+    }
 
     vec3 inscatter = F.scene_ambient.rgb;
     int count = clamp(F.scene_light_meta.x, 0, 4);
@@ -1443,7 +1465,7 @@ void main() {
             float sh = (cast_sh > 0.5) ? march_scene_shadow(p_local_m, to_light, occ_low, occ_high, box_size_m, cell_m, F.lgt1_sh_off_rng_q.w) : 1.0;
             inscatter += lcol * sh;
         } else {
-            vec3 lpos = F.scene_light_pos[i].xyz;
+            vec3 lpos = F.scene_light_pos[i].xyz - F.cache_center.xyz;
             vec3 to_voxel = p_local_m - lpos;
             float dist = length(to_voxel);
             float range_m = max(F.scene_light_dir[i].w, 1e-4);
@@ -2006,9 +2028,9 @@ String compile_gas3d(const Ref<Resource> &emitter, Dictionary &result) {
                 color_target = true;
         }
     }
-    // A renderer without a baked carrier still needs scene lighting. Keep
-    // scalar packing and the legacy density renderer independent of that decision.
-    result["incident_cache"] = volume_count == 1 && !vol_carrier;
+    // A translated density grid can retain its native volume material.
+    // Only legacy mesh carriers consume phase-weighted lighting directly.
+    result["incident_cache"] = volume_count == 1;
     result["has_color"] = gas_col;
     result["density_only"] = vol_carrier && !gas_temp && !gas_col;
     result["rt_name"] = rt_name;
@@ -2226,6 +2248,7 @@ String Gas3DExecution::allocate_grids(RenderingDevice *rd) {
         }
     }
     light_has_data = false;
+    lighting_generation = -1;
     sim_rt_img = create_img3d(rd, scalar_size, scalar_format, Color(0, 0, 0, 0));
     if (!press_img.is_valid() || !pressure_rhs.is_valid() || !light_img.is_valid() || !sim_rt_img.is_valid())
         return "Could not allocate Gas3D pressure / lighting / SimRT textures.";
@@ -2479,7 +2502,7 @@ String Gas3DExecution::step(RenderingDevice *rd, const Dictionary &frame_data, b
         req_light = Vector3i(std::max(8, (req_scalar.x + 1) / 2), std::max(8, (req_scalar.y + 1) / 2), std::max(8, (req_scalar.z + 1) / 2));
     if (incident_cache) {
         for (int axis = 0; axis < 3; ++axis)
-            req_light[axis] = std::max(1, int(std::ceil(req_scalar[axis] / lighting_divisor)));
+            req_light[axis] = std::max(1, int(req_scalar[axis] / lighting_divisor));
     }
     if (req_scalar.x >= 4 && req_scalar.y >= 4 && req_scalar.z >= 4 &&
         req_sim.x >= 4 && req_sim.y >= 4 && req_sim.z >= 4 &&
@@ -2765,6 +2788,7 @@ String Gas3DExecution::step(RenderingDevice *rd, const Dictionary &frame_data, b
     ubo.scene_light_meta[1] = -1;
     if (incident_cache) {
         const Dictionary transfer = params.get("_NB.VolumeTransfer", Dictionary());
+        ubo.light_sz[3] = std::clamp(int(dict_float(transfer, "max_steps", 256.f)), 1, 65535);
         ubo.lgt1_shadow[0] = dict_float(transfer, "ConstantExtinction", 0.f);
         ubo.lgt1_shadow[1] = dict_float(transfer, "DensityOffset", ubo.lgt1_shadow[1]);
         const float range = dict_float(transfer, "DensityRange", ubo.lgt1_shadow[2]);
@@ -3417,6 +3441,39 @@ String Gas3DExecution::step(RenderingDevice *rd, const Dictionary &frame_data, b
     static_collision_snapshot = cache_boundary ? cols : Array();
     first_tick = false;
     return "";
+}
+
+void Gas3DExecution::align_lighting(RenderingDevice *rd, const Transform3D &box, const Transform3D &field) {
+    if (!rd || !initialized || !incident_cache || sim_rt_tex.is_null() || !light_has_data ||
+        !p_density_lighting.sets[0].is_valid())
+        return;
+    const int64_t generation = sim_rt_tex->get_meta("_nb_grid_generation", -1);
+    if (generation < 0 || (generation == lighting_generation && box == lighting_box && field == lighting_field))
+        return;
+    // The component's bounds are finalized after all simulation stages. Only
+    // re-evaluate incident lighting, preserving both the scalar and color grids.
+    float domain[6][4] = {};
+    const Vector3 size = box.basis.get_scale().abs();
+    for (int i = 0; i < 3; ++i) {
+        domain[0][i] = size[i];
+        domain[1][i] = box.origin[i];
+        for (int j = 0; j < 3; ++j)
+            domain[j + 2][i] = field.basis.get_column(j)[i];
+        domain[5][i] = field.origin[i];
+    }
+    domain[0][3] = 1.0f;
+    PackedByteArray data;
+    data.resize(sizeof(domain));
+    std::memcpy(data.ptrw(), domain, sizeof(domain));
+    rd->buffer_update(frame_ubo, offsetof(Gas3DFrameUBO, cache_domain), sizeof(domain), data);
+    const int64_t list = rd->compute_list_begin();
+    rd->compute_list_bind_compute_pipeline(list, p_density_lighting.pipeline);
+    rd->compute_list_bind_uniform_set(list, p_density_lighting.sets[0], 0);
+    rd->compute_list_dispatch(list, (light_size.x + 7) / 8, (light_size.y + 3) / 4, (light_size.z + 1) / 2);
+    rd->compute_list_end();
+    lighting_generation = generation;
+    lighting_box = box;
+    lighting_field = field;
 }
 
 Dictionary Gas3DExecution::textures() const {

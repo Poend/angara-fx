@@ -84,6 +84,8 @@ class Gas3DExecution {
     int scalar_idx = 0;
     int vel_idx = 0;
     bool light_has_data = false;
+    int64_t lighting_generation = -1;
+    Transform3D lighting_box, lighting_field;
 
     struct Pass {
         RID shader;
@@ -122,6 +124,10 @@ class Gas3DExecution {
   public:
     String initialize(RenderingDevice *rd, const Dictionary &program);
     String step(RenderingDevice *rd, const Dictionary &frame_data, bool local = true);
+    bool owns_incident_cache(const Ref<Resource> &field) const {
+        return incident_cache && field.is_valid() && sim_rt_tex.ptr() == field.ptr();
+    }
+    void align_lighting(RenderingDevice *rd, const Transform3D &box, const Transform3D &field);
     Dictionary textures() const;
     bool consume_textures_dirty() { bool d = textures_dirty; textures_dirty = false; return d; }
     void clear(RenderingDevice *rd);

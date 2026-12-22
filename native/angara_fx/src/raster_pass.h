@@ -7,6 +7,7 @@
 #include <godot_cpp/classes/rd_uniform.hpp>
 #include <godot_cpp/classes/script.hpp>
 #include <godot_cpp/templates/hash_map.hpp>
+#include <godot_cpp/templates/hash_set.hpp>
 #include <mutex>
 #include <unordered_map>
 #include <utility>
@@ -18,6 +19,9 @@ class NBNativeRasterPass : public CompositorEffect {
     mutable std::mutex lock;
     mutable std::mutex gpu_lock;
     bool surface_mode = false, disposed = false;
+    // Updated during scene submission on the main thread. Multiple players
+    // can share a camera and therefore a single compositor pass.
+    HashSet<uint64_t> late_volume_owners;
     Dictionary options, dependencies, players, submissions, light_submissions, programs, gpu_programs;
     Dictionary report, view, height_fog, sort_override, lighting_config, lighting_gpu;
     Array retired;
@@ -73,6 +77,7 @@ class NBNativeRasterPass : public CompositorEffect {
   public:
     NBNativeRasterPass();
     ~NBNativeRasterPass();
+    void set_late_volume(Node *owner, bool visible);
     void initialize_pass(bool surface, const Dictionary &types, const String &copy = String(),
                          const String &apply = String());
     void set_option(const String &key, const Variant &value);

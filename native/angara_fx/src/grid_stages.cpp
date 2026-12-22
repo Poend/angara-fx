@@ -999,6 +999,17 @@ void NBNativeGridVolumes::step_gas3d(const Dictionary &frame_data) {
         callable_mp_static(&NBNativeGridVolumes::advance_gas3d).bind(Ref<NBNativeGridVolumes>(this), frame_data),
         false);
 }
+void NBNativeGridVolumes::align_lighting(Ref<NBNativeGridVolumes> job, Transform3D box, Transform3D field) {
+    job->gas3d.align_lighting(RenderingServer::get_singleton()->get_rendering_device(), box, field);
+}
+bool NBNativeGridVolumes::align_volume_cache(const Ref<Resource> &texture, const Transform3D &box,
+                                            const Transform3D &field) {
+    if (!is_gas3d || !gas3d.owns_incident_cache(texture))
+        return false;
+    render_call(callable_mp_static(&NBNativeGridVolumes::align_lighting).bind(
+        Ref<NBNativeGridVolumes>(this), box, field), false);
+    return true;
+}
 void NBNativeGridVolumes::read(Ref<NBNativeGridVolumes> job, Dictionary receipt) {
     receipt["values"] = job->is_gas3d
                             ? Dictionary()

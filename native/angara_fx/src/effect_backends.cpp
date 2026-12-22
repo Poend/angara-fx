@@ -116,7 +116,9 @@ Dictionary collect_fluid_scene_lights(Node3D *player, const Dictionary &plan) {
                         const double lux = l3->get("light_intensity_lux");
                         ld["col"] = lcol * float(std::isfinite(lux) && lux > 0.0 ? lux / 3.141592653589793 : 0.0);
                     }
-                    ld["vol_shadow"] = bool(l3->get_meta("volumetric_shadow", incident ? bool(l3->get("shadow_enabled")) : true));
+                    // UE's directional light defaults to casting volumetric shadows
+                    // independently of its surface shadow map.
+                    ld["vol_shadow"] = bool(l3->get_meta("volumetric_shadow", true));
                     cands.push_back({0, 0.0f, ld});
                 } else if (is_spot) {
                     float range_m = float(double(l3->get("spot_range")));
@@ -2224,6 +2226,9 @@ void NBNativeEffectController::run_gpu(Node *player, Dictionary emitter, double 
                     if (materials.is_empty()) continue;
                     Ref<ShaderMaterial> mat = materials[0];
                     if (mat.is_null() || !mat->has_meta("_nb_grid_box")) continue;
+                    const Variant budget = mat->get_shader_parameter("nb_volume_max_steps");
+                    if (budget.get_type() == Variant::INT)
+                        transfer["max_steps"] = budget;
                     const Dictionary program = mat->get_meta("angara_fx_material_program", Dictionary());
                     for (const Variant &binding : Array(program.get("bindings", Array()))) {
                         const Dictionary row = binding;

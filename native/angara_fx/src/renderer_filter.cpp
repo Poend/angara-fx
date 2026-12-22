@@ -66,9 +66,7 @@ Dictionary NBNativeRendererFilter::configuration(const Ref<Resource> &r, const D
     TypedArray<String> errors;
     c["errors"] = errors;
     c["enabled_name"] = binding_reference(r, "RendererEnabled", "RendererEnabledBinding", "None");
-    c["static_disabled"] =
-        (r.is_valid() && r->has_meta("source_compiled_static_enabled") &&
-         !bool(r->get_meta("source_compiled_static_enabled")));
+    c["static_disabled"] = static_disabled(r);
     c["tag_name"] = "None";
     c["tag"] = 0;
     c["particle_tag"] = false;

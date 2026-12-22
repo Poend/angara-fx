@@ -44,7 +44,7 @@ func run_case(rd: RenderingDevice, gpu: bool, slot: int) -> void:
 			particles.encode_float(address + (stride - 1) * 16 + lane * 4, COLORS[n][lane])
 	# Gas3DFrameUBO and the three raster regions use the runtime std140 layout.
 	var data := PackedByteArray()
-	data.resize(135 * 16)
+	data.resize(141 * 16) # Includes six vec4s for the scene-bound lighting cache.
 	data.encode_float(4, 1.0)
 	data.encode_float(8, 1.0)
 	data.encode_float(18 * 16 + 8, 2.0)

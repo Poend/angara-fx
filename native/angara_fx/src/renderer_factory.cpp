@@ -927,6 +927,11 @@ Dictionary NBNativeRendererGeometry::create_renderer(Node3D *host, const Ref<Res
             for (const Variant &key : selected_uniforms.keys())
                 mat->set_shader_parameter(String(key), selected_uniforms[key]);
             mat->set_meta("_nb_grid_box", true);
+            // UE composites its heterogeneous volume buffer as a separate
+            // pass on either side of translucency, independently of draw rank.
+            const int64_t composition = volume_sampling.get("composition", 1);
+            mat->set_meta("_nb_volume_after_translucency", composition == 1);
+            mat->set_render_priority(composition == 1 ? 127 : -128);
             if (!volume_sampling.is_empty()) {
                 mat->set_shader_parameter("nb_volume_max_steps", int64_t(volume_sampling.get("max_steps", 256)));
                 mat->set_shader_parameter("nb_volume_max_trace_cm", double(volume_sampling.get("max_trace_cm", 30000.0)));

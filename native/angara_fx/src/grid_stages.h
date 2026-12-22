@@ -62,6 +62,7 @@ class NBNativeGridVolumes : public RefCounted {
     static void prepare(Ref<NBNativeGridVolumes> job, Dictionary program, Dictionary receipt);
     static void advance(Ref<NBNativeGridVolumes> job, Array parameters);
     static void advance_gas3d(Ref<NBNativeGridVolumes> job, Dictionary frame_data);
+    static void align_lighting(Ref<NBNativeGridVolumes> job, Transform3D box, Transform3D field);
     static void read(Ref<NBNativeGridVolumes> job, Dictionary receipt);
     static void release(Ref<NBNativeGridVolumes> job);
 
@@ -72,6 +73,7 @@ class NBNativeGridVolumes : public RefCounted {
     String initialize(const Dictionary &program, Dictionary &textures);
     void step(const Array &parameters);
     void step_gas3d(const Dictionary &frame_data);
+    bool align_volume_cache(const Ref<Resource> &texture, const Transform3D &box, const Transform3D &field);
     bool consume_gas3d_textures_dirty() { return is_gas3d && gas3d.consume_textures_dirty(); }
     Dictionary get_gas3d_textures() const { return is_gas3d ? gas3d.textures() : Dictionary(); }
     Dictionary snapshot();

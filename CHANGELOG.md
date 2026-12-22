@@ -2,6 +2,12 @@
 
 This file records user-visible changes to the Angara FX core. Planned work lives in the [roadmap](ROADMAP.md).
 
+## 0.2.104
+
+- Keep the material's component transform separate from the raymarch box, and render live gas volumes alongside the ordered translucent particle pass.
+- Respect the effective volume composition policy and exclude compiled-out auxiliary materials from the ordered particle shader. Use programmable emitter bounds and directional volumetric shadow settings for the live volume pass.
+- Use the imported volume graph, pivot and lighting policy for compatible stock density grids. Follow authored source motion, emission and material controls independently of effect names.
+
 ## 0.2.103
 
 - Preserve the independent fluid source RGBA attribute for particles transferred to paired Gas3D grids. Keep color-only writers and apply the Niagara particle reader's default for a missing GPU color attribute.

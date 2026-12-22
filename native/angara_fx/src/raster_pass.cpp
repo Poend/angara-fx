@@ -236,8 +236,23 @@ void NBNativeRasterPass::dispose_gpu() {
     if (rd)
         release_gpu(rd);
 }
+void NBNativeRasterPass::set_late_volume(Node *owner, bool visible) {
+    if (!surface_mode || !owner)
+        return;
+    const bool before = !late_volume_owners.is_empty();
+    if (visible)
+        late_volume_owners.insert(owner->get_instance_id());
+    else
+        late_volume_owners.erase(owner->get_instance_id());
+    // A material priority cannot sort a transparent proxy against a post
+    // compositor. Draw the sorted particle surfaces before the proxy instead.
+    const bool after = !late_volume_owners.is_empty();
+    if (before != after)
+        set_effect_callback_type(after ? EFFECT_CALLBACK_TYPE_PRE_TRANSPARENT : EFFECT_CALLBACK_TYPE_POST_TRANSPARENT);
+}
 void NBNativeRasterPass::_render_callback(int32_t type, RenderData *data) {
-    if (type == EFFECT_CALLBACK_TYPE_POST_TRANSPARENT && data) {
+    if (data && (type == EFFECT_CALLBACK_TYPE_POST_TRANSPARENT ||
+                 (surface_mode && type == EFFECT_CALLBACK_TYPE_PRE_TRANSPARENT))) {
         std::lock_guard<std::mutex> guard(gpu_lock);
         render_frame(data);
     }

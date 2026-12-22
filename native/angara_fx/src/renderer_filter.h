@@ -9,6 +9,10 @@ class NBNativeRendererFilter : public RefCounted {
 
   public:
     static bool int32(const Variant &value);
+    static bool static_disabled(const Ref<Resource> &r) {
+        return r.is_valid() && r->has_meta("source_compiled_static_enabled") &&
+               r->get_meta("source_compiled_static_enabled") == Variant(false);
+    }
     static String binding_reference(const Ref<Resource> &renderer, const String &key, const String &property,
                                     const String &fallback);
     static bool host_binding(const Ref<Resource> &renderer, const String &key, const String &property,
