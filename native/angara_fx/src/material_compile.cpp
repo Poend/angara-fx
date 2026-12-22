@@ -696,6 +696,77 @@ Dictionary Context::run() {
                     "}\n");
         }
     }
+    if (bool(properties.get("scene_receiver_occlusion", false)) && domain == "MD_Surface" &&
+        (blend == "BLEND_Opaque" || blend == "BLEND_Masked") && shading == "MSM_DefaultLit") {
+        // UE initializes SurfaceShadow from the screen-space occlusion buffer.
+        // A light with a shadow map replaces that value with its own shadow terms.
+        declarations.append("uniform sampler2D nb_receiver_ao : hint_default_white, filter_nearest, repeat_disable;");
+        declarations.append("uniform vec3 nb_unshadowed_directions[8];");
+        declarations.append("varying float nb_receiver_visibility;");
+        outputs.append("nb_receiver_visibility = textureLod(nb_receiver_ao, SCREEN_UV, 0.0).r;");
+        outputs.append("EMISSION *= nb_receiver_visibility;");
+        if (light.contains("LIGHT_COLOR * ATTENUATION")) {
+            const Dictionary cvars = properties.get("source_render_cvars", Dictionary());
+            auto setting = [&](const char *name, int fallback) {
+                const Variant value = cvars.get(name, fallback);
+                if (value.get_type() == Variant::STRING) {
+                    const String text = value;
+                    return text.is_valid_int() ? int(text.to_int()) : fallback;
+                }
+                return value.get_type() == Variant::INT || value.get_type() == Variant::FLOAT ? int(value) : fallback;
+            };
+            // ShadingEnergyConservation.ush enables the energy terms for the
+            // adaptive Substrate GBuffer or a legacy project that opts in.
+            const bool adaptive = setting("r.Substrate", 0) && setting("r.Substrate.ProjectGBufferFormat", 1) > 0;
+            const bool energy = adaptive || setting("r.Material.EnergyConservation", 0) > 0;
+            if (!energy || !setting("r.Shading.EnergyPreservation", 1))
+                light = light.replace(" * nb_diff_preserve;", ";");
+            if (!energy || !setting("r.Shading.EnergyConservation", 1))
+                light = light.replace("* nb_f * nb_ec *", "* nb_f *");
+            const int format = setting("r.GBufferFormat", 1);
+            String inputs;
+            if (!adaptive && format < 5) {
+                // Godot applies decals before light() and multiplies DIFFUSE_LIGHT
+                // by ALBEDO afterwards. Preserve that split for the packed sRGB8
+                // base color and UNORM8 material properties.
+                light = light.replace("ALBEDO", "nb_gbuffer_rgb")
+                             .replace("ROUGHNESS", "nb_gbuffer_roughness")
+                             .replace("METALLIC", "nb_gbuffer_metallic")
+                             .replace("clamp(nb_mat_specular, 0.0, 1.0)", "roundEven(clamp(nb_mat_specular, 0.0, 1.0) * 255.0) / 255.0")
+                             .replace("DIFFUSE_LIGHT +=", "DIFFUSE_LIGHT += (nb_gbuffer_rgb / max(ALBEDO, vec3(1e-6))) *");
+                inputs += R"NB(
+    vec3 nb_source = clamp(ALBEDO, vec3(0.0), vec3(1.0));
+    vec3 nb_enc = mix(nb_source * 12.92, 1.055 * pow(nb_source, vec3(1.0 / 2.4)) - 0.055, greaterThan(nb_source, vec3(0.0031308)));
+    vec3 nb_quant = roundEven(nb_enc * 255.0) / 255.0;
+    vec3 nb_gbuffer_rgb = mix(nb_quant / 12.92, pow((nb_quant + 0.055) / 1.055, vec3(2.4)), greaterThan(nb_quant, vec3(0.04045)));
+    float nb_gbuffer_roughness = roundEven(clamp(ROUGHNESS, 0.0, 1.0) * 255.0) / 255.0;
+    float nb_gbuffer_metallic = roundEven(clamp(METALLIC, 0.0, 1.0) * 255.0) / 255.0;
+)NB";
+                if (format != 3) {
+                    light = light.replace("dot(NORMAL,", "dot(nb_surface_normal,");
+                    inputs += String("    const float nb_normal_max = ") + (format == 0 ? "255.0;" : "1023.0;") + R"NB(
+    vec3 nb_nw = mat3(INV_VIEW_MATRIX) * NORMAL;
+    vec3 nb_nue = vec3(-nb_nw.z, nb_nw.x, nb_nw.y);
+    vec3 nb_npacked = roundEven(clamp(nb_nue * 0.5 + 0.5, vec3(0.0), vec3(1.0)) * nb_normal_max) / nb_normal_max;
+    vec3 nb_nd = nb_npacked * 2.0 - 1.0;
+    vec3 nb_surface_normal = normalize(transpose(mat3(INV_VIEW_MATRIX)) * vec3(nb_nd.y, nb_nd.z, -nb_nd.x));
+)NB";
+                }
+            }
+            light = light.replace("LIGHT_COLOR * ATTENUATION", "LIGHT_COLOR * ATTENUATION * nb_direct_visibility")
+                         .replace("void light() {", String("void light() {") + inputs + R"NB(
+    float nb_direct_visibility = 1.0;
+    if (LIGHT_IS_DIRECTIONAL) {
+        vec3 nb_light_dir = mat3(INV_VIEW_MATRIX) * LIGHT;
+        for (int i = 0; i < 8; ++i) {
+            if (dot(nb_unshadowed_directions[i], nb_light_dir) > 0.99999) {
+                nb_direct_visibility = nb_receiver_visibility;
+                break;
+            }
+        }
+    })NB");
+        }
+    }
     if (features.has("scene_color_direct"))
         declarations.append("const bool nb_scene_color_direct = true;");
     if (features.has("scene_world_normal")) {

@@ -1,0 +1,97 @@
+@tool
+extends MeshInstance3D
+## Bind imported receiver surfaces to the active view and its directional lights.
+const MaskedOcclusion = preload("masked_occlusion.gd")
+const MAX_DIRECTIONS := 8
+var _materials: Array[ShaderMaterial] = []
+var _directions := PackedVector3Array()
+var _lights: Array[Node] = []
+var _lights_dirty := true
+var _texture: Texture2D
+
+static func camera_texture(view: Viewport) -> Texture2D:
+	if not view or RenderingServer.get_current_rendering_method() != "forward_plus":
+		return null
+	var camera := view.get_camera_3d()
+	if not camera or not camera.compositor or camera.projection != Camera3D.PROJECTION_PERSPECTIVE:
+		return null
+	var effects := camera.compositor.compositor_effects
+	for pass_effect in effects:
+		if pass_effect is MaskedOcclusion:
+			return pass_effect.texture if pass_effect.enabled else null
+	var size := Vector2i(view.get_visible_rect().size)
+	if size.x <= 0 or size.y <= 0:
+		return null
+	var ao := MaskedOcclusion.new()
+	ao.initialize_target(size)
+	effects.append(ao)
+	camera.compositor.compositor_effects = effects
+	return ao.texture
+
+func _enter_tree() -> void:
+	set_process(false)
+	if not mesh:
+		return
+	for index in mesh.get_surface_count():
+		var material := get_active_material(index) as ShaderMaterial
+		if not material or not material.shader or not material.shader.code.contains("uniform sampler2D nb_receiver_ao "):
+			continue
+		# Geometry and its sealed source material may be shared across viewports.
+		if get_surface_override_material(index) == null and not material_override:
+			material = material.duplicate(false) as ShaderMaterial
+			set_surface_override_material(index, material)
+		if not _materials.has(material):
+			_materials.append(material)
+	if _materials.is_empty():
+		return
+	get_tree().node_added.connect(_light_changed)
+	get_tree().node_removed.connect(_light_changed)
+	_lights_dirty = true
+	set_process(true)
+	_process(0.0)
+
+func _exit_tree() -> void:
+	if _materials.is_empty():
+		return
+	get_tree().node_added.disconnect(_light_changed)
+	get_tree().node_removed.disconnect(_light_changed)
+	for material in _materials:
+		material.set_shader_parameter("nb_receiver_ao", null)
+	_materials.clear()
+	_lights.clear()
+	_directions.clear()
+	_texture = null
+
+func _light_changed(node: Node) -> void:
+	if node is DirectionalLight3D:
+		_lights_dirty = true
+
+func _process(_delta: float) -> void:
+	var view := get_viewport()
+	var texture := camera_texture(view)
+	if texture != _texture:
+		_texture = texture
+		for material in _materials:
+			material.set_shader_parameter("nb_receiver_ao", texture)
+	if _lights_dirty:
+		_lights = view.find_children("*", "DirectionalLight3D", true, false)
+		_lights_dirty = false
+	var directions := PackedVector3Array()
+	directions.resize(MAX_DIRECTIONS)
+	var count := 0
+	for node in _lights:
+		if not is_instance_valid(node):
+			continue
+		var light := node as DirectionalLight3D
+		if light.shadow_enabled or not light.is_visible_in_tree() or light.get_world_3d() != get_world_3d():
+			continue
+		if (light.light_cull_mask & layers) == 0:
+			continue
+		directions[count] = light.global_basis.z.normalized()
+		count += 1
+		if count == MAX_DIRECTIONS:
+			break
+	if directions != _directions:
+		_directions = directions
+		for material in _materials:
+			material.set_shader_parameter("nb_unshadowed_directions", directions)

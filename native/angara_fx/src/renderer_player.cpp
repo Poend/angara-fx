@@ -183,6 +183,7 @@ Ref<Texture2D> decal_opacity_variant(Dictionary renderer, const Ref<Texture2D> &
 Dictionary decal_deferred_variant(Dictionary renderer, const Ref<Texture2D> &albedo,
                                   const Ref<Texture2D> &emission, const Ref<Texture2D> &mask,
                                   const Ref<Texture2D> &distortion, const Dictionary &recipe,
+                                  const nbdecal::CompiledGraph &cg_graph,
                                   const Color &particle_color, double fade, double time,
                                   const Vector3 &decal_pos_ue = Vector3(),
                                   const Vector3 &decal_size_ue = Vector3(100, 100, 100),
@@ -201,8 +202,6 @@ Dictionary decal_deferred_variant(Dictionary renderer, const Ref<Texture2D> &alb
         const int texture_size = std::clamp(
             recipe.has("texture_size") ? int(recipe["texture_size"]) : target_texture_size, 32, 192);
 
-        nbdecal::CompiledGraph cg_graph;
-        cg_graph.build(recipe, live_params);
         const bool surface_dependent = cg_graph.uses_receiver_surface;
         const bool has_explicit_plane = receiver_plane.has("origin") && receiver_plane.has("normal");
         const Vector3 proj_dir_godot = -projector_world_godot.basis.get_column(1).normalized();
@@ -269,6 +268,8 @@ Dictionary decal_deferred_variant(Dictionary renderer, const Ref<Texture2D> &alb
                   String::num_int64(sy_b) + ":" + String::num_int64(sz_b);
             if (!live_params.is_empty())
                 key += ":" + Variant(live_params).stringify().sha256_text().left(16);
+            if (!cg_graph.texture_signature.is_empty())
+                key += ":T:" + cg_graph.texture_signature;
             if (surface_dependent) {
                 const Vector3 &po = projector_world_godot.origin;
                 const Vector3 bx = projector_world_godot.basis.get_column(0);
@@ -375,6 +376,13 @@ Dictionary decal_deferred_variant(Dictionary renderer, const Ref<Texture2D> &alb
         const int n_px = texture_size * texture_size;
         std::vector<float> base_buf(size_t(n_px) * 4, 0.0f);
         std::vector<float> emis_buf(size_t(n_px) * 4, 0.0f);
+        PackedByteArray orm_bytes;
+        uint8_t *orm_out = nullptr;
+        if (cg_graph.pin_roughness.node >= 0 || cg_graph.pin_metallic.node >= 0) {
+            orm_bytes.resize(n_px * 4);
+            orm_bytes.fill(0);
+            orm_out = orm_bytes.ptrw();
+        }
         float peak_emis = 0.0f;
         Dictionary sample_trace;
         bool has_active_trace = false;
@@ -433,6 +441,15 @@ Dictionary decal_deferred_variant(Dictionary renderer, const Ref<Texture2D> &alb
                 nbdecal::Val bc = eval.eval_pin(cg_graph.pin_base, nbdecal::Val::v3(0.0f, 0.0f, 0.0f));
                 nbdecal::Val em = eval.eval_pin(cg_graph.pin_emis, nbdecal::Val::v3(0.0f, 0.0f, 0.0f));
                 size_t off = size_t(y * texture_size + x) * 4;
+                if (orm_out) {
+                    // DBuffer C carries linear material data. Godot applies
+                    // coverage using the projected albedo's alpha.
+                    auto unorm = [](float f) { return uint8_t(std::lround(std::clamp(f, 0.0f, 1.0f) * 255.0f)); };
+                    orm_out[off] = 255;
+                    orm_out[off + 1] = unorm(eval.eval_pin(cg_graph.pin_roughness, nbdecal::Val::s(0.5f)).get(0));
+                    orm_out[off + 2] = unorm(eval.eval_pin(cg_graph.pin_metallic, nbdecal::Val::s(0.0f)).get(0));
+                    orm_out[off + 3] = 255;
+                }
                 const float br = base_disabled ? 0.0f : std::max(0.0f, bc.get(0));
                 const float bg = base_disabled ? 0.0f : std::max(0.0f, bc.get(1));
                 const float bb = base_disabled ? 0.0f : std::max(0.0f, bc.get(2));
@@ -542,6 +559,10 @@ Dictionary decal_deferred_variant(Dictionary renderer, const Ref<Texture2D> &alb
         }
         Dictionary result;
         result["albedo"] = ImageTexture::create_from_image(out_albedo);
+        if (orm_out) {
+            Ref<Image> out_orm = Image::create_from_data(texture_size, texture_size, false, Image::FORMAT_RGBA8, orm_bytes);
+            result["orm"] = ImageTexture::create_from_image(out_orm);
+        }
         result["emission"] = em_tex.is_valid() ? Variant(em_tex) : Variant();
         result["emission_energy"] = em_energy;
         result["albedo_mix"] = (!base_disabled && cg_graph.pin_base.node >= 0) ? 1.0 : 0.0;
@@ -1587,6 +1608,41 @@ void NBNativeRendererGeometry::synchronize_player(Node3D *host, const Ref<Script
                 const double projection_depth = double(source->call("get_input", "ProjectionDepth", 100.0));
                 int active = 0;
                 if (visible && (albedo.is_valid() || deferred_v2)) {
+                    Dictionary live_decal_params;
+                    nbdecal::CompiledGraph decal_graph;
+                    if (deferred_v2 && !draw_particles.is_empty()) {
+                        const Dictionary mp_cfg = recipe.get("material_parameters", Dictionary());
+                        const Array ab = mp_cfg.get("attributeBindings", Array());
+                        // A VM emitter can expose only an alias into the live system dataset.
+                        // Resolve renderer attributes once per emitter, before baking projections.
+                        if (!ab.is_empty()) {
+                            const Dictionary values = renderer_host_values(emitter, instance_params, host->get("_system_variables"));
+                            for (int bi = 0; bi < ab.size(); ++bi) {
+                                const Dictionary bind = ab[bi];
+                                const String mname = bind.get("materialParameterName", "");
+                                if (mname.is_empty())
+                                    continue;
+                                const String nvar = Dictionary(bind.get("niagaraVariable", Dictionary())).get("name", "");
+                                const String rvar = Dictionary(bind.get("resolvedNiagaraVariable", Dictionary())).get("name", "");
+                                Variant v;
+                                if (!nvar.is_empty() && values.has(nvar))
+                                    v = values[nvar];
+                                else if (!rvar.is_empty() && values.has(rvar))
+                                    v = values[rvar];
+                                if (v.get_type() != Variant::NIL)
+                                    live_decal_params[mname] = v;
+                            }
+                        }
+                        if (String(recipe.get("type", "")) == "deferred_decal_graph") {
+                            const Ref<Material> material = source->get("material");
+                            Ref<Resource> graph;
+                            if (material.is_valid() && material->has_meta("angara_fx_material_program")) {
+                                const Dictionary program = material->get_meta("angara_fx_material_program");
+                                graph = program.get("graph", Variant());
+                            }
+                            decal_graph.build(recipe, live_decal_params, host->get_meta("_nb_verified_residency", Dictionary()), graph);
+                        }
+                    }
                     for (int64_t i = 0; i < draw_particles.size() && active < max_decals; ++i) {
                         const Dictionary particle = draw_particles[i];
                         auto value = [&](const String &name, const Variant &fallback = Variant()) {
@@ -1642,30 +1698,10 @@ void NBNativeRendererGeometry::synchronize_player(Node3D *host, const Ref<Script
                         const Color color = NBNativeValues::color(value(bindings.color, particle.get("color", Color(1, 1, 1, 1))));
                         Ref<Texture2D> projection = albedo;
                         Ref<Texture2D> out_emission = emission_tex;
+                        Ref<Texture2D> out_orm = orm;
                         double out_emission_energy = default_emission_energy;
                         Color modulation = color;
                         if (deferred_v2) {
-                            Dictionary live_decal_params;
-                            Dictionary mp_cfg = recipe.get("material_parameters", Dictionary());
-                            Array ab = mp_cfg.get("attributeBindings", Array());
-                            Dictionary em_vars = emitter.get("variables", Dictionary());
-                            Dictionary em_cache = emitter.get("variable_cache", Dictionary());
-                            for (int bi = 0; bi < ab.size(); ++bi) {
-                                Dictionary bind = ab[bi];
-                                String mname = bind.get("materialParameterName", "");
-                                if (mname.is_empty()) continue;
-                                String nvar = Dictionary(bind.get("niagaraVariable", Dictionary())).get("name", "");
-                                String rvar = Dictionary(bind.get("resolvedNiagaraVariable", Dictionary())).get("name", "");
-                                Variant v;
-                                if (!nvar.is_empty() && instance_params.has(nvar)) v = instance_params[nvar];
-                                else if (!rvar.is_empty() && instance_params.has(rvar)) v = instance_params[rvar];
-                                else if (!nvar.is_empty() && em_cache.has(nvar)) v = em_cache[nvar];
-                                else if (!rvar.is_empty() && em_cache.has(rvar)) v = em_cache[rvar];
-                                else if (!nvar.is_empty() && em_vars.has(nvar)) v = em_vars[nvar];
-                                else if (!rvar.is_empty() && em_vars.has(rvar)) v = em_vars[rvar];
-                                if (v.get_type() != Variant::NIL)
-                                    live_decal_params[mname] = v;
-                            }
                             const Transform3D proj_world(space.basis * basis,
                                                          space.xform(NBNativeValues::unreal_to_godot(position)));
                             const Vector3 proj_sz(std::max(0.01f, size.x), std::max(0.01f, size.y), std::max(0.01f, size.z));
@@ -1697,12 +1733,14 @@ void NBNativeRendererGeometry::synchronize_player(Node3D *host, const Ref<Script
                                 has_cam ? -camera->get_global_transform().basis.get_column(2).normalized()
                                         : Vector3(0, 0, -1);
                             Dictionary baked = decal_deferred_variant(renderer, albedo, emission_tex, mask, noise,
-                                                                      recipe, color, fade, sim_time,
+                                                                      recipe, decal_graph, color, fade, sim_time,
                                                                       position, ue_size, live_decal_params,
                                                                       proj_world, proj_sz, target_res, recv_plane,
                                                                       phys_space, phys_mask, has_cam, cam_pos, cam_fwd);
                             projection = baked.get("albedo", albedo);
                             out_emission = baked.get("emission", Variant());
+                            if (out_orm.is_null())
+                                out_orm = baked.get("orm", Variant());
                             out_emission_energy = double(baked.get("emission_energy", default_emission_energy));
                             decal->set("albedo_mix", double(baked.get("albedo_mix", 1.0)));
                             const bool fade_baked = bool(baked.get("fade_baked", true));
@@ -1722,7 +1760,7 @@ void NBNativeRendererGeometry::synchronize_player(Node3D *host, const Ref<Script
                         decal->set("modulate", modulation);
                         decal->set("texture_albedo", projection);
                         decal->set("texture_normal", normal);
-                        decal->set("texture_orm", orm);
+                        decal->set("texture_orm", out_orm);
                         decal->set("texture_emission", out_emission);
                         decal->set("emission_energy", out_emission_energy);
                         // Match UE5 hard projector box bounds (disable Godot's default 0.3 vertical box fade

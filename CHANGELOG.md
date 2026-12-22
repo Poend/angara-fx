@@ -2,6 +2,14 @@
 
 This file records user-visible changes to the Angara FX core. Planned work lives in the [roadmap](ROADMAP.md).
 
+## 0.2.102
+
+- Resolve live decal material parameters from the Niagara system dataset, emitter aliases, and per-instance inputs. Keep four-component vector values in the projected material.
+- Evaluate the first verified resident texture mip in deferred decal graphs and refresh cached projectors when the bound view changes.
+- Match the signed UV rotation of Unreal's CustomRotator material function for projected decals.
+- Project decal roughness and metallic inputs. Light scene receivers with the source GBuffer precision and material energy settings.
+- Apply camera occlusion to imported opaque and masked scene receivers, including direct light from unshadowed directional lights on Forward+.
+
 ## 0.2.101
 
 - Keep each mesh surface's extra UV texture and original vertex indices when batching particles. Vertex animation textures now follow the same mesh coordinates in direct and composite draws.

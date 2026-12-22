@@ -2,6 +2,7 @@
 
 #include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/classes/image_texture.hpp>
+#include <godot_cpp/classes/resource.hpp>
 #include <godot_cpp/classes/texture2d.hpp>
 #include <godot_cpp/core/math.hpp>
 #include <godot_cpp/variant/color.hpp>
@@ -9,11 +10,14 @@
 #include <godot_cpp/variant/string.hpp>
 #include <godot_cpp/variant/vector2.hpp>
 #include <godot_cpp/variant/vector3.hpp>
+#include <godot_cpp/variant/vector4.hpp>
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -165,9 +169,11 @@ struct CompiledOp {
 struct CompiledGraph {
     std::vector<CompiledOp> ops;
     std::vector<std::shared_ptr<CachedImage>> images;
+    String texture_signature;
     std::unordered_map<std::string, int> name_to_idx;
     std::unordered_map<std::string, int> tex_to_idx;
     PinRef pin_base, pin_opac, pin_emis;
+    PinRef pin_roughness, pin_metallic;
     Dictionary blend_by_output;
     float coverage_cutoff = 1e-4f;
     bool flip_u = false;
@@ -215,7 +221,64 @@ struct CompiledGraph {
         return PinRef();
     }
 
-    void build(const Dictionary &recipe, const Dictionary &live_params) {
+    static int resident_level(const Ref<Texture2D> &texture, const Dictionary &info, const Dictionary &records) {
+        const String path = info.get("source_path", "");
+        if (path.is_empty() || records.get(path, Variant()).get_type() != Variant::DICTIONARY)
+            return 0;
+        const Dictionary row = records[path];
+        const String package = info.get("package_sha256", "");
+        const int first = int(info.get("first_source_mip", 0));
+        const int count = int(info.get("mip_count", 0));
+        const int resident = int(row.get("first_resident_asset_mip", -1));
+        if (!bool(row.get("verified", false)) || !bool(row.get("resource_state_valid", false)) ||
+            row.get("texture_path", "") != Variant(path) || package.length() != 64 ||
+            row.get("source_package_sha256", "") != Variant(package) ||
+            first < 0 || first >= 31 || resident <= first || resident >= 31 ||
+            count < 1 || count > 31 || int(row.get("asset_mips", -1)) != first + count)
+            return 0;
+        const int level = resident - first;
+        if (level >= count || int(row.get("resident_mips", 0)) != count - level ||
+            int(row.get("first_view_size_x", 0)) != std::max(1, texture->get_width() >> level) ||
+            int(row.get("first_view_size_y", 0)) != std::max(1, texture->get_height() >> level))
+            return 0;
+        return level;
+    }
+
+    // Earlier projection recipes saved only color and opacity. A direct scalar
+    // input is still recoverable from the matching imported material graph.
+    PinRef legacy_scalar(const Ref<Resource> &graph, const String &channel, const Dictionary &scalars) {
+        const Dictionary outputs = graph->get("outputs");
+        const Dictionary pin = outputs.get(channel, Dictionary());
+        const String source = pin.get("source", "");
+        if (source.is_empty() || bool(pin.get("use_constant", false)))
+            return {};
+        const Array nodes = graph->get("nodes");
+        for (int i = 0; i < nodes.size(); ++i) {
+            const Dictionary node = nodes[i];
+            if (String(node.get("id", "")) != source)
+                continue;
+            const String op = node.get("op", "");
+            const Dictionary props = node.get("properties", Dictionary());
+            Variant value;
+            if (op == "Constant")
+                value = props.get("R", Variant());
+            else if (op == "ScalarParameter")
+                value = scalars.get(props.get("ParameterName", ""), props.get("DefaultValue", Variant()));
+            if (value.get_type() != Variant::FLOAT && value.get_type() != Variant::INT)
+                break;
+            CompiledOp constant;
+            constant.cval = Val::s(float(double(value)));
+            PinRef result;
+            result.node = int(ops.size());
+            ops.push_back(constant);
+            texture_signature += ":" + channel + ":" + String::num(double(value), 9);
+            return result;
+        }
+        return {};
+    }
+
+    void build(const Dictionary &recipe, const Dictionary &live_params, const Dictionary &records,
+               const Ref<Resource> &material_graph) {
         Dictionary nodes = recipe.get("nodes", Dictionary());
         Dictionary params = recipe.get("parameters", Dictionary());
         Dictionary scalars = Dictionary(params.get("scalar", Dictionary())).duplicate(false);
@@ -232,7 +295,8 @@ struct CompiledGraph {
                 vectors[lk] = lv;
         }
         static std::mutex s_img_cache_mu;
-        static std::unordered_map<uint64_t, std::shared_ptr<CachedImage>> s_img_cache;
+        using ImageKey = std::tuple<uint64_t, int, AddrMode, AddrMode, int>;
+        static std::map<ImageKey, std::shared_ptr<CachedImage>> s_img_cache;
         static const float *srgb_lut = []() {
             static float lut[256];
             for (int i = 0; i < 256; ++i)
@@ -254,7 +318,10 @@ struct CompiledGraph {
                                     : Dictionary();
             const AddrMode ax = parse_addr_mode(String(sstate.get("address_x", prov.get("address_x", "TA_Wrap"))));
             const AddrMode ay = parse_addr_mode(String(sstate.get("address_y", prov.get("address_y", "TA_Wrap"))));
-            const uint64_t cache_key = (uint64_t(t2d->get_instance_id()) << 4) | (uint64_t(ax) << 2) | uint64_t(ay);
+            int level = resident_level(t2d, prov, records);
+            const int srgb = sstate.has("srgb") ? int(bool(sstate["srgb"])) :
+                             prov.has("srgb") ? int(bool(prov["srgb"])) : -1;
+            ImageKey cache_key(t2d->get_instance_id(), level, ax, ay, srgb);
             std::shared_ptr<CachedImage> cached;
             {
                 std::lock_guard<std::mutex> lk(s_img_cache_mu);
@@ -265,16 +332,29 @@ struct CompiledGraph {
             if (!cached) {
                 Ref<Image> img = t2d->get_image();
                 if (img.is_null() || img->is_empty()) continue;
+                // A projector evaluates its first resident mip on the CPU. Verify the
+                // image as well as the profile before indexing its compressed payload.
+                if (level > 0) {
+                    if (1 + img->get_mipmap_count() != int(prov.get("mip_count", 0))) {
+                        level = 0;
+                        std::get<1>(cache_key) = 0;
+                    } else {
+                        const PackedByteArray bytes = img->get_data();
+                        const int64_t end = level == img->get_mipmap_count() ? bytes.size() : img->get_mipmap_offset(level + 1);
+                        img = Image::create_from_data(std::max(1, img->get_width() >> level),
+                            std::max(1, img->get_height() >> level), false, img->get_format(),
+                            bytes.slice(img->get_mipmap_offset(level), end));
+                        if (img.is_null() || img->is_empty()) continue;
+                    }
+                }
                 if (img->is_compressed() && img->decompress() != OK) continue;
                 auto ci = std::make_shared<CachedImage>();
                 ci->w = img->get_width();
                 ci->h = img->get_height();
                 ci->addr_x = ax;
                 ci->addr_y = ay;
-                if (sstate.has("srgb"))
-                    ci->default_srgb = bool(sstate["srgb"]);
-                else if (prov.has("srgb"))
-                    ci->default_srgb = bool(prov["srgb"]);
+                if (srgb >= 0)
+                    ci->default_srgb = srgb != 0;
                 else
                     ci->default_srgb = (img->get_format() == Image::FORMAT_RGBA8 || img->get_format() == Image::FORMAT_RGB8);
                 const size_t n_px = size_t(ci->w) * size_t(ci->h);
@@ -320,9 +400,14 @@ struct CompiledGraph {
                 }
                 cached = std::move(ci);
             }
+            texture_signature += tk + ":" + String::num_int64(t2d->get_instance_id()) + ":" +
+                String::num_int64(level) + ":" + String::num_int64(ax) + ":" + String::num_int64(ay) +
+                ":" + String::num_int64(srgb) + ";";
             tex_to_idx[std::string(tk.utf8().get_data())] = int(images.size());
             images.push_back(std::move(cached));
         }
+        if (!texture_signature.is_empty())
+            texture_signature = texture_signature.sha256_text();
 
         Array nkeys = nodes.keys();
         ops.resize(nkeys.size());
@@ -372,6 +457,9 @@ struct CompiledGraph {
                                   a.size() > 3 ? float(double(a[3])) : 1.0f);
                     } else if (vv.get_type() == Variant::COLOR) {
                         c = Color(vv);
+                    } else if (vv.get_type() == Variant::VECTOR4) {
+                        const Vector4 v = vv;
+                        c = Color(v.x, v.y, v.z, v.w);
                     }
                 } else if (props.has("DefaultValue") && props["DefaultValue"].get_type() == Variant::DICTIONARY) {
                     Dictionary d = props["DefaultValue"];
@@ -736,6 +824,16 @@ struct CompiledGraph {
         pin_base = compile_pin(outputs.get("MP_BaseColor", Dictionary()));
         pin_opac = compile_pin(outputs.get("MP_Opacity", Dictionary()));
         pin_emis = compile_pin(outputs.get("MP_EmissiveColor", Dictionary()));
+        pin_roughness = compile_pin(outputs.get("MP_Roughness", Dictionary()));
+        pin_metallic = compile_pin(outputs.get("MP_Metallic", Dictionary()));
+        const String material_path = recipe.get("source_material", "");
+        if (material_graph.is_valid() && !material_path.is_empty() &&
+            String(material_graph->get("source_material")) == material_path) {
+            if (!outputs.has("MP_Roughness"))
+                pin_roughness = legacy_scalar(material_graph, "Roughness", scalars);
+            if (!outputs.has("MP_Metallic"))
+                pin_metallic = legacy_scalar(material_graph, "Metallic", scalars);
+        }
         if (recipe.get("blend_by_output", Variant()).get_type() == Variant::DICTIONARY)
             blend_by_output = Dictionary(recipe["blend_by_output"]);
         if (recipe.has("coverage_cutoff"))
@@ -1164,7 +1262,8 @@ struct CompiledGraph {
                     Val uv = eval_pin(op.in[0], Val::v2(u, v));
                     Val ctr = eval_pin(op.in[1], Val::v2(0.5f, 0.5f));
                     Val ang = eval_pin(op.in[2], Val::s(0.0f));
-                    float rad = -6.28318530718f * ang.get(0);
+                    // CustomRotator returns the rotated UV, before texture sampling.
+                    const float rad = 6.28318530718f * ang.get(0);
                     float cs = std::cos(rad), sn = std::sin(rad);
                     float dx = uv.get(0) - ctr.get(0), dy = uv.get(1) - ctr.get(1);
                     r = Val::v2(dx * cs - dy * sn + ctr.get(0), dx * sn + dy * cs + ctr.get(1));

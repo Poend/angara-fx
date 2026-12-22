@@ -1817,21 +1817,9 @@ func _mesh_particle_transform(entry: Resource, particle: Dictionary, local_space
 func _sorted_particles(particles: Array, renderer: Resource, camera: Camera3D, space_transform: Transform3D) -> Array:
 	return NBNativeRendererGeometry.sorted_particles(particles,renderer,camera,space_transform)
 
-const MaskedOcclusion = preload("masked_occlusion.gd")
+const SceneReceiver = preload("scene_receiver.gd")
 
 func _bind_masked_occlusion(material: ShaderMaterial) -> void:
-	if not is_inside_tree() or RenderingServer.get_current_rendering_method() != "forward_plus":
+	if not is_inside_tree():
 		return
-	var camera := get_viewport().get_camera_3d()
-	if not camera or not camera.compositor:
-		return
-	var effects := camera.compositor.compositor_effects
-	for pass_effect in effects:
-		if pass_effect is MaskedOcclusion:
-			material.set_shader_parameter("nb_base_ao", pass_effect.texture)
-			return
-	var ao := MaskedOcclusion.new()
-	ao.initialize_target(Vector2i(get_viewport().get_visible_rect().size))
-	effects.append(ao)
-	camera.compositor.compositor_effects = effects
-	material.set_shader_parameter("nb_base_ao",ao.texture)
+	material.set_shader_parameter("nb_base_ao", SceneReceiver.camera_texture(get_viewport()))

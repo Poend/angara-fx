@@ -263,8 +263,14 @@ Dictionary NBNativeMaterialAuthoring::report(const Dictionary &result) {
 }
 Dictionary NBNativeMaterialAuthoring::build(const String &manifest, const String &material_path,
                                             const PackedStringArray &evidence, const Dictionary &textures,
-                                            const Ref<Script> &schema) {
+                                            const Ref<Script> &schema, bool scene_receiver, const Dictionary &render_cvars) {
     Ref<Resource> graph = NBNativeMaterialGraphLoader::load_graph(manifest, material_path, schema);
+    if (scene_receiver && graph.is_valid()) {
+        Dictionary properties = graph->get("material_properties");
+        properties["scene_receiver_occlusion"] = true;
+        properties["source_render_cvars"] = render_cvars.duplicate();
+        graph->set("material_properties", properties);
+    }
     NBNativeTextureBuilder::apply_evidence(graph, evidence);
     Dictionary trace, compile_options;
     Dictionary vr_map;
@@ -422,8 +428,8 @@ void NBNativeMaterialAuthoring::_bind_methods() {
     ClassDB::bind_static_method("NBNativeMaterialAuthoring", D_METHOD("apply", "effect", "diagnostics"),
                                 &NBNativeMaterialAuthoring::apply);
     ClassDB::bind_static_method("NBNativeMaterialAuthoring",
-                                D_METHOD("build", "manifest", "material", "evidence", "textures", "schema"),
-                                &NBNativeMaterialAuthoring::build);
+                                D_METHOD("build", "manifest", "material", "evidence", "textures", "schema", "scene_receiver", "render_cvars"),
+                                &NBNativeMaterialAuthoring::build, DEFVAL(false), DEFVAL(Dictionary()));
     ClassDB::bind_static_method("NBNativeMaterialAuthoring",
                                 D_METHOD("save", "result", "directory", "basename"),
                                 &NBNativeMaterialAuthoring::save);

@@ -14,7 +14,8 @@ class NBNativeMaterialAuthoring : public RefCounted {
                               const Variant &component_bounds);
     static void apply(const Ref<Resource> &effect, TypedArray<Dictionary> diagnostics);
     static Dictionary build(const String &manifest, const String &material, const PackedStringArray &evidence,
-                            const Dictionary &textures, const Ref<Script> &schema);
+                            const Dictionary &textures, const Ref<Script> &schema, bool scene_receiver = false,
+                            const Dictionary &render_cvars = Dictionary());
     static Error save(const Dictionary &result, const String &directory, const String &basename);
     static Dictionary report(const Dictionary &result);
     static TypedArray<String> validate_height_fog(const Ref<Resource> &fog);
