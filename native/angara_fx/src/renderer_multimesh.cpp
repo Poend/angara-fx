@@ -192,7 +192,9 @@ Dictionary NBNativeRendererGeometry::synchronize_resident(Dictionary renderer,Di
                 for(int component=0;component<4;++component) out[cursor++]=float(channel.second[component]);
             }
         } else {
-            multimesh->set_instance_transform(index,transform);multimesh->set_instance_color(index,color);multimesh->set_instance_custom_data(index,dynamic);
+            multimesh->set_instance_transform(index, transform);
+            if (colors) multimesh->set_instance_color(index, color);
+            if (custom) multimesh->set_instance_custom_data(index, dynamic);
         }
         AABB current=transform.xform(mesh_bounds);bounds=index==0 ? current : bounds.merge(current);
         if(image.is_valid()) {

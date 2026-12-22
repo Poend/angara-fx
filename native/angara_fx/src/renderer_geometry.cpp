@@ -688,7 +688,8 @@ void NBNativeRendererGeometry::synchronize(Dictionary renderer, Dictionary emitt
                                row.uv_y * (size.y < 0 ? -1. : 1.));
         }
         multimesh->set_instance_transform(index, transform);
-        multimesh->set_instance_color(index, color);
+        if (multimesh->is_using_colors())
+            multimesh->set_instance_color(index, color);
         multimesh->set_instance_custom_data(index, p["dynamic"]);
         AABB current = transform.xform(mesh_bounds);
         bounds = index == 0 ? current : bounds.merge(current);

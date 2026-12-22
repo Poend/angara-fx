@@ -274,10 +274,77 @@ Dictionary Context::translated_custom(const Dictionary &node, const Dictionary &
             continue;
         String name = text(param, "name"), shader_type;
         Dictionary value;
-        if (text(param, "builtin") == "CameraVectorWS") {
+        const String builtin = text(param, "builtin");
+        if (builtin == "CameraVectorWS") {
             feature("world");
             value = expression(
                 "nb_to_ue_direction(normalize(CAMERA_POSITION_WORLD - nb_original_world_position))", 3);
+        } else if (builtin == "LocalObjectBoundsMin" || builtin == "LocalObjectBoundsMax") {
+            value = primitive_local_bounds(builtin == "LocalObjectBoundsMax");
+        } else if (builtin == "WorldPosition" || builtin == "ObjectPositionWS" || builtin == "WorldCameraOrigin") {
+            bool handled = false;
+            const String op = builtin == "WorldCameraOrigin" ? String("CameraPositionWS") : builtin;
+            value = node_scene(op, dict({{"properties", Dictionary()}, {"inputs", Dictionary()}}), scope, 0, handled);
+        } else if (builtin == "PreViewTranslation") {
+            feature("world");
+            value = expression("(-nb_to_ue_direction(CAMERA_POSITION_WORLD) * 100.0)", 3);
+        } else if (builtin == "ViewSizeAndInvSize") {
+            value = expression("vec4(VIEWPORT_SIZE, 1.0 / VIEWPORT_SIZE)", 4);
+        } else if (builtin == "BufferBilinearUVMinMax") {
+            value = expression("vec4(0.5 / VIEWPORT_SIZE, 1.0 - 0.5 / VIEWPORT_SIZE)", 4);
+        } else if (builtin == "TemporalAAJitter") {
+            feature("temporal_aa_jitter");
+            require("projection_jitter_uniform_for_temporally_jittered_views");
+            value = expression("nb_view_temporal_aa_jitter", 4);
+        } else if (builtin == "DeviceDepthToView") {
+            feature("depth");
+            feature("device_depth_coefficients");
+            value = expression("nb_depth_coefficients(INV_PROJECTION_MATRIX)", 4);
+        } else if (builtin == "SceneDepthTexture") {
+            if (stage != "fragment" || text(param, "texture") != "Texture2D") {
+                error("custom_shader_texture", "Scene depth requires a fragment texture binding.");
+                return constant(0.0);
+            }
+            feature("depth");
+            value = dict({{"code", "nb_depth_texture"}, {"channels", -1}});
+        } else if (builtin.begins_with("ViewToTranslatedWorldRow") ||
+                   builtin.begins_with("CameraViewToTranslatedWorldRow") ||
+                   builtin.begins_with("TranslatedWorldToClipRow") || builtin.begins_with("WorldToClipRow")) {
+            int row = String("0,1,2,3").split(",").find(builtin.get_slice("Row", 1));
+            if (row < 0 || int64_t(param.get("width", 0)) != 4) {
+                error("custom_shader_input", "Invalid view matrix row: " + builtin);
+                return constant(0.0);
+            }
+            feature("world");
+            feature("translated_view");
+            static constexpr const char *basis[] = {
+                "vec4(1.0, 0.0, 0.0, 0.0)", "vec4(0.0, 1.0, 0.0, 0.0)",
+                "vec4(0.0, 0.0, 1.0, 0.0)", "vec4(0.0, 0.0, 0.0, 1.0)"};
+            if (builtin.begins_with("TranslatedWorldToClipRow") || builtin.begins_with("WorldToClipRow")) {
+                String vector = basis[row];
+                if (row == 3 && builtin.begins_with("WorldToClipRow"))
+                    vector = "vec4(-nb_to_ue_direction(CAMERA_POSITION_WORLD) * 100.0, 1.0)";
+                value = expression("nb_translated_to_clip(" + vector + ", VIEW_MATRIX, PROJECTION_MATRIX)", 4);
+            } else {
+                value = expression(String("nb_view_to_translated(") + basis[row] + ", INV_VIEW_MATRIX)", 4);
+            }
+        } else if (builtin.begins_with("ScreenToWorldRow")) {
+            int row = String("ScreenToWorldRow0,ScreenToWorldRow1,ScreenToWorldRow2,ScreenToWorldRow3")
+                          .split(",").find(builtin);
+            if (row < 0 || int64_t(param.get("width", 0)) != 4) {
+                error("custom_shader_input", "Invalid screen-to-world matrix row: " + builtin);
+                return constant(0.0);
+            }
+            feature("world");
+            feature("screen_to_world");
+            static constexpr const char *basis[] = {
+                "vec4(1.0, 0.0, 0.0, 0.0)", "vec4(0.0, 1.0, 0.0, 0.0)",
+                "vec4(0.0, 0.0, 1.0, 0.0)", "vec4(0.0, 0.0, 0.0, 1.0)"};
+            value = expression(String("nb_screen_to_world_row(") + basis[row] +
+                                   ", PROJECTION_MATRIX, INV_PROJECTION_MATRIX, INV_VIEW_MATRIX)", 4);
+        } else if (!builtin.is_empty()) {
+            error("custom_shader_input", "Unsupported built-in Custom shader input: " + builtin);
+            return constant(0.0);
         } else {
             if (!pins.has(name)) {
                 error("custom_shader_input", "Source permutation requires an unconnected input: " + name);
@@ -285,7 +352,9 @@ Dictionary Context::translated_custom(const Dictionary &node, const Dictionary &
             }
             value = input(node, name, scope, constant(0.0));
         }
-        if (param.has("texture")) {
+        if (builtin == "SceneDepthTexture") {
+            shader_type = "sampler2D";
+        } else if (param.has("texture")) {
             if (width(value) != -1) {
                 error("custom_shader_texture", "Custom texture is missing: " + name);
                 return constant(0.0);
@@ -295,6 +364,15 @@ Dictionary Context::translated_custom(const Dictionary &node, const Dictionary &
                  {"raw_sampler", true},
                  {"inputs", Dictionary()},
                  {"properties", dict({{"SamplerType", value.get("sampler_type", "SAMPLERTYPE_Color")}})}});
+            const String sampler_pin = text(param, "sampler_from");
+            if (!sampler_pin.is_empty()) {
+                const Dictionary sampler = input(node, sampler_pin, scope, constant(0.0));
+                if (width(sampler) != -1 || text(sampler, "texture").is_empty()) {
+                    error("custom_shader_texture", "Custom sampler input is missing: " + sampler_pin);
+                    return constant(0.0);
+                }
+                sample["sampler_texture"] = sampler["texture"];
+            }
             value = texture(sample, scope, value);
             if (value.get("texture_type", Variant()) != param["texture"]) {
                 error("custom_shader_texture",

@@ -547,7 +547,8 @@ TypedArray<Dictionary> NBNativeMaterialPrograms::source_contexts(const Ref<Shade
         for (int64_t j = 0; j < keys.size(); ++j)
             copy->set_shader_parameter(mapping[keys[j]], live[keys[j]]);
         for (const char *name :
-             {"simulation_time", "nb_source_exposure", "nb_mesh_bounds_min", "nb_mesh_bounds_size","nb_object_world_center"})
+             {"simulation_time", "nb_source_exposure", "nb_mesh_bounds_min", "nb_mesh_bounds_size", "nb_object_world_center",
+              "nb_component_to_world", "nb_has_component_transform", "nb_view_temporal_aa_jitter"})
             if (live.has(name))
                 copy->set_shader_parameter(name, live[name]);
         context["material"] = copy;

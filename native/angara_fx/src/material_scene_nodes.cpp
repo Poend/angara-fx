@@ -1,12 +1,39 @@
 #include "material_compiler.h"
 #include <cmath>
 namespace godot::nbmaterial {
+Dictionary Context::primitive_local_bounds(bool maximum) {
+    feature("bounds");
+    require("primitive_local_bounds_uniforms_must_match_the_scene_component");
+    // Godot -Z is source +X, so its lower endpoint supplies the upper X bound.
+    return expression(maximum
+                          ? "vec3(-nb_mesh_bounds_min.z, nb_mesh_bounds_min.x + nb_mesh_bounds_size.x, "
+                            "nb_mesh_bounds_min.y + nb_mesh_bounds_size.y) * 100.0"
+                          : "vec3(-(nb_mesh_bounds_min.z + nb_mesh_bounds_size.z), nb_mesh_bounds_min.x, "
+                            "nb_mesh_bounds_min.y) * 100.0",
+                      3);
+}
+
 Dictionary Context::node_scene(const String &op, const Dictionary &n, const Dictionary &scope, int output,
                                bool &handled) {
     Dictionary p = n["properties"], inputs = n["inputs"], value = constant(0.0);
     handled = true;
     bool vertex = scope.get("stage", Variant()) == Variant("vertex"),
          batch = bool(options.get("batch", false));
+    // GetWorldToLocalDF reads the component primitive, even at a mesh vertex.
+    // GetLocalToWorldDF uses the mesh instance only in the vertex stage.
+    // Keep the draw transform for standalone materials and non-surface domains.
+    auto local_matrix = [&](const String &fallback, bool inverse) -> String {
+        if (text(property("material_properties"), "MaterialDomain", "MD_Surface") != "MD_Surface")
+            return fallback;
+        feature("component_transform");
+        String enabled = "nb_has_component_transform";
+        if (vertex && !inverse) {
+            feature("particle");
+            enabled += " && nb_renderer_kind != 3";
+        }
+        return "(" + enabled + " ? " +
+               (inverse ? "inverse(nb_component_to_world)" : "nb_component_to_world") + " : " + fallback + ")";
+    };
     if (op == "ShadingPathSwitch" || op == "FeatureLevelSwitch" || op == "QualitySwitch") {
         int index = int(n.get("target_index",-1));
         if (index < 0) error("source_material_target","Re-export this material with its active source shader platform: " + op);
@@ -347,41 +374,51 @@ Dictionary Context::node_scene(const String &op, const Dictionary &n, const Dict
     } else if (op == "SkyLightEnvMapSample") {
         value = constant(list({0.25, 0.30, 0.38}));
     } else if (op == "CurveAtlasRowParameter") {
-        Dictionary t_val = inputs.has("CurveTime")
-                               ? cast(input(n, "CurveTime", scope, constant(0.5)), 1)
-                               : constant(0.5);
-        double row = double(p.get("RowIndex", 0.0));
-        double h = double(p.get("AtlasHeight", 64.0));
-        if (h < 1.0) h = 1.0;
-        double v_coord = (row + 0.5) / h;
-        if (v_coord < 0.0) v_coord = 0.0;
-        if (v_coord > 1.0) v_coord = 1.0;
-        String tc = "clamp(" + code(t_val) + ", 0.0, 1.0)";
-        String atlas_path = text(p, "Atlas");
-        if (atlas_path.is_empty())
-            atlas_path = text(p, "Texture");
-        atlas_path = NBNativeMaterialGraphLoader::asset_path(atlas_path);
-        String atlas_key = atlas_path.is_empty()
-                               ? String()
-                               : NBNativeMaterialGraphLoader::manifest_key(property("texture_dependencies"), atlas_path);
-        if (!atlas_key.is_empty()) {
-            Dictionary sample_node = dict({
-                {"op", "TextureSample"},
-                {"raw_sampler", true},
-                {"inputs", Dictionary()},
-                {"properties", dict({{"Texture", atlas_key}, {"SamplerType", "SAMPLERTYPE_LinearColor"}})}
-            });
-            Dictionary atlas_sampler = texture(sample_node, scope);
-            if (width(atlas_sampler) == -1 && !code(atlas_sampler).is_empty()) {
-                value = expression("textureLod(" + code(atlas_sampler) + ", vec2(" + tc + ", " +
-                                       number(v_coord) + "), 0.0)",
-                                   4);
-            } else {
-                value = expression("vec4(vec3(" + tc + "), " + number(v_coord) + ")", 4);
+        const String time_input = inputs.has("InputTime") ? "InputTime" : "CurveTime";
+        Dictionary time = cast(input(n, time_input, scope, constant(0.0)), 1);
+        const String atlas = NBNativeMaterialGraphLoader::asset_path(text(p, "Atlas", text(p, "Texture")));
+        const String curve = NBNativeMaterialGraphLoader::asset_path(text(p, "Curve"));
+        Dictionary dependencies = property("texture_dependencies");
+        const String key = NBNativeMaterialGraphLoader::manifest_key(dependencies, atlas);
+        Dictionary descriptor = dependencies.get(key, Dictionary());
+        Dictionary metadata = descriptor.get("curve_atlas", Dictionary());
+        Array rows = metadata.get("rows", Array());
+        // UE resolves the curve against this atlas before applying instance scalar overrides.
+        int64_t index = curve.is_empty() && p.has("RowIndex") ? int64_t(p["RowIndex"]) : -1;
+        for (int64_t i = 0; !curve.is_empty() && i < rows.size(); ++i) {
+            if (rows[i].get_type() != Variant::DICTIONARY)
+                continue;
+            Dictionary row = rows[i];
+            if (row.get("curve", Variant()) == Variant(curve)) {
+                index = int64_t(row.get("index", i));
+                break;
             }
+        }
+        if (bool(p.get("bUseCustomPrimitiveData", false))) {
+            error("custom_primitive_data", "Curve atlas row requires custom primitive data: " + atlas);
+        } else if (key.is_empty() || text(descriptor, "class") != "CurveLinearColorAtlas" || index < 0) {
+            error("curve_atlas_row", "Cannot resolve the authored curve " + curve + " in atlas " + atlas);
         } else {
-            // Evaluate curve atlas parameter via smooth gradient fallback when no bound atlas texture is present
-            value = expression("vec4(vec3(" + tc + "), " + number(v_coord) + ")", 4);
+            Dictionary sample = dict({
+                {"op", "TextureSample"}, {"raw_sampler", true}, {"inputs", Dictionary()},
+                {"properties", dict({{"Texture", key}, {"SamplerType", "SAMPLERTYPE_LinearColor"},
+                                     {"SamplerSource", "SSM_Clamp_WorldGroupSettings"}})}
+            });
+            Dictionary sampler = texture(sample, scope);
+            if (width(sampler) != -1 || text(sampler, "texture_type") != "Texture2D") {
+                error("curve_atlas_texture", "Expected a linear 2D atlas texture: " + atlas);
+            } else {
+                const String name = text(p, "ParameterName");
+                const Dictionary parameters = property("parameters");
+                const Dictionary scalars = parameters.get("scalar", Dictionary());
+                Dictionary row = name.is_empty() ? constant(double(index))
+                                                 : parameter("scalar", name, scalars.get(name, double(index)), 1);
+                // The first and last columns correspond to t=0 and t=1. The texture can be rectangular.
+                const String size = "vec2(textureSize(" + code(sampler) + ", 0))";
+                const String uv = "((vec2((" + code(time) + ") * (" + size + ".x - 1.0), " +
+                                  code(row) + ") + vec2(0.5)) / " + size + ")";
+                value = expression("textureLod(" + code(sampler) + ", " + uv + ", 0.0)", 4);
+            }
         }
     } else if (op == "SceneTexture") {
         if (output == 1) {
@@ -421,8 +458,10 @@ Dictionary Context::node_scene(const String &op, const Dictionary &n, const Dict
     } else if (op == "TransformPosition") {
         feature("world");
         feature("instance_transform");
+        // Unreal omits class defaults from exported expression properties.
+        // Both fields on UMaterialExpressionTransformPosition default to Local.
         String source = text(p, "TransformSourceType", "TRANSFORMPOSSOURCE_Local"),
-               target = text(p, "TransformType", "TRANSFORMPOSSOURCE_World");
+               target = text(p, "TransformType", "TRANSFORMPOSSOURCE_Local");
         Dictionary v = cast(input(n, "Input", scope, constant(0.0)), 3);
         String position = "nb_to_godot_direction(" + code(v) + ") * 0.01";
         if (source == "TRANSFORMPOSSOURCE_World" &&
@@ -433,6 +472,8 @@ Dictionary Context::node_scene(const String &op, const Dictionary &n, const Dict
                 feature("fragment_world_to_local");
                 matrix = "nb_instance_world_to_local";
             }
+            if (target == "TRANSFORMPOSSOURCE_Local")
+                matrix = local_matrix(matrix, true);
             position = "(" + matrix + " * vec4(" + position + ",1.0)).xyz";
         } else if ((source == "TRANSFORMPOSSOURCE_Instance" || source == "TRANSFORMPOSSOURCE_Local" ||
                     source == "TRANSFORMPOSSOURCE_Particle") &&
@@ -442,6 +483,8 @@ Dictionary Context::node_scene(const String &op, const Dictionary &n, const Dict
                 feature("fragment_local_to_world");
                 matrix = "nb_instance_local_to_world";
             }
+            if (source == "TRANSFORMPOSSOURCE_Local")
+                matrix = local_matrix(matrix, false);
             position = "(" + matrix + " * vec4(" + position + ",1.0)).xyz";
         } else if (source != target)
             error("position_transform",
@@ -501,6 +544,8 @@ Dictionary Context::node_scene(const String &op, const Dictionary &n, const Dict
                 feature("fragment_local_to_world");
                 matrix = "nb_instance_local_to_world";
             }
+            if (source == "TRANSFORMSOURCE_Local")
+                matrix = local_matrix(matrix, false);
             value = expression("nb_to_ue_direction(mat3(" + matrix + ") * nb_to_godot_direction(" + code(v) + "))", 3);
         } else if (source == "TRANSFORMSOURCE_World" &&
                    (target == "TRANSFORM_Local" || target == "TRANSFORM_Instance")) {
@@ -511,6 +556,8 @@ Dictionary Context::node_scene(const String &op, const Dictionary &n, const Dict
                 feature("fragment_world_to_local");
                 matrix = "nb_instance_world_to_local";
             }
+            if (target == "TRANSFORM_Local")
+                matrix = local_matrix(matrix, true);
             value = expression("nb_to_ue_direction(mat3(" + matrix + ") * nb_to_godot_direction(" + code(v) + "))", 3);
         } else if (source == target) {
             value = v;
@@ -570,6 +617,20 @@ Dictionary Context::view_property(const String &name, int output) {
 Dictionary Context::custom(const Dictionary &n, const Dictionary &scope, int output_index) {
     Dictionary p = n["properties"], inputs = n["inputs"];
     String source_raw = text(p, "Code");
+    String authored = source_raw.replace("\r", "").strip_edges();
+    String compiled = authored.contains("return") ? authored : "return " + authored + ";";
+    Dictionary translated = property("custom_shader_functions");
+    Dictionary program = translated.get(compiled.sha256_text(), Dictionary());
+    Dictionary variants = program.get("stages", Dictionary());
+    const String stage = text(scope, "stage", "fragment");
+    if (variants.has(stage))
+        program = variants[stage];
+    if (program.has("body"))
+        return translated_custom(n, scope, output_index, program);
+    if (program.has("error")) {
+        error("custom_shader_translation", "Could not translate Custom expression: " + text(program, "error"));
+        return constant(0.0);
+    }
     if (source_raw.contains("NormalDepthTex") && source_raw.contains("ThicknessTex")) {
         Dictionary uv_in = inputs.has("UV") ? cast(input(n, "UV", scope, constant(list({0.5, 0.5}))), 2)
                                             : constant(list({0.5, 0.5}));
@@ -609,7 +670,6 @@ Dictionary Context::custom(const Dictionary &n, const Dictionary &scope, int out
     if (source_raw.contains("float rise=smoothstep(") && inputs.has("Base")) {
         return cast(input(n, "Base", scope, constant(list({0.097, 0.289, 0.304}))), 3);
     }
-    String authored = text(p, "Code").replace("\r", "").strip_edges();
     String compact_pre = authored.replace(" ", "").replace("\n", "").replace("\t", "");
     // Verified builtin lowering for piecewise spider leg pivot selector (M_Vortex_Spider_Small):
     // float2 pivot; if (x < 0.35) pivot = float2(0.7, 0.7); else if (x < 0.5) ...; pivot *= float2(1, side); return float3(pivot, 0.4);
@@ -668,10 +728,6 @@ Dictionary Context::custom(const Dictionary &n, const Dictionary &scope, int out
         }
         return output_index == 1 ? Dictionary(cached[1]) : Dictionary(cached[0]);
     }
-    if (!authored.contains("return")) authored = "return " + authored + ";";
-    Dictionary translated = property("custom_shader_functions");
-    Dictionary program = translated.get(authored.sha256_text(), Dictionary());
-    if (program.has("body")) return translated_custom(n, scope, output_index, program);
     for (const char *name : {"IncludeFilePaths", "AdditionalDefines", "AdditionalOutputs"}) {
         Variant extension = p.get(name, Variant());
         if (extension.get_type() == Variant::ARRAY && !Array(extension).is_empty())
@@ -690,14 +746,7 @@ Dictionary Context::custom(const Dictionary &n, const Dictionary &scope, int out
     }
     if (compact == "GetPrimitiveData(Parameters).LocalObjectBoundsMin.xyz" ||
         compact == "GetPrimitiveData(Parameters).LocalObjectBoundsMax.xyz") {
-        feature("bounds");
-        require("primitive_local_bounds_uniforms_must_match_the_scene_component");
-        return expression(compact.ends_with("Min.xyz")
-                              ? "vec3(-(nb_mesh_bounds_min.z + nb_mesh_bounds_size.z), nb_mesh_bounds_min.x, "
-                                "nb_mesh_bounds_min.y) * 100.0"
-                              : "vec3(-nb_mesh_bounds_min.z, nb_mesh_bounds_min.x + nb_mesh_bounds_size.x, "
-                                "nb_mesh_bounds_min.y + nb_mesh_bounds_size.y) * 100.0",
-                          3);
+        return primitive_local_bounds(compact.ends_with("Max.xyz"));
     }
     String output = text(p, "OutputType", "CMOT_Float3");
     if (compact.begins_with("PseudoRandom(") && compact.ends_with(")")) {

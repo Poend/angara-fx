@@ -3312,7 +3312,8 @@ void NBNativeRendererGeometry::commit_player_composite_pod(NBPlayerCompositeJob 
                     }
                 } else {
                     cm.multimesh->set_instance_transform(idx, transform);
-                    cm.multimesh->set_instance_color(idx, color);
+                    if (cm.colors)
+                        cm.multimesh->set_instance_color(idx, color);
                     cm.multimesh->set_instance_custom_data(idx, dynamic);
                 }
                 AABB current = transform.xform(cm.mesh_aabb);

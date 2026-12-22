@@ -2,6 +2,15 @@
 
 This file records user-visible changes to the Angara FX core. Planned work lives in the [roadmap](ROADMAP.md).
 
+## 0.2.98
+
+2026-12-22
+
+- Find distance-field queries in compiled particle stages. Project onto the nearest sides of oriented scene boxes using a world-space field with quantized samples, half-voxel gradients and four clipmap levels.
+- Respect explicit distance-field grids and planes on CPU and GPU. Preserve valid projection steps when a later sample falls outside the grid. Keep the separate velocity projection in its authored update stage.
+- Restore the local-space default of material position transforms and distinguish the effect component from a mesh instance. Preserve mesh vertex color independently of the particle color.
+- Resolve local primitive bounds, viewport and screen-to-world inputs in translated Custom expressions. Use each texture input's source sampler, and honor curve atlas dimensions and scalar overrides.
+
 ## 0.2.97
 
 - Use the authored radius in centimeters when projecting particles onto a distance field. Retain the half-width fallback for modules without a radius input.

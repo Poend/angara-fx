@@ -103,17 +103,26 @@ void bind_mesh_frame(Node3D *host, const Ref<ShaderMaterial> &material) {
     // Reuse the graph compiler so the requested level is relative to the
     // resident view, including when the bound texture is already a mip tail.
     bool explicit_level = false;
-    if (!String(graph->get("source_manifest")).is_empty() && code.contains("uniform sampler2D ")) {
+    bool local_transform = false;
+    if (!String(graph->get("source_manifest")).is_empty() &&
+        (code.contains("uniform sampler2D ") || code.contains("nb_to_godot_direction"))) {
         for (const Variant &raw : Array(graph->get("nodes"))) {
             const Dictionary node = raw;
             const Dictionary props = node.get("properties", Dictionary());
-            if (props.get("MipValueMode", "") == Variant("TMVM_MipLevel")) {
-                explicit_level = true;
-                break;
+            // Older programs conflated component and instance space and
+            // treated an omitted TransformPosition target as World.
+            explicit_level |= props.get("MipValueMode", "") == Variant("TMVM_MipLevel");
+            if (node.get("op", "") == Variant("TransformPosition")) {
+                local_transform |= props.get("TransformType", "TRANSFORMPOSSOURCE_Local") == Variant("TRANSFORMPOSSOURCE_Local") ||
+                                   props.get("TransformSourceType", "TRANSFORMPOSSOURCE_Local") == Variant("TRANSFORMPOSSOURCE_Local");
+            } else if (node.get("op", "") == Variant("Transform")) {
+                local_transform |= props.get("TransformType", "") == Variant("TRANSFORM_Local") ||
+                                   props.get("TransformSourceType", "") == Variant("TRANSFORMSOURCE_Local");
             }
         }
     }
-    if (explicit_level || code.contains("uniform samplerCube ")) {
+    if (explicit_level || (local_transform && !code.contains("uniform bool nb_has_component_transform")) ||
+        code.contains("uniform samplerCube ")) {
         Dictionary opts;
         // renderer_composite binds a sliced texture to opaque mesh instances.
         // Its mip zero already includes the current residency offset.
@@ -198,6 +207,11 @@ vec4 nb_split_normal_sample(sampler2D src, vec2 coords, float limit) {
     shader.instantiate();
     shader->set_code(updated);
     material->set_shader(shader);
+    // The old serialized material has no entry for this new parameter.
+    if (updated.contains("uniform bool nb_has_component_transform")) {
+        material->set_shader_parameter("nb_has_component_transform", false);
+        material->set_shader_parameter("nb_component_to_world", Transform3D());
+    }
     if (screen_ao)
         host->call("_bind_masked_occlusion", material);
     Dictionary local = program.duplicate();
@@ -838,7 +852,19 @@ Dictionary NBNativeRendererGeometry::create_renderer(Node3D *host, const Ref<Res
     Ref<MultiMesh> multimesh;
     multimesh.instantiate();
     multimesh->set_transform_format(MultiMesh::TRANSFORM_3D);
-    multimesh->set_use_colors(true);
+    // Both Godot and the native raster pass multiply vertex RGBA by the
+    // instance tint. Niagara exposes VertexColor and ParticleColor separately.
+    // Compiled mesh materials already read the latter from attribute record 5.
+    bool independent_mesh_color = kind == "MeshRenderer" && !materials.is_empty();
+    for (int i = 0; independent_mesh_color && i < materials.size(); ++i) {
+        Ref<ShaderMaterial> material = materials[i];
+        const Variant raw = material.is_valid() ? material->get_meta("angara_fx_material_program", Dictionary()) : Variant();
+        independent_mesh_color = raw.get_type() == Variant::DICTIONARY &&
+                                 material->get_shader().is_valid() &&
+                                 Dictionary(raw).get("shader_sha256", Variant()) ==
+                                     Variant(NBNativeMaterialPrograms::shader_code_sha256(material->get_shader()));
+    }
+    multimesh->set_use_colors(!independent_mesh_color);
     multimesh->set_use_custom_data(true);
     multimesh->set_mesh(mesh);
     auto *instance = memnew(MultiMeshInstance3D);

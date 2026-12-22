@@ -1,5 +1,6 @@
 #include "authored_operation.h"
 #include "gpu_program.h"
+#include "distance_field_box.h"
 #include "fluid_source_attributes.h"
 #include "effect_compiler.h"
 #include <godot_cpp/classes/json.hpp>
@@ -973,6 +974,17 @@ String Builder::module() {
         };
         String df_nrm = reg_df_param("_NB.DFPlaneNormal", "vec3");
         String df_off = reg_df_param("_NB.DFPlaneOffset", "float");
+        String plane_tangent = reg_df_param("_NB.DFPlaneTangent", "float");
+        String sampled = reg_df_param("_NB.DFUseSample", "float");
+        String sample_distance = reg_df_param("_NB.DFSampleDistance", "float");
+        String face_center = reg_df_param("_NB.DFFaceCenter", "vec3");
+        String use_face = reg_df_param("_NB.DFUseFace", "float");
+        String face_u = reg_df_param("_NB.DFFaceU", "vec3");
+        String face_v = reg_df_param("_NB.DFFaceV", "vec3");
+        String box_w = reg_df_param("_NB.DFBoxW", "vec3");
+        String box_voxel = reg_df_param("_NB.DFBoxVoxel", "float");
+        const String box_helpers = nb_box_field_glsl;
+        if (!helpers.has(box_helpers)) helpers.append(box_helpers);
         String df_grid = reg_df_param("_NB.DFGrid", "int");
         String df_center = reg_df_param("_NB.DFSphereCenter", "vec3");
         String df_radius = reg_df_param("_NB.DFSphereRadius", "float");
@@ -981,17 +993,33 @@ String Builder::module() {
                            "bool valid=dot(_df_n,_df_n)>1e-4;vec3 _df_nu=valid?normalize(_df_n):vec3(0);"
                            "vec3 worldPos=nb_transform_between(p.position,0,2,true,true,p,spawning);"
                            "float _df_d=dot(worldPos,_df_nu)-_df_o;float radius=",df_radius,";\n"
-                           "if(radius>0.0){vec3 delta=worldPos-",df_center,";float len=length(delta);valid=len>1e-8;"
+                           "vec3 rel=worldPos-",face_center,",du=",face_u,",dv=",face_v,";"
+                           "bool boxField=valid && ",box_voxel,">0.0;"
+                           "if(",sampled,">0.5){_df_d=",sample_distance,";}"
+                           "else if(valid && !boxField && ",use_face,">0.5){"
+                           "vec3 sideU=cross(_df_nu,dv),sideV=cross(du,_df_nu);float area=abs(dot(du,sideU));"
+                           "valid=area>0.0 && abs(dot(rel,sideU))<=area && abs(dot(rel,sideV))<=area;}"
+                           "if(radius>0.0){vec3 delta=worldPos-",df_center,";float len=length(delta);valid=len>1e-6;"
                            "_df_nu=valid?delta/len:vec3(0);_df_d=len-radius;}\n"
+                           "vec3 surfacePoint=worldPos;"
+                           "if(boxField)valid=nb_box_field_project(surfacePoint,",face_center,",du,dv,",box_w,",",box_voxel,",",
+                           project_df ? "1" : "3",",_df_d,_df_nu);"
                            "int base=floatBitsToInt(",df_grid,");if(base!=0){ivec3 dims=ivec3(params.data[base].xyz);"
-                           "vec3 stepCm=params.data[base+2].xyz,q=(worldPos-params.data[base+1].xyz)/stepCm;"
+                           "vec3 stepCm=params.data[base+2].xyz,probe=worldPos,normalSum=vec3(0);"
+                           "bool anySample=false;"
+                           "for(int passIndex=0;passIndex<",project_df ? "1" : "3",";++passIndex){"
+                           "vec3 q=(probe-params.data[base+1].xyz)/stepCm;"
                            "valid=all(greaterThanEqual(q,vec3(0)))&&all(lessThanEqual(q,vec3(dims-1)));"
-                           "if(valid){ivec3 cell=min(ivec3(q),dims-2);vec3 f=q-vec3(cell),grad=vec3(0);_df_d=0.0;"
+                           "if(!valid)break;ivec3 cell=min(ivec3(q),dims-2);vec3 f=q-vec3(cell),grad=vec3(0);float dist=0.0;"
                            "for(int k=0;k<8;++k){ivec3 bit=ivec3(k&1,(k>>1)&1,(k>>2)&1),v=cell+bit;"
                            "int j=v.x+dims.x*(v.y+dims.y*v.z);float d=params.data[base+3+j/4][j%4];"
                            "vec3 w=mix(1.0-f,f,vec3(bit)),sgn=2.0*vec3(bit)-1.0;"
-                           "_df_d+=w.x*w.y*w.z*d;grad+=d*sgn*vec3(w.y*w.z,w.x*w.z,w.x*w.y)/stepCm;}"
-                           "valid=!isnan(_df_d)&&!isinf(_df_d)&&!any(isnan(grad))&&!any(isinf(grad))&& !(_df_d>0.0 && all(equal(grad,vec3(0,0,0.001))));_df_nu=dot(grad,grad)>1e-10?normalize(grad):vec3(0);}}"
+                           "dist+=w.x*w.y*w.z*d;grad+=d*sgn*vec3(w.y*w.z,w.x*w.z,w.x*w.y)/stepCm;}"
+                           "valid=!isnan(dist)&&!isinf(dist)&&!any(isnan(grad))&&!any(isinf(grad))&&dot(grad,grad)>=1e-10"
+                           "&& !(dist>0.0 && all(equal(grad,vec3(0,0,0.001))));if(!valid)break;"
+                           "vec3 dir=normalize(grad);probe-=dir*dist;normalSum+=dir;_df_d=passIndex==0?dist:_df_d+dist;anySample=true;}"
+                           "valid=anySample;"
+                           "if(valid){_df_nu=dot(normalSum,normalSum)>=1e-10?normalize(normalSum):vec3(0);surfacePoint=probe;}}"
                            "\n"});
         if (project_df) {
             // The update module projects velocity only. DirectionAndLengthSafe
@@ -1020,8 +1048,12 @@ String Builder::module() {
                                ? String("p.size.x*0.5")
                                : input("Radius", 0.0);
             }
-            code += "  float _df_r=" + rad_expr + "; worldPos+=_df_nu*(_df_r-_df_d);p.position=nb_transform_between(worldPos,2,0,true,true,p,spawning);\n"
-                    "  vec3 worldVel=nb_transform_between(p.velocity,0,2,true,false,p,spawning); worldVel-=_df_nu*dot(worldVel,_df_nu);p.velocity=nb_transform_between(worldVel,2,0,true,false,p,spawning);\n";
+            // Analytic planes and spheres have a single normal. A sampled field
+            // may change direction at every step, so retain its projected point.
+            code += "  float _df_r=" + rad_expr + "; if(base==0 && !boxField){worldPos+=_df_nu*(_df_r-_df_d);}"
+                    "else{worldPos=surfacePoint+_df_nu*_df_r;}p.position=nb_transform_between(worldPos,2,0,true,true,p,spawning);\n"
+                    "  if(" + plane_tangent + ">0.5){vec3 worldVel=nb_transform_between(p.velocity,0,2,true,false,p,spawning);"
+                    "worldVel-=_df_nu*dot(worldVel,_df_nu);p.velocity=nb_transform_between(worldVel,2,0,true,false,p,spawning);}\n";
         }
         if (attribute_rows.has("Particles.SurfaceNormal")) {
             String nslot = Dictionary(attribute_rows["Particles.SurfaceNormal"])["slot"].stringify();

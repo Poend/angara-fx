@@ -1424,6 +1424,11 @@ func get_fluid_telemetry() -> Array[Dictionary]:
 
 var _auto_scene_df: Dictionary = {}
 
+static func _scene_face_normal(basis: Basis) -> Vector3:
+	# The normal must be perpendicular to both half edges after a non-uniform parent scale.
+	var axis := basis.z.cross(basis.x).normalized()
+	return -axis if axis.dot(basis.y) < 0.0 else axis
+
 func _sync_scene_distance_field_plane() -> void:
 	for key: String in _auto_scene_df:
 		if user_parameters.get(key) == _auto_scene_df[key]:
@@ -1431,18 +1436,27 @@ func _sync_scene_distance_field_plane() -> void:
 	_auto_scene_df.clear()
 	if not is_inside_tree() or _emitters.is_empty():
 		return
-	if user_parameters.has("DistanceFieldSurfaceNormal") or user_parameters.has("User.DistanceFieldSurfaceNormal") or user_parameters.has("User.DistanceFieldGrid") or user_parameters.has("User.DistanceFieldSphereRadius"):
+	if user_parameters.has("User.DistanceFieldGrid") or user_parameters.has("User.DistanceFieldSphereRadius"):
 		return
+	var supplied: Variant = user_parameters.get("User.DistanceFieldSurfaceNormal", user_parameters.get("DistanceFieldSurfaceNormal"))
+	var offset := float(user_parameters.get("User.DistanceFieldSurfaceOffset", user_parameters.get("DistanceFieldSurfaceOffset", 0.0)))
+	var centimeters_per_unit := 100.0 if str(user_parameters.get("User.DistanceFieldUnits", "cm")).to_lower() == "m" else 1.0
+	offset *= centimeters_per_unit
 	var needs_df := false
 	for emitter: Dictionary in _emitters:
 		var plan: Dictionary = emitter.get("plan", {})
-		for stage_key in ["spawn_ops", "update_ops"]:
-			for op in plan.get(stage_key, []):
-				if op is Resource:
-					var mname: String = str(op.get("module_name"))
-					if mname.begins_with("MoveToNearestDistanceFieldSurface_GPU"):
-						needs_df = true
-						break
+		var stages: Dictionary = plan.get("stages", {})
+		for stage_key in ["ParticleSpawn", "ParticleUpdate"]:
+			for op in stages.get(stage_key, []):
+				if not op is Resource or not op.get("enabled"):
+					continue
+				var mname := str(op.get("module_name"))
+				if mname.begins_with("MoveToNearestDistanceFieldSurface_GPU") or (
+					stage_key == "ParticleUpdate" and mname.ends_with("_DF_Updater")
+					and op.has_method("get_input") and op.get_input("CollisionQuery", null) != null
+				):
+					needs_df = true
+					break
 			if needs_df:
 				break
 		if needs_df:
@@ -1450,32 +1464,54 @@ func _sync_scene_distance_field_plane() -> void:
 	if not needs_df:
 		return
 	var root := get_tree().current_scene
-	if root == null:
-		root = get_parent()
+	if root == null or root.get_viewport() != get_viewport():
+		# Offscreen hosts can parent the player under a mesh alongside the receiver.
+		root = get_viewport()
 	if root == null:
 		return
-	var best_mi: MeshInstance3D = null
+	var receiver: Node3D = null
+	var box_size := Vector3.ZERO
 	var best_dist := INF
 	var origin_g := global_position
 	var stack: Array[Node] = [root]
 	while not stack.is_empty():
 		var cur: Node = stack.pop_back()
-		if cur == self or is_ancestor_of(cur):
+		if cur == self or (cur is Viewport and cur != get_viewport()):
 			continue
+		var candidate_size := Vector3.ZERO
 		if cur is MeshInstance3D:
 			var mi := cur as MeshInstance3D
-			if mi.is_visible_in_tree() and mi.mesh != null and (mi.mesh is PlaneMesh or mi.mesh is BoxMesh or mi.mesh is SphereMesh):
+			if mi.is_visible_in_tree() and mi.mesh is BoxMesh:
+				candidate_size = (mi.mesh as BoxMesh).size
+			elif supplied == null and mi.is_visible_in_tree() and (mi.mesh is PlaneMesh or mi.mesh is SphereMesh):
 				var d := mi.global_position.distance_squared_to(origin_g)
 				if d < best_dist:
 					best_dist = d
-					best_mi = mi
+					receiver = mi
+					box_size = Vector3.ZERO
+		elif cur is CollisionShape3D and cur.get_parent() is StaticBody3D:
+			var collider := cur as CollisionShape3D
+			if not collider.disabled and collider.shape is BoxShape3D:
+				candidate_size = (collider.shape as BoxShape3D).size
+		if candidate_size != Vector3.ZERO:
+			var candidate := cur as Node3D
+			var basis := candidate.global_basis
+			var axis := _scene_face_normal(basis)
+			var top := candidate.global_position + basis.y * (candidate_size.y * 0.5)
+			var normal := Vector3(-axis.z, axis.x, axis.y)
+			var matches: bool = supplied == null or (supplied is Vector3 and normal.dot(supplied.normalized()) > 0.99999 and absf(top.dot(axis) * 100.0 - offset) < 0.01)
+			var distance := candidate.global_position.distance_squared_to(origin_g)
+			if matches and distance < best_dist and not is_zero_approx(basis.determinant()):
+				best_dist = distance
+				receiver = candidate
+				box_size = candidate_size
 		for child in cur.get_children():
 			stack.append(child)
-	if best_mi == null:
+	if receiver == null:
 		return
-	var xf := best_mi.global_transform
-	if best_mi.mesh is SphereMesh:
-		var sphere := best_mi.mesh as SphereMesh
+	var xf := receiver.global_transform
+	if receiver is MeshInstance3D and (receiver as MeshInstance3D).mesh is SphereMesh:
+		var sphere := (receiver as MeshInstance3D).mesh as SphereMesh
 		var scale_m := xf.basis.get_scale().abs()
 		var radius := sphere.radius * scale_m.x
 		if not is_equal_approx(radius, sphere.radius * scale_m.z) or not is_equal_approx(radius, sphere.height * scale_m.y * 0.5):
@@ -1484,16 +1520,30 @@ func _sync_scene_distance_field_plane() -> void:
 		_auto_scene_df["User.DistanceFieldSphereRadius"] = radius * 100.0
 		user_parameters.merge(_auto_scene_df, true)
 		return
-	var n_g := xf.basis.y.normalized()
+	if is_zero_approx(xf.basis.determinant()):
+		return
+	var n_g := _scene_face_normal(xf.basis)
 	if n_g.length_squared() < 1e-6:
 		return
 	var surface_g := xf.origin
-	if best_mi.mesh is BoxMesh:
-		surface_g += n_g * (0.5 * (best_mi.mesh as BoxMesh).size.y * xf.basis.y.length())
+	if box_size != Vector3.ZERO:
+		surface_g += xf.basis.y * (0.5 * box_size.y)
+		# Half edges in UE world centimeters. A standalone plane stays unbounded.
+		var u := xf.basis.x * (50.0 * box_size.x)
+		var v := xf.basis.z * (50.0 * box_size.z)
+		_auto_scene_df["User.DistanceFieldFaceCenter"] = Vector3(-surface_g.z, surface_g.x, surface_g.y) * 100.0
+		_auto_scene_df["User.DistanceFieldFaceU"] = Vector3(-u.z, u.x, u.y)
+		_auto_scene_df["User.DistanceFieldFaceV"] = Vector3(-v.z, v.x, v.y)
+		# A solid receiver contributes its side and bottom surfaces too.
+		var half_height := xf.basis.y * (50.0 * box_size.y)
+		_auto_scene_df["User.DistanceFieldBoxW"] = Vector3(-half_height.z, half_height.x, half_height.y)
+		if supplied != null:
+			user_parameters.merge(_auto_scene_df, true)
+			return
 	var n_ue := Vector3(-n_g.z, n_g.x, n_g.y).normalized()
 	var p_ue := Vector3(-surface_g.z, surface_g.x, surface_g.y) * 100.0
 	_auto_scene_df["User.DistanceFieldSurfaceNormal"] = n_ue
-	_auto_scene_df["User.DistanceFieldSurfaceOffset"] = n_ue.dot(p_ue)
+	_auto_scene_df["User.DistanceFieldSurfaceOffset"] = n_ue.dot(p_ue) / centimeters_per_unit
 	user_parameters.merge(_auto_scene_df, true)
 
 func _sync_audio_spectrum_if_needed() -> void:

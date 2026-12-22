@@ -74,6 +74,20 @@ func _ready() -> void:
 
 The next simulation step reads the new value and existing particles keep their age. Call `$Effect.reset_user_parameter("EmissionRate")` to return to the default stored in the effect.
 
+### Bind a distance field
+
+An effect with a distance-field query looks for a nearby receiver in its viewport. A visible `BoxMesh` or a `BoxShape3D` on a `StaticBody3D` supplies the box sides, top and bottom. The player tracks the transform as it changes. It also accepts a plane or a uniformly scaled sphere. The automatic path selects one receiver. Use a sampled grid for a combined scene or a detailed surface.
+
+For an explicit Godot plane, pass a unit normal and a distance in meters. This plane also constrains velocity to the surface.
+
+```gdscript
+$Effect.set_user_parameter("DistanceFieldPlane", Plane(Vector3.UP, 1.5), false)
+```
+
+For a field exported in Unreal coordinates, set `DistanceFieldGrid` to a dictionary with `dimensions` (Vector3i), `origin_cm` (Vector3), `spacing_cm` (Vector3), and `distances_cm` (PackedFloat32Array). Supply at least two samples per axis in X-fastest order, positive spacing, and signed distances in centimeters. The grid overrides automatic receivers. Each query can apply up to three successive surface projections. A query with no usable gradient leaves the particle in place unless its module kills invalid particles.
+
+Scene boxes approximate Unreal's default non-Lumen global distance field. Use `DistanceFieldVoxelSizeCm` to set the finest spacing for a different source configuration. A sheared box uses the finite top face. Automatic fields do not reproduce arbitrary mesh detail or camera-dependent GPU page residency.
+
 ## Build from source
 
 Install Git, Python 3, CMake 3.24 or later, and Visual Studio 2022 with the **Desktop development with C++** workload and a Windows SDK. Run these commands from the repository root in PowerShell.
@@ -96,6 +110,11 @@ With Godot 4.7 on your PATH, run these commands from the repository root.
 ```powershell
 godot --editor --import
 godot --resolution 960x540 --fixed-fps 60 --script res://tests/core_smoke.gd
+godot --script res://tests/distance_field_receivers_test.gd
+godot --script res://tests/receiver_material_test.gd
+godot --script res://tests/mesh_color_test.gd
+godot --script res://tests/curve_atlas_test.gd
+godot --script res://tests/custom_view_test.gd
 python tools/generate_curl_fields.py --check
 ```
 

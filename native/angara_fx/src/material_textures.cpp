@@ -555,7 +555,19 @@ Dictionary Context::texture(const Dictionary &n, const Dictionary &scope, const 
         sampler_source != "SSM_Wrap_WorldGroupSettings" &&
         sampler_source != "SSM_Clamp_WorldGroupSettings")
         error("texture_sampling", "Shared 2D sampler-source override requires its source sampler state: " + sampler_source);
-    String address_x = text(descriptor, "address_x"), address_y = text(descriptor, "address_y");
+    Dictionary sampler_descriptor = descriptor;
+    String sampler_key;
+    if (n.has("sampler_texture")) {
+        const String state_path = NBNativeMaterialGraphLoader::asset_path(text(n, "sampler_texture"));
+        sampler_key = NBNativeMaterialGraphLoader::manifest_key(dependencies, state_path);
+        sampler_descriptor = dependencies.get(sampler_key, Dictionary());
+        if (sampler_key.is_empty() || text(sampler_descriptor, "class") != "Texture2D" ||
+            !sampler_descriptor.has("filter") || text(sampler_descriptor, "status") != "exported") {
+            error("texture_sampling", "Unresolved Custom sampler state: " + state_path);
+            return constant(0.0);
+        }
+    }
+    String address_x = text(sampler_descriptor, "address_x"), address_y = text(sampler_descriptor, "address_y");
     if (sampler_source == "SSM_Wrap_WorldGroupSettings") {
         address_x = "TA_WRAP";
         address_y = "TA_WRAP";
@@ -571,6 +583,8 @@ Dictionary Context::texture(const Dictionary &n, const Dictionary &scope, const 
     bool both_wrap = address_x.contains("TA_WRAP") && address_y.contains("TA_WRAP");
     bool both_clamp = address_x.contains("TA_CLAMP") && address_y.contains("TA_CLAMP");
     bool needs_uv_remap = !both_wrap && !both_clamp;
+    if (needs_uv_remap && !sampler_key.is_empty())
+        error("texture_address", "Custom sampler state requires per-axis texture addressing: " + sampler_key);
     String sampler = text(p, "SamplerType", "SAMPLERTYPE_Color");
     PackedStringArray supported = String("SAMPLERTYPE_Color,SAMPLERTYPE_LinearColor,SAMPLERTYPE_Masks,"
                                          "SAMPLERTYPE_Alpha,SAMPLERTYPE_Normal,SAMPLERTYPE_LinearGrayscale,"
@@ -579,6 +593,8 @@ Dictionary Context::texture(const Dictionary &n, const Dictionary &scope, const 
     if (!supported.has(sampler))
         error("texture_sampler_type", "Sampler decode requires a dedicated implementation: " + sampler);
     String uniform_key = "texture:" + key + ":" + sampler + ":" + sampler_source + ":" + (texture_parameter || !texture_object.is_empty() ? name : String());
+    if (!sampler_key.is_empty())
+        uniform_key += ":sampler:" + sampler_key;
     Ref<Texture2D> native = textures.get(key, Variant());
     String format;
     if (embedded) {
@@ -619,7 +635,7 @@ Dictionary Context::texture(const Dictionary &n, const Dictionary &scope, const 
                 .to_lower()
                 .replace("_", "");
         bool no_mips = mip_mode.contains("nomipmaps");
-        hints.append(sampler_filter_hint(descriptor, no_mips));
+        hints.append(sampler_filter_hint(sampler_descriptor, no_mips));
         declarations.append("uniform sampler2D " + uniform + " : " + join(hints, ", ") + ";");
         if (embedded) {
             Dictionary values = options.get("values", Dictionary());
@@ -681,8 +697,8 @@ Dictionary Context::texture(const Dictionary &n, const Dictionary &scope, const 
             dict({{"kind", "texture"},
                   {"parameter", texture_parameter || !texture_object.is_empty() ? name : String()},
                   {"uniform", uniform},
-                  {"effective_filter", text(descriptor, "effective_sampler_filter")},
-                  {"max_anisotropy", descriptor.get("source_max_anisotropy", 0)},
+                  {"effective_filter", text(sampler_descriptor, "effective_sampler_filter")},
+                  {"max_anisotropy", sampler_descriptor.get("source_max_anisotropy", 0)},
                   {"source_path", key}}));
         if (!embedded)
             hashes[file] = descriptor["sha256"];
@@ -699,7 +715,7 @@ Dictionary Context::texture(const Dictionary &n, const Dictionary &scope, const 
     else if (int64_t(descriptor.get("lod_bias", 0)) != 0 &&
              !resource_range && !NBNativeMaterialCompiler::verified_unbiased_full_chain(descriptor, bound))
         require("source_texture_lod_bias_requires_visual_check:" + key);
-    if (!raw_object.is_empty())
+    if (!raw_object.is_empty() || bool(n.get("raw_sampler", false)))
         return dict({{"code", uniform}, {"channels", -1}, {"texture_type", "Texture2D"}});
     TypedArray<String> coordinates;
     if (sub_uv) {

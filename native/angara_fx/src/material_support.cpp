@@ -202,6 +202,10 @@ Dictionary Context::shader_support() {
     }
     if (features.has("world")) {
         header.append(shader_text::world_helpers);
+        if (features.has("translated_view"))
+            header.append(shader_text::translated_view);
+        if (features.has("screen_to_world"))
+            header.append(shader_text::screen_to_world);
         if (in_vert("nb_original_world_position")) {
             bool wp_frag = in_frag("nb_original_world_position");
             if (wp_frag)
@@ -285,6 +289,12 @@ Dictionary Context::shader_support() {
         uniforms["nb_mesh_bounds_size"] = Vector3();
         header.append(shader_text::bounds);
     }
+    if (features.has("component_transform")) {
+        uniforms["nb_component_to_world"] = Transform3D();
+        uniforms["nb_has_component_transform"] = false;
+        header.append("uniform mat4 nb_component_to_world = mat4(1.0);");
+        header.append("uniform bool nb_has_component_transform = false;");
+    }
     if (features.has("object_position")) {
         uniforms["nb_object_world_center"] = Vector3();
         header.append("uniform vec3 nb_object_world_center = vec3(0.0);");
@@ -350,6 +360,12 @@ Dictionary Context::shader_support() {
     } else if (features.has("scene_color_direct")) {
         header.append(shader_text::scene_texture);
     }
+    if (features.has("temporal_aa_jitter")) {
+        uniforms["nb_view_temporal_aa_jitter"] = Vector4();
+        header.append("uniform vec4 nb_view_temporal_aa_jitter = vec4(0.0);");
+    }
+    if (features.has("device_depth_coefficients"))
+        header.append(shader_text::device_depth_coefficients);
     if (features.has("depth")) {
         header.append(shader_text::depth_sampler);
         header.append(shader_text::view_depth);

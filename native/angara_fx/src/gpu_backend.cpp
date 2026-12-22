@@ -1,4 +1,7 @@
 #include "data_interfaces.h"
+#include "distance_field_grid.h"
+#include "distance_field_box.h"
+#include <godot_cpp/variant/plane.hpp>
 #include "value_evaluator.h"
 #include "gpu_backend.h"
 #include "vm_program.h"
@@ -586,36 +589,82 @@ PackedByteArray NBNativeGPUBackend::dispatch_bytes(const PackedByteArray &upload
         parameters["_NB.SplineData"] = NBNativeDataInterfaces::spline_packet(host).to_byte_array();
     }
     if (distance_header_slot >= 0) {
-        // A2: Optional scene DF receiver plane normal/offset (UE cm); zero normal = empty world branch.
-        if (parameters.has("User.DistanceFieldSurfaceNormal")) {
+        // The explicit Godot Plane interface also constrains velocity. A source
+        // distance-field position query leaves that to the separate update module.
+        Variant plane = parameters.get("User.DistanceFieldPlane", parameters.get("User.ScenePlane", Variant()));
+        parameters["_NB.DFPlaneTangent"] = 0.0;
+        if (plane.get_type() == Variant::PLANE && !parameters.has("User.DistanceFieldGrid") &&
+            !parameters.has("User.DistanceFieldSphereRadius") && !parameters.has("User.DistanceFieldValid")) {
+            const Plane receiver = plane;
+            parameters["_NB.DFPlaneNormal"] = NBNativeValues::godot_to_unreal(receiver.normal).normalized();
+            parameters["_NB.DFPlaneOffset"] = double(receiver.d) * 100.0;
+            parameters["_NB.DFPlaneTangent"] = 1.0;
+        } else if (parameters.has("User.DistanceFieldSurfaceNormal")) {
             Vector3 nrm = NBNativeValues::vector3(parameters["User.DistanceFieldSurfaceNormal"], Vector3());
-            parameters["_NB.DFPlaneNormal"] = nrm.length_squared() > 1e-6 ? nrm.normalized() : Vector3();
-            parameters["_NB.DFPlaneOffset"] = double(parameters.get("User.DistanceFieldSurfaceOffset", 0.0));
+            const double threshold = parameters.has("User.DistanceFieldValid") ? 1e-8 : 1e-6;
+            parameters["_NB.DFPlaneNormal"] = nrm.is_finite() && nrm.length_squared() > threshold ? nrm.normalized() : Vector3();
+            const double unit_scale = String(parameters.get("User.DistanceFieldUnits", "cm")).to_lower() == "m" ? 100.0 : 1.0;
+            parameters["_NB.DFPlaneOffset"] = double(parameters.get("User.DistanceFieldSurfaceOffset", 0.0)) * unit_scale;
         } else if (!parameters.has("_NB.DFPlaneNormal")) {
             parameters["_NB.DFPlaneNormal"] = Vector3(0.0, 0.0, 0.0);
             parameters["_NB.DFPlaneOffset"] = 0.0;
         }
+        const bool explicit_sample = bool(parameters.get("User.DistanceFieldValid", false)) &&
+                                     parameters.has("User.DistanceFieldSignedDistance") &&
+                                     !parameters.has("User.DistanceFieldGrid") &&
+                                     !parameters.has("User.DistanceFieldSphereRadius");
+        const double sample_scale = String(parameters.get("User.DistanceFieldUnits", "cm")).to_lower() == "m" ? 100.0 : 1.0;
+        const double sample_distance = double(parameters.get("User.DistanceFieldSignedDistance", 0.0)) * sample_scale;
+        parameters["_NB.DFUseSample"] = explicit_sample ? 1.0 : 0.0;
+        parameters["_NB.DFSampleDistance"] = explicit_sample && std::isfinite(sample_distance) ? sample_distance : 0.0;
         parameters["_NB.DFSphereCenter"] = parameters.get("User.DistanceFieldSphereCenter", Vector3());
         parameters["_NB.DFSphereRadius"] = parameters.get("User.DistanceFieldSphereRadius", 0.);
+        const Vector3 sphere_center = NBNativeValues::vector3(parameters["_NB.DFSphereCenter"]);
+        if (!sphere_center.is_finite() || !std::isfinite(double(parameters["_NB.DFSphereRadius"]))) {
+            parameters["_NB.DFSphereCenter"] = Vector3();
+            parameters["_NB.DFSphereRadius"] = 0.;
+        }
+        const bool bounded = parameters.has("User.DistanceFieldFaceCenter") &&
+                             double(parameters["_NB.DFPlaneTangent"]) == 0.0;
+        parameters["_NB.DFUseFace"] = bounded ? 1.0 : 0.0;
+        for (const String &suffix : {String("Center"), String("U"), String("V")})
+            parameters["_NB.DFFace" + suffix] = parameters.get("User.DistanceFieldFace" + suffix, Vector3());
+        parameters["_NB.DFBoxW"] = Vector3();
+        parameters["_NB.DFBoxVoxel"] = 0.f;
+        if (bounded && parameters.has("User.DistanceFieldBoxW") && !parameters.has("User.DistanceFieldGrid") &&
+            !parameters.has("User.DistanceFieldSphereRadius") && !explicit_sample) {
+            const Vector3 height = NBNativeValues::vector3(parameters["User.DistanceFieldBoxW"]);
+            const NBDistanceFieldBox box(NBNativeValues::vector3(parameters["_NB.DFFaceCenter"]),
+                NBNativeValues::vector3(parameters["_NB.DFFaceU"]), NBNativeValues::vector3(parameters["_NB.DFFaceV"]),
+                height, float(parameters.get("User.DistanceFieldVoxelSizeCm", NBDistanceFieldBox::default_voxel_cm)));
+            if (box.valid()) {
+                parameters["_NB.DFBoxW"] = height;
+                parameters["_NB.DFBoxVoxel"] = box.voxel;
+            }
+        }
+        if (!std::isfinite(double(parameters.get("_NB.DFPlaneOffset", 0.0)))) {
+            parameters["_NB.DFPlaneOffset"] = 0.0;
+            if (!explicit_sample) parameters["_NB.DFPlaneNormal"] = Vector3();
+        }
+        if (parameters.has("User.DistanceFieldSphereRadius") || (explicit_sample && !std::isfinite(sample_distance)))
+            parameters["_NB.DFPlaneNormal"] = Vector3();
         if (!bool(parameters.get("User.DistanceFieldValid", true))) {
             parameters["_NB.DFPlaneNormal"] = Vector3();
             parameters["_NB.DFSphereRadius"] = 0.;
         } else {
             // Samples are in world space, in UE centimetres, with X varying fastest.
-            Dictionary grid = parameters.get("User.DistanceFieldGrid", Dictionary());
-            Vector3i dims = grid.get("dimensions", Vector3i());
-            Vector3 step = grid.get("spacing_cm", Vector3());
-            PackedFloat32Array values = grid.get("distances_cm", PackedFloat32Array());
-            if (dims.x >= 2 && dims.y >= 2 && dims.z >= 2 && step.is_finite() && step.x > 0 && step.y > 0 && step.z > 0 &&
-                values.size() / dims.x / dims.y == dims.z && int64_t(dims.x) * dims.y * dims.z == values.size()) {
-                Vector3 origin = grid.get("origin_cm", Vector3());
+            const NBDistanceFieldGrid grid(parameters.get("User.DistanceFieldGrid", Dictionary()));
+            if (grid.valid()) {
                 PackedFloat32Array rows;
-                for (Vector3 row : {Vector3(dims), origin, step}) {
+                for (Vector3 row : {Vector3(grid.dimensions), grid.origin, grid.spacing}) {
                     rows.append(row.x); rows.append(row.y); rows.append(row.z); rows.append(0.f);
                 }
-                rows.append_array(values);
+                rows.append_array(grid.values);
                 rows.resize((rows.size() + 3) / 4 * 4);
                 parameters["_NB.DistanceData"] = rows.to_byte_array();
+            } else if (parameters.has("User.DistanceFieldGrid")) {
+                parameters["_NB.DFPlaneNormal"] = Vector3();
+                parameters["_NB.DFSphereRadius"] = 0.;
             }
         }
     }

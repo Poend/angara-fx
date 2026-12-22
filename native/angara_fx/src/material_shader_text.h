@@ -51,6 +51,39 @@ inline constexpr const char *project_depth = R"NB_SHADER(float nb_project_depth(
 inline constexpr const char *source_exposure = R"NB_SHADER(uniform float nb_source_exposure = 1.0;)NB_SHADER";
 inline constexpr const char *world_helpers = R"NB_SHADER(vec3 nb_to_ue_direction(vec3 g) { return vec3(-g.z,g.x,g.y); }
 vec3 nb_to_godot_direction(vec3 u) { return vec3(u.y,u.z,-u.x); })NB_SHADER";
+// UE's translated view has the camera at zero and faces positive Z. Projection
+// row inputs are displacements in cm, including the perspective W component.
+inline constexpr const char *translated_view = R"NB_SHADER(vec4 nb_view_to_translated(vec4 p, mat4 inv_view) {
+    vec3 v = mat3(inv_view) * vec3(p.xy, -p.z);
+    return vec4(nb_to_ue_direction(v), p.w);
+}
+vec4 nb_translated_to_clip(vec4 p, mat4 view, mat4 projection) {
+    vec3 v = mat3(view) * nb_to_godot_direction(p.xyz);
+    vec4 clip = projection * vec4(v * 0.01, p.w);
+    clip.xy *= sign(vec2(projection[0][0], projection[1][1]));
+#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+    clip.z = 0.5 * (clip.z + clip.w);
+#endif
+    return projection[3][3] == 1.0 ? clip : clip * 100.0;
+})NB_SHADER";
+inline constexpr const char *device_depth_coefficients = R"NB_SHADER(vec4 nb_depth_coefficients(mat4 inv_projection) {
+    vec2 z = vec2(inv_projection[2].z, inv_projection[3].z);
+    vec2 w = vec2(inv_projection[2].w, inv_projection[3].w);
+#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+    z = vec2(2.0 * z.x, z.y - z.x);
+    w = vec2(2.0 * w.x, w.y - w.x);
+#endif
+    return vec4(-100.0 * z, w);
+})NB_SHADER";
+// UE uses row vectors. Transform one screen basis vector at a time, preserving
+// the homogeneous component. Perspective screen XY is scaled by depth in cm.
+inline constexpr const char *screen_to_world = R"NB_SHADER(vec4 nb_screen_to_world_row(vec4 s, mat4 proj, mat4 inv_proj, mat4 inv_view) {
+    vec4 clip = proj * vec4(0.0, 0.0, -s.z * 0.01, s.w);
+    float scale_xy = proj[3][3] == 1.0 ? 1.0 : 0.01;
+    clip.xy = s.xy * sign(vec2(proj[0][0], proj[1][1])) * scale_xy;
+    vec4 world = inv_view * (inv_proj * clip);
+    return vec4(nb_to_ue_direction(world.xyz) * 100.0, world.w);
+})NB_SHADER";
 inline constexpr const char *world_position_vertex = R"NB_SHADER(nb_original_world_position = (MODEL_MATRIX * vec4(VERTEX,1.0)).xyz;)NB_SHADER";
 inline constexpr const char *world_normal_vertex = R"NB_SHADER(nb_original_world_normal = normalize(MODEL_NORMAL_MATRIX * NORMAL);)NB_SHADER";
 inline constexpr const char *instance_row_header = R"NB_SHADER(varying flat vec4 nb_instance_row%d;)NB_SHADER";

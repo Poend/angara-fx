@@ -2,6 +2,8 @@
 #include "attribute_values.h"
 #include "authored_operation.h"
 #include "data_interfaces.h"
+#include "distance_field_grid.h"
+#include "distance_field_box.h"
 #include "module_math.h"
 #include "particle_forces.h"
 #include "runtime_operation.h"
@@ -356,6 +358,16 @@ bool NBNativeParticleModules::execute(const Ref<Resource> &op, Dictionary p, Dic
                     }
                 }
             }
+            Vector3 projected = query_pos;
+            if (!used_spatial_query && ctx.has("User.DistanceFieldGrid")) {
+                used_spatial_query = true;
+                df_backend = "grid";
+                const NBDistanceFieldGrid grid(ctx["User.DistanceFieldGrid"]);
+                df_valid = bool(ctx.get("User.DistanceFieldValid", true)) &&
+                           NBDistanceFieldGrid::project(grid, projected, signed_dist, nrm);
+                if (df_valid && has_world_to_sim)
+                    nrm = normal_world_to_sim.xform(nrm).normalized();
+            }
             // Path 2: Explicit pre-sampled spatial DF result (valid + signed_distance + normal + units).
             if (!used_spatial_query && ctx.has("User.DistanceFieldSphereRadius")) {
                 double radius = ctx["User.DistanceFieldSphereRadius"];
@@ -388,7 +400,7 @@ bool NBNativeParticleModules::execute(const Ref<Resource> &op, Dictionary p, Dic
                             signed_dist = double(ctx["User.DistanceFieldSignedDistance"]) * unit_scale;
                         } else {
                             double plane_off = double(ctx.get("User.DistanceFieldSurfaceOffset", 0.0)) * unit_scale;
-                            signed_dist = pos.dot(nrm) - plane_off;
+                            signed_dist = query_pos.dot(NBNativeValues::vector3(ctx["User.DistanceFieldSurfaceNormal"]).normalized()) - plane_off;
                         }
                     }
                 }
@@ -405,7 +417,7 @@ bool NBNativeParticleModules::execute(const Ref<Resource> &op, Dictionary p, Dic
                         if (has_world_to_sim)
                             nrm = normal_world_to_sim.xform(nrm).normalized();
                         double plane_off = double(pl.d) * 100.0;
-                        signed_dist = pos.dot(nrm) - plane_off;
+                        signed_dist = query_pos.dot(n_ue.normalized()) - plane_off;
                         df_valid = true;
                         used_spatial_query = true;
                         df_backend = "scene_plane";
@@ -421,7 +433,7 @@ bool NBNativeParticleModules::execute(const Ref<Resource> &op, Dictionary p, Dic
                             nrm = n_ue.normalized();
                             if (has_world_to_sim)
                                 nrm = normal_world_to_sim.xform(nrm).normalized();
-                            signed_dist = (pos - o_ue).dot(nrm);
+                            signed_dist = (query_pos - o_ue).dot(n_ue.normalized());
                             df_valid = true;
                             used_spatial_query = true;
                             df_backend = "scene_mesh_plane";
@@ -439,12 +451,36 @@ bool NBNativeParticleModules::execute(const Ref<Resource> &op, Dictionary p, Dic
                     double unit_scale =
                         (String(ctx.get("User.DistanceFieldUnits", "cm")).to_lower() == "m") ? 100.0 : 1.0;
                     double plane_off = double(ctx.get("User.DistanceFieldSurfaceOffset", 0.0)) * unit_scale;
-                    signed_dist = pos.dot(nrm) - plane_off;
+                    signed_dist = query_pos.dot(NBNativeValues::vector3(ctx["User.DistanceFieldSurfaceNormal"]).normalized()) - plane_off;
                     df_valid = true;
                     df_backend = "legacy_plane";
                 }
             }
 
+            if (!std::isfinite(signed_dist) || !nrm.is_finite())
+                df_valid = false;
+            const bool surface_plane = df_backend == "legacy_plane" ||
+                (df_backend == "explicit_sample" && !ctx.has("User.DistanceFieldSignedDistance"));
+            if (df_valid && surface_plane && ctx.has("User.DistanceFieldFaceCenter")) {
+                const Vector3 rel = query_pos - NBNativeValues::vector3(ctx["User.DistanceFieldFaceCenter"]);
+                // A rotated child of a scaled parent can have non-orthogonal half edges.
+                const Vector3 u = NBNativeValues::vector3(ctx.get("User.DistanceFieldFaceU", Vector3()));
+                const Vector3 v_edge = NBNativeValues::vector3(ctx.get("User.DistanceFieldFaceV", Vector3()));
+                const Vector3 normal = NBNativeValues::vector3(ctx["User.DistanceFieldSurfaceNormal"]).normalized();
+                const Vector3 side_u = normal.cross(v_edge), side_v = u.cross(normal);
+                const float area = std::abs(u.dot(side_u));
+                const NBDistanceFieldBox box(NBNativeValues::vector3(ctx["User.DistanceFieldFaceCenter"]),
+                    u, v_edge, NBNativeValues::vector3(ctx.get("User.DistanceFieldBoxW", Vector3())),
+                    float(ctx.get("User.DistanceFieldVoxelSizeCm", NBDistanceFieldBox::default_voxel_cm)));
+                if (box.valid()) {
+                    df_backend = "box";
+                    df_valid = NBDistanceFieldGrid::project(box, projected, signed_dist, nrm);
+                    if (df_valid && has_world_to_sim)
+                        nrm = normal_world_to_sim.xform(nrm).normalized();
+                } else {
+                    df_valid = area > 0 && std::abs(rel.dot(side_u)) <= area && std::abs(rel.dot(side_v)) <= area;
+                }
+            }
             attrs["Particles.DistanceFieldBackend"] = df_backend;
             if (!df_valid) {
                 attrs["Particles.DistanceFieldValid"] = false;
@@ -467,12 +503,24 @@ bool NBNativeParticleModules::execute(const Ref<Resource> &op, Dictionary p, Dic
             if (bool(raw("bKillByDistance", false)) && std::abs(signed_dist) > kill_dist) {
                 p["alive"] = false;
             } else if (bool(raw("WritetoIntrinsicProperties", true))) {
-                // Project particle onto the nearest DF surface along normal by (signedDistance - radiusOffset)
-                // from either side (above or below the surface) and project velocity onto surface tangent.
-                pos -= nrm * (signed_dist - radius_off);
-                p["position"] = pos;
+                // Only the explicit scene plane interface constrains velocity.
+                // Niagara moves the position here and handles velocity separately.
+                const bool tangent = df_backend == "scene_plane" || df_backend == "scene_mesh_plane";
+                const bool sampled_field = df_backend == "grid" || df_backend == "box";
                 Vector3 vel = NBNativeValues::vector3(p.get("velocity", Vector3()));
-                p["velocity"] = vel - nrm * vel.dot(nrm);
+                if (has_world_to_sim) {
+                    const Vector3 world_normal = world_to_sim.basis.transposed().xform(nrm).normalized();
+                    const Vector3 world_velocity = world_to_sim.basis.inverse().xform(vel);
+                    const Vector3 hit = sampled_field ? projected : query_pos - world_normal * signed_dist;
+                    p["position"] = world_to_sim.xform(hit + world_normal * radius_off);
+                    if (tangent)
+                        p["velocity"] = world_to_sim.basis.xform(world_velocity - world_normal * world_velocity.dot(world_normal));
+                } else {
+                    const Vector3 hit = sampled_field ? projected : pos - nrm * signed_dist;
+                    p["position"] = hit + nrm * radius_off;
+                    if (tangent)
+                        p["velocity"] = vel - nrm * vel.dot(nrm);
+                }
             }
         }
         return true;

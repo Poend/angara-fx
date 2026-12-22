@@ -381,7 +381,8 @@ Dictionary NBNativeMaterialComposer::build(const TypedArray<Dictionary> &context
         for (int64_t i = 0; i < keys.size(); ++i)
             uniforms[keys[i]] = component_uniforms[keys[i]];
         for (const char *key :
-             {"simulation_time", "nb_source_exposure", "nb_mesh_bounds_min", "nb_mesh_bounds_size","nb_object_world_center"}) {
+             {"simulation_time", "nb_source_exposure", "nb_mesh_bounds_min", "nb_mesh_bounds_size", "nb_object_world_center",
+              "nb_component_to_world", "nb_has_component_transform", "nb_view_temporal_aa_jitter"}) {
             if (!component_uniforms.has(key))
                 continue;
             Variant value = values.get(key, component_uniforms[key]);

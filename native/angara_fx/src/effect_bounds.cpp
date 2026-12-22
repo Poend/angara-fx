@@ -179,6 +179,7 @@ void NBNativeEffectController::sync_primitive_bounds(Node *player) {
                     if (mat.is_valid() &&
                         ((mat->get_shader().is_valid() && mat->get_shader()->get_code().contains("uniform vec4 nb_directional_extent[8]")) ||
                          mat->get_shader_parameter("nb_mesh_bounds_min").get_type() != Variant::NIL ||
+                         mat->get_shader_parameter("nb_has_component_transform").get_type() != Variant::NIL ||
                          mat->get_shader_parameter("nb_object_world_center").get_type() != Variant::NIL)) {
                         any_needed = true;
                         return;
@@ -200,11 +201,21 @@ void NBNativeEffectController::sync_primitive_bounds(Node *player) {
                 return;
         }
         PackedVector4Array angular_extents;
-        auto sync_light_extents = [&](const Array &materials) {
+        auto *component = Object::cast_to<Node3D>(player);
+        const Transform3D owner = component && component->is_inside_tree()
+                                      ? component->get_global_transform() : Transform3D();
+        const bool valid_owner = component && owner.is_finite() && owner.basis.determinant() != 0;
+        auto sync_primitive_uniforms = [&](const Array &materials) {
             for (int i = 0; i < materials.size(); ++i) {
                 Ref<ShaderMaterial> material = materials[i];
-                if (material.is_null() || material->get_shader().is_null() ||
-                    !material->get_shader()->get_code().contains("uniform vec4 nb_directional_extent[8]"))
+                if (material.is_null() || material->get_shader().is_null())
+                    continue;
+                if (material->get_shader_parameter("nb_has_component_transform").get_type() == Variant::BOOL) {
+                    material->set_shader_parameter("nb_has_component_transform", valid_owner);
+                    if (valid_owner)
+                        material->set_shader_parameter("nb_component_to_world", owner);
+                }
+                if (!material->get_shader()->get_code().contains("uniform vec4 nb_directional_extent[8]"))
                     continue;
                 if (angular_extents.is_empty()) {
                     angular_extents.resize(8);
@@ -249,14 +260,14 @@ void NBNativeEffectController::sync_primitive_bounds(Node *player) {
                 Dictionary r = renderers[slot];
                 if (!r.has("index") || int64_t(r["index"]) < 0)
                     r["index"] = slot;
-                sync_light_extents(r.get("materials", Array()));
+                sync_primitive_uniforms(r.get("materials", Array()));
                 push_diags(NBNativeRendererGeometry::primitive_bounds(r, bounds_result));
             }
         }
         Ref<RefCounted> composite = player->get("_composite");
         if (composite.is_valid()) {
             Dictionary bc = composite->get("bounds_context");
-            sync_light_extents(bc.get("materials", Array()));
+            sync_primitive_uniforms(bc.get("materials", Array()));
             if (!bc.has("index") || int64_t(bc["index"]) < 0)
                 bc["index"] = 0;
             if (!bc.has("renderer_id"))

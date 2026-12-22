@@ -85,6 +85,7 @@ struct Context {
     String uv(int index);
     Dictionary view_property(const String &name, int output);
     Dictionary custom(const Dictionary &node, const Dictionary &scope, int output);
+    Dictionary primitive_local_bounds(bool maximum);
     Dictionary translated_custom(const Dictionary &node, const Dictionary &scope, int output, const Dictionary &program);
     Dictionary shader_support();
     bool is_uniform(const Dictionary &value);
