@@ -7,6 +7,35 @@
 namespace godot::nbgpu {
 using nbcompiler::named;
 using nbcompiler::reference;
+String Builder::mesh_triangle(const String &seeds, int64_t counter, const String &on_sample, const String &on_empty) {
+    const String packet = int_parameter("_NB.StaticMeshPacket");
+    auto draw = [&](int offset) -> String {
+        if (counter < 0)
+            return "nb_random(p)";
+        return cat({"nb_ue_rand3(smSeed.x,smSeed.y,smSeed.z,", integer(counter + offset), "u).x"});
+    };
+    // RandomSection consumes both draws even for a single section. An optional
+    // triangle alias table consumes one more draw before the barycentric pair.
+    return cat({"{\nint base=int(", packet, "); uvec3 smSeed=", seeds, ";\n"
+                "if(base>0){\n"
+                "int s=int(", draw(1), "*params.data[base].x);\n"
+                "vec4 info=params.data[base+1+s];\n"
+                "if(", draw(2), ">=info.z) info=params.data[base+1+int(info.w)];\n"
+                "int localTri=int(", draw(3), "*info.y);\n"
+                "float first=", draw(4), "; float ry=", draw(5), ";\n"
+                "int tableBase=int(params.data[base].y);\n"
+                "if(tableBase>0){\n"
+                "  int sectionStart=(int(info.x)-1-int(params.data[base].x))/4;\n"
+                "  vec2 entry=params.data[base+tableBase+sectionStart+localTri].xy;\n"
+                "  if(first>=entry.x) localTri=int(entry.y);\n"
+                "  first=ry; ry=", draw(6), ";\n"
+                "}\n"
+                "int tri=base+int(info.x)+4*localTri; float sr=sqrt(first);\n"
+                "vec3 bary=vec3(1.0-sr,sr*(1.0-ry),sr*ry);\n"
+                "vec4 v=params.data[tri]*bary.x+params.data[tri+1]*bary.y+params.data[tri+2]*bary.z;\n",
+                on_sample, "\n}else{", on_empty, "}\n}"});
+}
+
 String Builder::module() {
     if (nbcompiler::equal(operation->get("operation_kind"), String("assignment")))
         return assignment();
@@ -654,37 +683,12 @@ String Builder::module() {
         return code;
     }
     if (nbauthored::is_random_color_module(name)) {
-        String packet = int_parameter("_NB.StaticMeshPacket");
         String seed = input("int32", 0, "int");
         Dictionary bindings = Dictionary(source_rng.get("stages", Dictionary())).get(stage_name, Dictionary());
         Dictionary call = bindings.get(cat({operation->get("stable_id"), "/int32/0"}), Dictionary());
-        int64_t ordinal = call.get("counter", 0);
-        auto draw = [&](int offset) -> String {
-            if (call.is_empty())
-                return "nb_random(p)";
-            return cat({"nb_ue_rand3(smSeed,smSeed,smSeed,", integer(ordinal + offset), "u).x"});
-        };
-        // RandomSection consumes both draws even for a single section. The
-        // triangle draw and NiagaraRandomBaryCoord continue that same sequence.
-        return cat({"{\nint base=int(", packet, "); uint smSeed=uint(", seed, ");\n",
-                    "if(base>0){\n"
-                    "int s=int(", draw(1), "*params.data[base].x);\n"
-                    "vec4 info=params.data[base+1+s];\n"
-                    "if(", draw(2), ">=info.z) info=params.data[base+1+int(info.w)];\n"
-                    "int localTri=int(", draw(3), "*info.y);\n"
-                    "float first=", draw(4), "; float ry=", draw(5), ";\n"
-                    "int tableBase=int(params.data[base].y);\n"
-                    "if(tableBase>0){\n"
-                    "  int sectionStart=(int(info.x)-1-int(params.data[base].x))/4;\n"
-                    "  vec2 entry=params.data[base+tableBase+sectionStart+localTri].xy;\n"
-                    "  if(first>=entry.x) localTri=int(entry.y);\n"
-                    "  first=ry; ry=", draw(6), ";\n"
-                    "}\n"
-                    "int tri=base+int(info.x)+4*localTri; float sr=sqrt(first);\n"
-                    "vec3 bary=vec3(1.0-sr,sr*(1.0-ry),sr*ry);\n"
-                    "vec4 v=params.data[tri]*bary.x+params.data[tri+1]*bary.y+params.data[tri+2]*bary.z;\n"
-                    "p.position=v.xyz; p.dynamic_value=vec2(v.w,dot(params.data[tri+3].xyz,bary)).xyyy;\n"
-                    "}else{p.dynamic_value=vec4(0.0);}\n}"});
+        return mesh_triangle("uvec3(uint(" + seed + "))", call.get("counter", -1),
+                "p.position=v.xyz; p.dynamic_value=vec2(v.w,dot(params.data[tri+3].xyz,bary)).xyyy;",
+                "p.dynamic_value=vec4(0.0);");
     }
     if (name == "TimeBasedStateMachine") {
         String alias = operation->get("alias_name");
@@ -934,17 +938,49 @@ String Builder::module() {
                     "float ca=", input("ColorIntensityAmount", 0.0), "; if(abs(ca)>1e-5) p.color.rgb=p.initial_color.rgb*max(0.0,1.0+amp*ca);\n}"});
     }
     if (name == "StaticMeshLocation" || name == "StaticMeshLocation@1.1" || name == "SkeletalMeshLocation") {
-        // Mesh/skeleton surface positions & normals are sampled on spawn host and uploaded into particle spawn state;
-        // apply Offset and CoordinateSpace transform on GPU so the entire emitter stays on gpu_compute.
         String space = mode("CoordinateSpace", "Local");
         String off = input("Offset", Array::make(0, 0, 0), "vec3");
-        String code = cat({"{\nvec3 _mo=", off, "; if(dot(_mo,_mo)>1e-8) p.position+=", gpu_xform("_mo", space, true), ";\n"});
+        String code = "{\nbool smSampled=false;\n";
+        const Dictionary bindings = Dictionary(source_rng.get("stages", Dictionary())).get(stage_name, Dictionary());
+        const String key = cat({operation->get("stable_id"), "/$TriangleSeed"});
+        if (name != "SkeletalMeshLocation" && (bindings.has(key) ||
+            (source_rng.is_empty() && mode("MeshSamplingType", "") == "Triangles" &&
+             mode("TriangleSamplingMode", "Random") == "Random"))) {
+            mesh_basis = true;
+            const Dictionary call = bindings.get(key, Dictionary());
+            String seeds = "uvec3(0u)";
+            if (!call.is_empty()) {
+                const String third = native_range(key, {integer(call["range_minimum"]), integer(call["range_maximum"])}, "int");
+                seeds = cat({"uvec3(uint(p.id),", int_parameter("Emitter.RandomSeed"), "+",
+                             integer(uint32_t(int64_t(call["triangle_seed_offset"]))), "u,uint(", third, "))"});
+            }
+            String apply = "smSampled=true;\n";
+            if (mode("PositionSampling", "Apply") == "Apply")
+                apply += cat({"if(", input("WriteToParticlePosition", true, "bool"),
+                              ") p.position=nb_transform_between(v.xyz,1,0,false,true,p,spawning);\n"});
+            if (attribute_rows.has(nbauthored::sampled_uv)) {
+                String slot = Dictionary(attribute_rows[nbauthored::sampled_uv])["slot"].stringify();
+                apply += "p.attributes[" + slot + "].xy=vec2(v.w,dot(params.data[tri+3].xyz,bary));\n";
+            }
+            apply += "int smBasis=base+int(params.data[base].z)+6*((tri-base-int(params.data[base].w))/4);\n"
+                     "vec3 smN=vec3(0),smT=vec3(0),smB=vec3(0);\n"
+                     "for(int j=0;j<3;++j){vec4 z=params.data[smBasis+2*j];vec3 x=params.data[smBasis+2*j+1].xyz;"
+                     "smN+=z.xyz*bary[j];smT+=x*bary[j];smB+=cross(z.xyz,x)*(z.w*bary[j]);}\n";
+            if (attribute_rows.has(nbauthored::sampled_normal)) {
+                String slot = Dictionary(attribute_rows[nbauthored::sampled_normal])["slot"].stringify();
+                apply += "p.attributes[" + slot + "].xyz=smN;\n";
+            }
+            if (mode("OrientationSampling", "Unset") == "Apply")
+                apply += "p.mesh_orientation=nb_quat_mul(nb_matrix_quaternion(smN,smT,smB),p.initial_rotation);\n";
+            code += mesh_triangle(seeds, call.get("triangle_seed_counter", -1), apply, "");
+        }
+        code += cat({"\nvec3 _mo=", off, "; if(dot(_mo,_mo)>1e-8) p.position+=", gpu_xform("_mo", space, true), ";\n"});
         if (attribute_rows.has(nbauthored::sampled_normal)) {
             String nslot = Dictionary(attribute_rows[nbauthored::sampled_normal])["slot"].stringify();
-            code += "if(dot(p.attributes[" + nslot + "].xyz,p.attributes[" + nslot + "].xyz)<1e-8) p.attributes[" + nslot + "]=vec4(0.0,0.0,1.0,0.0);\n";
+            code += "if(!smSampled && dot(p.attributes[" + nslot + "].xyz,p.attributes[" + nslot + "].xyz)<1e-8) p.attributes[" + nslot + "]=vec4(0.0,0.0,1.0,0.0);\n";
         }
         if (mode("OrientationSampling", "Unset") == "Apply") {
-            code += "if(length(p.mesh_orientation-vec4(0.0,0.0,0.0,1.0))<1e-5) { "
+            code += "if(!smSampled && length(p.mesh_orientation-vec4(0.0,0.0,0.0,1.0))<1e-5) { "
                     "p.mesh_orientation=nb_matrix_quaternion(vec3(0.0,0.0,1.0),vec3(1.0,0.0,0.0),vec3(0.0,1.0,0.0)); "
                     "p.initial_rotation=p.mesh_orientation; }\n";
         }
@@ -1082,20 +1118,29 @@ String Builder::module() {
                         : (has_pos
                                ? gpu_xform(input("PointPosition", Array::make(0, 0, 0), "vec3"), space, true)
                                : expression(reference("Engine.Emitter.SimulationPosition"), "vec3", ""));
-        bool use_falloff = flag("UseFalloff", true);
-        if (use_falloff) {
+        const Dictionary bindings = Dictionary(source_rng.get("stages", Dictionary())).get(stage_name, Dictionary());
+        const String key = cat({operation->get("stable_id"), "/$PointFallback"});
+        const String fallback = bindings.has(key)
+                ? unit_direction(intrinsic("PointFallback", {"vec2(0.0,-1.0)", "vec2(6.28319,1.0)"}, "vec2"))
+                : input("FallbackVector", Array::make(0, 0, 0), "vec3");
+        const String pos = operation->call("get_input", "ParticlePosition", Variant()).get_type() != Variant::NIL
+                               ? cat({"(", input("ParticlePosition", reference("Particles.Position"), "vec3"), ")"})
+                               : String("p.position");
+        String code = cat({"{\nvec3 pf_d=", pos, "-(", pt, ");\n"
+                           "bool pf_below=dot(pf_d,pf_d)<1e-5*1e-5;\n"
+                           "vec3 pf_direction=pf_below?(", fallback, "):normalize(pf_d);\n"
+                           "float pf_s=", input("ForceStrength", 500.0), ";\n"});
+        if (flag("UseLinearForce", false))
+            code += cat({"pf_direction=", input("LinearForceVector", Array::make(1, 0, 0), "vec3"), ";\n"});
+        if (flag("UseFalloff", true)) {
             bool has_ffd = operation->call("get_input", "ForceFalloffDistance", Variant()).get_type() != Variant::NIL;
             String rad_in = has_ffd ? input("ForceFalloffDistance", 500.0) : input("FalloffDistance", 500.0);
-            bool inv_falloff = flag("InvertFalloff", false);
-            return cat({"{\nvec3 pf_d=p.position-(", pt, "); float pf_l=length(pf_d); float pf_r=max(",
-                        rad_in, ",0.0001); float pf_s=", input("ForceStrength", 500.0),
-                        ";\nif(pf_l>1e-5){\n"
-                        "float pf_t=clamp(pf_l/pf_r,0.0,1.0);\n"
-                        "float pf_w=", inv_falloff ? "(1.0-pf_t)" : "pf_t", ";\n"
-                        "p.force+=(pf_d/pf_l)*(pf_s*pf_w);\n}\n}"});
+            code += cat({"float pf_r=", rad_in, ";\n"
+                         "float pf_t=min(pf_below?0.0:length(pf_d),pf_r)/max(pf_r,0.0001);\n"
+                         "float pf_w=", flag("InvertFalloff", false) ? "(1.0-pf_t)" : "pf_t", ";\n"
+                         "pf_s*=pf_w;\n"});
         }
-        return cat({"{\nvec3 pf_d=p.position-(", pt, "); float pf_l=length(pf_d); float pf_s=",
-                    input("ForceStrength", 500.0), ";\nif(pf_l>1e-5){ p.force+=(pf_d/pf_l)*pf_s; }\n}"});
+        return code + "p.force+=pf_direction*pf_s;\n}";
     }
     if (name == "AerodynamicDrag") {
         bool has_aero = operation->call("get_input", "AerodynamicDrag", Variant()).get_type() != Variant::NIL;

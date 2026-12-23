@@ -33,6 +33,7 @@ class NBNativeRNGContract : public RefCounted {
                     const Dictionary &environment, const Array &stack, int64_t line, bool under_control,
                     bool tick_seed = false);
     void store(const String &target, Dictionary value, Dictionary environment);
+    void record_triangle_seed(const String &argument, const Dictionary &environment);
     Array tags(const String &expression, const Dictionary &environment);
     Dictionary component_tags(const String &expression, const Dictionary &environment);
     static String component(const String &value);

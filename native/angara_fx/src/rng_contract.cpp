@@ -120,10 +120,10 @@ Dictionary NBNativeRNGContract::extract(const String &hlsl, const String &entry_
                     call["unit_sphere_draw"] = true;
             }
         }
-        // The legacy unit-vector helper consumes a scalar for its circle output even when
-        // the caller only uses the sphere. Verify both bodies before accepting that draw.
-        if (targets.is_empty() && call.has("legacy_helper_shapes") && stack.size() >= 3 &&
-            int64_t(call["components"]) == 1) {
+        // This legacy helper passes through the full sphere and discards its separate
+        // circle output. Verify both bodies before identifying either draw.
+        if (call.has("legacy_helper_shapes") && stack.size() >= 3 &&
+            String(stack[stack.size() - 1]).begins_with("RandomRangeFloat_")) {
             String unit = stack[stack.size() - 2], caller = stack[stack.size() - 3];
             if (unit.begins_with("RandomUnitVector_") && caller.begins_with("RandomVector_")) {
                 auto generated = regex("(Random(?:UnitVector|RangeFloat))_[A-Z0-9]+_Func");
@@ -131,8 +131,12 @@ Dictionary NBNativeRNGContract::extract(const String &hlsl, const String &entry_
                     return NBNativeLegacyRNGShape::signature(generated->sub(Dictionary(functions[function])["body"], "$1_Func", true));
                 };
                 if (signature(unit) == "e119c4b2151787ff120a2d56b52339211132e0b13c9b60206d500c33502c3393" &&
-                    signature(caller) == "b6dbc6312702f1e9636c90cfb973b01c8b8af391201ec71b7b33393373b5640b")
-                    call["unused_circle_draw"] = true;
+                    signature(caller) == "b6dbc6312702f1e9636c90cfb973b01c8b8af391201ec71b7b33393373b5640b") {
+                    if (targets.is_empty() && int64_t(call["components"]) == 1)
+                        call["unused_circle_draw"] = true;
+                    else if (int64_t(call["components"]) == 2)
+                        call["unit_sphere_draw"] = true;
+                }
             }
         }
         if (targets.is_empty() &&

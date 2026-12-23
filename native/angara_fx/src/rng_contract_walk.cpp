@@ -219,6 +219,8 @@ Dictionary NBNativeRNGContract::walk(const String &name, const Array &args, cons
             String function = matched->get_string(1);
             Array child_args = arguments(matched->get_string(2));
             if (functions.has(function)) {
+                if (function.begins_with("RandomTriangle_") && !unknown_control && !child_args.is_empty())
+                    record_triangle_seed(child_args[0], environment);
                 Dictionary output = walk(function, child_args, environment, next_stack, unknown_control);
                 Array child_parameters = Dictionary(functions[function])["parameters"];
                 for (int i = 0; i < std::min(child_args.size(), child_parameters.size()); ++i) {

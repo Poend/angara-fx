@@ -1800,7 +1800,9 @@ void NBNativeEffectController::run_gpu(Node *player, Dictionary emitter, double 
         }
         if (bound_mesh.is_valid()) {
             const int surfaces = bound_mesh->get_surface_count();
-            PackedFloat32Array packet;
+            const bool with_basis = backend->get_program().get("mesh_basis", false);
+            const Array slots = bound_mesh->get_meta("surface_slot_mapping", Array());
+            PackedFloat32Array packet, basis;
             packet.resize(4 * (1 + surfaces));
             packet.fill(0);
             int sections = 0;
@@ -1813,6 +1815,15 @@ void NBNativeEffectController::run_gpu(Node *player, Dictionary emitter, double 
                     continue;
                 const PackedVector3Array positions = data[Mesh::ARRAY_VERTEX];
                 const PackedVector2Array uv = data[Mesh::ARRAY_TEX_UV];
+                PackedVector3Array normals;
+                PackedFloat32Array tangents;
+                PackedInt32Array zero_tangents;
+                if (with_basis) {
+                    normals = data[Mesh::ARRAY_NORMAL];
+                    tangents = data[Mesh::ARRAY_TANGENT];
+                    if (surface < slots.size() && slots[surface].get_type() == Variant::DICTIONARY)
+                        zero_tangents = Dictionary(slots[surface]).get("zero_tangent_vertices", PackedInt32Array());
+                }
                 const PackedInt32Array indices = data[Mesh::ARRAY_INDEX];
                 const int count = indices.is_empty() ? positions.size() : indices.size();
                 int start = packet.size();
@@ -1833,6 +1844,24 @@ void NBNativeEffectController::run_gpu(Node *player, Dictionary emitter, double 
                         packet.push_back(pos.y);
                         packet.push_back(pos.z);
                         packet.push_back(id < uv.size() ? uv[id].x : 0);
+                        if (with_basis) {
+                            // GetTriangle interpolates the local render basis. The
+                            // instance transform affects the separate WS position.
+                            Vector3 z(0, 0, 1), x(1, 0, 0);
+                            float sign = 1.0f;
+                            if (id < normals.size() && 4 * id + 3 < tangents.size() && !zero_tangents.has(id)) {
+                                const Vector3 normal = NBNativeValues::godot_to_unreal(normals[id]).normalized();
+                                const Vector3 tangent = NBNativeValues::godot_to_unreal(
+                                        Vector3(tangents[id * 4], tangents[id * 4 + 1], tangents[id * 4 + 2])).normalized();
+                                if (normal.cross(tangent).length_squared() > 0.001f) {
+                                    z = normal;
+                                    x = tangent;
+                                    sign = tangents[id * 4 + 3];
+                                }
+                            }
+                            for (float f : {z.x, z.y, z.z, sign, x.x, x.y, x.z, 0.0f})
+                                basis.push_back(f);
+                        }
                     }
                     for (int id : ids)
                         packet.push_back(id < uv.size() ? uv[id].y : 0);
@@ -1885,6 +1914,11 @@ void NBNativeEffectController::run_gpu(Node *player, Dictionary emitter, double 
                         packet.set(1, packet.size() / 4);
                         packet.append_array(aliases);
                     }
+                }
+                if (!basis.is_empty()) {
+                    packet.set(2, packet.size() / 4);
+                    packet.set(3, 1 + surfaces);
+                    packet.append_array(basis);
                 }
                 parameters["_NB.StaticMeshData"] = packet.to_byte_array();
             }

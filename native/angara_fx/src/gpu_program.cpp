@@ -190,6 +190,8 @@ Dictionary Builder::build(const Dictionary &plan, const Dictionary &p) {
     result["parameters"] = parameters;
     result["static_parameters"] = static_parameters;
     result["source"] = source;
+    if (mesh_basis)
+        result["mesh_basis"] = true;
     result["attribute_layout"] = particle_layout;
     result["stride_vec4"] = stride + count;
     result["vector_fields"] = vector_fields;

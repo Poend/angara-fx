@@ -37,7 +37,7 @@ class Builder {
     Array reader_columns;
     String default_reader_emitter;
     int initial_velocity_slot = -1;
-    bool ring_frame = false;
+    bool ring_frame = false, mesh_basis = false;
     String assignment();
     String initialize();
     String shape();
@@ -61,6 +61,8 @@ class Builder {
     String vortex();
     String line_force();
     String curl();
+    String unit_direction(const String &phi_z);
+    String mesh_triangle(const String &seeds, int64_t counter, const String &on_sample, const String &on_empty);
     String expression(const Variant &value, const String &type, const String &path);
     String curve(Variant value, int components = 1);
     String literal(const Variant &value, const String &type);

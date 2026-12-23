@@ -441,12 +441,15 @@ Variant NBNativeValues::evaluate_depth(const Variant &value, const Dictionary &c
         }
         return NBNativeDynamicMath::evaluate_cpu(name, v);
     }
-    if (name == "RandomRangeFloat" || name == "RandomRangeVector" || name == "RandomRangeInt") {
+    if (name == "RandomRangeFloat" || name == "RandomRangeVector" || name == "RandomRangeVector2D" ||
+        name == "RandomRangeInt") {
         Dictionary cache = context.get("cache", Dictionary());
         bool cached = enum_name(argument("EvaluationType", "")) == "SpawnOnly";
         if (cached && cache.has(path) && !context.has("source_rng"))
             return cache[path];
-        Variant lo = eval("Minimum", 0., "/minimum"), hi = eval("Maximum", 1., "/maximum");
+        const bool is_vector2 = name == "RandomRangeVector2D";
+        Variant lo = eval("Minimum", is_vector2 ? Variant(Vector2()) : Variant(0.), "/minimum"),
+                hi = eval("Maximum", is_vector2 ? Variant(Vector2(1, 1)) : Variant(1.), "/maximum");
         if (context.has("source_rng")) {
             Dictionary calls = context["source_rng"];
             return NBNativeSourceRandom::sample(

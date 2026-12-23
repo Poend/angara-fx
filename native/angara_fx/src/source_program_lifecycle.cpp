@@ -82,7 +82,7 @@ void bind_emitter_spawn(const Dictionary &plan, const Dictionary &packet, Dictio
         }
         Dictionary leaf = leaves[0];
         String key = leaf["path"];
-        int components = equal(Dictionary(leaf["value"])["name"], String("RandomRangeVector")) ? 3 : 1;
+        const int components = leaf["components"];
         bind(calls, used, bindings, key, scope + String(op->get("module_name")).trim_prefix("Emitter."),
              components, errors);
         if (!bindings.has(key))

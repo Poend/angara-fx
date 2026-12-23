@@ -347,8 +347,53 @@ void NBNativeRNGContract::record_rng(const String &primitive, const Array &args,
     if (under_control)
         error("RNG inside conditional/loop flow requires a compiled control-flow implementation.",
               line_number);
+    if (primitive == "rand_int" && !stack.is_empty() &&
+        String(stack[stack.size() - 1]).begins_with("CalculateRandomRangeInteger_")) {
+        const String minimum = constant_literal("In_IntegerMin", environment);
+        const String maximum = constant_literal("In_IntegerMax", environment);
+        if (minimum.is_valid_int() && maximum.is_valid_int()) {
+            call["range_minimum"] = minimum.to_int();
+            call["range_maximum"] = maximum.to_int();
+        }
+    }
     if (tick_seed)
         call["verified_tick_seed"] = true;
     calls.append(call);
+}
+
+// A triangle DI consumes a NiagaraRandInfo, not three independent ranges. Keep
+// the exact module seed and the deterministic counter at the DI invocation.
+void NBNativeRNGContract::record_triangle_seed(const String &argument, const Dictionary &environment) {
+    if (!argument.begins_with("Context.MapSpawn.Local.") || !argument.ends_with(".RandomInfo"))
+        return;
+    const Dictionary first = globals.get(argument + String(".Seed1"), Dictionary());
+    const Dictionary second = globals.get(argument + String(".Seed2"), Dictionary());
+    const Dictionary third = globals.get(argument + String(".Seed3"), Dictionary());
+    const Array draws = third.get("tags", Array());
+    if (String(first.get("value", "")) != "Context.MapSpawn.Particles.UniqueID" || draws.size() != 1)
+        return;
+    const int64_t index = draws[0];
+    if (index < 0 || index >= calls.size())
+        return;
+    const String formula = String(second.get("value", "")).replace(" ", "").replace("\t", "");
+    const String emitter = "Context.MapSpawn.Emitter.RandomSeed";
+    String term;
+    if (formula.ends_with("+" + emitter))
+        term = formula.trim_suffix("+" + emitter);
+    else if (formula.begins_with(emitter + String("+")))
+        term = formula.trim_prefix(emitter + String("+"));
+    else
+        return;
+    const String offset = constant_literal(term, environment);
+    Dictionary call = calls[index];
+    if (!offset.is_valid_int() || offset.to_int() < INT32_MIN || offset.to_int() > INT32_MAX ||
+        String(call.get("primitive", "")) != "rand_int" || int64_t(call.get("components", 0)) != 1 ||
+        !call.has("range_minimum") || !call.has("range_maximum"))
+        return;
+    const int64_t lo = call["range_minimum"], hi = call["range_maximum"];
+    if (lo < 0 || hi < lo || hi >= INT32_MAX)
+        return;
+    call["triangle_seed_offset"] = offset.to_int();
+    call["triangle_seed_counter"] = counter;
 }
 } // namespace godot

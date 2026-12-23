@@ -832,22 +832,34 @@ bool NBNativeParticleModules::execute(const Ref<Resource> &op, Dictionary p, Dic
                          : (raw("PointPosition", Variant()).get_type() != Variant::NIL
                                 ? NBNativeValues::vector3(v("PointPosition", Vector3()))
                                 : NBNativeValues::vector3(ctx.get("Engine.Emitter.SimulationPosition", Vector3())));
-        Vector3 d = NBNativeValues::vector3(p.get("position", Vector3())) - pt;
-        double len = d.length();
-        bool use_falloff = bool(raw("UseFalloff", true));
-        bool inv_falloff = bool(raw("InvertFalloff", false));
-        double rad = raw("ForceFalloffDistance", Variant()).get_type() != Variant::NIL
-                         ? double(v("ForceFalloffDistance", 500.0))
-                         : double(v("FalloffDistance", 500.0));
-        double str = double(v("ForceStrength", 500.0));
-        if (len > 1e-5) {
-            double w = 1.0;
-            if (use_falloff) {
-                double t = std::clamp(len / std::max(rad, 0.0001), 0.0, 1.0);
-                w = inv_falloff ? (1.0 - t) : t;
-            }
-            p["force"] = NBNativeValues::vector3(p.get("force", Vector3())) + (d / len) * (str * w);
+        const Vector3 d = NBNativeValues::vector3(v("ParticlePosition", p.get("position", Vector3()))) - pt;
+        const bool below = d.length_squared() < 1e-5f * 1e-5f;
+        Vector3 direction;
+        if (bool(v("UseLinearForce", false)))
+            direction = NBNativeValues::vector3(v("LinearForceVector", Vector3(1, 0, 0)));
+        else if (!below)
+            direction = d.normalized();
+        else {
+            const Dictionary calls = ctx.get("source_rng", Dictionary());
+            const String key = NBNativeRuntimeOperations::fast_stable_id(op) + String("/$PointFallback");
+            if (calls.has(key)) {
+                const Vector2 angles = NBNativeSourceRandom::sample(
+                        calls[key], Vector2(0, -1), Vector2(6.28319f, 1), ctx.get("source_unique_id", 0),
+                        ctx.get("source_seed", 0), false, ctx);
+                const float radial = std::sqrt(1.0f - angles.y * angles.y);
+                direction = Vector3(std::cos(angles.x) * radial, std::sin(angles.x) * radial, angles.y);
+            } else
+                direction = NBNativeValues::vector3(v("FallbackVector", Vector3()));
         }
+        double strength = double(v("ForceStrength", 500.0));
+        if (bool(v("UseFalloff", true))) {
+            const double rad = raw("ForceFalloffDistance", Variant()).get_type() != Variant::NIL
+                               ? double(v("ForceFalloffDistance", 500.0)) : double(v("FalloffDistance", 500.0));
+            // The fallback direction keeps its magnitude, but contributes zero distance.
+            const double t = std::min(below ? 0.0 : double(d.length()), rad) / std::max(rad, 0.0001);
+            strength *= bool(v("InvertFalloff", false)) ? (1.0 - t) : t;
+        }
+        p["force"] = NBNativeValues::vector3(p.get("force", Vector3())) + direction * strength;
         return true;
     }
     if (name == "AerodynamicDrag") {

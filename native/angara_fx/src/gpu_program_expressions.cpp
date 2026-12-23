@@ -8,6 +8,13 @@
 namespace godot::nbgpu {
 using nbcompiler::named;
 using nbcompiler::reference;
+String Builder::unit_direction(const String &phi_z) {
+    const String definition = "vec3 nb_unit_sphere(vec2 angles){float radial=sqrt(1.0-angles.y*angles.y); "
+                              "return vec3(cos(angles.x)*radial,sin(angles.x)*radial,angles.y);}";
+    if (!helpers.has(definition))
+        helpers.append(definition);
+    return "nb_unit_sphere(" + phi_z + ")";
+}
 String Builder::expression(const Variant &value, const String &type, const String &path) {
     if (value.get_type() != Variant::DICTIONARY)
         return literal(value, type);
@@ -207,14 +214,11 @@ String Builder::expression(const Variant &value, const String &type, const Strin
         if (type != "vec3") return unsupported("random vector input type");
         const String phi_z = source_rng.is_empty() ? String("vec2(nb_range(p,0.0,6.28319),nb_range(p,-1.0,1.0))")
             : native_range(path, {"vec2(0.0,-1.0)","vec2(6.28319,1.0)"}, "vec2");
-        String helper = "nb_unit_sphere";
-        String definition = "vec3 nb_unit_sphere(vec2 angles){float radial=sqrt(1.0-angles.y*angles.y); return vec3(cos(angles.x)*radial,sin(angles.x)*radial,angles.y);}";
-        if (!helpers.has(definition)) helpers.append(definition);
         Variant scale = arg("VectorScale",1.0);
         String scale_type = NBNativeCompilerAttributes::value_type(scale,attribute_types,builtins,specs);
         if (scale_type != "float" && scale_type != "int" && scale_type != "vec3")
             return unsupported("random vector scale type");
-        return "(" + helper + "(" + phi_z + ")*" +
+        return "(" + unit_direction(phi_z) + "*" +
                expr("VectorScale",1.0,scale_type == "vec3" ? "vec3" : "float","scale") + ")";
     }
     if (type == "int" && name == "RandomRangeFloat")

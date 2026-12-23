@@ -2,6 +2,12 @@
 
 This file records user-visible changes to the Angara FX core. Planned work lives in the [roadmap](ROADMAP.md).
 
+## 0.2.111
+
+- Map two-component Niagara random ranges to the compiled draw that supplies both components. Preserve spawn-only values during CPU playback.
+- Use the compiled sphere direction or the authored fallback when a particle coincides with a point force. Honor linear force overrides, the distance threshold and falloff on CPU and GPU.
+- Recover the compiled seed of a GPU Static Mesh Location triangle sample. Select triangles from the attached mesh with the source section probabilities and interpolate the position, UV and render basis at the same point.
+
 ## 0.2.110
 
 - Use the bound texture's color space for material and decal samples when an instance replaces the default texture. Preserve linear and sRGB views across texture object inputs.

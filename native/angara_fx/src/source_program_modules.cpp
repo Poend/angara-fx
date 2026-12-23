@@ -39,6 +39,29 @@ static bool restore_circle_marks(Array &calls, const Array &diagnostics) {
     return matched == diagnostics.size();
 }
 
+// Earlier exports attested the legacy sphere and its caller only on the
+// discarded circle. Require adjacent draws from that same verified invocation.
+static bool legacy_sphere_pair(const Array &calls, int index) {
+    if (index + 1 >= calls.size())
+        return false;
+    const Dictionary sphere = calls[index], circle = calls[index + 1];
+    const Array a = sphere.get("call_stack", Array()), b = circle.get("call_stack", Array());
+    const Array ranges = sphere.get("legacy_helper_shapes", Array()), other = circle.get("legacy_helper_shapes", Array());
+    return bool(circle.get("unused_circle_draw", false)) &&
+           int64_t(sphere.get("components", 0)) == 2 && int64_t(circle.get("components", 0)) == 1 &&
+           equal(sphere.get("primitive", ""), String("rand_float")) &&
+           equal(circle.get("primitive", ""), String("rand_float")) &&
+           equal(sphere.get("random_mode", ""), String("seeded")) &&
+           equal(circle.get("random_mode", ""), String("seeded")) &&
+           int64_t(sphere.get("counter", -2)) + 1 == int64_t(circle.get("counter", -1)) &&
+           Array(circle.get("semantic_targets", Array())).is_empty() &&
+           Array(circle.get("parameter_uses", Array())).is_empty() &&
+           ranges.size() == 2 && other.size() == 2 && ranges[1] == other[1] &&
+           a.size() == 4 && b.size() == 4 && a[0] == b[0] && a[1] == b[1] && a[2] == b[2] &&
+           String(a[1]).begins_with("RandomVector_") && String(a[2]).begins_with("RandomUnitVector_") &&
+           String(a[3]).begins_with("RandomRangeFloat_") && String(b[3]).begins_with("RandomRangeFloat_");
+}
+
 Dictionary module_programs(const Dictionary &plan, const Dictionary &packet, Dictionary result) {
     Array errors = result["errors"];
     Dictionary error_conditions = result.get("error_conditions", Dictionary());
@@ -215,6 +238,44 @@ Dictionary module_programs(const Dictionary &plan, const Dictionary &packet, Dic
                     }
                 }
             }
+            if (backend == "gpu_compute" && stage_name == "ParticleSpawn" &&
+                (module == "StaticMeshLocation" || module == "StaticMeshLocation@1.1") &&
+                Compiler::mode(op, "MeshSamplingType", "Triangles") == "Triangles" &&
+                Compiler::mode(op, "TriangleSamplingMode", "Random") == "Random") {
+                const String target = "Local." + alias + ".RandomInfo.Seed3";
+                for (int k = 0; k < calls.size(); ++k) {
+                    const Dictionary call = calls[k];
+                    if (!Array(call.get("semantic_targets", Array())).has(target))
+                        continue;
+                    const Array stack = call.get("call_stack", Array());
+                    if (stack.size() != 3 || String(stack[1]) != alias + "_Emitter_Func" ||
+                        !String(stack[2]).begins_with("CalculateRandomRangeInteger_") ||
+                        !equal(call.get("primitive", ""), String("rand_int")) ||
+                        !call.has("triangle_seed_offset") || !call.has("triangle_seed_counter") ||
+                        !call.has("range_minimum") || !call.has("range_maximum"))
+                        continue;
+                    // An unbound mesh, a section-only sampler and an alias table
+                    // advance the deterministic counter by different amounts.
+                    for (int next = k + 1; next < calls.size(); ++next)
+                        if (int64_t(Dictionary(calls[next]).get("counter", 0)) > 0)
+                            errors.append("Later RNG draw depends on the runtime mesh sampler: " + alias);
+                    bind(calls, used, bindings, id + "/$TriangleSeed", target, 1, errors);
+                    break;
+                }
+            }
+            if (module == "PointForce" && Compiler::input(op, "FallbackVector", Variant()).get_type() == Variant::NIL) {
+                // The default input can be compiled inside the module with no exposed pin.
+                const String target = alias + ".FallbackVector", key = id + "/$PointFallback";
+                for (int k = 0; k < calls.size(); ++k) {
+                    Dictionary call = calls[k];
+                    if (!Array(call.get("semantic_targets", Array())).has(target))
+                        continue;
+                    bind(calls, used, bindings, key, target, 2, errors);
+                    if (!bool(call.get("unit_sphere_draw", false)) && !legacy_sphere_pair(calls, k))
+                        errors.append("Unverified point-force fallback direction: " + target);
+                    break;
+                }
+            }
             if (module == "AddVelocityFromPoint" ||
                 (module == "AddVelocity" && Compiler::mode(op, "VelocityMode", "Linear") == "FromPoint")) {
                 bind_intrinsic(calls, used, bindings, id + "/$PointDirection", alias, "RandomUnitVector_", 2,
@@ -332,8 +393,7 @@ Dictionary module_programs(const Dictionary &plan, const Dictionary &packet, Dic
                 }
                 if (leaves.size() == 1) {
                     Dictionary leaf = leaves[0];
-                    int components =
-                        equal(Dictionary(leaf["value"])["name"], String("RandomRangeVector")) ? 3 : 1;
+                    const int components = leaf["components"];
                     // The compiled color assignment follows hue conversion, while the scalar
                     // draw feeds the dynamic input's Value pin before that conversion.
                     if (assignment && value.get_type() == Variant::DICTIONARY &&
@@ -388,8 +448,7 @@ Dictionary module_programs(const Dictionary &plan, const Dictionary &packet, Dic
                     for (int l = 0; l < leaves.size(); ++l) {
                         Dictionary leaf = leaves[l];
                         String leaf_path = leaf["path"];
-                        int components =
-                            equal(Dictionary(leaf["value"])["name"], String("RandomRangeVector")) ? 3 : 1;
+                        const int components = leaf["components"];
                         String rel = leaf_path.begins_with(prefix) ? leaf_path.trim_prefix(prefix) : String();
                         // Signed HLSL preserves the intermediate multiply and sine pins.
                         // Match the path into the parent expression, never its enumeration order.

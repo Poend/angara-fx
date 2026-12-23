@@ -290,10 +290,12 @@ Array random_leaves(const Variant &value, const String &path) {
     Dictionary d = value;
     if (!equal(d.get("kind", Variant()), String("call")))
         return leaves;
-    if (named(d.get("name", ""), {"RandomRangeFloat", "RandomRangeVector", "RandomRangeInt"})) {
+    const String function = d.get("name", "");
+    if (named(function, {"RandomRangeFloat", "RandomRangeVector", "RandomRangeVector2D", "RandomRangeInt"})) {
         Dictionary leaf;
         leaf["path"] = path;
         leaf["value"] = value;
+        leaf["components"] = function == "RandomRangeVector" ? 3 : function == "RandomRangeVector2D" ? 2 : 1;
         leaves.append(leaf);
     }
     Array args = d.get("arguments", Array());
