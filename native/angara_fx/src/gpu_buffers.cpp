@@ -843,7 +843,10 @@ PackedFloat32Array NBNativeGPUBuffers::parameters(const Dictionary &program, dou
     for (int n = 0; n < parameters.size(); ++n) {
         Dictionary parameter = parameters[n];
         String type = parameter.get("type", "");
-        Variant v = values.get(parameter.get("name", ""), 0.);
+        // A direct dispatch without an earlier frame starts at the current value.
+        const Variant key = parameter.get("name", "");
+        Variant v = parameter.has("previous_user") && !values.has(key)
+                        ? values.get(parameter["previous_user"], 0.) : values.get(key, 0.);
         int offset = 32 + n * 4;
         if (type == "int")
             continue; // Integer words are patched into the upload, preserving the public float API.

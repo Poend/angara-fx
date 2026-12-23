@@ -114,7 +114,74 @@ func check_ribbon_order() -> void:
 	check(vertices.size()>=6 and vertices==explicit.arrays[Mesh.ARRAY_VERTEX],"Prefer the authored float ribbon order")
 	check(vertices!=fallback.arrays[Mesh.ARRAY_VERTEX],"Use descending ID only when the binding is absent")
 
+func check_grid_jitter_draws() -> void:
+	var shader := """
+void Cells_Emitter_Func(inout FSimulationContext Context)
+{
+	float2 Draw = rand_float(float2(1,1));
+	float3 Candidate = float3(Draw,0);
+	float3 Result;
+	if(Context.MapSpawn.Cells.JitterInsideGridCells)
+	{
+		Result = Candidate;
+	}
+	else
+	{
+		Result = float3(1,1,1);
+	}
+	Context.MapSpawn.Particles.Position = Result;
+	float Value = rand_float(1.0);
+	Context.MapSpawn.Particles.MaterialRandom = Value;
+}
+void SimulateMapSpawn(inout FSimulationContext Context)
+{
+	bool Enabled = false;
+	Context.MapSpawn.Cells.JitterInsideGridCells = Enabled;
+	Cells_Emitter_Func(Context);
+}
+"""
+	var rng := NBNativeRNGContract.new()
+	var fixed := rng.extract(shader,"SimulateMapSpawn")
+	check(fixed.complete and fixed.calls.size()==2,"Keep the draws before a disabled grid choice")
+	check(fixed.calls[0].get("unused_grid_jitter_draw",false),"Recognize only a statically disabled candidate")
+	check(fixed.calls[1].unseeded_call_index==3 and fixed.unseeded_draw_count==3,"Advance both vector lanes before material random")
+	var enabled := rng.extract(shader.replace("Enabled = false","Enabled = true"),"SimulateMapSpawn")
+	check(not enabled.calls[0].get("unused_grid_jitter_draw",false) and
+		"Particles.Position" in enabled.calls[0].semantic_targets,"Preserve active jitter dataflow")
+	var escaped := rng.extract(shader.replace("float3 Result;","Context.MapSpawn.Particles.Velocity = Candidate;\n\tfloat3 Result;"),"SimulateMapSpawn")
+	check(not escaped.calls[0].get("unused_grid_jitter_draw",false) and
+		"Particles.Velocity" in escaped.calls[0].semantic_targets,"Preserve a second consumer outside the grid selection")
+	var stray := rng.extract(shader.replace("Result = Candidate;","Result = float3(0,0,0);"),"SimulateMapSpawn")
+	check(not stray.complete and not stray.calls[0].get("unused_grid_jitter_draw",false),
+		"An unrelated orphan draw still fails the source contract")
+
+func check_diagnostic_activity() -> void:
+	var effect: Resource = load("res://examples/embers/embers.tres").duplicate(true)
+	var emitter: Resource = effect.emitters[0]
+	var bad := op("UnsupportedDiagnosticProbe",{})
+	emitter.get_stage("ParticleUpdate").operations.append(bad)
+	emitter.enabled = false
+	var all: Dictionary = Compiler.compile_effect(effect)
+	var errors := func(row: Dictionary) -> bool:
+		return row.get("module","")==bad.module_name and row.get("severity","")=="error"
+	var dormant: Array = all.diagnostics.filter(errors)
+	check(dormant.size()==1 and not dormant[0].active and not all.fully_supported,"Retain dormant errors for authoring without activating them")
+	var playing: Dictionary = Compiler.compile_effect(effect,{},{"enabled_emitters_only":true})
+	check(playing.diagnostics.filter(errors).is_empty(),"Skip the disabled emitter in playback")
+	var enabled_copy: Resource = emitter.duplicate(true)
+	enabled_copy.enabled = true
+	enabled_copy.stable_id += "_second"
+	effect.emitters.append(enabled_copy)
+	var both: Dictionary = Compiler.compile_effect(effect)
+	var found: Array = both.diagnostics.filter(errors)
+	check(found.size()==2 and not found[0].active and found[1].active,"A matching dormant finding cannot hide an active error")
+	playing = Compiler.compile_effect(effect,{},{"enabled_emitters_only":true})
+	var running: Array = playing.diagnostics.filter(errors)
+	check(running.size()==1 and running[0].active and not playing.emitters.back().runnable,"Reject the same unknown module when enabled")
+
 func run() -> void:
+	check_diagnostic_activity()
+	check_grid_jitter_draws()
 	check_subuv_clock()
 	check_ribbon_order()
 	var grid := op("GridLocation",{"GridXCount":4,"GridYCount":3,"GridZCount":2,

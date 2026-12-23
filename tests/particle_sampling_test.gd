@@ -49,7 +49,85 @@ func sample_mip(filter: String, expected: Color) -> void:
 	check(ok and Vector3(got.r, got.g, got.b).distance_to(Vector3(expected.r, expected.g, expected.b)) < 0.005,
 		"%s sampler expected %s, got %s" % [filter, expected, got])
 
+func mask_case(level: float, low: float, high: float, override_texture: bool, expected: bool) -> void:
+	var data := PackedByteArray([255,0,0,255, 255,0,0,255, 255,0,0,255, 255,0,0,255, 0,255,0,255])
+	var texture := ImageTexture.create_from_image(Image.create_from_data(2,2,true,Image.FORMAT_RGBA8,data))
+	var mask := operation("survive","DissolveMask",{
+		"DissolveTexture":{"kind":"reference","name":"User.Pattern"},"UV":[0.5,0.5],
+		"Alpha":0.75,"MipLevel":level,"innerEdge":low,"outerEdge":high})
+	mask.set_meta("niagara_texture_input","User.Pattern")
+	mask.set_meta("niagara_texture_parameter","User.Pattern")
+	mask.set_meta("niagara_texture_resource",texture)
+	var effect: Resource = load("res://examples/embers/embers.tres").duplicate(true)
+	var param := Pin.new()
+	param.input_name = "User.Pattern"
+	param.target_type = "DI<Texture>"
+	param.value = '{"Texture":{"refPath":"/Example/Pattern.Pattern"}}'
+	effect.user_parameters.append(param)
+	var ops: Array = effect.emitters[0].get_stage("ParticleUpdate").operations
+	ops.clear()
+	ops.append(mask)
+	var params := {}
+	if override_texture:
+		var black := Image.create(2,2,false,Image.FORMAT_RGBA8)
+		black.fill(Color.BLACK)
+		params["User.Pattern"] = ImageTexture.create_from_image(black)
+	var compiled: Dictionary = Compiler.compile_effect(effect,params,{"prefer_gpu_simulation":true})
+	var plan: Dictionary = compiled.emitters[0]
+	var backend := NBNativeGPUBackend.new()
+	if not plan.runnable or not backend.initialize(plan.gpu_program):
+		check(false,"Compile GPU texture mask with a parameter binding. " + backend.error_message + str(compiled.diagnostics))
+		return
+	var group := [{"id":1,"position":Vector3.ZERO,"age":0.2,"velocity":Vector3.ZERO,
+		"normalized_age":0.2,"lifetime":1.0,"color":Color.WHITE,"attributes":{},"alive":true}]
+	var ok := backend.run(group,1.0/60,0.2,1.0,true,Transform3D.IDENTITY,params)
+	check(ok and bool(group[0].alive)==expected,
+		"GPU texture mask level %s edges (%s, %s) override %s" % [level,low,high,override_texture])
+
+func check_birth_parameters() -> void:
+	var image := Image.create(2,2,false,Image.FORMAT_RGBA8)
+	image.fill(Color.WHITE)
+	var texture := ImageTexture.create_from_image(image)
+	var effect: Resource = load("res://examples/embers/embers.tres").duplicate(true)
+	var emitter: Resource = effect.emitters[0]
+	var mode := Pin.new()
+	mode.input_name = "InterpolatedSpawnMode"
+	mode.value = "Interpolation"
+	emitter.settings.push_front(mode)
+	var alpha := Pin.new()
+	alpha.input_name = "User.Progress"
+	alpha.target_type = "float"
+	alpha.value = 0.75
+	effect.user_parameters.append(alpha)
+	var phase: Array = emitter.get_stage("ParticleSpawn").operations
+	phase.clear()
+	emitter.get_stage("ParticleUpdate").operations.clear()
+	phase.append(operation("threshold","DissolveMask",{"DissolveTexture":texture,"UV":[0.5,0.5],
+		"Alpha":{"kind":"reference","name":"User.Progress"},"innerEdge":0.25,"outerEdge":0.75}))
+	var compiled: Dictionary = Compiler.compile_effect(effect,{},{"prefer_gpu_simulation":true})
+	var plan: Dictionary = compiled.emitters[0]
+	var gpu := NBNativeGPUBackend.new()
+	if not plan.runnable or not gpu.initialize(plan.gpu_program):
+		check(false,"Compile interpolated threshold. " + gpu.error_message + str(compiled.diagnostics))
+		return
+	check(plan.gpu_program.get("interpolated_users",[]) == ["User.Progress"],"Keep only sampled spawn parameters")
+	var births := []
+	for t in [0.125,0.5,0.875]:
+		births.append({"id":births.size()+1,"position":Vector3.ZERO,"age":0.0,"birth_time":t,
+			"normalized_age":0.0,"lifetime":4.0,"color":Color.WHITE,"attributes":{},"alive":true,"gpu_needs_spawn":true})
+	var first := births.duplicate(true)
+	var ok := gpu.run(first,1.0,1.0,4.0,true,Transform3D.IDENTITY,{"User.Progress":0.75})
+	check(ok and first[0].alive and first[1].alive and first[2].alive,"No artificial ramp on the first dispatch")
+	ok = gpu.run(births,1.0,1.0,4.0,true,Transform3D.IDENTITY,{"User.Progress":1.0,"_NB.Previous.User.Progress":0.5})
+	check(ok and not births[0].alive and births[1].alive and not births[2].alive,"Interpolate the threshold at each birth")
+
 func run() -> void:
+	check_birth_parameters()
+	mask_case(0.0,0.25,0.75,false,true)
+	mask_case(1.0,0.25,0.75,false,false)
+	mask_case(0.0,0.5,0.75,false,false)
+	mask_case(0.0,0.25,0.5,false,false)
+	mask_case(0.0,0.25,0.75,true,false)
 	var origin := NBNativeCurlNoise.evaluated_curl(Vector3.ZERO)
 	# At a tie the skewed cell and the (-1,-1,-1)/6 corner both contribute.
 	check(origin.is_equal_approx(Vector3(-0.88204143,0.42938087,-0.19399738)), "Lattice derivative and sign")

@@ -162,8 +162,33 @@ Dictionary NBNativeRNGContract::walk(const String &name, const Array &args, cons
             if (active.get_type() != Variant::BOOL)
                 unknown_control = true;
         }
-        if (inactive)
+        if (inactive) {
+            // GridLocation evaluates a random position before choosing the
+            // fixed cell. Preserve the call and its ordinal even when this
+            // assignment is the only use and the compiled gate is false.
+            if (!unknown_control && controls.size() == 1 && next_stack.size() == 2 &&
+                entry == "SimulateMapSpawn" && name.ends_with("_Emitter_Func")) {
+                const String condition = Dictionary(controls[0]).get("expression", "");
+                const String alias = name.trim_suffix("_Emitter_Func");
+                const String gate = "Context.MapSpawn." + alias + ".JitterInsideGridCells";
+                auto branch = regex(R"(^if\s*\(\s*([\w.]+)\s*\)\s*\{?$)")->search(condition);
+                auto assign = assignment->search(text);
+                if (branch.is_valid() && branch->get_string(1) == gate && assign.is_valid() &&
+                    nbcompiler::equal(constant_condition(condition, environment), false)) {
+                    const Array dependencies = tags(assign->get_string(3), environment);
+                    for (int j = 0; j < dependencies.size(); ++j) {
+                        const int64_t index = dependencies[j];
+                        if (index < 0 || index >= calls.size())
+                            continue;
+                        Dictionary draw = calls[index];
+                        const Array route = draw["call_stack"];
+                        if (route.size() >= 2 && nbcompiler::equal(route[1], name))
+                            draw["grid_jitter_candidate"] = true;
+                    }
+                }
+            }
             continue;
+        }
         Ref<RegExMatch> matched = assignment->search(text);
         if (matched.is_valid()) {
             String target = matched->get_string(2), expression = matched->get_string(3).strip_edges(),

@@ -105,6 +105,21 @@ Dictionary module_programs(const Dictionary &plan, const Dictionary &packet, Dic
             String module = op->get("module_name"), alias = op->get("alias_name"), id = op->get("stable_id");
             if (alias.is_empty())
                 alias = module.get_slice("@", 0).get_file();
+            if (backend == "gpu_compute" && stage_name == "ParticleSpawn" &&
+                named(module, {"GridLocation", "V2/GridLocation"}) &&
+                Compiler::input(op, "GridXCount", Variant()).get_type() != Variant::NIL &&
+                equal(Compiler::input(op, "JitterInsideGridCells", Variant()), false)) {
+                for (int k = 0; k < calls.size(); ++k) {
+                    const Dictionary call = calls[k];
+                    const Array stack = call.get("call_stack", Array());
+                    if (bool(call.get("unused_grid_jitter_draw", false)) && stack.size() >= 2 &&
+                        equal(stack[0], String("SimulateMapSpawn")) &&
+                        equal(stack[1], alias.get_slice("@", 0) + "_Emitter_Func") &&
+                        Array(call.get("semantic_targets", Array())).is_empty() &&
+                        Array(call.get("parameter_uses", Array())).is_empty())
+                        used.append(k);
+                }
+            }
             if (backend == "gpu_compute" && stage_name == "ParticleUpdate" &&
                 named(module, {"Collision", "Collision@1.0", "Collision@1.1", "Collision@2.0"}) &&
                 equal(Compiler::input(op, "RandomizeCollisionNormalVector", Variant()), false)) {

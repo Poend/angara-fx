@@ -2,6 +2,15 @@
 
 This file records user-visible changes to the Angara FX core. Planned work lives in the [roadmap](ROADMAP.md).
 
+## 0.2.114
+
+2026-12-23
+
+- Keep the compiled particle random stream for indexed grid placement when the shader evaluates jitter before a disabled selection. Preserve the unused sphere and circle draws in their original slots.
+- Run texture-driven particle survival on the GPU with the bound mesh UVs, explicit mip level and strict edge comparisons.
+- Sample live scalar, vector and color parameters at each interpolated GPU birth time.
+- Keep diagnostics from disabled emitters in authoring reports while marking them inactive for playback.
+
 ## 0.2.113
 
 2026-12-23

@@ -558,11 +558,16 @@ String Builder::module() {
         code += " }\n}";
         return code;
     }
-    if (name == "SampleTexture") {
+    if (name == "SampleTexture" || name == "DissolveMask") {
+        const bool mask = name == "DissolveMask";
         Ref<Texture2D> tex = nbauthored::texture(operation, user_parameters);
-        if (!attribute_rows.has(nbauthored::sampled_color))
+        if (mask && tex.is_null())
+            return unsupported("DissolveMask requires a resolved Texture2D");
+        if (!mask && !attribute_rows.has(nbauthored::sampled_color))
             return unsupported("missing sampled-color output in " + stage_name);
-        String slot_s = Dictionary(attribute_rows[nbauthored::sampled_color])["slot"].stringify();
+        String slot_s;
+        if (!mask)
+            slot_s = Dictionary(attribute_rows[nbauthored::sampled_color])["slot"].stringify();
         String code;
         if (tex.is_valid()) {
             int binding = 3 + vector_fields.size();
@@ -584,8 +589,16 @@ String Builder::module() {
                                         String(contract.get("address_y","")) == "tawrap", 0);
             vector_fields.append(field);
             helpers.append("layout(set=0,binding=" + integer(binding) + ") uniform sampler2D " + uniform + ";");
-            code = cat({"p.attributes[", slot_s, "]=textureLod(", uniform, ",", input("UV", Array::make(0.5,0.5), "vec2"),
-                        ",params.data[", integer(8 + slot), "].x+max(0.0,", input("MipLevel", 0.0), "));"});
+            const String sample = cat({"textureLod(", uniform, ",", input("UV", Array::make(0.5,0.5), "vec2"),
+                                       ",params.data[", integer(8 + slot), "].x+max(0.0,", input("MipLevel", 0.0), "))"});
+            if (mask) {
+                // Niagara assigns DataInstance.Alive using an open interval on
+                // the sampled red channel, after the signed alpha threshold.
+                return cat({"{float maskValue=clamp(", sample, ".r-(", input("Alpha", 0.5),
+                            "*2.0-1.0),0.0,1.0); p.alive=(maskValue>", input("innerEdge", 0.3),
+                            " && maskValue<", input("outerEdge", 0.4), ")?1.0:0.0;}"});
+            }
+            code = cat({"p.attributes[", slot_s, "]=", sample, ";"});
         } else {
             code = cat({"p.attributes[", slot_s, "]=vec4(1.0);"});
         }

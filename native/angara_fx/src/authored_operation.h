@@ -95,12 +95,14 @@ inline Ref<Texture2D> texture(const Ref<Resource> &op, const Dictionary &params)
     if (input.get_type() != Variant::STRING) return {};
     if (op->has_meta("niagara_texture_resource") && input == op->get_meta("niagara_texture_input", Variant())) {
         const Variant user = op->get_meta("niagara_texture_parameter", "");
-        const Ref<Texture2D> override_texture = params.get(user, Variant());
+        const Variant value = params.get(user, Variant());
+        const Ref<Texture2D> override_texture = value.get_type() == Variant::OBJECT ? Ref<Texture2D>(value) : Ref<Texture2D>();
         if (override_texture.is_valid())
             return override_texture;
         return op->get_meta("niagara_texture_resource");
     }
-    return params.get(input, Variant());
+    const Variant value = params.get(input, Variant());
+    return value.get_type() == Variant::OBJECT ? Ref<Texture2D>(value) : Ref<Texture2D>();
 }
 constexpr const char *sampled_color = "Particles.SampleTexture.SampledColor";
 constexpr const char *sampled_uv = "Particles.StaticMeshLocation.SampledUV";

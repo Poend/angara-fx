@@ -167,8 +167,12 @@ Dictionary NBNativeRNGContract::extract(const String &hlsl, const String &entry_
                 auto signature = [&](const String &function) {
                     return NBNativeLegacyRNGShape::signature(generated->sub(Dictionary(functions[function])["body"], "$1_Func", true));
                 };
+                // The second wrapper passes the fixed override flag through to
+                // the unit-vector helper. Both return only the sphere output.
+                const String wrapper = signature(caller);
                 if (signature(unit) == "e119c4b2151787ff120a2d56b52339211132e0b13c9b60206d500c33502c3393" &&
-                    signature(caller) == "b6dbc6312702f1e9636c90cfb973b01c8b8af391201ec71b7b33393373b5640b") {
+                    (wrapper == "b6dbc6312702f1e9636c90cfb973b01c8b8af391201ec71b7b33393373b5640b" ||
+                     wrapper == "fa4232d3da5cf72f1c048672d9a4f77b697679636114391ee23b3f8cc8129093")) {
                     if (targets.is_empty() && int64_t(call["components"]) == 1)
                         call["unused_circle_draw"] = true;
                     else if (int64_t(call["components"]) == 2)
@@ -185,8 +189,14 @@ Dictionary NBNativeRNGContract::extract(const String &hlsl, const String &entry_
         if (targets.is_empty() && int64_t(call.get("components", 0)) == 2 &&
             nbcompiler::equal(call.get("primitive", ""), String("rand_float")) && disabled_collision_normal(stack))
             call["unused_collision_normal_draw"] = true;
+        if (targets.is_empty() && bool(call.get("grid_jitter_candidate", false)) &&
+            Array(call.get("parameter_uses", Array())).is_empty() &&
+            nbcompiler::equal(call.get("primitive", ""), String("rand_float")))
+            call["unused_grid_jitter_draw"] = true;
+        call.erase("grid_jitter_candidate");
         if (targets.is_empty() && !bool(call.get("verified_tick_seed", false)) &&
             !bool(call.get("unused_collision_normal_draw", false)) &&
+            !bool(call.get("unused_grid_jitter_draw", false)) &&
             !bool(call.get("unused_circle_draw", false)) &&
             !bool(call.get("unused_dead_seeded_branch", false)))
             error("RNG call has no traceable parameter-map destination.", call["line"]);

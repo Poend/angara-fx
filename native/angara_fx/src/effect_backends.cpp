@@ -1807,6 +1807,19 @@ void NBNativeEffectController::run_gpu(Node *player, Dictionary emitter, double 
         parameters["_NB.PreviousEmitterNormalizedLoopAge"] = emitter.get("gpu_last_normalized_loop_age", 0.);
         emitter["gpu_last_looped_age"] = parameters.get("Emitter.LoopedAge", 0.);
         emitter["gpu_last_normalized_loop_age"] = parameters.get("Emitter.NormalizedLoopAge", 0.);
+        // Only keep values actually read by the interpolated spawn script.
+        // Each emitter advances its own history when it submits a step.
+        const Array users = Dictionary(plan.get("gpu_program", Dictionary())).get("interpolated_users", Array());
+        if (!users.is_empty()) {
+            const Dictionary previous = emitter.get("gpu_last_user_values", Dictionary());
+            Dictionary current;
+            for (const Variant &name : users) {
+                const Variant value = parameters.get(name, 0.);
+                parameters[String("_NB.Previous.") + String(name)] = previous.get(name, value);
+                current[name] = value;
+            }
+            emitter["gpu_last_user_values"] = current;
+        }
     }
     const Array fields = Dictionary(plan.get("gpu_program", Dictionary())).get("vector_fields", Array());
     for (int i = 0; i < fields.size(); ++i) {

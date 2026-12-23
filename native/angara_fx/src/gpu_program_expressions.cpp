@@ -106,9 +106,13 @@ String Builder::expression(const Variant &value, const String &type, const Strin
             if ((name == "System.Age" || name == "Engine.System.Age") &&
                 stage_name == "ParticleSpawn" && interpolated_spawn)
                 text = cat({"(", text, "-(params.data[0].y-p.birth_time))"});
-            if ((name == "Emitter.Age" || name == "Emitter.LoopedAge" || name == "Emitter.NormalizedLoopAge") &&
+            const bool user_value = name.begins_with("User.") &&
+                (actual == "float" || actual == "vec2" || actual == "vec3" || actual == "vec4") &&
+                user_parameters.get(name, Variant()).get_type() != Variant::QUATERNION;
+            if ((user_value || name == "Emitter.Age" || name == "Emitter.LoopedAge" || name == "Emitter.NormalizedLoopAge") &&
                 stage_name == "ParticleSpawn" && interpolated_spawn) {
-                const String previous_key = String("_NB.PreviousEmitter") + name.get_slice(".", 1);
+                const String previous_key = user_value ? String("_NB.Previous.") + name :
+                                                        String("_NB.PreviousEmitter") + name.get_slice(".", 1);
                 int previous = -1;
                 for (int i = 0; i < parameters.size(); ++i)
                     if (nbcompiler::equal(Dictionary(parameters[i])["name"], previous_key))
@@ -117,10 +121,14 @@ String Builder::expression(const Variant &value, const String &type, const Strin
                     previous = parameters.size();
                     Dictionary parameter;
                     parameter["name"] = previous_key;
-                    parameter["type"] = "float";
+                    parameter["type"] = user_value ? actual : String("float");
+                    if (user_value)
+                        parameter["previous_user"] = name;
                     parameters.append(parameter);
                 }
-                text = cat({"mix(params.data[", integer(8 + previous), "].x,", text,
+                const String channels = !user_value || actual == "float" ? ".x" :
+                                        actual == "vec2" ? ".xy" : actual == "vec3" ? ".xyz" : "";
+                text = cat({"mix(params.data[", integer(8 + previous), "]", channels, ",", text,
                             ",params.data[0].x>0.0?(p.birth_time-params.data[0].y+params.data[0].x)/"
                             "params.data[0].x:1.0)"});
             }

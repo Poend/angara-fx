@@ -845,26 +845,12 @@ Dictionary Compiler::compile(const Ref<Resource> &effect, Dictionary p, Dictiona
             plan["native_backend_supported"] = bool(gpu["supported"]) && bool(plan["runnable"]);
             plan["gpu_device_available"] = bool(options.get(
                 "native_gpu_available", RenderingServer::get_singleton()->get_rendering_device() != nullptr));
-            bool uses_host_dissolve = false;
-            Ref<Resource> spawn_stage = emitter->call("get_stage", "ParticleSpawn");
-            if (spawn_stage.is_valid()) {
-                Array sops = spawn_stage->get("operations");
-                for (int oi = 0; oi < sops.size(); ++oi) {
-                    Ref<Resource> sop = sops[oi];
-                    if (sop.is_valid() && bool(sop->get("enabled")) && String(sop->get("module_name")) == "DissolveMask") {
-                        uses_host_dissolve = true;
-                        break;
-                    }
-                }
-            }
-            if (bool(options.get("allow_gpu_cpu_fallback", false)) || uses_host_dissolve) {
+            if (bool(options.get("allow_gpu_cpu_fallback", false))) {
                 plan["backend"] = "cpu_fallback";
-                if (!uses_host_dissolve) {
-                    unresolved.append(emitter->get("stable_id"));
-                    issue(result, emitter, Ref<Resource>(), "warning",
-                          "GPU emitter explicitly uses the CPU comparison fallback. Source GPU requirements "
-                          "remain unresolved in this mode.");
-                }
+                unresolved.append(emitter->get("stable_id"));
+                issue(result, emitter, Ref<Resource>(), "warning",
+                      "GPU emitter explicitly uses the CPU comparison fallback. Source GPU requirements "
+                      "remain unresolved in this mode.");
             } else {
                 plan["backend"] = "gpu_compute";
                 errors = gpu["errors"];

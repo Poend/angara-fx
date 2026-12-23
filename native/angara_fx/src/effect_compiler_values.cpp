@@ -91,6 +91,9 @@ void Compiler::issue(Dictionary result, const Ref<Resource> &emitter, const Ref<
                      const String &severity, const String &message, const String &code,
                      const String &scope, const String &source_condition) {
     Variant em_val = emitter.is_valid() ? emitter->get("display_name") : Variant("");
+    // A full authoring compile also inspects disabled emitters. Keep the
+    // finding and its severity, while identifying the scope used by playback.
+    const bool active = emitter.is_null() || bool(emitter->get("enabled"));
     Variant mod_val = op.is_valid() ? op->get("module_name") : Variant("");
     Variant line_val = op.is_valid() ? op->get("line") : Variant(0);
     String resolved_scope = scope.is_empty() ? (emitter.is_valid() ? String("emitter") : String("system")) : scope;
@@ -101,13 +104,14 @@ void Compiler::issue(Dictionary result, const Ref<Resource> &emitter, const Ref<
         Dictionary existing = diagnostics[i];
         if (existing.get("severity", "") == Variant(severity) &&
             existing.get("emitter", "") == em_val &&
+            bool(existing.get("active", true)) == active &&
             existing.get("module", "") == mod_val &&
             existing.get("line", 0) == line_val &&
             existing.get("message", "") == Variant(message)) {
             if (!existing.has("provenance"))
                 existing["provenance"] = "runtime_compiler";
             if (!existing.has("active"))
-                existing["active"] = true;
+                existing["active"] = active;
             if (!code.is_empty() && !existing.has("code"))
                 existing["code"] = code;
             if (!source_condition.is_empty() && !existing.has("source_condition"))
@@ -135,7 +139,7 @@ void Compiler::issue(Dictionary result, const Ref<Resource> &emitter, const Ref<
     row["line"] = line_val;
     row["message"] = message;
     row["provenance"] = "runtime_compiler";
-    row["active"] = true;
+    row["active"] = active;
     diagnostics.append(row);
     if (severity == "error" || severity == "warning")
         result["fully_supported"] = false;

@@ -190,6 +190,14 @@ Dictionary Builder::build(const Dictionary &plan, const Dictionary &p) {
     result["errors"] = errors;
     result["cache_slots"] = cache_slots;
     result["parameters"] = parameters;
+    Array previous_users;
+    for (const Variant &slot : parameters) {
+        const Dictionary parameter = slot;
+        if (parameter.has("previous_user"))
+            previous_users.append(parameter["previous_user"]);
+    }
+    if (!previous_users.is_empty())
+        result["interpolated_users"] = previous_users;
     if (!scene_collision.is_empty())
         result["scene_collision"] = scene_collision;
     result["static_parameters"] = static_parameters;
