@@ -81,6 +81,14 @@ Color custom_color(const PackedFloat32Array &data, int index) {
     const float *v = data.ptr() + index * 4;
     return Color(v[0], v[1], v[2], v[3]);
 }
+// A packed surface uses CUSTOM1.w to preserve the otherwise unrepresentable
+// zero direction from the source mesh tangent buffer. The other three slots
+// are allocated by the batcher. Ribbon dynamic parameters are separate.
+template<class Shape>
+float source_tangent_flag(const Shape &shape, int index) {
+    return shape.custom_counts[1] == shape.vertex_count * 4 &&
+           shape.custom_data[1][index * 4 + 3] == -1.f ? -1.f : 0.f;
+}
 Color geometry_custom(const Geometry &geometry, int slot, int index) {
     if (geometry.custom_counts[slot] < (int64_t(index) + 1) * 4)
         return Color(0, 0, 0, 0);
@@ -547,7 +555,7 @@ void NBNativeCompositeRenderer::update_packet(const std::vector<NBGeometryRecord
                 c1_out[dst * 4] = float(r.context_slot);
                 c1_out[dst * 4 + 1] = float(attribute_index);
                 c1_out[dst * 4 + 2] = float(index);
-                c1_out[dst * 4 + 3] = 0;
+                c1_out[dst * 4 + 3] = r.per_vertex ? 0.f : source_tangent_flag(g, index);
                 if (r.per_vertex)
                     attribute_index++;
             }
@@ -1179,7 +1187,7 @@ void NBNativeCompositeRenderer::build_pod_upload(const std::vector<NBGeometryRec
                 c1_out[dst * 4] = float(r.context_slot);
                 c1_out[dst * 4 + 1] = float(attribute_index);
                 c1_out[dst * 4 + 2] = float(index);
-                c1_out[dst * 4 + 3] = 0;
+                c1_out[dst * 4 + 3] = source_tangent_flag(g, index);
             }
         }
         const int icount = int(g.index_count);

@@ -45,6 +45,7 @@ func verify_geometry(material: ShaderMaterial) -> void:
 	surface.resize(Mesh.ARRAY_MAX)
 	surface[Mesh.ARRAY_VERTEX] = PackedVector3Array([Vector3.ZERO, Vector3.RIGHT, Vector3.UP])
 	surface[Mesh.ARRAY_NORMAL] = PackedVector3Array([Vector3.BACK, Vector3.BACK, Vector3.BACK])
+	surface[Mesh.ARRAY_CUSTOM1] = PackedFloat32Array([0,0,0,0, 0,0,0,-1, 0,0,0,0])
 	surface[Mesh.ARRAY_TEX_UV] = PackedVector2Array([Vector2.ZERO, Vector2.RIGHT, Vector2.UP])
 	surface[Mesh.ARRAY_INDEX] = PackedInt32Array([0, 2, 1])
 	var node := Node3D.new()
@@ -61,6 +62,7 @@ func verify_geometry(material: ShaderMaterial) -> void:
 		if context.size() >= 24:
 			for i in 6:
 				check(int(context[4 * i]) == int(i / 3.0) and int(context[4 * i + 2]) == i % 3, "Source vertex index %d" % i)
+				check(context[4 * i + 3] == (-1.0 if i % 3 == 1 else 0.0), "Preserve zero tangent at source vertex %d" % i)
 	batch.dispose()
 	node.free()
 
@@ -75,6 +77,7 @@ func run() -> void:
 		var values: Dictionary = NBNativeMaterialPrograms.current_values(source)
 		check(values.get("nb_extra_uv") == textures[i], "Live source UV sampler %d" % i)
 		var shader := source.shader.code
+		check(shader.contains("CUSTOM1.w == -1.0"), "Restore the source tangent before interpolation")
 		check(shader.contains("nb_renderer_kind == 3 ? -nb_view_binormal : nb_view_binormal") and not shader.contains("-dot(nb_view_binormal"), "BumpOffset uses the renderer tangent basis")
 		check(shader.contains("nb_per_instance_random = 0.0") and shader.contains("clamp(nb_attributes.y"), "Material instance and particle random use separate inputs")
 		contexts.append({"material":source, "renderer_kind":3, "subimage_size":Vector2.ONE, "dynamic_mask":0, "subimage_blend":false})
@@ -92,6 +95,7 @@ func run() -> void:
 			var uniforms: Dictionary = pass_data.get("uniforms", {})
 			var code: String = pass_data.get("shader_code", "")
 			check(pass_data.get("supported", false) and code.contains("int(CUSTOM1.z)"), pass_name + " uses the original mesh vertex")
+			check(code.contains("CUSTOM1.w == -1.0"), pass_name + " preserves zero tangents")
 			for i in 2:
 				var prefix := "nb_c%d_" % i
 				check(uniforms.get(prefix + "extra_uv") == textures[i] and uniforms.get(prefix + "extra_uv_channels") == i + 2 and uniforms.get(prefix + "extra_uv_enabled") == true, pass_name + " retains source UV binding %d" % i)

@@ -2,6 +2,11 @@
 
 This file records user-visible changes to the Angara FX core. Planned work lives in the [roadmap](ROADMAP.md).
 
+## 0.2.106
+
+- Keep event data in native particle buffers until a reader needs it. Merge adjacent event outputs in source order to avoid copying the entire emitter for each batch of births.
+- Preserve zero tangent vectors from UE mesh vertices through instanced and composite particle rendering.
+
 ## 0.2.105
 
 - Match Shape Location's box and plane samples to Niagara's random draws, including noncentral pivots, shell bands and fixed seeds on CPU and GPU.

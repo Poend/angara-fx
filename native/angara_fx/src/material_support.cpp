@@ -289,6 +289,9 @@ Dictionary Context::shader_support() {
             vertex.append("if (nb_renderer_kind == 1) { nb_vt *= nb_attributes.z < 0.0 ? -1.0 : 1.0; "
                           "nb_vb *= nb_attributes.w < 0.0 ? 1.0 : -1.0; }");
             vertex.append("float nb_vb_sign = dot(cross(nb_view_normal, nb_vt), nb_vb) < 0.0 ? -1.0 : 1.0;");
+            // Restore zero X after reading handedness from the unit-length
+            // carrier. The cross products below also yield zero Y in this case.
+            vertex.append("if (nb_renderer_kind == 3 && CUSTOM1.w == -1.0) { nb_vt = vec3(0.0); }");
             // NiagaraMeshVertexFactory.ush CalculateTangentToLocal reconstructs
             // X from Y and Z before interpolation. The two determinant signs
             // cancel here. Keep the original sign for the pixel basis.
@@ -302,6 +305,10 @@ Dictionary Context::shader_support() {
             if (need_nrm) vertex.append(String(nrm_frag ? "" : "vec3 ") + String(shader_text::normal_vertex));
             if (need_tan && need_bin)
                 vertex.append(shader_text::sprite_tangent_sign);
+            if (need_tan)
+                vertex.append("if (nb_renderer_kind == 3 && CUSTOM1.w == -1.0) { nb_view_tangent = vec3(0.0); }");
+            if (need_bin)
+                vertex.append("if (nb_renderer_kind == 3 && CUSTOM1.w == -1.0) { nb_view_binormal = vec3(0.0); }");
         }
     }
     if (features.has("bounds")) {

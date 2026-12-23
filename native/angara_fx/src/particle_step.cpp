@@ -295,18 +295,56 @@ Dictionary NBNativeVMParticleStep::run(const Dictionary &emitter, const Dictiona
         failed(projected);
         return projected["particles"];
     };
+    const bool deferred = bool(emitter.get("defer_particle_projection", false)) && !include_raw_fields;
+    const bool lazy_events = deferred && !readers->has_readers() && !readers->has_meta("_nb_reader_probe");
+    auto publish_event_state = [&](const Ref<NBNativeParticleBuffer> &state) {
+        if (lazy_events)
+            readers->publish_buffer(name, state, ids, int(spawned_count));
+        else
+            readers->publish(name, projection(state), ids, int(spawned_count));
+    };
+    // A burst can have one buffer per source event. Merge adjacent runs from
+    // the same VM program before appending to the large survivor dataset.
+    // Keep the original input buffers intact for their individual handlers.
+    using Buffers = std::vector<Ref<NBNativeParticleBuffer>>;
+    auto append_run = [&](const Ref<NBNativeParticleBuffer> &target, Buffers &parts) {
+        for (size_t stride = 1; stride < parts.size(); stride *= 2) {
+            for (size_t i = 0; i + stride < parts.size(); i += stride * 2) {
+                if (stride == 1)
+                    parts[i] = parts[i]->duplicate_buffer();
+                if (!append(parts[i], parts[i + stride]))
+                    return false;
+            }
+        }
+        return parts.empty() || append(target, parts.front());
+    };
+    bool join_outputs = lazy_events && pending.size() > 1;
     if (!pending.is_empty() || !handlers.is_empty()) {
         Ref<NBNativeParticleBuffer> before = survivors->duplicate_buffer();
+        Buffers inputs;
+        Variant first_handler;
         for (int n = 0; n < pending.size(); ++n) {
             Dictionary item = pending[n];
-            if (!append(before, item["buffer"]))
+            if (lazy_events) {
+                Ref<NBNativeParticleBuffer> born = item["buffer"];
+                inputs.push_back(born);
+                Dictionary batch = item["batch"];
+                if (n == 0)
+                    first_handler = batch["handler"];
+                else if (first_handler != batch["handler"])
+                    join_outputs = false;
+            } else if (!append(before, item["buffer"]))
                 return result;
         }
-        readers->publish(name, projection(before), ids, int(spawned_count));
+        if (!append_run(before, inputs))
+            return result;
+        publish_event_state(before);
         if (!errors.is_empty())
             return result;
     }
     readers->set_phase("event");
+    Buffers outputs;
+    int64_t event_offset = survivors->get_count();
     for (int n = 0; n < pending.size(); ++n) {
         Dictionary item = pending[n], batch = item["batch"],
                    data = Dictionary(batch["event_input"]).duplicate();
@@ -319,17 +357,27 @@ Dictionary NBNativeVMParticleStep::run(const Dictionary &emitter, const Dictiona
         Dictionary event_input;
         event_input[1] = data;
         Dictionary executed = handler->run_buffer(born, current, previous, Ref<NBNativeVMRandom>(),
-                                                  event_input, ids, int(survivors->get_count()));
-        if (failed(executed) || !append(survivors, executed["buffer"]))
+                                                  event_input, ids, int(event_offset));
+        if (failed(executed))
             return result;
+        Ref<NBNativeParticleBuffer> received = executed["buffer"];
+        if (join_outputs && received.is_valid())
+            outputs.push_back(received);
+        else if (!append(survivors, received))
+            return result;
+        // Event scripts can kill particles. Use the kept count for
+        // persistent IDs in subsequent handlers.
+        event_offset += received->get_count();
     }
+    if (!append_run(survivors, outputs))
+        return result;
     bool published = false;
     for (int n = 0; n < handlers.size(); ++n) {
         Dictionary handler = handlers[n], settings = handler["settings"];
         if (settings.get("execution_mode", "") != Variant("EveryParticle"))
             continue;
         if (!published) {
-            readers->publish(name, projection(survivors), ids, int(spawned_count));
+            publish_event_state(survivors);
             published = true;
         }
         if (!errors.is_empty())
@@ -352,13 +400,12 @@ Dictionary NBNativeVMParticleStep::run(const Dictionary &emitter, const Dictiona
             if (failed(executed))
                 return result;
             survivors = executed["buffer"];
-            readers->publish(name, projection(survivors), ids, int(spawned_count));
+            publish_event_state(survivors);
             if (!errors.is_empty())
                 return result;
         }
     }
     mark("handlers");
-    bool deferred=bool(emitter.get("defer_particle_projection",false)) && !include_raw_fields;
     bool births_only_out = deferred && bool(emitter.get("allow_vm_births_only", false)) && handlers.is_empty();
     particles = births_only_out ? Array() : (deferred ? survivors->metadata_rows() : projection(survivors));
     if (!errors.is_empty())
