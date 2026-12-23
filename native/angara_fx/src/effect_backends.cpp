@@ -17,6 +17,7 @@
 #include "runtime_control.h"
 #include "system_debug_boxes.h"
 #include "gpu_backend.h"
+#include "texture_residency.h"
 #include "gpu_particle_reader.h"
 #include "gpu_buffers.h"
 #include "module_execution.h"
@@ -24,6 +25,7 @@
 #include "world_clock.h"
 #include "value_evaluator.h"
 #include "vm_datasets.h"
+#include "vm_skeletal.h"
 #include "renderer_geometry.h"
 #include "particle_step.h"
 #include "collision_world.h"
@@ -479,6 +481,9 @@ Dictionary NBNativeEffectController::frame(Node *player, Dictionary emitter, dou
             base["Engine.Owner.ExecutionState"] = player->get("_owner_execution_state");
             base["Engine.Owner.LODDistance"] = get_lod_distance_cm(player);
             base["@nb_camera_properties"] = camera_properties_packed(player);
+            const Variant skeleton = player->get("skeleton_override");
+            if (skeleton.get_type() == Variant::OBJECT && skeleton.get_validated_object())
+                base["@nb_skeleton_frame"] = nbvm::skeleton_frame(skeleton);
             NBNativeVMParameters::apply_owner_frame(base, *owner_vals, 0);
             active_step_cache->shared_base_emitter_keys.clear();
             Array base_keys = base.keys();
@@ -593,6 +598,9 @@ Dictionary NBNativeEffectController::frame(Node *player, Dictionary emitter, dou
     values["Emitter.Age"] = double(emitter.get("source_particle_age", 0.));
     values["Engine.Owner.LODDistance"] = get_lod_distance_cm(player);
     values["@nb_camera_properties"] = camera_properties_packed(player);
+    const Variant skeleton = player->get("skeleton_override");
+    if (skeleton.get_type() == Variant::OBJECT && skeleton.get_validated_object())
+        values["@nb_skeleton_frame"] = nbvm::skeleton_frame(skeleton);
     values["Emitter.RandomSeed"] = get_random_seed();
     Array keys = values.keys();
     String prefix = String(source->get("display_name")) + ".";
@@ -1261,8 +1269,8 @@ void NBNativeEffectController::run_vm(Node *player, Dictionary emitter, double d
     Ref<NBNativeVMEvents> events = player->get("_native_events");
     for (int n = 0; n < event_handlers.size(); ++n) {
         Dictionary handler = event_handlers[n], settings = handler["settings"];
-        if (String(settings["execution_mode"]) != "SpawnedParticles")
-            continue;
+        // UE 5.9 counts births for both supported handler modes. The
+        // EveryParticle pass runs again over the entire surviving buffer.
         Dictionary payload = events->read(emitter_name(emitter), settings);
         int64_t count = payload["count"], maximum = settings["max_events_per_frame"];
         if (maximum > 0)
@@ -1278,6 +1286,8 @@ void NBNativeEffectController::run_vm(Node *player, Dictionary emitter, double d
                 Ref<RandomNumberGenerator> rng = emitter["rng"];
                 number = rng->randi_range(minimum, number);
             }
+            if (number <= 0)
+                continue;
             Dictionary event;
             event["count"] = number;
             event["interval"] = 0.;
@@ -1292,6 +1302,7 @@ void NBNativeEffectController::run_vm(Node *player, Dictionary emitter, double d
     // Fast path: skip duplicating full system context when an empty VM emitter has 0 particles & 0 births
     // and is either Inactive/Complete or stationary with previous parameters already recorded.
     if (stock_host && stock_vm_frame && event_handlers.is_empty() &&
+        player->get("skeleton_override").get_type() == Variant::NIL &&
         !bool(plan.get("vm_authored_spawn", false)) &&
         Dictionary(emitter.get("native_vm", Dictionary())).has("ParticleSpawn") &&
         Array(emitter.get("vm_spawn_batches", Array())).is_empty()) {
@@ -1775,6 +1786,42 @@ void NBNativeEffectController::run_gpu(Node *player, Dictionary emitter, double 
     if (plan.has("lifecycle")) {
         parameters["Emitter.Age"] = double(emitter.get("source_particle_age", 0.));
         parameters["_NB.PreviousEmitterAge"] = double(emitter.get("source_previous_particle_age", 0.));
+    }
+    if (bool(plan.get("interpolated_spawn", false))) {
+        // Keep both values from the last dispatch. Subtracting the step from the
+        // current clock loses the authored discontinuity on a loop boundary.
+        parameters["_NB.PreviousEmitterLoopedAge"] = emitter.get("gpu_last_looped_age", 0.);
+        parameters["_NB.PreviousEmitterNormalizedLoopAge"] = emitter.get("gpu_last_normalized_loop_age", 0.);
+        emitter["gpu_last_looped_age"] = parameters.get("Emitter.LoopedAge", 0.);
+        emitter["gpu_last_normalized_loop_age"] = parameters.get("Emitter.NormalizedLoopAge", 0.);
+    }
+    const Array fields = Dictionary(plan.get("gpu_program", Dictionary())).get("vector_fields", Array());
+    for (int i = 0; i < fields.size(); ++i) {
+        const Dictionary field = fields[i];
+        if (!field.has("mip_parameter"))
+            continue;
+        const Ref<Texture2D> texture = field["resource"];
+        const Dictionary info = texture->get_meta("angara_fx_native_texture", Dictionary());
+        const Dictionary records = player->get_meta("_nb_verified_residency", Dictionary());
+        parameters[field["mip_parameter"]] = double(nbtexture::resident_level(texture, info, records));
+    }
+    if (auto *backend = Object::cast_to<NBNativeGPUBackend>(initial_gpu); backend && backend->needs_scene_view()) {
+        parameters["_NB.ClipX"] = Vector4();
+        parameters["_NB.ClipY"] = Vector4();
+        parameters["_NB.ClipW"] = Vector4();
+        auto *camera = NBNativeRendererGeometry::render_camera(Object::cast_to<Node3D>(player));
+        if (camera && camera->get_viewport()) {
+            const Projection clip = camera->get_camera_projection() * Projection(camera->get_camera_transform().affine_inverse());
+            // Reorder source centimetres (X forward, Y right, Z up) to Godot
+            // metres before applying the actual camera's projection.
+            auto row = [&](int component) {
+                return Vector4(-clip[2][component] * 0.01, clip[0][component] * 0.01,
+                               clip[1][component] * 0.01, clip[3][component]);
+            };
+            parameters["_NB.ClipX"] = row(0);
+            parameters["_NB.ClipY"] = row(1);
+            parameters["_NB.ClipW"] = row(3);
+        }
     }
     // Static mesh DI reads local positions and UV0 from the same indexed triangle.
     if (auto *backend = Object::cast_to<NBNativeGPUBackend>(initial_gpu); backend && backend->needs_mesh_packet()) {

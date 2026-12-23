@@ -42,6 +42,8 @@ static void reset_emitter_dataset(Dictionary emitter, int64_t state = 3,
     }
     emitter["particle_projection_pending"] = false;
     emitter["bounds_post_tick_completed"] = false;
+    emitter.erase("gpu_last_looped_age");
+    emitter.erase("gpu_last_normalized_loop_age");
     if (state == 2) {
         Dictionary lifecycle = emitter["lifecycle"];
         lifecycle["ExecutionState"] = 1;

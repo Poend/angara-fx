@@ -43,6 +43,8 @@ class NBNativeCurlNoise : public RefCounted {
     static bool valid_seed(const Variant &value);
     static Vector3 force(const Ref<Resource> &operation, Dictionary context);
     static Vector3 sample_cached_quality(int quality, const Vector3 &point);
+    static Vector3 simplex_offset(const Ref<Resource> &operation);
+    static Vector3 evaluated_curl(const Vector3 &point);
     static void clear_cache();
 };
 } // namespace godot

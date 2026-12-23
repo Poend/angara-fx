@@ -256,6 +256,10 @@ Dictionary bind_curves(const Array &operations, const Dictionary &c, const Strin
                 String target = assignment ? module : alias + "." + key;
                 Array path = leaf["argument_path"];
                 Dictionary sample = curve_sample(c, target, path, leaf["call_path"]);
+                // Niagara encodes punctuation in HLSL field names with its ASCII decimal code.
+                if (sample.is_empty() && (target.contains("(") || target.contains(")")))
+                    sample = curve_sample(c, target.replace("(", "ASC40").replace(")", "ASC41"),
+                                          path, leaf["call_path"]);
                 if (sample.is_empty() && alias == "ScaleColor" && key == "ScaleRGB")
                     sample = curve_sample(c, "NMS_Color_Core.ScaleRGB", path, leaf["call_path"]);
                 if (sample.is_empty()) {

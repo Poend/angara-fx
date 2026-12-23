@@ -29,6 +29,7 @@ class NBNativeGPUBackend : public RefCounted {
     Dictionary program;
     Array particle_reader_columns;
     int spline_header_slot = -1, distance_header_slot = -1, mesh_header_slot = -1;
+    bool needs_collision_view = false;
     nbgrid::Execution grids;
     Ref<NBNativeGridVolumes> published_grids;
     Ref<NBNativeGPUPersistent> persistent;
@@ -98,6 +99,7 @@ class NBNativeGPUBackend : public RefCounted {
                     const Dictionary &parameters, bool compact = true);
     bool ensure_persistent();
     bool needs_mesh_packet() const { return mesh_header_slot >= 0; }
+    bool needs_scene_view() const { return needs_collision_view; }
     bool has_persistent_active() const { return persistent.is_valid() && persistent->is_active(); }
     void seed_persistent(const PackedByteArray &initial_bytes, int64_t initial_count);
     void reset_persistent();

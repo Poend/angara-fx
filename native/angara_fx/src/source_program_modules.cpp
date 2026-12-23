@@ -105,6 +105,34 @@ Dictionary module_programs(const Dictionary &plan, const Dictionary &packet, Dic
             String module = op->get("module_name"), alias = op->get("alias_name"), id = op->get("stable_id");
             if (alias.is_empty())
                 alias = module.get_slice("@", 0).get_file();
+            if (backend == "gpu_compute" && stage_name == "ParticleUpdate" &&
+                named(module, {"Collision", "Collision@1.0", "Collision@1.1", "Collision@2.0"}) &&
+                equal(Compiler::input(op, "RandomizeCollisionNormalVector", Variant()), false)) {
+                for (int k = 0; k < calls.size(); ++k) {
+                    const Dictionary call = calls[k];
+                    const Array stack = call.get("call_stack", Array());
+                    if (bool(call.get("unused_collision_normal_draw", false)) && stack.size() == 5 &&
+                        equal(stack[1], alias.get_slice("@", 0) + "_Emitter_Func"))
+                        used.append(k);
+                }
+            }
+            if (stage_name == "ParticleSpawn" && nbauthored::custom(module) && nbauthored::polar_shape(op)) {
+                // Both authored selections evaluate their candidate, even in the fixed radius/turns modes.
+                Array indices;
+                for (int k = 0; k < calls.size(); ++k) {
+                    const Dictionary call = calls[k];
+                    const Array stack = call.get("call_stack", Array());
+                    if (!used.has(k) && stack.size() == 3 && equal(stack[1], alias + "_Emitter_Func") &&
+                        String(stack[2]).begins_with("CalculateRandomRangeFloat_") &&
+                        int64_t(call.get("components", 0)) == 1 && equal(call.get("primitive", ""), String("rand_float")))
+                        indices.append(k);
+                }
+                if (indices.size() == 2) {
+                    bindings[id + "/$Radius"] = calls[int64_t(indices[0])];
+                    bindings[id + "/$Turns"] = calls[int64_t(indices[1])];
+                    used.append_array(indices);
+                }
+            }
             // The scratch module's distance is internal, with no exposed pin.
             // Only bind a draw proven to feed the spline DI's U argument.
             if (nbauthored::is_spline_module(module)) {

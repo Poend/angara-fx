@@ -138,12 +138,13 @@ bool NBNativeParticleModules::execute(const Ref<Resource> &op, Dictionary p, Dic
         p["rotation"] = Math::deg_to_rad(degrees);
         return true;
     }
-    if (name == "GravityForce") {
-        Vector3 acceleration = NBNativeValues::vector3(v("Gravity", Vector3(0, 0, -980)));
-        acceleration = NBNativeValues::transform_between(
-            acceleration, NBNativeValues::enum_name(raw("CoordinateSpace", "World")), "Simulation", ctx,
-            false);
-        p["force"] = Vector3(p.get("force", Vector3())) + acceleration * number(p, "mass");
+    if (name == "GravityForce" || name == "AccelerationForce") {
+        const bool gravity = name == "GravityForce";
+        Vector3 force = NBNativeValues::vector3(gravity ? v("Gravity", Vector3(0, 0, -980))
+                                                       : v("Acceleration", Vector3()));
+        force = NBNativeValues::transform_between(
+            force, NBNativeValues::enum_name(raw("CoordinateSpace", "World")), "Simulation", ctx, false);
+        p["force"] = Vector3(p.get("force", Vector3())) + (gravity ? force * number(p, "mass") : force);
         return true;
     }
     if (name == "Drag@1.0" || name == "Drag" || name == "Drag@1.1") {
@@ -310,9 +311,12 @@ bool NBNativeParticleModules::execute(const Ref<Resource> &op, Dictionary p, Dic
         p["position"] = NBNativeValues::vector3(p.get("position", Vector3())) + offset;
         return true;
     }
-    if (name == "MoveToNearestDistanceFieldSurface_GPU" || name == "MoveToNearestDistanceFieldSurface_GPU@1.0") {
+    if (name == "WindForce" || name == "MoveToNearestDistanceFieldSurface_GPU" ||
+        name == "MoveToNearestDistanceFieldSurface_GPU@1.0") {
         if (bool(v("Active", true))) {
             Vector3 pos = NBNativeValues::vector3(p.get("position", Vector3()));
+            if (name == "WindForce")
+                pos = NBNativeValues::vector3(v("Position", pos), pos);
             Dictionary attrs = p.get("attributes", Dictionary());
             bool df_valid = false;
             double signed_dist = 0.0;
@@ -481,6 +485,27 @@ bool NBNativeParticleModules::execute(const Ref<Resource> &op, Dictionary p, Dic
                     df_valid = area > 0 && std::abs(rel.dot(side_u)) <= area && std::abs(rel.dot(side_v)) <= area;
                 }
             }
+            if (name == "WindForce") {
+                // This module supplies the velocity of the air to the drag
+                // solver. A missing receiver leaves the wind unobstructed.
+                Vector3 flow = Vector3(p.get("advection_velocity", Vector3())) +
+                               NBNativeValues::vector3(v("WindSpeed", Vector3())) * double(v("WindSpeedScale", 1.));
+                if (df_valid && NBNativeValues::enum_name(raw("SurfaceAlignmentMode", "None")) == "SurfaceDistance" &&
+                    flow.dot(nrm) < 0) {
+                    const Vector2 range = NBNativeValues::vector2(v("AlignmentFalloffStart/End", Vector2(0, 100)));
+                    const double blend = range.x == range.y ? double(signed_dist >= range.y) :
+                        std::clamp((signed_dist - range.x) / (range.y - range.x), 0., 1.);
+                    flow = nrm.cross(flow).cross(nrm).lerp(flow, blend);
+                }
+                if (df_valid && NBNativeValues::enum_name(raw("FrictionMode", "None")) == "SurfaceDistance" &&
+                    signed_dist < double(v("FrictionDistanceLimit", 10.)) &&
+                    flow.normalized().dot(nrm) <= double(v("NormalFrictionMask", 0.))) {
+                    const double friction = std::clamp(double(v("Friction", 1.)), 0., 1.);
+                    flow = flow.lerp((flow - nrm * flow.dot(nrm)) * (1. - friction), friction);
+                }
+                p["advection_velocity"] = flow;
+                return true;
+            }
             attrs["Particles.DistanceFieldBackend"] = df_backend;
             if (!df_valid) {
                 attrs["Particles.DistanceFieldValid"] = false;
@@ -577,6 +602,31 @@ bool NBNativeParticleModules::execute(const Ref<Resource> &op, Dictionary p, Dic
         double pull = double(v("OriginPullAmount", 0.0));
         Vector3 base_vel = NBNativeValues::vector3(p.get("initial_velocity", Vector3()));
         p["velocity"] = base_vel + (axis.cross(dir) * amt - dir * pull) * delta;
+        return true;
+    }
+    if (nbauthored::custom(name) && nbauthored::polar_shape(op)) {
+        const Dictionary calls = ctx.get("source_rng", Dictionary());
+        auto draw = [&](const String &pin, float end) -> float {
+            const String key = NBNativeRuntimeOperations::fast_stable_id(op) + String("/$") + pin;
+            if (calls.has(key))
+                return NBNativeSourceRandom::sample(calls[key], 0., end, ctx.get("source_unique_id", 0),
+                                                     ctx.get("source_seed", 0), false, ctx);
+            Object *random = ctx.get("rng", Variant());
+            return random ? float(random->call("randf")) * end : 0.f;
+        };
+        const float radius = v("X(U)Radius", 0.);
+        const float turns = float(v("Y(V)Thinkness", 0.)) * (bool(v("InvertDirestion", false)) ? -1.f : 1.f);
+        const float height = v("Z(C)Height", 0.);
+        const float r = bool(v("SpiralorLine", false)) ? draw("Radius", radius) : radius;
+        const float u = bool(v("DirectionThincness", false)) ? draw("Turns", turns) : turns;
+        const float phi = 6.283185307179586f * u;
+        const float z = bool(v("HeightDirection", false)) ? height * u : (turns != 0.f ? (height / turns) * u : 0.f);
+        const Vector3 shape(std::cos(phi) * r, std::sin(phi) * r, z);
+        const Quaternion rotation = NBNativeValues::quaternion(v("Quaternion", Quaternion()));
+        const Vector3 origin = NBNativeValues::enum_name(raw("ShapeOrigin", "")) == "StackContext.Position"
+                                   ? Vector3(p.get("position", Vector3()))
+                                   : NBNativeValues::vector3(v("ShapeOrigin", Vector3()));
+        p["position"] = rotation.xform(shape) + origin;
         return true;
     }
     if (nbauthored::is_custom_shape_module(name)) {

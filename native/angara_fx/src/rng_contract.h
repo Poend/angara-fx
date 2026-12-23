@@ -26,6 +26,7 @@ class NBNativeRNGContract : public RefCounted {
     std::map<String, Ref<RegEx>> patterns;
     mutable std::mutex lock;
     Ref<RegEx> regex(const String &pattern);
+    bool disabled_collision_normal(const Array &stack);
     void read_functions();
     Dictionary walk(const String &name, const Array &arguments, const Dictionary &environment,
                     const Array &stack, bool under_control);

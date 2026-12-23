@@ -58,6 +58,7 @@ const MODULE_STAGES: Dictionary = {
 	"BeamSetup": ["ParticleSpawn", "ParticleUpdate"],
 	"KillParticlesInVolume": ["ParticleUpdate"],
 	"WindForce@1.0": ["ParticleUpdate"],
+	"WindForce": ["ParticleUpdate"],
 	"AddVelocity": ["ParticleSpawn", "ParticleUpdate"],
 	"AddVelocity@1.0": ["ParticleSpawn", "ParticleUpdate"],
 	"AddVelocityFromPoint": ["ParticleSpawn", "ParticleUpdate"],

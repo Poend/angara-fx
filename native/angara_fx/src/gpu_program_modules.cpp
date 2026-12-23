@@ -420,6 +420,58 @@ String Builder::module() {
                     " if(aif_velocity||aif_position) p.force=vec3(0.0);"});
     }
     if (named(name, {"Collision", "Collision@1.0", "Collision@1.1", "Collision@2.0"})) {
+        if (mode("GPUCollisionType", "") == "GPUDepthBuffer") {
+            // A depth-buffer query has no virtual floor. The compositor
+            // samples scene depth. Offscreen time advances per simulation tick.
+            Variant enabled = operation->call("get_input", "CollisionEnabled", true);
+            if (enabled.get_type() == Variant::BOOL && !bool(enabled))
+                return "";
+            if (mode("ZDepthQueryType", "SceneDepth") != "SceneDepth")
+                return unsupported("Depth collision needs a scene depth source.");
+            auto property = [&](const String &key, double fallback) {
+                Variant val = operation->call("get_input", key, fallback);
+                return val.get_type() == Variant::FLOAT || val.get_type() == Variant::INT ? double(val) : fallback;
+            };
+            scene_collision["restitution"] = property("Restitution", 0.5);
+            scene_collision["friction"] = property("Friction", 0.2);
+            if (!flag("KillOffscreenParticles", false))
+                return "";
+            const String path = cat({operation->get("stable_id"), "/OffscreenCounter"});
+            if (!cache_slots.has(path)) {
+                Dictionary slot;
+                slot["index"] = cache_slots.size();
+                slot["type"] = "vec4";
+                slot["purpose"] = "offscreen_time";
+                cache_slots[path] = slot;
+            }
+            const int index = Dictionary(cache_slots[path])["index"];
+            if (index >= cache_limit)
+                return unsupported("Depth collision exceeds shared timer slots.");
+            scene_collision["needs_view"] = true;
+            auto clip = [&](const String &key) {
+                int slot = parameters.size();
+                for (int i = 0; i < slot; ++i)
+                    if (nbcompiler::equal(Dictionary(parameters[i])["name"], key))
+                        slot = i;
+                if (slot == parameters.size()) {
+                    Dictionary parameter;
+                    parameter["name"] = key;
+                    parameter["type"] = "vec4";
+                    parameters.append(parameter);
+                }
+                return cat({"params.data[", integer(8 + slot), "]"});
+            };
+            const String x = clip("_NB.ClipX"), y = clip("_NB.ClipY"), w = clip("_NB.ClipW");
+            const String timer = cat({"p.cache[", integer(index), "].x"});
+            return cat({"{vec4 wRow=", w, ";if(", input("CollisionEnabled",true,"bool"),
+                        " && any(notEqual(wRow,vec4(0.0)))){"
+                        "vec4 world=vec4(nb_transform_between(p.position,0,2,true,true,p,spawning),1.0);"
+                        "float clipW=dot(wRow,world);vec2 clipXY=vec2(dot(", x, ",world),dot(", y, ",world));"
+                        "bool visibleInView=clipW!=0.0 && all(lessThanEqual(abs(clipXY),vec2(abs(clipW))));"
+                        "float outside=visibleInView?0.0:((p.first_frame?0.0:", timer, ")+",
+                        input("DeltaTime", reference("Engine.DeltaTime")), ");", timer, "=outside;"
+                        "if(outside>=", input("Maximumtimeoffscreen",1.0), ")p.alive=0.0;}}\n"});
+        }
         String code = cat({"{\nvec3 c_n=normalize(", input("AnalyticalPlaneNormal", Array::make(0, 0, 1), "vec3"),
                            "); vec3 c_p=", input("AnalyticalPlanePosition", Array::make(0, 0, 0), "vec3"),
                            "; float c_rad=", input("ParticleRadius", 0.0),
@@ -445,14 +497,24 @@ String Builder::module() {
         if (tex.is_valid()) {
             int binding = 3 + vector_fields.size();
             String uniform = "nb_tex_" + integer(binding);
+            const Dictionary metadata = tex->get_meta("angara_fx_native_texture", Dictionary());
+            const Dictionary contract = metadata.get("descriptor_contract", Dictionary());
+            const int slot = parameters.size();
+            Dictionary level;
+            level["name"] = "_NB.TextureBaseMip" + integer(binding);
+            level["type"] = "float";
+            parameters.append(level);
             Dictionary field;
             field["name"] = uniform;
             field["binding"] = binding;
             field["resource"] = tex;
-            field["tiling"] = Vector3i(0,0,0);
+            field["mip_parameter"] = level["name"];
+            field["tiling"] = Vector3i(String(contract.get("address_x","")) == "tawrap",
+                                        String(contract.get("address_y","")) == "tawrap", 0);
             vector_fields.append(field);
             helpers.append("layout(set=0,binding=" + integer(binding) + ") uniform sampler2D " + uniform + ";");
-            code = cat({"p.attributes[", slot_s, "]=textureLod(", uniform, ",", input("UV", Array::make(0.5,0.5), "vec2"), ",0.0);"});
+            code = cat({"p.attributes[", slot_s, "]=textureLod(", uniform, ",", input("UV", Array::make(0.5,0.5), "vec2"),
+                        ",params.data[", integer(8 + slot), "].x+max(0.0,", input("MipLevel", 0.0), "));"});
         } else {
             code = cat({"p.attributes[", slot_s, "]=vec4(1.0);"});
         }
@@ -526,6 +588,29 @@ String Builder::module() {
                     influence, " p.velocity=", init_vel, "+(cross(dir,va)*",
                     influence.is_empty() ? String() : String("influence*"), input(amt_pin, 200.0),
                     "+dir*", input("OriginPullAmount", 0.0), ")*dt;\n}"});
+    }
+    if (nbauthored::custom(name) && nbauthored::polar_shape(operation)) {
+        const Dictionary bindings = Dictionary(source_rng.get("stages", Dictionary())).get(stage_name, Dictionary());
+        auto draw = [&](const String &pin, const String &limit) {
+            const String key = cat({operation->get("stable_id"), "/$", pin});
+            return bindings.has(key) ? native_range(key, {"0.0", limit}, "float")
+                                     : cat({"nb_range(p,0.0,", limit, ")"});
+        };
+        const String radius = flag("SpiralorLine", false) ? draw("Radius", "radius") : String("radius");
+        const String turns = flag("DirectionThincness", false) ? draw("Turns", "turns") : String("turns");
+        const String rotation = mode("Quaternion", "") == "Engine.Owner.Rotation"
+            ? String("offset=nb_transform_between(offset,1,2,false,false,p,spawning);")
+            : cat({"vec4 rot=", input("Quaternion", Array::make(0,0,0,1), "vec4"), ";"
+                   "offset+=2.0*cross(rot.xyz,cross(rot.xyz,offset)+rot.w*offset);"});
+        const String origin = mode("ShapeOrigin", "") == "StackContext.Position"
+            ? String("p.position") : input("ShapeOrigin", Array::make(0,0,0), "vec3");
+        return cat({"{float radius=", input("X(U)Radius", 0.0), ";float turns=",
+                    flag("InvertDirestion", false) ? "-(" : "(", input("Y(V)Thinkness", 0.0), ");"
+                    "float height=", input("Z(C)Height", 0.0), ";float r=", radius, ";float u=", turns, ";"
+                    "float phi=u*6.283185307179586;"
+                    "vec3 offset=vec3(cos(phi)*r,sin(phi)*r,",
+                    flag("HeightDirection", false) ? "height*u" : "(turns==0.0?0.0:(height/turns)*u)",
+                    ");", rotation, "p.position=offset+", origin, ";}\n"});
     }
     if (nbauthored::is_custom_shape_module(name)) {
         String off_pin = operation->call("get_input", "Offset", Variant()).get_type() != Variant::NIL ? "Offset" : "ShapeOffset";
@@ -801,8 +886,10 @@ String Builder::module() {
                     input("ScaleFactor", 1.0), ";"});
     }
     if (name == "AccelerationForce") {
-        String acc = input("Acceleration", Array::make(0, 0, 0), "vec3");
-        return cat({"p.force+=(", acc, ")*max(p.mass,0.0001);"});
+        // The compiled module writes PhysicsForce directly. The solver
+        // applies inverse mass after all forces have been accumulated.
+        return cat({"p.force+=nb_transform(", input("Acceleration", Array::make(0, 0, 0), "vec3"), ",",
+                    space("CoordinateSpace", "World"), ",false,p,spawning);"});
     }
     if (name == "SpringForce") {
         String tgt = input("SpringTarget", Array::make(0, 0, 0), "vec3");
@@ -991,7 +1078,8 @@ String Builder::module() {
         String off = input("Offset", Array::make(0, 0, 0), "vec3");
         return cat({"{\nvec3 _so=", off, "; if(dot(_so,_so)>1e-8) p.position+=", gpu_xform("_so", space, true), ";\n}"});
     }
-    if (project_df || name == "MoveToNearestDistanceFieldSurface_GPU" || name == "MoveToNearestDistanceFieldSurface_GPU@1.0") {
+    if (project_df || name == "WindForce" || name == "MoveToNearestDistanceFieldSurface_GPU" ||
+        name == "MoveToNearestDistanceFieldSurface_GPU@1.0") {
         auto reg_df_param = [&](const String &pname, const String &ptype) {
             int idx = -1;
             for (int i = 0; i < parameters.size(); ++i) {
@@ -1024,10 +1112,11 @@ String Builder::module() {
         String df_grid = reg_df_param("_NB.DFGrid", "int");
         String df_center = reg_df_param("_NB.DFSphereCenter", "vec3");
         String df_radius = reg_df_param("_NB.DFSphereRadius", "float");
+        const String sample_pos = name == "WindForce" ? input("Position", reference("Particles.Position"), "vec3") : String("p.position");
         String code = cat({"{\nbool _df_act=", input("Active", true, "bool"), ";\n"
                            "vec3 _df_n=", df_nrm, "; float _df_o=", df_off, ";\n"
                            "bool valid=dot(_df_n,_df_n)>1e-4;vec3 _df_nu=valid?normalize(_df_n):vec3(0);"
-                           "vec3 worldPos=nb_transform_between(p.position,0,2,true,true,p,spawning);"
+                           "vec3 worldPos=nb_transform_between(", sample_pos, ",0,2,true,true,p,spawning);"
                            "float _df_d=dot(worldPos,_df_nu)-_df_o;float radius=",df_radius,";\n"
                            "vec3 rel=worldPos-",face_center,",du=",face_u,",dv=",face_v,";"
                            "bool boxField=valid && ",box_voxel,">0.0;"
@@ -1057,6 +1146,23 @@ String Builder::module() {
                            "valid=anySample;"
                            "if(valid){_df_nu=dot(normalSum,normalSum)>=1e-10?normalize(normalSum):vec3(0);surfacePoint=probe;}}"
                            "\n"});
+        if (name == "WindForce") {
+            code += cat({"if(_df_act){vec3 flow=p.advection+", input("WindSpeed", Array::make(0,0,0), "vec3"),
+                         "*", input("WindSpeedScale", 1.0), ";"
+                         "vec3 n=nb_transform_between(_df_nu,2,0,false,false,p,spawning);"
+                         "if(valid && dot(n,n)>1e-8){n=normalize(n);"});
+            if (mode("SurfaceAlignmentMode", "None") == "SurfaceDistance")
+                code += cat({"if(dot(n,flow)<0.0){vec2 bounds=", input("AlignmentFalloffStart/End", Array::make(0,100), "vec2"),
+                             ";float blend=bounds.y==bounds.x?step(bounds.y,_df_d):"
+                             "clamp((_df_d-bounds.x)/(bounds.y-bounds.x),0.0,1.0);"
+                             "flow=mix(cross(cross(n,flow),n),flow,blend);}"});
+            if (mode("FrictionMode", "None") == "SurfaceDistance")
+                code += cat({"if(_df_d<", input("FrictionDistanceLimit", 10.0),
+                             " && dot(flow,n)<=length(flow)*", input("NormalFrictionMask", 0.0),
+                             "){float friction=clamp(", input("Friction", 1.0), ",0.0,1.0);"
+                             "flow=mix(flow,(flow-n*dot(flow,n))*(1.0-friction),friction);}"});
+            return code + "}p.advection=flow;}\n}";
+        }
         if (project_df) {
             // The update module projects velocity only. DirectionAndLengthSafe
             // uses +Z when the scene has no usable distance-field gradient.

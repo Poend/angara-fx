@@ -24,6 +24,14 @@ inline bool is_infinite_deactivate_module(const String &name) {
 inline bool is_custom_shape_module(const String &name) {
     return custom_basename(name) == "NS_Custom_Shape_Module";
 }
+// Polar curve inputs are distinct from the older offset/radius operation.
+inline bool polar_shape(const Ref<Resource> &op) {
+    for (const char *key : {"X(U)Radius", "Y(V)Thinkness", "Z(C)Height", "ShapeOrigin", "Quaternion",
+                            "SpiralorLine", "DirectionThincness", "HeightDirection", "InvertDirestion"})
+        if (NBNativeRuntimeOperations::fast_input(op, key).get_type() == Variant::NIL)
+            return false;
+    return true;
+}
 inline bool is_global_velocity_module(const String &name) {
     return custom_basename(name) == "NMS_GlobalVelocity";
 }
@@ -85,6 +93,13 @@ inline Ref<Texture2D> texture(const Ref<Resource> &op, const Dictionary &params)
     if (input.get_type() == Variant::NIL)
         input = NBNativeRuntimeOperations::fast_input(op, "TextureParameter", "User.SampleTexture");
     if (input.get_type() != Variant::STRING) return {};
+    if (op->has_meta("niagara_texture_resource") && input == op->get_meta("niagara_texture_input", Variant())) {
+        const Variant user = op->get_meta("niagara_texture_parameter", "");
+        const Ref<Texture2D> override_texture = params.get(user, Variant());
+        if (override_texture.is_valid())
+            return override_texture;
+        return op->get_meta("niagara_texture_resource");
+    }
     return params.get(input, Variant());
 }
 constexpr const char *sampled_color = "Particles.SampleTexture.SampledColor";

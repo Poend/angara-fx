@@ -103,16 +103,17 @@ String Builder::expression(const Variant &value, const String &type, const Strin
             if ((name == "System.Age" || name == "Engine.System.Age") &&
                 stage_name == "ParticleSpawn" && interpolated_spawn)
                 text = cat({"(", text, "-(params.data[0].y-p.birth_time))"});
-            if (name == "Emitter.Age" && stage_name == "ParticleSpawn" && interpolated_spawn) {
+            if ((name == "Emitter.Age" || name == "Emitter.LoopedAge" || name == "Emitter.NormalizedLoopAge") &&
+                stage_name == "ParticleSpawn" && interpolated_spawn) {
+                const String previous_key = String("_NB.PreviousEmitter") + name.get_slice(".", 1);
                 int previous = -1;
                 for (int i = 0; i < parameters.size(); ++i)
-                    if (nbcompiler::equal(Dictionary(parameters[i])["name"],
-                                          String("_NB.PreviousEmitterAge")))
+                    if (nbcompiler::equal(Dictionary(parameters[i])["name"], previous_key))
                         previous = i;
                 if (previous < 0) {
                     previous = parameters.size();
                     Dictionary parameter;
-                    parameter["name"] = "_NB.PreviousEmitterAge";
+                    parameter["name"] = previous_key;
                     parameter["type"] = "float";
                     parameters.append(parameter);
                 }
@@ -321,9 +322,11 @@ String Builder::expression(const Variant &value, const String &type, const Strin
     }
     if (name == "Vector2DFromFloat")
         return cat({"vec2(", expr("Value", 1.0, "float", "value"), ")"});
-    if (name == "DistanceBetweenPositions")
-        return cat({"length((", expr("Position1", Array::make(0, 0, 0), "vec3", "p1"), ")-(",
-                    expr("Position2", Array::make(0, 0, 0), "vec3", "p2"), "))"});
+    if (name == "DistanceBetweenPositions") {
+        const bool ab = arg("A").get_type() != Variant::NIL || arg("B").get_type() != Variant::NIL;
+        return cat({"length((", expr(ab ? "A" : "Position1", Array::make(0, 0, 0), "vec3", ab ? "a" : "p1"), ")-(",
+                    expr(ab ? "B" : "Position2", Array::make(0, 0, 0), "vec3", ab ? "b" : "p2"), "))"});
+    }
     if (name == "MakeFloatFromVector") {
         String comp = NBNativeValues::enum_name(arg("Channel", "X")).to_lower();
         if (comp != "x" && comp != "y" && comp != "z")

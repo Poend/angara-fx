@@ -106,8 +106,41 @@ String Builder::native_range(const String &path, std::initializer_list<String> b
     return cat({"fma(", type, "(", maximum, "-", minimum, "),", type, "(", random, "),",
                 type, "(", minimum, "))"});
 }
+// Differentiate the compact cubic weight and the corner gradient together.
+// The antisymmetric part of the resulting Jacobian gives the curl.
+static const char *evaluated_curl_shader = R"GLSL(
+vec3 nb_curl_corner(vec3 point, vec3 corner) {
+    vec3 d = point - corner;
+    float w = max(0.0, 1.0 - 2.0 * dot(d, d));
+    uvec3 cell = uvec3(ivec3(floor(corner * 6.0 + 0.5)));
+    uvec3 h = cell * 1664525u + 1013904223u;
+    for (int i = 0; i < 2; ++i) {
+        h.x += h.y * h.z;
+        h.y += h.z * h.x;
+        h.z += h.x * h.y;
+    }
+    mat3 deriv;
+    for (int axis = 0; axis < 3; ++axis) {
+        vec3 g = vec3((uvec3(h[axis]) >> uvec3(31,30,29)) & 1u) * 2.0 - 1.0;
+        deriv[axis] = (g * w - d * (12.0 * dot(g, d))) * ((1024.0 / 375.0) * w * w);
+    }
+    return vec3(deriv[1].z - deriv[2].y, deriv[2].x - deriv[0].z, deriv[0].y - deriv[1].x);
+}
+vec3 nb_evaluated_curl(vec3 point) {
+    vec3 cell = floor(point + dot(point, vec3(1.0/3.0)));
+    vec3 base = cell - dot(cell, vec3(1.0/6.0));
+    vec3 f = point - base;
+    vec3 ge = step(f.yzx, f), rev = 1.0 - ge.zxy;
+    vec3 curl = nb_curl_corner(point, base)
+        + nb_curl_corner(point, base + (min(ge, rev) - 1.0/6.0))
+        + nb_curl_corner(point, base + (max(ge, rev) - 1.0/3.0))
+        + nb_curl_corner(point, base + 0.5);
+    return curl / max(1.0, length(curl));
+}
+)GLSL";
 String Builder::curl() {
     Array fields = contracts["curl_fields"];
+    const bool evaluated = mode("NoiseQuality/Cost", "") == "Evaluated";
     int quality = NBNativeCurlNoise::quality(operation);
     if (quality < 0)
         quality = std::max(0, int(fields.size()) - 1);
@@ -118,7 +151,10 @@ String Builder::curl() {
     for (int i = 0; i < vector_fields.size(); ++i)
         if (nbcompiler::equal(Dictionary(vector_fields[i])["name"], name))
             exists = true;
-    if (!exists) {
+    if (evaluated) {
+        if (!helpers.has(String(evaluated_curl_shader)))
+            helpers.append(String(evaluated_curl_shader));
+    } else if (!exists) {
         if (!helpers.has(contracts["vector_sample"]))
             helpers.append(contracts["vector_sample"]);
         int binding = 3 + vector_fields.size();
@@ -130,7 +166,6 @@ String Builder::curl() {
         vector_fields.append(field);
         helpers.append(cat({"layout(set=0,binding=", integer(binding), ") uniform sampler3D ", name, ";"}));
     }
-    Ref<Resource> field = fields[quality];
     String phase =
         source_rng.is_empty()
             ? literal(NBNativeCurlNoise::ordinary_phase(operation, emitter_seed), "float")
@@ -155,9 +190,18 @@ String Builder::curl() {
         code += cat({"curl_origin=curl_origin*curl_frequency-", input("PanNoiseField", Array::make(.2, .5, .9), "vec3"), "*",
                      expression(reference("Emitter.Age"), "float", "curl_age"), ";curl_frequency=1.0;\n"});
     curl_pending = flag("WritetoIntrinsicParameters", true);
-    code += cat({curl_pending ? "" : "vec3 ", "nb_curl_sample=nb_sample_vector_field(", name, ",curl_origin,curl_frequency*125.0,",
-                literal(Array(field->get("bounds_min")), "vec3"), ",",
-                literal(Array(field->get("bounds_max")), "vec3"), ");", curl_pending ? "" : "float ",
+    String sample;
+    if (evaluated) {
+        const Vector3 offset = NBNativeCurlNoise::simplex_offset(operation);
+        sample = cat({"nb_evaluated_curl(curl_origin*curl_frequency+",
+                      literal(Array::make(offset.x, offset.y, offset.z), "vec3"), ")"});
+    } else {
+        const Ref<Resource> field = fields[quality];
+        sample = cat({"nb_sample_vector_field(", name, ",curl_origin,curl_frequency*125.0,",
+                      literal(Array(field->get("bounds_min")), "vec3"), ",",
+                      literal(Array(field->get("bounds_max")), "vec3"), ")"});
+    }
+    code += cat({curl_pending ? "" : "vec3 ", "nb_curl_sample=", sample, ";", curl_pending ? "" : "float ",
                 "nb_curl_strength=", input("NoiseStrength", 10.0), ";vec3 nb_curl_force=nb_curl_sample*nb_curl_strength;"});
     String output = module_outputs.get("Output.CurlNoiseForce.CurlNoiseForce", "");
     if (!output.is_empty())

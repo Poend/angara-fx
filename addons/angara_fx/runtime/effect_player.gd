@@ -312,6 +312,8 @@ const OPERATION_WRITES={
 	"ParticleState@1.0":["Particles.Age","Particles.NormalizedAge","Particles.Alive","Particles.Lifetime"],
 	"ParticleState@1.1":["Particles.Age","Particles.NormalizedAge","Particles.Alive","Particles.Lifetime"],
 	"Color":["Particles.Color"],"ScaleColor@1.0":["Particles.Color"],
+	"AccelerationForce":["Transient.PhysicsForce"],
+	"WindForce":["Transient.AdvectionVelocity"],
 	"GravityForce":["Transient.PhysicsForce"],"NeighborGrid3D":["Transient.PhysicsForce"],"AudioSpectrum":["Transient.PhysicsForce","Particles.SpriteSize","Particles.Color"],"CameraQuery":["Particles.Alive","Particles.Color"],"SampleTexture2D":["Particles.Color","Particles.Position","Particles.Alive"],"SetRibbonID":[],"ExportParticleData":[],"Grid2DWrite":[],"VortexForce":["Transient.PhysicsForce"],"VortexForce@1.1":["Transient.PhysicsForce"],
 	"WindForce@1.0":["Transient.PhysicsForce"],"KillParticlesInVolume":["Particles.Alive"],
 	"BoxLocation":["Particles.Position","StackContext.Position"],

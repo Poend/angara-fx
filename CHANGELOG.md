@@ -2,6 +2,16 @@
 
 This file records user-visible changes to the Angara FX core. Planned work lives in the [roadmap](ROADMAP.md).
 
+## 0.2.112
+
+2026-12-23
+
+- Apply inverse mass once for acceleration forces, preserve gravity semantics and support wind advection with surface alignment.
+- Honor event spawn counts for every-particle handlers. Sample filtered skeletal bones with source-space motion, interpolation and the unbound system transform.
+- Route depth collisions through scene depth and track continuous offscreen time. Retain the random stream positions of unused normal candidates when the compiled selection is disabled.
+- Evaluate polar spawn curves with per-birth loop clocks, source winding, per-turn height and orientation. Honor both distance input layouts and bind imported particle samplers to their decoded texture resources.
+- Compute evaluated curl from the seeded simplex derivatives. Use the source mip chain, color space and verified residency when sampling particle textures.
+
 ## 0.2.111
 
 - Map two-component Niagara random ranges to the compiled draw that supplies both components. Preserve spawn-only values during CPU playback.

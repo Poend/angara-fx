@@ -188,6 +188,8 @@ Dictionary Builder::build(const Dictionary &plan, const Dictionary &p) {
     result["errors"] = errors;
     result["cache_slots"] = cache_slots;
     result["parameters"] = parameters;
+    if (!scene_collision.is_empty())
+        result["scene_collision"] = scene_collision;
     result["static_parameters"] = static_parameters;
     result["source"] = source;
     if (mesh_basis)

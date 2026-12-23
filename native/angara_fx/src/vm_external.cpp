@@ -1,4 +1,5 @@
 #include "vm_external.h"
+#include "vm_skeletal.h"
 #include "user_parameters.h"
 #include "vm_scalar.h"
 #include "collision_world.h"
@@ -638,21 +639,8 @@ bool ExternalBinding::bind(const Dictionary &info, const Dictionary &signature, 
         metadata["output_types"] = types;
         return true;
     }
-    if (type == "NiagaraDataInterfaceSkeletalMesh") {
-        if (function != "GetBoneCount" && function != "GetNumBones" && function != "RandomBone" &&
-                function != "GetSkinnedBoneData" && function != "GetSkinnedBoneDataWS")
-            return fail("Unsupported native SkeletalMesh function: " + function + ". A bone transform cannot implement a surface query.");
-        kind = SkeletalQuery;
-        metadata["skeleton"] = parameters.get("__angara_skeleton_override", Variant());
-        Array types;
-        bool int_out = (function.contains("Count") || function.contains("Index") || function == "RandomBone" || function == "GetFilteredBone");
-        for (int n = 0; n < width; ++n) {
-            integer_outputs[n] = int_out && n == 0;
-            types.append(integer_outputs[n] ? "int32" : "float32");
-        }
-        metadata["output_types"] = types;
-        return true;
-    }
+    if (type == "NiagaraDataInterfaceSkeletalMesh")
+        return nbvm::SkeletalQuery::bind(*this, info, parameters, inputs, errors);
     if (type == "NiagaraDataInterfaceStaticMesh") {
         if (function != "RandomTriangle" && function != "GetTriangle" &&
             function != "GetTriangleWSInterpolated" && function != "GetTriangleCount" &&
@@ -911,40 +899,6 @@ void ExternalBinding::sample(const ExternalInputs &inputs, const Dictionary &rea
     }
     if (kind == Collision)
         return; // Collision needs the attached shared world, never a synthetic sample.
-    if (kind == SkeletalQuery) {
-        Node *skel = Object::cast_to<Node>(metadata.get("skeleton", Variant()));
-        if (!skel)
-            return;
-        int bcount = NBNativeDataInterfaces::get_bone_count(skel);
-        if ((function.contains("Count") || function == "GetNumBones") && width >= 1) {
-            outputs[0] = uint32_t(bcount);
-            return;
-        }
-        int bidx = inputs[1] ? (int(signed_word(inputs[1])) % std::max<int>(bcount, 1)) : 0;
-        if (bidx < 0)
-            bidx = 0;
-        if (function == "RandomBone" && width >= 1) {
-            outputs[0] = uint32_t(bidx);
-            return;
-        }
-        Dictionary res = NBNativeDataInterfaces::sample_skeletal_bone(skel, bidx);
-        if (bool(res.get("valid", false))) {
-            Vector3 pos = res.get("position", Vector3());
-            if (width >= 3) {
-                outputs[0] = bits(float(pos.x));
-                outputs[1] = bits(float(pos.y));
-                outputs[2] = bits(float(pos.z));
-            }
-            if (width >= 7) {
-                Quaternion rot = res.get("rotation", Quaternion());
-                outputs[3] = bits(float(rot.x));
-                outputs[4] = bits(float(rot.y));
-                outputs[5] = bits(float(rot.z));
-                outputs[6] = bits(float(rot.w));
-            }
-        }
-        return;
-    }
     if (kind == StaticMeshQuery) {
         outputs.fill(0);
         Variant mv = metadata.get("static_mesh", Variant());

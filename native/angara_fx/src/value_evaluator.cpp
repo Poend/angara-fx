@@ -599,6 +599,12 @@ Variant NBNativeValues::evaluate_depth(const Variant &value, const Dictionary &c
         Vector2 v = vector2(eval("Vector2D", Vector2(), "/vector"), Vector2());
         return enum_name(argument("Channel", "X")) == "Y" ? v.y : v.x;
     }
+    if (name == "DistanceBetweenPositions") {
+        const bool ab = argument("A").get_type() != Variant::NIL || argument("B").get_type() != Variant::NIL;
+        const Vector3 a = vector3(eval(ab ? "A" : "Position1", Vector3(), ab ? "/a" : "/p1"));
+        const Vector3 b = vector3(eval(ab ? "B" : "Position2", Vector3(), ab ? "/b" : "/p2"));
+        return double(a.distance_to(b));
+    }
     if (name == "MakeVectorFromLinearColorRGB") {
         Color c = color(eval("Color", Color(0, 0, 0, 1), "/color"));
         return Vector3(c.r, c.g, c.b);

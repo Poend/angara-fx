@@ -67,6 +67,43 @@ Dictionary NBNativeRNGContract::get_functions() const {
     std::lock_guard<std::mutex> guard(lock);
     return functions.duplicate(true);
 }
+// Niagara evaluates the random candidate before the conditional selection.
+// Exclude only the unused value. The unseeded draws still occupy their slots.
+bool NBNativeRNGContract::disabled_collision_normal(const Array &stack) {
+    if (stack.size() != 5 || String(stack[0]) != "SimulateMapUpdate" ||
+        !String(stack[1]).ends_with("_Emitter_Func") ||
+        !String(stack[3]).begins_with("RandomizeCollisionNormals_") ||
+        !String(stack[4]).begins_with("RandomRangeFloat_") ||
+        !functions.has(stack[0]) || !functions.has(stack[1]) || !functions.has(stack[2]))
+        return false;
+    const String alias = String(stack[1]).trim_suffix("_Emitter_Func");
+    const String query = String(stack[2]).trim_prefix(alias + String("_")).trim_suffix("_Emitter_Func");
+    if (!query.begins_with("CollisionQueryAndResponse"))
+        return false;
+    const String entry_body = Dictionary(functions[stack[0]])["body"];
+    const String module_body = Dictionary(functions[stack[1]])["body"];
+    const String response = Dictionary(functions[stack[2]])["body"];
+    const String field = "Context.MapUpdate." + alias + ".RandomizeCollisionNormalVector";
+    const String gate = "Context.MapUpdate." + alias + "." + query + ".RandomizeCollisionNormal";
+    const String input = field.replace(".", "\\."), condition = gate.replace(".", "\\.");
+    if (regex(input + String("\\s*="))->search_all(entry_body).size() != 1 ||
+        !regex("bool\\s+(Constant\\d+)\\s*=\\s*false\\s*;\\s*" + input + "\\s*=\\s*\\1\\s*;")->search(entry_body).is_valid() ||
+        regex(condition + String("\\s*="))->search_all(module_body).size() != 1 ||
+        !regex(condition + String("\\s*=\\s*") + input + String("\\s*;"))->search(module_body).is_valid())
+        return false;
+    auto test = regex("bool\\s+(\\w+)\\s*=\\s*\\w+\\s*&&\\s*" + condition + "\\s*;")->search(response);
+    if (!test.is_valid())
+        return false;
+    const String helper = stack[3];
+    auto select = regex("if\\s*\\(\\s*" + test->get_string(1) + R"(\s*\)\s*\{\s*(\w+)\s*=\s*()" +
+                        helper + R"(Output_\w+)\s*;\s*\}\s*else\s*\{\s*\1\s*=\s*Context\.MapUpdate\.Transient\.CollisionNormal\s*;\s*\})")
+                      ->search(response);
+    if (!select.is_valid())
+        return false;
+    const String value = select->get_string(2);
+    return regex("\\b" + value + "\\b")->search_all(response).size() == 3 &&
+           regex("\\b" + helper + "\\([^;]*,\\s*" + value + "\\s*,\\s*Context\\s*\\)")->search(response).is_valid();
+}
 Dictionary NBNativeRNGContract::extract(const String &hlsl, const String &entry_function) {
     std::lock_guard<std::mutex> guard(lock);
     source = (entry_function == "SimulateMapSpawn" || entry_function == "SimulateMapUpdate")
@@ -145,7 +182,11 @@ Dictionary NBNativeRNGContract::extract(const String &hlsl, const String &entry_
             nbcompiler::equal(call.get("seed2_expression", ""), String("-1")) &&
             nbcompiler::equal(call.get("seed3_expression", ""), String("-1")))
             call["unused_dead_seeded_branch"] = true;
+        if (targets.is_empty() && int64_t(call.get("components", 0)) == 2 &&
+            nbcompiler::equal(call.get("primitive", ""), String("rand_float")) && disabled_collision_normal(stack))
+            call["unused_collision_normal_draw"] = true;
         if (targets.is_empty() && !bool(call.get("verified_tick_seed", false)) &&
+            !bool(call.get("unused_collision_normal_draw", false)) &&
             !bool(call.get("unused_circle_draw", false)) &&
             !bool(call.get("unused_dead_seeded_branch", false)))
             error("RNG call has no traceable parameter-map destination.", call["line"]);

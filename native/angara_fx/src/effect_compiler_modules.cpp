@@ -27,7 +27,7 @@ void Compiler::validate_operation(const Ref<Resource> &emitter, const Ref<Resour
     };
     if (nbauthored::custom(name)) {
         nbauthored::Scale scale;
-        if (!nbauthored::known_custom_module(name) && !nbauthored::parse_scale(op, scale))
+        if (!nbauthored::known_custom_module(name) && !nbauthored::polar_shape(op) && !nbauthored::parse_scale(op, scale))
             issue(result, emitter, op, "warning",
                   stage_name + String(": Authored custom operation ") + name +
                   " has no inline HLSL/graph translation; running remaining emitter stack.");
@@ -57,7 +57,7 @@ void Compiler::validate_operation(const Ref<Resource> &emitter, const Ref<Resour
     if (name == "KillParticles" && type(input(op, "KillParticles", true), types) != "bool")
         error("KillParticles requires a supported Boolean expression.");
     bool box_draw = uses_box_point(op);
-    if (box_draw || named(name, {"KillParticlesInVolume", "WindForce@1.0"})) {
+    if (box_draw || named(name, {"KillParticlesInVolume", "WindForce@1.0", "WindForce"})) {
         auto check = [&](const String &pin, const Variant &fallback, const String &kind) {
             String actual = type(input(op, pin, fallback), types);
             bool valid = kind == "vec3" ? named(actual, {"vec3", "position"}) :
@@ -111,7 +111,22 @@ void Compiler::validate_operation(const Ref<Resource> &emitter, const Ref<Resour
         } else {
             check("WindSpeed", Array::make(100,0,0), "vec3");
             check("WindSpeedScale", 1.0, "float");
-            check("AirResistance", 0.2, "float");
+            if (name == "WindForce@1.0") {
+                check("AirResistance", 0.2, "float");
+            } else {
+                if (mode(op, "TurbulenceMode", "None") != "None" || bool(input(op, "UsePhysicsField", false)) ||
+                    bool(input(op, "UseGroundMask", false)))
+                    error("WindForce needs a supported turbulence, mask and physics field binding.");
+                if (!named(mode(op, "SurfaceAlignmentMode", "None"), {"None", "SurfaceDistance"}) ||
+                    !named(mode(op, "FrictionMode", "None"), {"None", "SurfaceDistance"}) ||
+                    (mode(op, "FrictionMode", "None") == "SurfaceDistance" &&
+                     mode(op, "FrictionDistanceMode", "DistanceLimit") != "DistanceLimit"))
+                    error("Unsupported wind alignment or friction mode.");
+                check("AlignmentFalloffStart/End", Array::make(0,100), "vec2");
+                check("FrictionDistanceLimit", 10., "float");
+                check("Friction", 1., "float");
+                check("NormalFrictionMask", 0., "float");
+            }
         }
     }
     if (name == "AddVelocity@1.0")
@@ -275,9 +290,9 @@ void Compiler::validate_operation(const Ref<Resource> &emitter, const Ref<Resour
             if (!named(mode(op, key, "Simulation"), {"Simulation", "SimulationSpace", "World", "Local"}))
                 error(String("Unsupported force coordinate space: ") + key);
     }
-    if (named(name, {"AddVelocity", "AddVelocity@1.0", "GravityForce"})) {
+    if (named(name, {"AddVelocity", "AddVelocity@1.0", "GravityForce", "AccelerationForce"})) {
         String key = name == "AddVelocity" ? "RotationCoordinateSpace" : "CoordinateSpace";
-        if (!named(mode(op, key, name == "GravityForce" ? "World" : "Local"),
+        if (!named(mode(op, key, name.ends_with("Force") ? "World" : "Local"),
                    {"World", "Local", "Simulation", "SimulationSpace"}))
             error("Unsupported coordinate space.");
     }

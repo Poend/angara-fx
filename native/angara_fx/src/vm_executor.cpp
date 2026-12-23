@@ -4,6 +4,8 @@
 #include "effect_revision.h"
 #include "user_parameters.h"
 #include "vm_scalar.h"
+#include "vm_skeletal.h"
+#include <optional>
 #include "vm_ops.generated.h"
 #include "vm_simd.h"
 #include <godot_cpp/core/class_db.hpp>
@@ -1073,6 +1075,8 @@ Dictionary NBNativeVMExecutor::execute_frame(const Dictionary &parameters, const
     }
     for (int start = 0; start < count; start += capacity) {
         int actual = std::min(capacity, count - start), lanes = (actual + 3) & ~3;
+        std::vector<uint32_t> interface_counters;
+        uint32_t interface_stream = 0;
         std::vector<std::vector<int>> masks(set_count);
         std::vector<bool> acquired(set_count, false);
         for (const auto &b : inputs)
@@ -1152,8 +1156,16 @@ Dictionary NBNativeVMExecutor::execute_frame(const Dictionary &parameters, const
                     return fail("Unbound native external function.");
                 const auto &binding = external[op.function];
                 Dictionary reader_data;
+                std::optional<nbvm::SkeletalQuery> skeleton;
                 if (binding.kind == nbvm::ExternalBinding::Reader)
                     reader_data = readers->source(binding.metadata, reader_scope);
+                else if (binding.kind == nbvm::ExternalBinding::SkeletalQuery) {
+                    if (interface_counters.empty()) {
+                        interface_counters.resize(actual, 0);
+                        interface_stream = uint32_t(std::chrono::steady_clock::now().time_since_epoch().count());
+                    }
+                    skeleton.emplace().prepare(binding, current, previous);
+                }
                 else if (binding.kind == nbvm::ExternalBinding::CameraQuery) {
                     if (current.has("@nb_camera_properties"))
                         reader_data["@nb_camera_properties"] = current["@nb_camera_properties"];
@@ -1166,7 +1178,9 @@ Dictionary NBNativeVMExecutor::execute_frame(const Dictionary &parameters, const
                          n < op.inputs.size(); n++)
                         operands[n] = registers[op.inputs[n]].read(lane);
                     nbvm::ExternalOutputs values{};
-                    if (binding.kind == nbvm::ExternalBinding::Collision) {
+                    if (skeleton) {
+                        skeleton->sample(operands, values, interface_counters[lane], interface_stream);
+                    } else if (binding.kind == nbvm::ExternalBinding::Collision) {
                         if (!binding.collide(operands, *collision_context.ptr(), reader_scope, values))
                             return fail(collision_context->get_error());
                     } else if (binding.writes_system_state()) {

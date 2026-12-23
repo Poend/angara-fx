@@ -20,6 +20,7 @@ FetchContent_Declare(godot_cpp
 FetchContent_MakeAvailable(godot_cpp)
 add_library(angara_fx_native SHARED src/native_effect.cpp src/native_player.cpp src/vm_executor.cpp src/vm_state.cpp src/vm_external.cpp src/vm_readers.cpp src/vm_datasets.cpp src/vm_system.cpp src/vm_spawn.cpp src/vm_events.cpp src/collision_world.cpp src/composite_renderer.cpp src/raster_buffers.cpp src/particle_buffer.cpp src/particle_step.cpp src/world_clock.cpp src/ribbon_geometry.cpp src/runtime_control.cpp src/text_saver.cpp src/curve_evaluator.cpp src/value_evaluator.cpp src/spawn_scheduler.cpp src/particle_context.cpp src/gpu_buffers.cpp src/gpu_backend.cpp src/attribute_values.cpp src/runtime_operation.cpp src/renderer_filter.cpp src/module_math.cpp src/material_exposure.cpp src/module_execution.cpp src/particle_forces.cpp src/mesh_orientation.cpp src/torus_geometry.cpp src/module_spawn.cpp src/register_types.cpp)
 target_link_libraries(angara_fx_native PRIVATE godot-cpp)
+target_sources(angara_fx_native PRIVATE src/vm_skeletal.cpp)
 target_sources(angara_fx_native PRIVATE src/module_pipeline.cpp)
 target_sources(angara_fx_native PRIVATE src/renderer_geometry.cpp)
 target_sources(angara_fx_native PRIVATE src/composite_geometry.cpp)

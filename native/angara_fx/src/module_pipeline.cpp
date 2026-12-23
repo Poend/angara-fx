@@ -190,7 +190,7 @@ void NBNativeParticleModules::update(Dictionary emitter, double delta, double ti
         constexpr int LUT_N = 65;
         enum PodKind {
             POD_STATE,
-            POD_GRAVITY,
+            POD_VECTOR_FORCE,
             POD_DRAG,
             POD_CURL,
             POD_VORTEX,
@@ -511,17 +511,21 @@ void NBNativeParticleModules::update(Dictionary emitter, double delta, double ti
                 }
                 po.kind = POD_STATE;
                 po.b0 = (nm == "ParticleState@1.0");
-            } else if (nm == "GravityForce") {
+            } else if (nm == "GravityForce" || nm == "AccelerationForce") {
+                const bool gravity = nm == "GravityForce";
+                const Vector3 fallback = gravity ? Vector3(0, 0, -980) : Vector3();
                 PodVec3 gv;
-                if (!compile_vec3(op_in(m, "Gravity", Vector3(0, 0, -980)), Vector3(0, 0, -980), em_ctx, gv) ||
+                if (!compile_vec3(op_in(m, gravity ? "Gravity" : "Acceleration", fallback), fallback, em_ctx, gv) ||
                     gv.is_curve) {
                     can_pod = false;
                     break;
                 }
                 String space = NBNativeValues::enum_name(op_in(m, "CoordinateSpace", "World"));
-                po.kind = POD_GRAVITY;
+                po.kind = POD_VECTOR_FORCE;
+                po.b0 = gravity;
                 po.v0 = NBNativeValues::transform_between(gv.c, space, "Simulation", em_ctx, false);
-                read_mask |= FB_MASS;
+                if (gravity)
+                    read_mask |= FB_MASS;
             } else if (nm == "Drag" || nm == "Drag@1.0" || nm == "Drag@1.1") {
                 po.kind = POD_DRAG;
                 po.b0 = bool(op_in(m, "UseLinearDrag", true));
@@ -927,8 +931,8 @@ void NBNativeParticleModules::update(Dictionary emitter, double delta, double ti
                             }
                             break;
                         }
-                        case POD_GRAVITY: {
-                            force += po.v0 * float(mass);
+                        case POD_VECTOR_FORCE: {
+                            force += po.b0 ? po.v0 * float(mass) : po.v0;
                             break;
                         }
                         case POD_DRAG: {

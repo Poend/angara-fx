@@ -34,6 +34,7 @@ class Builder {
     String stage(const Array &operations);
     String module();
     Dictionary reader_modules;
+    Dictionary scene_collision;
     Array reader_columns;
     String default_reader_emitter;
     int initial_velocity_slot = -1;

@@ -143,15 +143,37 @@ RID NBNativeVectorFieldGPU::create_texture(RenderingDevice *device, const Ref<Re
     Ref<Texture2D> texture = field;
     if (device && texture.is_valid()) {
         Ref<Image> image = texture->get_image();
-        if (image.is_null() || image->is_empty() || (image->is_compressed() && image->decompress() != OK))
+        if (image.is_null() || image->is_empty())
             return RID();
-        image->clear_mipmaps();
-        auto rd_format = RenderingDevice::DATA_FORMAT_R32G32B32A32_SFLOAT;
-        switch (image->get_format()) {
-            case Image::FORMAT_RGBA8: rd_format = RenderingDevice::DATA_FORMAT_R8G8B8A8_UNORM; break;
-            case Image::FORMAT_RGBAH: rd_format = RenderingDevice::DATA_FORMAT_R16G16B16A16_SFLOAT; break;
-            case Image::FORMAT_RGBAF: break;
-            default: image->convert(Image::FORMAT_RGBAF); break;
+        const Dictionary info = texture->get_meta("angara_fx_native_texture", Dictionary());
+        const bool srgb = info.get("srgb", false);
+        using RD = RenderingDevice;
+        auto rd_format = RD::DATA_FORMAT_MAX;
+        // Let the GPU filter the source blocks in linear space. Converting the
+        // base image and regenerating mips loses the authored mip chain.
+        if (image->get_format() == Image::FORMAT_DXT1)
+            rd_format = srgb ? RD::DATA_FORMAT_BC1_RGB_SRGB_BLOCK : RD::DATA_FORMAT_BC1_RGB_UNORM_BLOCK;
+        else if (image->get_format() == Image::FORMAT_DXT5)
+            rd_format = srgb ? RD::DATA_FORMAT_BC3_SRGB_BLOCK : RD::DATA_FORMAT_BC3_UNORM_BLOCK;
+        else if (image->get_format() == Image::FORMAT_BPTC_RGBA)
+            rd_format = srgb ? RD::DATA_FORMAT_BC7_SRGB_BLOCK : RD::DATA_FORMAT_BC7_UNORM_BLOCK;
+        if (rd_format == RD::DATA_FORMAT_MAX ||
+            !device->texture_is_format_supported_for_usage(rd_format, RD::TEXTURE_USAGE_SAMPLING_BIT)) {
+            if (image->is_compressed() && image->decompress() != OK)
+                return RID();
+            switch (image->get_format()) {
+                case Image::FORMAT_RGBAH: rd_format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT; break;
+                case Image::FORMAT_RGBAF: rd_format = RD::DATA_FORMAT_R32G32B32A32_SFLOAT; break;
+                case Image::FORMAT_RGB8:
+                case Image::FORMAT_RGBA8:
+                    image->convert(Image::FORMAT_RGBA8);
+                    rd_format = srgb ? RD::DATA_FORMAT_R8G8B8A8_SRGB : RD::DATA_FORMAT_R8G8B8A8_UNORM;
+                    break;
+                default:
+                    image->convert(Image::FORMAT_RGBAF);
+                    rd_format = RD::DATA_FORMAT_R32G32B32A32_SFLOAT;
+                    break;
+            }
         }
         Ref<RDTextureFormat> format;
         format.instantiate();
@@ -159,6 +181,7 @@ RID NBNativeVectorFieldGPU::create_texture(RenderingDevice *device, const Ref<Re
         format->set_texture_type(RenderingDevice::TEXTURE_TYPE_2D);
         format->set_width(image->get_width());
         format->set_height(image->get_height());
+        format->set_mipmaps(1 + image->get_mipmap_count());
         format->set_usage_bits(RenderingDevice::TEXTURE_USAGE_SAMPLING_BIT);
         Ref<RDTextureView> view;
         view.instantiate();
@@ -194,8 +217,8 @@ RID NBNativeVectorFieldGPU::create_sampler(RenderingDevice *device, const Vector
     state.instantiate();
     state->set_min_filter(RenderingDevice::SAMPLER_FILTER_LINEAR);
     state->set_mag_filter(RenderingDevice::SAMPLER_FILTER_LINEAR);
-    state->set_mip_filter(RenderingDevice::SAMPLER_FILTER_NEAREST);
-    state->set_max_lod(0.);
+    state->set_mip_filter(RenderingDevice::SAMPLER_FILTER_LINEAR);
+    state->set_max_lod(32.);
     state->set_repeat_u(tiling.x ? RenderingDevice::SAMPLER_REPEAT_MODE_REPEAT
                                  : RenderingDevice::SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE);
     state->set_repeat_v(tiling.y ? RenderingDevice::SAMPLER_REPEAT_MODE_REPEAT
@@ -329,6 +352,10 @@ bool NBNativeGPUBackend::configure(const Dictionary &compiled, bool defer_local)
         return false;
     }
     Dictionary grid_program = program.get("grid_stages", Dictionary());
+    const Dictionary collision = program.get("scene_collision", Dictionary());
+    needs_collision_view = bool(collision.get("needs_view", false));
+    if (!collision.is_empty())
+        set_depth_collision(true, float(collision["restitution"]), float(collision["friction"]), depth_collision_thickness);
     spline_header_slot = distance_header_slot = mesh_header_slot = -1;
     Array definitions = program.get("parameters", Array());
     for (int i = 0; i < definitions.size(); ++i)

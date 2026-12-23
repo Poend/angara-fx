@@ -2,6 +2,7 @@
 #include "module_math.h"
 #include "runtime_operation.h"
 #include "value_evaluator.h"
+#include <godot_cpp/classes/json.hpp>
 #include <godot_cpp/classes/random_number_generator.hpp>
 #include <godot_cpp/classes/resource_loader.hpp>
 #include <godot_cpp/core/class_db.hpp>
@@ -282,6 +283,8 @@ void NBNativeCurlNoise::_bind_methods() {
                                 &NBNativeCurlNoise::valid_seed);
     ClassDB::bind_static_method("NBNativeCurlNoise", D_METHOD("force", "operation", "context"),
                                 &NBNativeCurlNoise::force);
+    ClassDB::bind_static_method("NBNativeCurlNoise", D_METHOD("evaluated_curl", "point"),
+                                &NBNativeCurlNoise::evaluated_curl);
 }
 void NBNativeCurlNoise::clear_cache() {
     std::lock_guard<std::mutex> guard(fields_mutex);
@@ -303,6 +306,57 @@ int64_t NBNativeCurlNoise::quality(const Ref<Resource> &op) {
 Variant NBNativeCurlNoise::input(const Ref<Resource> &op, const String &key, const Variant &fallback,
                                  const Dictionary &ctx) {
     return NBNativeAttractionForces::input(op, key, fallback, ctx);
+}
+// Niagara uses three independently signed gradients at each simplex corner.
+// Mix in unsigned arithmetic so the same lattice also covers negative cells.
+static std::array<uint32_t, 3> lattice_hash(uint32_t x, uint32_t y, uint32_t z) {
+    const auto start = [](uint32_t v) { return v * 1664525u + 1013904223u; };
+    x = start(x);
+    y = start(y);
+    z = start(z);
+    for (int i = 0; i < 2; ++i) {
+        x += y * z;
+        y += z * x;
+        z += x * y;
+    }
+    return {x >> 16, y >> 16, z >> 16};
+}
+Vector3 NBNativeCurlNoise::simplex_offset(const Ref<Resource> &op) {
+    Variant source = raw(op, "CurlNoise", Dictionary());
+    if (source.get_type() == Variant::STRING)
+        source = JSON::parse_string(source);
+    uint32_t seed = source.get_type() == Variant::DICTIONARY
+                        ? uint32_t(int64_t(Dictionary(source).get("Seed", 0))) : 0;
+    const auto h = lattice_hash(seed, seed, seed);
+    return Vector3(h[0], h[1], h[2]) * 0.01f;
+}
+Vector3 NBNativeCurlNoise::evaluated_curl(const Vector3 &point) {
+    const Vector3 one(1, 1, 1);
+    const Vector3 cell = (point + one * ((point.x + point.y + point.z) / 3.f)).floor();
+    const Vector3 base = cell - one * ((cell.x + cell.y + cell.z) / 6.f);
+    const Vector3 f = point - base;
+    const Vector3 greater(f.x >= f.y, f.y >= f.z, f.z >= f.x);
+    const Vector3 reverse = one - Vector3(greater.z, greater.x, greater.y);
+    const Vector3 corners[] = {base, base + (greater.min(reverse) - one / 6.f),
+                               base + (greater.max(reverse) - one / 3.f), base + one * 0.5f};
+    Vector3 sum;
+    for (const Vector3 &corner : corners) {
+        const Vector3 d = point - corner;
+        const float w = std::max(0.f, 1.f - 2.f * float(d.length_squared()));
+        if (w == 0.f)
+            continue;
+        const Vector3 cell6 = (corner * 6.f + one * 0.5f).floor();
+        const auto h = lattice_hash(int32_t(cell6.x), int32_t(cell6.y), int32_t(cell6.z));
+        Vector3 derivative[3];
+        for (int i = 0; i < 3; ++i) {
+            const Vector3 g((h[i] & 32768u) ? 1 : -1, (h[i] & 16384u) ? 1 : -1, (h[i] & 8192u) ? 1 : -1);
+            derivative[i] = (g * w - d * (12.f * g.dot(d))) * ((1024.f / 375.f) * w * w);
+        }
+        sum += Vector3(derivative[1].z - derivative[2].y, derivative[2].x - derivative[0].z,
+                       derivative[0].y - derivative[1].x);
+    }
+    const float length = sum.length();
+    return length > 1.f ? sum / length : sum;
 }
 double NBNativeCurlNoise::ordinary_phase(const Ref<Resource> &op, int64_t emitter_seed) {
     int64_t seed = raw(op, "RandomSeed", 11),
@@ -392,6 +446,8 @@ Vector3 NBNativeCurlNoise::force(const Ref<Resource> &op, Dictionary ctx) {
     if (bool(raw(op, "PanNoise", false)))
         point -= NBNativeValues::vector3(input(op, "PanNoiseField", Vector3(.2, .5, .9), ctx)) *
                  double(ctx.get("Emitter.Age", 0.));
+    if (NBNativeValues::enum_name(raw(op, "NoiseQuality/Cost", "")) == "Evaluated")
+        return evaluated_curl(point + simplex_offset(op)) * double(input(op, "NoiseStrength", 10., ctx));
     point *= 125.;
     int q = int(quality(op));
     if (q < 0 || q > 2)
