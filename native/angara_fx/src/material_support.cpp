@@ -263,6 +263,14 @@ Dictionary Context::shader_support() {
             header.append("#define nb_instance_local_to_world nb_instance_matrix()");
     }
     if (features.has("tangent_frame")) {
+        const bool receiver = features.has("receiver_basis");
+        const String source_mesh = receiver ? "(nb_renderer_kind == 3 || nb_receiver_source_basis)" : "nb_renderer_kind == 3";
+        if (receiver) {
+            // Imported static sections keep the original UE tangent sign.
+            // Sections built by SurfaceTool already use the Godot frame.
+            uniforms["nb_receiver_source_basis"] = false;
+            header.append("uniform bool nb_receiver_source_basis = false;");
+        }
         bool need_tan = in_vert("nb_view_tangent");
         bool need_bin = in_vert("nb_view_binormal");
         bool need_nrm = in_vert("nb_view_normal");
@@ -280,7 +288,7 @@ Dictionary Context::shader_support() {
             header.append("#define nb_view_tangent nb_view_tangent_packed.xyz");
             // MaterialTemplate.ush AssembleTangentToWorld preserves the lengths
             // of interpolated mesh basis vectors until the final normal transform.
-            header.append("#define nb_view_binormal (nb_renderer_kind == 3 ? "
+            header.append("#define nb_view_binormal (" + source_mesh + " ? "
                           "cross(nb_view_normal, nb_view_tangent_packed.xyz) * nb_view_tangent_packed.w : "
                           "nb_reconstruct_binormal(nb_view_normal, nb_view_tangent_packed))");
             vertex.append("vec3 nb_vt = normalize((MODELVIEW_MATRIX * vec4(TANGENT,0.0)).xyz);");
@@ -288,14 +296,18 @@ Dictionary Context::shader_support() {
             vertex.append("nb_view_normal = normalize(MODELVIEW_NORMAL_MATRIX * NORMAL);");
             vertex.append("if (nb_renderer_kind == 1) { nb_vt *= nb_attributes.z < 0.0 ? -1.0 : 1.0; "
                           "nb_vb *= nb_attributes.w < 0.0 ? 1.0 : -1.0; }");
+            // The UE-to-Godot axis conversion reverses handedness. The
+            // particle mesh adapter performs its own conversion downstream.
+            if (receiver)
+                vertex.append("if (nb_receiver_source_basis) { nb_vb = -nb_vb; }");
             vertex.append("float nb_vb_sign = dot(cross(nb_view_normal, nb_vt), nb_vb) < 0.0 ? -1.0 : 1.0;");
             // Restore zero X after reading handedness from the unit-length
             // carrier. The cross products below also yield zero Y in this case.
-            vertex.append("if (nb_renderer_kind == 3 && CUSTOM1.w == -1.0) { nb_vt = vec3(0.0); }");
-            // NiagaraMeshVertexFactory.ush CalculateTangentToLocal reconstructs
+            vertex.append("if (" + source_mesh + " && CUSTOM1.w == -1.0) { nb_vt = vec3(0.0); }");
+            // The Niagara mesh and local vertex factories both reconstruct
             // X from Y and Z before interpolation. The two determinant signs
             // cancel here. Keep the original sign for the pixel basis.
-            vertex.append("nb_view_tangent_packed = vec4(nb_renderer_kind == 3 ? "
+            vertex.append("nb_view_tangent_packed = vec4(" + source_mesh + " ? "
                           "cross(cross(nb_view_normal, nb_vt), nb_view_normal) : nb_vt, nb_vb_sign);");
         } else {
             if (need_tan && tan_frag) header.append("varying vec3 nb_view_tangent;");
@@ -305,10 +317,12 @@ Dictionary Context::shader_support() {
             if (need_nrm) vertex.append(String(nrm_frag ? "" : "vec3 ") + String(shader_text::normal_vertex));
             if (need_tan && need_bin)
                 vertex.append(shader_text::sprite_tangent_sign);
+            if (receiver && need_bin)
+                vertex.append("if (nb_receiver_source_basis) { nb_view_binormal = -nb_view_binormal; }");
             if (need_tan)
-                vertex.append("if (nb_renderer_kind == 3 && CUSTOM1.w == -1.0) { nb_view_tangent = vec3(0.0); }");
+                vertex.append("if (" + source_mesh + " && CUSTOM1.w == -1.0) { nb_view_tangent = vec3(0.0); }");
             if (need_bin)
-                vertex.append("if (nb_renderer_kind == 3 && CUSTOM1.w == -1.0) { nb_view_binormal = vec3(0.0); }");
+                vertex.append("if (" + source_mesh + " && CUSTOM1.w == -1.0) { nb_view_binormal = vec3(0.0); }");
         }
     }
     if (features.has("bounds")) {

@@ -2,6 +2,10 @@
 
 This file records user-visible changes to the Angara FX core. Planned work lives in the [roadmap](ROADMAP.md).
 
+## 0.2.107
+
+- Restore the bitangent direction of imported scene receivers for normal maps and tangent transforms. Preserve zero tangents and leave locally generated tangent frames unchanged.
+
 ## 0.2.106
 
 - Keep event data in native particle buffers until a reader needs it. Merge adjacent event outputs in source order to avoid copying the entire emitter for each batch of births.

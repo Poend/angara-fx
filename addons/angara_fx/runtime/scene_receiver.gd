@@ -32,15 +32,26 @@ func _enter_tree() -> void:
 	set_process(false)
 	if not mesh:
 		return
+	var source_basis := {}
+	for section: Dictionary in mesh.get_meta("surface_slot_mapping", []):
+		if section.get("render_basis_preserved", false):
+			source_basis[int(section.surface_index)] = true
 	for index in mesh.get_surface_count():
 		var material := get_active_material(index) as ShaderMaterial
-		if not material or not material.shader or not material.shader.code.contains("uniform sampler2D nb_receiver_ao "):
+		if not material or not material.shader:
+			continue
+		var code := material.shader.code
+		var has_ao := code.contains("uniform sampler2D nb_receiver_ao ")
+		var has_basis := code.contains("uniform bool nb_receiver_source_basis ")
+		if not has_ao and not has_basis:
 			continue
 		# Geometry and its sealed source material may be shared across viewports.
 		if get_surface_override_material(index) == null and not material_override:
 			material = material.duplicate(false) as ShaderMaterial
 			set_surface_override_material(index, material)
-		if not _materials.has(material):
+		if has_basis and not material_override:
+			material.set_shader_parameter("nb_receiver_source_basis", source_basis.has(index))
+		if has_ao and not _materials.has(material):
 			_materials.append(material)
 	if _materials.is_empty():
 		return

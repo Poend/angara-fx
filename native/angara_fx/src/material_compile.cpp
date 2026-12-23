@@ -507,6 +507,8 @@ Dictionary Context::run() {
         options["_frag_refs"] = join(body, "\n") + "\n" + join(outputs, "\n");
         options["_vert_refs"] = join(vertex_body, "\n");
     }
+    if (features.has("tangent_frame") && domain == "MD_Surface" && bool(properties.get("scene_receiver_occlusion", false)))
+        feature("receiver_basis");
     Dictionary generated = shader_support();
     String light;
     if ((shading == "MSM_DefaultLit" || single_layer_water) && transparent && !surface && !distortion) {
