@@ -2,6 +2,11 @@
 
 This file records user-visible changes to the Angara FX core. Planned work lives in the [roadmap](ROADMAP.md).
 
+## 0.2.110
+
+- Use the bound texture's color space for material and decal samples when an instance replaces the default texture. Preserve linear and sRGB views across texture object inputs.
+- Match directly addressed Shape Location cylinders on CPU and GPU. Wrap the absolute height, keep whole turns on the top cap and stop requiring random draws for direct placement.
+
 ## 0.2.109
 
 - Recognize supported Grid3D gas simulations from their source stages and enabled volume renderer across material renames and package references. Ignore statically disabled volume renderers.

@@ -99,7 +99,9 @@ String Builder::shape() {
                      "; float height=", input("CylinderHeight", 100.0),
                      "; float u_pos=", input("UPosition", 0.0),
                      "; float v_pos=", input("VPosition", 0.0),
-                     "; float ang=u_pos*6.283185307179586;"
+                     "; float height_input=abs(v_pos); v_pos=fract(height_input);"
+                     " if(height_input>=1.0 && v_pos==0.0) v_pos=1.0;"
+                     " float ang=u_pos*6.283185307179586;"
                      " v=vec3(cos(ang)*radius,sin(ang)*radius,(v_pos-",
                      input("CylinderHeightMidpoint", .5), ")*height);\n"});
         if (flag("EnableLatheProfile", false)) {

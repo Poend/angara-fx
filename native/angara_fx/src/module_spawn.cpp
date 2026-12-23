@@ -292,7 +292,10 @@ Vector3 shape_position(const Ref<Resource> &op, const Ref<RandomNumberGenerator>
            midpoint = v("CylinderHeightMidpoint", .5);
     if (NBNativeValues::enum_name(raw(op, "CylinderDistribution", "Random")) == "Direct") {
         double u_pos = double(v("UPosition", 0.));
-        double v_pos = double(v("VPosition", 0.));
+        // Niagara folds the absolute height and keeps whole turns on the top cap.
+        const double height_input = std::abs(double(v("VPosition", 0.)));
+        const double fraction = std::fmod(height_input, 1.0);
+        const double v_pos = height_input >= 1.0 && fraction == 0.0 ? 1.0 : fraction;
         double ang = u_pos * TAU;
         return Vector3(UtilityFunctions::cos(ang) * radius, UtilityFunctions::sin(ang) * radius,
                        (v_pos - midpoint) * height);

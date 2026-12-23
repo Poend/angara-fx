@@ -164,14 +164,17 @@ Dictionary module_programs(const Dictionary &plan, const Dictionary &packet, Dic
             if (module == "ShapeLocation") {
                 String shape = Compiler::mode(op, "ShapePrimitive", "Sphere");
                 if (shape == "Cylinder") {
-                    bind(calls, used, bindings, id + "/$CylinderPoint", "Local." + alias + ".RandomVector01",
-                         3, errors);
-                    bind(calls, used, bindings, id + "/$CylinderBand",
-                         "Local." + alias + ".Random0to1Float_01", 1, errors);
-                    bind(calls, used, bindings, id + "/$CylinderTop", "Local." + alias + ".RandomBool", 1,
-                         errors);
-                    bind(calls, used, bindings, id + "/$CylinderSurface",
-                         "Local." + alias + ".Random0to2Float_01", 1, errors);
+                    // Direct cylinders read U and V. The input expressions can still have their own draws.
+                    if (Compiler::mode(op, "CylinderDistribution", "Random") != "Direct") {
+                        bind(calls, used, bindings, id + "/$CylinderPoint",
+                             "Local." + alias + ".RandomVector01", 3, errors);
+                        bind(calls, used, bindings, id + "/$CylinderBand",
+                             "Local." + alias + ".Random0to1Float_01", 1, errors);
+                        bind(calls, used, bindings, id + "/$CylinderTop", "Local." + alias + ".RandomBool",
+                             1, errors);
+                        bind(calls, used, bindings, id + "/$CylinderSurface",
+                             "Local." + alias + ".Random0to2Float_01", 1, errors);
+                    }
                 } else if (shape == "Sphere")
                     bind_intrinsic(calls, used, bindings, id + "/$ShapeSphere", alias,
                                    "CalculateRandomPointInConeSphereIntersection_v1_1_", 1, 3, errors);

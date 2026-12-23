@@ -42,6 +42,11 @@ bool NBNativeMaterialCompiler::verified_unbiased_full_chain(const Dictionary &de
            nbdocument::equal(observed.get("resource_max_mips", Variant()), count);
 }
 namespace nbmaterial {
+// These imported formats expose both linear and sRGB views through RenderingDevice.
+static bool has_srgb_view(const String &format) {
+    return format == "PF_DXT1" || format == "PF_DXT5" || format == "PF_BC7" ||
+           format == "PF_B8G8R8A8" || format == "PF_R8G8B8A8";
+}
 String Context::sampler_filter_hint(const Dictionary &descriptor, bool no_mips) {
     String effective = text(descriptor, "effective_sampler_filter")
                            .trim_prefix("ETextureSamplerFilter::")
@@ -421,7 +426,9 @@ Dictionary Context::cube_texture(const Dictionary &n, const Dictionary &scope,
     }
     String sampler = text(p, "SamplerType", "SAMPLERTYPE_Color");
     bool srgb = bool(descriptor.get("srgb", true));
-    bool use_srgb = srgb && (sampler == "SAMPLERTYPE_Color" || sampler == "SAMPLERTYPE_Grayscale");
+    bool use_srgb = srgb && (sampler == "SAMPLERTYPE_Color" || sampler == "SAMPLERTYPE_Grayscale" ||
+                             has_srgb_view(text(built_platform, "pixel_format")) ||
+                             (!parameter.is_empty() && descriptor.has("srgb")));
     bool is_cubemap = embedded ? (text(descriptor, "class") == "TextureCube" || has_built_stream || source_slices.size() == 6)
                                : (loaded.is_valid() && loaded->is_class("Cubemap"));
     String uniform_key = "cube:" + key + ":" + sampler + ":" + parameter + (is_cubemap ? ":cube" : ":2d");
@@ -628,11 +635,15 @@ Dictionary Context::texture(const Dictionary &n, const Dictionary &scope, const 
         uniform_keys[uniform_key] = uniform;
         TypedArray<String> hints;
         hints.append(both_wrap ? "repeat_enable" : "repeat_disable");
-        bool srgb = descriptor.get("srgb", false);
-        bool sampler_wants_srgb = sampler == "SAMPLERTYPE_Color" || gray;
-        if (srgb && sampler_wants_srgb && !manual_gray)
+        // UE binds the effective texture's SRV before applying the material sampler's
+        // channel operations. A parameter may replace a linear default with an sRGB asset.
+        const bool srgb = descriptor.get("srgb", false);
+        const bool resource_view = has_srgb_view(format) ||
+                                   (format.is_empty() && (texture_parameter || !texture_object.is_empty()));
+        const bool use_srgb = resource_view || sampler == "SAMPLERTYPE_Color" || gray;
+        if (srgb && use_srgb && !manual_gray)
             hints.append("source_color");
-        else if (srgb && !sampler_wants_srgb && supported.has(sampler))
+        else if (srgb && !use_srgb && supported.has(sampler))
             require("linear_sampler_view_on_srgb_asset:" + key);
         String mip_mode =
             Variant(descriptor.get("effective_mip_gen_settings", descriptor.get("mip_gen_settings", "")))

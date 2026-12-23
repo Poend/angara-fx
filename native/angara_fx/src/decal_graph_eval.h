@@ -68,6 +68,7 @@ inline float srgb_to_linear(float s) {
 struct CachedImage {
     int w = 0, h = 0;
     bool default_srgb = false;
+    bool has_source_transfer = false;
     AddrMode addr_x = ADDR_WRAP;
     AddrMode addr_y = ADDR_WRAP;
     std::vector<float> rgba;        // raw [0..1]
@@ -353,7 +354,8 @@ struct CompiledGraph {
                 ci->h = img->get_height();
                 ci->addr_x = ax;
                 ci->addr_y = ay;
-                if (srgb >= 0)
+                ci->has_source_transfer = srgb >= 0;
+                if (ci->has_source_transfer)
                     ci->default_srgb = srgb != 0;
                 else
                     ci->default_srgb = (img->get_format() == Image::FORMAT_RGBA8 || img->get_format() == Image::FORMAT_RGB8);
@@ -1004,9 +1006,13 @@ struct CompiledGraph {
                                 break;
                         }
                     }
-                    Val samp = (tidx >= 0 && tidx < int(g.images.size()))
-                        ? sample_cached(*g.images[tidx], uv.get(0), uv.get(1), op.tex_srgb)
-                        : Val::v4(1.0f, 1.0f, 1.0f, 1.0f);
+                    Val samp = Val::v4(1.0f, 1.0f, 1.0f, 1.0f);
+                    if (tidx >= 0 && tidx < int(g.images.size())) {
+                        // TextureObject may resolve a different resource from the sample's default.
+                        const CachedImage &image = *g.images[tidx];
+                        samp = sample_cached(image, uv.get(0), uv.get(1),
+                                             image.has_source_transfer ? image.default_srgb : op.tex_srgb);
+                    }
                     if (out_idx == 1) r = Val::s(samp.v[0]);
                     else if (out_idx == 2) r = Val::s(samp.v[1]);
                     else if (out_idx == 3) r = Val::s(samp.v[2]);
