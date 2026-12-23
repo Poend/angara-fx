@@ -2,6 +2,10 @@
 
 This file records user-visible changes to the Angara FX core. Planned work lives in the [roadmap](ROADMAP.md).
 
+## 0.2.109
+
+- Recognize supported Grid3D gas simulations from their source stages and enabled volume renderer across material renames and package references. Ignore statically disabled volume renderers.
+
 ## 0.2.108
 
 - Preserve each draw's depth test when a distortion pass mixes translucent materials with and without depth testing. Non-refractive draws still contribute no distortion.

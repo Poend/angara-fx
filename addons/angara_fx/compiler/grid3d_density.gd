@@ -421,7 +421,10 @@ static func playback(effect: Resource, overrides: Dictionary = {}) -> Resource:
 	for emitter in effect.emitters:
 		for renderer in emitter.renderers:
 			if not emitter.enabled or not renderer.enabled or renderer.renderer_type != "VolumeRenderer": continue
-			if not str(renderer.get_input("Material","")).contains("/Grid3D/Instances/MI_3DGas_Base."): continue
+			if renderer.get_meta("source_compiled_static_enabled", true) == false: continue
+			# The gas stages and source mode identify the simulation. A material
+			# may be renamed or exported as a package instead of an object path.
+			if translated.has(emitter): return effect
 			var params := {}
 			for p in effect.user_parameters:
 				params[p.input_name] = p.value
