@@ -2,6 +2,10 @@
 
 This file records user-visible changes to the Angara FX core. Planned work lives in the [roadmap](ROADMAP.md).
 
+## 0.2.108
+
+- Preserve each draw's depth test when a distortion pass mixes translucent materials with and without depth testing. Non-refractive draws still contribute no distortion.
+
 ## 0.2.107
 
 - Restore the bitangent direction of imported scene receivers for normal maps and tangent transforms. Preserve zero tangents and leave locally generated tangent frames unchanged.

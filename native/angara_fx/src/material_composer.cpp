@@ -293,7 +293,9 @@ Dictionary NBNativeMaterialComposer::build(const TypedArray<Dictionary> &context
             Array lhs = common_modes(component_modes), rhs = common_modes(modes);
             lhs.erase("depth_test_disabled");
             rhs.erase("depth_test_disabled");
-            if (render_pass != "distortion" && lhs == rhs)
+            // Distortion uses the same reverse-Z comparison per draw as the
+            // surface pass. A pass-wide depth test would clip overlay slots.
+            if (lhs == rhs)
                 mixed_depth = true;
             else
                 errors.append(context_label(index) +
