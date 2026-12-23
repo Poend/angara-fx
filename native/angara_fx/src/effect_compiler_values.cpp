@@ -1,4 +1,5 @@
 #include "effect_compiler.h"
+#include "particle_state_ops.h"
 #include "user_parameters.h"
 #include "compiler_frontend.h"
 #include "attribute_values.h"
@@ -300,6 +301,9 @@ bool Compiler::check_value(const Variant &v, const Dictionary &p) const {
         if (name == "MakeFloatFromVector2d" &&
             !named(NBNativeValues::enum_name(NBNativeValues::input_value(args, "Channel", "X")), {"X", "Y"}))
             return false;
+        if (named(name, {"MakeFloatFromLinearColor", "MakeFloatFromLinearColor@1.0"}) &&
+            !named(NBNativeValues::enum_name(NBNativeValues::input_value(args, "Channel", "R")), {"R", "G", "B", "A"}))
+            return false;
         if (name == "TransformVector")
             for (const char *key : {"SourceSpace", "DestinationSpace"})
                 if (!named(NBNativeValues::enum_name(NBNativeValues::input_value(args, key, "Simulation")),
@@ -354,6 +358,8 @@ bool Compiler::check_value(const Variant &v, const Dictionary &p) const {
     else if (kind != "reference" && kind != "curve")
         return false;
     else if (kind == "reference") {
+        if (name.begins_with("StackContext.") && p.has(nbstate::particle_key(name)))
+            return true;
         if ((name.begins_with("Emitter.") || name.begins_with("System.")) &&
             fields.has(name.get_slice(".", 1)))
             return true;
@@ -391,7 +397,7 @@ bool Compiler::math_arguments(const Dictionary &d, const Dictionary &p) const {
     for (int i = 0; i < keys.size(); ++i)
         known[keys[i]] = type(p[keys[i]], Dictionary());
     for (const char *name :
-         {"Engine.DeltaTime", "Emitter.LoopedAge", "Emitter.NormalizedLoopAge", "Emitter.Age", "System.Age"})
+         {"Engine.Time", "Engine.DeltaTime", "Emitter.LoopedAge", "Emitter.NormalizedLoopAge", "Emitter.Age", "System.Age"})
         known[name] = "float";
     keys = fields.keys();
     for (const char *prefix : {"Emitter", "System"})
@@ -578,7 +584,7 @@ Dictionary Compiler::attribute_types(const Ref<Resource> &effect, const Dictiona
             actual = type(d->get("value"), Dictionary());
         types[name] = actual;
     }
-    for (const char *name : {"Engine.DeltaTime", "Emitter.LoopedAge", "Emitter.NormalizedLoopAge",
+    for (const char *name : {"Engine.Time", "Engine.DeltaTime", "Emitter.LoopedAge", "Emitter.NormalizedLoopAge",
                              "Emitter.Age", "System.Age", "Emitter.AlphaScale"})
         types[name] = "float";
     Array keys = fields.keys();

@@ -1,4 +1,5 @@
 #include "authored_operation.h"
+#include "particle_state_ops.h"
 #include "compiler_frontend.h"
 #include "fluid_source_attributes.h"
 #include "grid_stages.h"
@@ -58,6 +59,8 @@ String NBNativeCompilerAttributes::value_type(const Variant &v, const Dictionary
         String name = d.get("name", "");
         if (equal(d.get("kind", Variant()), String("call")) && specs.has(name)) return Dictionary(specs[name])["type"];
         if (equal(d.get("kind", Variant()), String("reference"))) {
+            if (name.begins_with("StackContext.") && known.has(nbstate::particle_key(name)))
+                return known[nbstate::particle_key(name)];
             if (builtins.has(name)) return Array(builtins[name])[0];
             if (name == "Engine.System.Age" || name == "Particles.RotationalInertia" || name == "Particles.UniqueID") return "float";
             if (name == "Engine.Owner.SystemXAxis" || name == "Engine.Owner.SystemYAxis" || name == "Engine.Owner.SystemZAxis" || name == "Particles.CylinderLocation.CylinderNormal" || name == "StackContext.ShapeLocation.ShapeTangent" || name == "StackContext.ShapeLocation.ShapeNormal" || name == "StackContext.ShapeLocation.ShapePosition" || name == "Particles.ShapeLocation.ShapeTangent" || name == "Particles.ShapeLocation.ShapeNormal" || name == "Particles.ShapeLocation.ShapePosition" || name == "Particles.RotationalVelocity" || name == "Transient.PhysicsRotationalForce" || name == "Particles.Initial.Velocity") return "vec3";
@@ -68,7 +71,10 @@ String NBNativeCompilerAttributes::value_type(const Variant &v, const Dictionary
         }
         if (!equal(d.get("kind", Variant()), String("call"))) return "";
         if (named(name, {"ModuloFloat", "RandomRangeFloat", "FloatFromCurve", "ReturnNormalizedExecIndex", "Add_Float", "Multiply_Float", "Multiply_FloatByInt", "Divide_Float", "DistanceBetweenPositions", "MakeFloatFromVector2d", "MakeFloatFromVector", "Round_Float", "ClampFloat", "MakeCustomFloatFromBool", "NormalizeDistanceRange", "Sine", "Cosine", "MakeFloatFromInt"})) return "float";
-        if (named(name, {"RandomRangeInt", "MakeIntFromFloat"})) return "int";
+        if (name == "Lerp_Vector") return "vec3";
+        if (named(name, {"SelectFloatFromArray", "MakeFloatFromLinearColor", "MakeFloatFromLinearColor@1.0"}))
+            return "float";
+        if (named(name, {"RandomRangeInt", "MakeIntFromFloat", "MakeCustomIntFromBool"})) return "int";
         if (named(name, {"Boolean_OrOperation", "Boolean_AndOperation", "Boolean_NotOperation", "Boolean_XorOperation", "v2/SetBoolByFloatComparison", "SetBoolByFloatComparison"})) return "bool";
         if (named(name, {"MakeQuatFromAxisAngle"})) return "quat";
         if (named(name, {"ColorFromCurve", "LerpLinearColors", "HueShiftLinearColor", "HueShiftLinearColor@1.0", "SelectLinearColorFromArray", "RandomRangeLinearColor"})) return "color";
@@ -119,6 +125,15 @@ Dictionary NBNativeCompilerAttributes::module_outputs(const Ref<Resource> &op, c
         result["Output.SpinPosition.SweepParam"] = "float";
     if (module.begins_with("V2/CurlNoiseForce"))
         result["Output.CurlNoiseForce.CurlNoiseForce"] = "vec3";
+    if (named(module, {"RotateAroundPoint", "Location/RotateAroundPoint"}) &&
+        op->call("get_input", "RotationPhase", Variant()).get_type() != Variant::NIL) {
+        result["Output." + alias + ".OutputPosition"] = "vec3";
+        result["Output." + alias + ".LocalForwardVector"] = "vec3";
+    }
+    if (named(module, {"GridLocation", "V2/GridLocation"}) && op->call("get_input", "GridXCount", Variant()).get_type() != Variant::NIL)
+        for (const char *field : {"GridUVW", "GridCellCoordinate", "XYZCountAsVector", "NormalizedArraylocation",
+                                  "GridSpacing", "XYZSpacing"})
+            result["Output." + alias + "." + String(field)] = "vec3";
     if (module == "TimeBasedStateMachine" && !result.has("Output." + alias + ".On Off Percentage"))
         result["Output." + alias + ".On Off Percentage"] = "float";
     if (module.ends_with("_DF_Updater"))
@@ -150,6 +165,21 @@ Dictionary NBNativeCompilerAttributes::build(const Ref<Resource> &emitter, bool 
         for (int o = 0; o < ops.size(); ++o) {
             Ref<Resource> op = ops[o];
             if (!bool(op->get("enabled"))) continue;
+            if (stage_name == "EmitterUpdate" && String(op->get("module_name")) == "SpawnParticlesInGrid") {
+                // These are live integer outputs of the compiled SystemUpdate program.
+                String alias = op->get("alias_name");
+                if (alias.is_empty()) alias = "SpawnParticlesInGrid";
+                for (const char *axis : {"X", "Y", "Z"}) {
+                    String key = "Emitter." + alias + ".Grid Location " + String(axis) + " Count";
+                    if (declarations.has(key)) continue;
+                    declarations[key] = "int";
+                    Dictionary row;
+                    row["name"] = key;
+                    row["type"] = "int";
+                    row["slot"] = emitter_rows.size();
+                    emitter_rows.append(row);
+                }
+            }
             if (particle_stage(stage_name) && String(op->get("module_name")) == "AlignSpriteToMeshOrientation") {
                 for (const char *field : {"Facing", "Alignment"}) {
                     Variant enabled = op->call("get_input", String("Set") + field, true);
@@ -164,6 +194,21 @@ Dictionary NBNativeCompilerAttributes::build(const Ref<Resource> &emitter, bool 
                         row["slot"] = particles.size();
                         particles.append(row);
                     }
+                }
+            }
+            if (particle_stage(stage_name) && named(String(op->get("module_name")), {"Timeline","DoOnce","RotateAroundPoint","Location/RotateAroundPoint","V2/SubUVAnimation","V2/SubUVAnimation@1.0","V2/SubUVAnimation@1.1"})) {
+                const Dictionary state = nbstate::outputs(op);
+                const Array keys = state.keys();
+                for (int j = 0; j < keys.size(); ++j) {
+                    const String field = keys[j];
+                    if (declarations.has(field))
+                        continue;
+                    Dictionary row;
+                    row["name"] = field;
+                    row["type"] = state[field];
+                    row["slot"] = particles.size();
+                    particles.append(row);
+                    declarations[field] = state[field];
                 }
             }
             if (particle_stage(stage_name) && String(op->get("module_name")) == "SampleTexture" &&
@@ -268,7 +313,13 @@ Dictionary NBNativeCompilerAttributes::build(const Ref<Resource> &emitter, bool 
                 // Expose post-spawn emitter assignments to ParticleSpawn snapshots (matches UE emitter script evaluation).
                 if (declarations.has(name)) at_spawn[name] = true;
             }
-            if (stage_name == "EmitterUpdate" && named(name, {"SpawnRate", "SpawnBurst_Instantaneous", "SpawnBurst_Instantaneous@1.0"})) {
+            if (stage_name == "EmitterUpdate" && name == "SpawnParticlesInGrid") {
+                String alias = op->get("alias_name");
+                if (alias.is_empty()) alias = name;
+                for (const char *axis : {"X", "Y", "Z"})
+                    available["Emitter." + alias + ".Grid Location " + String(axis) + " Count"] = true;
+            }
+            if (stage_name == "EmitterUpdate" && named(name, {"SpawnRate", "SpawnParticlesInGrid", "SpawnBurst_Instantaneous", "SpawnBurst_Instantaneous@1.0"})) {
                 if (!saw_spawn) { at_spawn = available.duplicate(); saw_spawn = true; }
                 else { Array keys = at_spawn.keys(); for (int k = 0; k < keys.size(); ++k) if (!available.has(keys[k])) at_spawn.erase(keys[k]); }
             }
@@ -277,6 +328,8 @@ Dictionary NBNativeCompilerAttributes::build(const Ref<Resource> &emitter, bool 
                 Ref<Resource> input = inputs[i]; TypedArray<String> refs = references(input->get("value"));
                 for (int r = 0; r < refs.size(); ++r) {
                     String ref = refs[r];
+                    if (declarations.has(nbstate::particle_key(ref)))
+                        ref = nbstate::particle_key(ref);
                     if (ref.begins_with("Output.") && !available_outputs.has(ref)) issue(layout, op, "Module output read precedes its write in this stage: " + ref);
                     String base = ref.begins_with("Particles.Initial.") ? ref.replace("Particles.Initial.", "Particles.") : ref;
                     if (declarations.has(base) && !builtins.has(base) && !available.has(ref)) issue(layout, op, "Typed attribute read precedes a supported write: " + ref);
@@ -284,6 +337,11 @@ Dictionary NBNativeCompilerAttributes::build(const Ref<Resource> &emitter, bool 
                 }
             }
             if (kind == "assignment" && declarations.has(name)) available[name] = true;
+            if (named(name, {"DoOnce", "Timeline", "RotateAroundPoint", "Location/RotateAroundPoint", "V2/SubUVAnimation", "V2/SubUVAnimation@1.0", "V2/SubUVAnimation@1.1"})) {
+                Array keys = nbstate::outputs(op).keys();
+                for (int k = 0; k < keys.size(); ++k)
+                    available[keys[k]] = true;
+            }
             if (name == nbfluid::source_module_v2 || name == nbfluid::source_module || name == nbfluid::source_module_v4)
                 for (const auto &field : nbfluid::source_fields) available[field.name] = true;
             Dictionary written = module_outputs(op, schemas);

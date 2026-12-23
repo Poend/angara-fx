@@ -532,11 +532,20 @@ Dictionary Context::texture(const Dictionary &n, const Dictionary &scope, const 
         return constant(list({0.0, 0.0, 0.0, 0.0}));
     }
     Dictionary dependencies = property("texture_dependencies"), descriptor = dependencies[key];
+    // A connected TextureObject supplies the effective sampler type, including
+    // through function inputs. The sample still owns filtering and mip policy.
+    Dictionary sample_node = n;
+    if (texture_object.has("sampler_type")) {
+        p = p.duplicate(false);
+        p["SamplerType"] = texture_object["sampler_type"];
+        sample_node = n.duplicate(false);
+        sample_node["properties"] = p;
+    }
     String desc_class = text(descriptor, "class");
     if (desc_class == "VolumeTexture" && (op == "TextureSample" || op == "TextureSampleParameterVolume"))
-        return volume_texture(n, scope, descriptor, key, texture_parameter || !texture_object.is_empty() ? name : String());
+        return volume_texture(sample_node, scope, descriptor, key, texture_parameter || !texture_object.is_empty() ? name : String());
     if (desc_class == "TextureCube" || op == "TextureSampleParameterCube")
-        return cube_texture(n, scope, descriptor, key, texture_parameter || !texture_object.is_empty() ? name : String());
+        return cube_texture(sample_node, scope, descriptor, key, texture_parameter || !texture_object.is_empty() ? name : String());
     if (op == "TextureSampleParameterVolume") {
         error("volume_type", "A volume parameter requires a VolumeTexture: " + key);
         return constant(0.0);

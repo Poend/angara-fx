@@ -19,7 +19,7 @@ String integer(int64_t value);
 String joined(const Array &values, const String &delimiter);
 class Builder {
   public:
-    Dictionary contracts, builtins, specs, fields, references;
+    Dictionary contracts, builtins, specs, fields, references, mesh_index_counts, subuv_end_frames;
     Array errors, helpers, parameters, vector_fields;
     Dictionary cache_slots, user_parameters, static_parameters, source_rng, attribute_layout, attribute_rows,
         attribute_types, module_outputs, module_output_types, literal_outputs;

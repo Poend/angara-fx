@@ -33,7 +33,40 @@ func compile_view(tex: Texture2D, first: int, request: int) -> String:
 			return line.substr(line.rfind(", ") + 2).get_slice(")", 0)
 	return "missing"
 
+func check_object_sampler(tex: Texture2D, operation: String) -> void:
+	var graph := Graph.new()
+	graph.material_properties = {"ShadingModel":"MSM_Unlit", "BlendMode":"BLEND_Opaque", "MaterialDomain":"MD_Surface"}
+	graph.parameters = {"scalar":{}, "vector":{}, "texture":{}, "static_switch":{}, "static_component_mask":{}}
+	graph.texture_dependencies = {TEX:{"class":"Texture2D","status":"exported","source_path":TEX,
+		"srgb":false,"address_x":"TA_WRAP","address_y":"TA_WRAP","filter":"TF_DEFAULT"}}
+	graph.nodes.assign([
+		{"id":"normal","op":operation,"inputs":{},"properties":{"Texture":TEX,"SamplerType":"SAMPLERTYPE_Normal","ParameterName":"Detail"}},
+		{"id":"sample","op":"TextureSample","inputs":{"TextureObject":{"source":"normal","output":0}},
+			"properties":{"SamplerType":"SAMPLERTYPE_Color"}}])
+	graph.outputs = {"EmissiveColor":{"source":"sample","output":0,"mask":[0,1,2]}}
+	var compiled: Dictionary = NBNativeMaterialCompiler.compile(graph,{},{"embedded":true,
+		"values":{"t0":tex},"native_texture_formats":{TEX:"PF_BC5"}},{})
+	check(compiled.diagnostics.is_empty(),"Compile connected texture input %s" % [compiled.diagnostics])
+	check("= nb_decode_normal(" in compiled.shader_code,"Decode the normal from "+operation)
+	check(graph.nodes[1].properties.SamplerType=="SAMPLERTYPE_Color","Preserve the sample's own defaults")
+
+func check_tangent_projection() -> void:
+	var graph := Graph.new()
+	graph.material_properties = {"ShadingModel":"MSM_Unlit", "BlendMode":"BLEND_Opaque", "MaterialDomain":"MD_Surface"}
+	graph.parameters = {"scalar":{}, "vector":{}, "texture":{}, "static_switch":{}, "static_component_mask":{}}
+	graph.nodes.assign([
+		{"id":"view","op":"CameraVectorWS","inputs":{},"properties":{}},
+		{"id":"surface","op":"Transform","inputs":{"Input":{"source":"view","output":0}},
+			"properties":{"TransformSourceType":"TRANSFORMSOURCE_World","TransformType":"TRANSFORM_Tangent"}}])
+	graph.outputs = {"EmissiveColor":{"source":"surface","output":0,"mask":[0,1,2]}}
+	var compiled: Dictionary = NBNativeMaterialCompiler.compile(graph,{},{"embedded":true},{})
+	check(compiled.diagnostics.is_empty(),"Compile camera direction projection %s" % [compiled.diagnostics])
+	check("transpose(mat3(nb_view_tangent" in compiled.shader_code,"Project onto the interpolated tangent basis")
+
 func _initialize() -> void:
+	check_tangent_projection()
+	for operation in ["TextureObject","TextureObjectParameter"]:
+		check_object_sampler(texture(16),operation)
 	for imported in [0, 2]:
 		var source := texture(64)
 		source.set_meta("angara_fx_native_texture", {"first_source_mip":imported, "mip_count":7, "source_path":TEX, "package_sha256":"01234567"})

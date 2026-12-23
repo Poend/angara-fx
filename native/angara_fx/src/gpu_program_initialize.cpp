@@ -66,6 +66,12 @@ String Builder::initialize() {
         return unsupported("sprite size mode");
     code += "p.initial_size=p.size;\n";
     String mesh = mode("MeshScaleMode", "Unset");
+    if (mode("MeshRendererArrayVisibilityMode", "Unset") == "DirectSet") {
+        const String index = input("MeshRendererMeshIndex", 0, "int");
+        const int count = mesh_index_counts.get(operation->get("stable_id"), 0);
+        code += count > 0 ? cat({"p.mesh_index=float(abs(", index, ")%", integer(count), ");\n"})
+                          : cat({"p.mesh_index=float(", index, ");\n"});
+    }
     if (mesh == "Uniform")
         code += cat({"p.mesh_scale=vec3(", input("MeshUniformScale", 1.0), ");\n"});
     else if (mesh == "NonUniform")

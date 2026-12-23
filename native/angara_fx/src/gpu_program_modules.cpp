@@ -1,4 +1,5 @@
 #include "authored_operation.h"
+#include "particle_state_ops.h"
 #include "gpu_program.h"
 #include "distance_field_box.h"
 #include "fluid_source_attributes.h"
@@ -193,6 +194,45 @@ String Builder::module() {
         return line_force();
     if (name == "CameraOffset")
         return cat({"p.camera_offset=", input("CameraOffsetAmount", 0.0), ";"});
+    if (name == "DoOnce" || name == "Timeline") {
+        const String prefix = nbstate::prefix(operation);
+        auto slot = [&](const String &key) -> String {
+            const String output = prefix + key;
+            if (!attribute_rows.has(output))
+                return unsupported("Missing particle state: " + output);
+            return cat({"p.attributes[", Dictionary(attribute_rows[output])["slot"].stringify(), "].x"});
+        };
+        if (name == "DoOnce") {
+            const String latch = slot("TriggeredOnce");
+            return cat({"{bool prior=!(", input("Reset", false, "bool"), ") && ", latch, "!=0.0;",
+                        "bool gate=", input("TriggerCondition", false, "bool"), ";",
+                        slot("Execute"), "=(!prior && gate)?1.0:0.0;", latch, "=(prior||gate)?1.0:0.0;}\n"});
+        }
+        const String time = slot("Time");
+        String code = cat({"{float start=", input("TimelineBeginning", 0.0), ";float finish=",
+                           input("TimelineEnd", 1.0), ";float clock=p.first_frame?", input("InitialStartTime", 0.0),
+                           ":", time, ";bool play=", input("Play", true, "bool"), ";float stepTime=",
+                           input("TimeIncrement", reference("Engine.DeltaTime")), ";bool loopFwd=",
+                           input("LoopWhilePlaying", false, "bool"), ";bool loopRev=",
+                           input("LoopWhileRewinding", false, "bool"), ";",
+                           "if(play){clock+=stepTime*", input("PlayRate", 1.0),
+                           ";if(loopFwd&&clock>finish)clock=start;}else{clock=",
+                           input("InstantaneousRewind", false, "bool"), "?start:clock-stepTime*",
+                           input("RewindRate", 1.0), ";if(loopRev&&clock<start)clock=finish;}",
+                           "clock=min(max(clock,start),finish);float u=finish>start?(clock-start)/(finish-start):0.0;",
+                           time, "=clock;", slot("NormalizedTime"), "=u;", slot("InverseNormalizedTime"), "=1.0-u;",
+                           slot("IsPlaying"), "=play&&(loopFwd||clock!=finish)?1.0:0.0;",
+                           slot("IsRewinding"), "=!play&&(loopRev||clock!=start)?1.0:0.0;"});
+        const Array values = nbstate::floats(operation->call("get_input", "FloatArray", Variant()));
+        if (!values.is_empty()) {
+            const String count = integer(values.size());
+            code += cat({"float samples[", count, "]=", nbstate::constant_array(values),
+                         ";float x=u*float(", count, ");int i=min(int(x),", count, "-1);", slot("Float"), "=",
+                         flag("InterpolateArrayOutput", true) ?
+                         cat({"mix(samples[i],samples[min(i+1,", count, "-1)],fract(x))"}) : String("samples[i]"), ";"});
+        }
+        return code + "}\n";
+    }
     if (name == "KillParticles")
         return cat({"if(", input("KillParticles", true, "bool"), ") p.alive=0.0;"});
     if (name == "SpriteRotationRate")
@@ -249,6 +289,13 @@ String Builder::module() {
         if (sm == "NonUniform" || sm == "Non-Uniform" || sm == "NewEnumerator1")
             return cat({apply, input("ScaleFactor", Array::make(1, 1), "vec2"), "; p.size=", init_sz, "*p.size_factor;"});
         if (sm == "NonUniformCurve" || sm == "Non-UniformCurve" || sm == "NewEnumerator3") {
+            Variant pair = operation->call("get_input","Non-UniformCurveSpriteScale",Variant());
+            if (pair.get_type() != Variant::NIL) {
+                String fn = curve(source_curve(cat({operation->get("stable_id"), "/Non-UniformCurveSpriteScale/0"}),pair),2);
+                String idx = input("Non-UniformCurveIndex",reference("Particles.NormalizedAge"));
+                return cat({apply,fn,"(",idx,")*",input("Non-UniformCurveScale",Array::make(1,1),"vec2"),
+                            "; p.size=",init_sz,"*p.size_factor;"});
+            }
             String fnx = curve(source_curve(cat({operation->get("stable_id"), "/NonUniformCurveX/0"}),
                                             operation->call("get_input", "NonUniformCurveX", Dictionary())));
             String fny = curve(source_curve(cat({operation->get("stable_id"), "/NonUniformCurveY/0"}),
@@ -329,6 +376,10 @@ String Builder::module() {
                            ",0.000001);\n"});
         if (flag("WritetoPresolveProperties", true))
             code += "p.presolve_position=position; p.presolve_velocity=velocity; p.presolve_force=force;\n";
+        const Variant write = operation->call("get_input", "WritetoIntrinsicProperties", true);
+        const bool conditional = write.get_type() != Variant::BOOL || !bool(write);
+        if (conditional)
+            code += cat({"if(", input("WritetoIntrinsicProperties", true, "bool"), "){\n"});
         code += "p.previous_velocity=velocity; vec3 accel=force*inverse_mass;\n";
         // DXC combines the two scalar factors on lanes without another force.
         // Preserve the accumulated force for presolve and for other lanes.
@@ -365,14 +416,16 @@ String Builder::module() {
                          " dq.w*q.y-dq.x*q.z+dq.y*q.w+dq.z*q.x,"
                          " dq.w*q.z+dq.x*q.y-dq.y*q.x+dq.z*q.w,"
                          " dq.w*q.w-dq.x*q.x-dq.y*q.y-dq.z*q.z)); p.rotation+=ar; } p.rotational_drag=0.0;\n"});
-        return code + "p.position=fma(p.velocity,vec3(solver_dt),position); p.force=vec3(0); p.drag=0.0;";
+        return cat({code, "p.position=fma(p.velocity,vec3(solver_dt),position);", conditional ? "}" : "",
+                    " p.force=vec3(0); p.drag=0.0;"});
     }
     if (name == "V2/SubUVAnimation@1.0" || name == "V2/SubUVAnimation@1.1" || name == "V2/SubUVAnimation") {
         String sub_mode = mode("SubUVAnimationMode", "Linear");
         const String first = flag("UseStartFrame", false) ? input("StartFrameRangeOverride", 0.0)
                                                            : input("StartFrame", 0.0);
-        const String last = flag("UseEndFrame", false) ? input("EndFrameRangeOverride", 63.0)
-                                                       : input("EndFrame", 63.0);
+        const Variant atlas_end = subuv_end_frames.get(operation->get("stable_id"), 63.0);
+        const String last = flag("UseEndFrame", false) ? input("EndFrameRangeOverride", atlas_end)
+                                                       : input("EndFrame", atlas_end);
         if (sub_mode == "Random") {
             // Niagara uses CalculateRandomRangeFloat even with blending off.
             String lo = cat({"min(", first, ",", last, ")"});
@@ -383,7 +436,8 @@ String Builder::module() {
             return cat({"float r=fract(abs(p.material_random+p.id*0.61803398875)); p.subimage=mix(",
                         lo, ",", hi, ",r);"});
         }
-        if (sub_mode == "InfiniteLoop") {
+        const bool loop_clock = sub_mode == "InfiniteLoop" && nbstate::has_loop_clock(operation);
+        if (sub_mode == "InfiniteLoop" && !loop_clock) {
             return cat({"float s0=", input("StartFrame", 0.0), "; float s1=", input("EndFrame", 63.0),
                         "; float span=max(s1-s0,1.0); p.subimage=s0+mod(max(p.age*",
                         input("FramesPerSecond", 24.0), ",0.0),span);"});
@@ -396,6 +450,22 @@ String Builder::module() {
                 ? String("floor(fract(abs(p.material_random + float(p.id)*0.61803398875))*(floor(span)+1.0))")
                 : native_range(cat({operation->get("stable_id"), "/$SubUVStart"}),
                                {"0.0", "floor(span)"}, "float", true);
+        }
+        if (loop_clock) {
+            const String prefix = nbstate::prefix(operation);
+            const String accum = prefix + String("AccumulatedLoopTime"), once = prefix + String("DoOnce");
+            if (!attribute_rows.has(accum) || !attribute_rows.has(once))
+                return unsupported("Missing SubUV playback state.");
+            const String time_slot = cat({"p.attributes[", Dictionary(attribute_rows[accum])["slot"].stringify(), "].x"});
+            const String once_slot = cat({"p.attributes[", Dictionary(attribute_rows[once])["slot"].stringify(), "].x"});
+            const String scale = flag("UsePlayRateScale", false) ? input("PlayRateScale", 1.0) : String("1.0");
+            // With Wrap the source writes the full phase. The sprite vertex
+            // factory resolves the frame pair when the atlas is sampled.
+            return cat({"{float start=", first, ";float finish=", last, ";float span=abs(finish-start);",
+                        "float loopTime=", time_slot, ";if(", once_slot, "==0.0)loopTime+=", input("StartTimeOffset", 0.0),
+                        ";loopTime+=", input("PlayRate", 1.0), "*", scale, "*", input("PlaybackTime", reference("Engine.DeltaTime")),
+                        ";", time_slot, "=loopTime;", once_slot, "=1.0;float phase=loopTime+(",
+                        offset, "+", input("StartFrameOffset", 0.0), ")/max(span,1.0);p.subimage=mix(start,finish,phase);}"});
         }
         // UE SubUVAnimation preserves positive integral endpoints, and maps negative
         // non-integral phases into [0,1). A reversed interval reverses playback.
@@ -509,6 +579,7 @@ String Builder::module() {
             field["binding"] = binding;
             field["resource"] = tex;
             field["mip_parameter"] = level["name"];
+            field["sampler_filter"] = metadata.get("effective_sampler_filter", contract.get("filter", ""));
             field["tiling"] = Vector3i(String(contract.get("address_x","")) == "tawrap",
                                         String(contract.get("address_y","")) == "tawrap", 0);
             vector_fields.append(field);
@@ -525,7 +596,37 @@ String Builder::module() {
         }
         return code;
     }
+    auto gpu_xform = [&](const String &expr, const String &space, bool scale) -> String {
+        int sid = (space == "World") ? 2 : (space == "Local") ? 1 : 0;
+        return cat({"nb_transform(", expr, ",", integer(sid), ",", scale ? "true" : "false", ",p,spawning)"});
+    };
     if (name == "V2/GridLocation" || name == "GridLocation") {
+        if (operation->call("get_input", "GridXCount", Variant()).get_type() != Variant::NIL) {
+            // UE stores cell/count as UVW. Position also uses the cell's lower edge.
+            String alias = operation->get("alias_name");
+            if (alias.is_empty()) alias = "GridLocation";
+            String code = cat({"{\nivec3 dims=max(ivec3(1),ivec3(", input("GridXCount",1,"int"), ",",
+                               input("GridYCount",1,"int"), ",", input("GridZCount",1,"int"), "));\n"
+                               "int idx=int(p.spawn_execution.x);int yz=idx/dims.x;\n"
+                               "vec3 cell=vec3(idx%dims.x,yz%dims.y,yz/dims.y);vec3 uvw=cell/vec3(dims);\n"
+                               "vec3 spacing=",input("XYZDimensions",Array::make(1,1,1),"vec3"), ";\n"
+                               "vec3 gridOffset=",input("Offset",Array::make(0,0,0),"vec3"),
+                               flag("NormalizeOffsets", true) ? "*spacing;" : ";",
+                               "vec3 lp=spacing*(cell-0.5*vec3(dims))+gridOffset;\n"
+                               "p.position=", input("GridOrigin", reference("Particles.Position"), "vec3"), "+",
+                               gpu_xform("lp", mode("CoordinateSpace","Local"), true), ";\n"});
+            auto output = [&](const String &key, const String &value) {
+                String slot = module_outputs.get("Output." + alias + "." + key, "");
+                if (!slot.is_empty()) code += slot + "=" + value + ";\n";
+            };
+            output("GridCellCoordinate","cell");
+            output("XYZCountAsVector","vec3(dims)");
+            output("GridUVW","uvw");
+            output("NormalizedArraylocation","uvw");
+            output("GridSpacing","uvw");
+            output("XYZSpacing","spacing");
+            return code+"}\n";
+        }
         return cat({"{ vec3 nb_gdim=", input("Dimensions", Array::make(100, 100, 100), "vec3"),
                     "; vec3 nb_guvw=vec3(nb_random(p),nb_random(p),nb_random(p));"
                     " p.position+=(nb_guvw-0.5)*nb_gdim; }"});
@@ -851,10 +952,6 @@ String Builder::module() {
         }
         return code;
     }
-    auto gpu_xform = [&](const String &expr, const String &space, bool scale) -> String {
-        int sid = (space == "World") ? 2 : (space == "Local") ? 1 : 0;
-        return cat({"nb_transform(", expr, ",", integer(sid), ",", scale ? "true" : "false", ",p,spawning)"});
-    };
     if (name == "PointAttractionForce") {
         // V2 predicts the point after accumulated forces. Its radius is a
         // cutoff, not the denominator of the older normalized falloff.
@@ -898,6 +995,33 @@ String Builder::module() {
         return cat({"p.force+=(", tgt, "-p.position)*(", k, ")-p.velocity*(", damp, ");"});
     }
     if (name == "Location/RotateAroundPoint" || name == "RotateAroundPoint") {
+        if (operation->call("get_input", "RotationPhase", Variant()).get_type() != Variant::NIL) {
+            String alias = operation->get("alias_name");
+            if (alias.is_empty()) alias = "RotateAroundPoint";
+            const String domain = nbstate::prefix(operation);
+            auto slot = [&](const String &key) -> String {
+                if (!attribute_rows.has(domain + key)) return unsupported("Missing rotation field: " + key);
+                return cat({"p.attributes[",Dictionary(attribute_rows[domain + key])["slot"].stringify(),"]"});
+            };
+            String counter = slot("IncrementingCounter") + ".x";
+            String vector = slot("VectorFromCenter") + ".xyz";
+            Variant tick = operation->call("get_input", "DeltaTime", reference("Engine.DeltaTime"));
+            String step = stage_name == "ParticleSpawn" && tick.get_type() == Variant::DICTIONARY &&
+                          String(Dictionary(tick).get("name","")) == "Engine.DeltaTime" ? String("params.data[0].x") :
+                          input("DeltaTime",reference("Engine.DeltaTime"));
+            return cat({"{\n",counter,"+=",input("RotationRate",0.0),"*",step,";\n",
+                        "float theta=(",counter,"+",input("RotationPhase",0.0),")*6.28318530718;\n"
+                        "vec3 radial=cos(theta)*",input("XAxis",Array::make(1,0,0),"vec3"),
+                        "+sin(theta)*",input("YAxis",Array::make(0,1,0),"vec3"),";\n"
+                        "radial=length(radial)<1e-5?vec3(0,0,1):normalize(radial);\n"
+                        "vec3 forward=",vector,"-radial;",vector,"=radial;\n"
+                        "vec3 outputPos=",input("RotationCenter",Array::make(0,0,0),"vec3"),
+                        "+radial*",input("Radius",100.0),";\n",
+                        module_outputs["Output."+alias+".LocalForwardVector"],
+                        "=length(forward)<1e-5?vec3(0,0,1):normalize(forward);\n",
+                        module_outputs["Output."+alias+".OutputPosition"],"=outputPos;\n"
+                        "if(",input("SetParticlePosition",true,"bool"),") p.position=outputPos;\n}"});
+        }
         String ctr = input("RotationCenter", Array::make(0, 0, 0), "vec3");
         String rate = input("RotationRate", 1.0);
         String rad = input("Radius", 100.0);

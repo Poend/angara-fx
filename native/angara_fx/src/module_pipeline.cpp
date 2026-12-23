@@ -733,6 +733,12 @@ void NBNativeParticleModules::update(Dictionary emitter, double delta, double ti
                 read_mask |= FB_INIT_MESH_SCALE;
                 write_mask |= FB_MESH_SCALE;
             } else if (nm == "V2/SubUVAnimation@1.0" || nm == "V2/SubUVAnimation@1.1" || nm == "V2/SubUVAnimation") {
+                if (NBNativeValues::enum_name(op_in(m, "PlaybackMode", "")) == "LoopsPerSecond" ||
+                    NBNativeValues::enum_name(op_in(m, "DefineSubUVSetupManually", "")) == "Automatic" ||
+                    bool(op_in(m, "UseStartFrame", false)) || bool(op_in(m, "UseEndFrame", false))) {
+                    can_pod = false;
+                    break;
+                }
                 if (!is_default_age_index(op_in(m, "SubUVLookupIndex", Variant()))) {
                     can_pod = false;
                     break;
@@ -808,7 +814,8 @@ void NBNativeParticleModules::update(Dictionary emitter, double delta, double ti
                     }
                 }
             } else if (nm == "SolveForcesAndVelocity") {
-                if (op_in(m, "DeltaTime", Variant()).get_type() != Variant::NIL ||
+                if (op_in(m, "WritetoIntrinsicProperties", true) != Variant(true) ||
+                    op_in(m, "DeltaTime", Variant()).get_type() != Variant::NIL ||
                     op_in(m, "Position", Variant()).get_type() != Variant::NIL ||
                     op_in(m, "Velocity", Variant()).get_type() != Variant::NIL ||
                     op_in(m, "Force", Variant()).get_type() != Variant::NIL ||

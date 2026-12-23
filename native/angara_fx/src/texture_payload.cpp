@@ -264,6 +264,10 @@ Dictionary NBNativeTextureBuilder::build(const Dictionary &indexed, const Dictio
                                   {"native_bytes_preserved", true},
                                   {"visual_parity", "unverified"}});
     provenance["descriptor_contract"] = descriptor_contract(descriptor);
+    // The asset's TF_Default is resolved against the active UE device profile.
+    // Keep this separately from authored properties for simulation samplers.
+    if (payload.has("effective_sampler_filter"))
+        provenance["effective_sampler_filter"] = payload["effective_sampler_filter"];
     provenance["capture_evidence"] = evidence;
     if (payload.get("force_rebuild_invoked", false) == Variant(true))
         provenance["before_recovery_mip_sha1"] = Array(payload["before_recovery_mip_sha1"]).duplicate();

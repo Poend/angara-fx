@@ -65,6 +65,7 @@ Dictionary NBNativeParticleContext::for_particle(Dictionary particle, Dictionary
         cached["rng"] = particle["rng"];
         cached["cache"] = particle["cache"];
         cached["Engine.DeltaTime"] = delta;
+        cached["Engine.Time"] = time;
         String prefix = spawn_execution ? "spawn" : "update";
         cached["_execution_index"] = particle.get(prefix + "_execution_index", 0);
         cached["_execution_count"] = particle.get(prefix + "_execution_count", 1);
@@ -80,7 +81,14 @@ Dictionary NBNativeParticleContext::for_particle(Dictionary particle, Dictionary
     result["local_space"] = plan["local_space"];
     result["source_transform"] = source_transform;
     result["Engine.DeltaTime"] = delta;
+    result["Engine.Time"] = time;
+    if (spawning)
+        result["_spawn_frame_delta"] = emitter.get("source_particle_delta", delta);
     result["Emitter.LoopedAge"] = std::fmod(time, duration);
+    if (plan.has("mesh_index_counts"))
+        result["_nb_mesh_index_counts"] = plan["mesh_index_counts"];
+    if (plan.has("subuv_end_frames"))
+        result["_nb_subuv_end_frames"] = plan["subuv_end_frames"];
     result["Emitter.Age"] = time;
     result["System.Age"] = time;
     result["Engine.System.Age"] = time;
@@ -191,6 +199,7 @@ Dictionary NBNativeParticleContext::for_emitter(Dictionary emitter, double delta
     result["local_space"] = plan["local_space"];
     result["source_transform"] = source;
     result["Engine.DeltaTime"] = delta;
+    result["Engine.Time"] = time;
     result["Emitter.LoopedAge"] = double(emitter.get("source_looped_age", std::fmod(time, duration)));
     result["Emitter.Age"] = double(emitter.get("source_emitter_age", time));
     result["System.Age"] = time;

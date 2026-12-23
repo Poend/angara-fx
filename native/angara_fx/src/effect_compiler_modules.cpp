@@ -1,4 +1,5 @@
 #include "authored_operation.h"
+#include "particle_state_ops.h"
 #include "effect_compiler.h"
 #include "attribute_values.h"
 #include "runtime_control.h"
@@ -217,7 +218,7 @@ void Compiler::validate_operation(const Ref<Resource> &emitter, const Ref<Resour
             Array::make("Uniform", "RandomUniform", "RandomNonUniform", "NonUniform", "DirectSet", "Unset");
         branches["SpriteRotationMode"] = Array::make("Unset", "Random", "DirectAngle", "DirectNormalizedAngle", "DirectSet");
         branches["SpriteUVMode"] = Array::make("Unset", "RandomX", "RandomY", "RandomX/Y", "Custom");
-        branches["MeshRendererArrayVisibilityMode"] = Array::make("Unset");
+        branches["MeshRendererArrayVisibilityMode"] = Array::make("Unset", "DirectSet");
         branches["RibbonWidthMode"] = Array::make("Unset", "DirectSet");
         branches["RibbonFacingMode"] = Array::make("Unset", "DirectSet", "Custom");
         branches["RibbonTwistMode"] = Array::make("Unset", "DirectSet", "Random", "NewEnumerator0", "NewEnumerator1", "NewEnumerator2");
@@ -296,9 +297,17 @@ void Compiler::validate_operation(const Ref<Resource> &emitter, const Ref<Resour
                    {"World", "Local", "Simulation", "SimulationSpace"}))
             error("Unsupported coordinate space.");
     }
+    if (name == "Timeline") {
+        const String output = mode(op, "AdditionalOutput", "None");
+        if (mode(op, "RewindMode", "AutomaticRewind") != "AutomaticRewind")
+            error("Timeline supports automatic rewind.");
+        if (output != "None" && (output != "Float" || mode(op, "AdditionalOutputMode", "Array") != "Array" ||
+            nbstate::floats(input(op, "FloatArray", Variant())).is_empty()))
+            error("Timeline requires a numeric float array for the additional output.");
+    }
     if (name == "SolveForcesAndVelocity" &&
-        !bool(input(op, "WritetoIntrinsicProperties", true)))
-        error("SolveForcesAndVelocity requires WritetoIntrinsicProperties.");
+        type(input(op, "WritetoIntrinsicProperties", true), types) != "bool")
+        error("SolveForcesAndVelocity requires a Boolean for WritetoIntrinsicProperties.");
     if (named(name, {"SpawnRate", "SpawnBurst_Instantaneous", "SpawnBurst_Instantaneous@1.0"})) {
         String count_t = type(input(op, "SpawnCount", 1), types);
         String time_t = type(input(op, "SpawnTime", 0.0), types);
@@ -319,6 +328,11 @@ void Compiler::validate_operation(const Ref<Resource> &emitter, const Ref<Resour
     if (named(name, {"PointAttractionForce", "AddVelocityInCone", "CylinderLocation", "GridLocation", "RotateAroundPoint"})) {
         if (!named(mode(op, "CoordinateSpace", "Local"), {"World", "Local", "Simulation", "SimulationSpace"}))
             error(name + " has unsupported CoordinateSpace.");
+    }
+    if (named(name, {"GridLocation", "V2/GridLocation"}) && input(op, "GridXCount", Variant()).get_type() != Variant::NIL) {
+        if (mode(op, "DimensionsDefinition", "PaddingPerCell") != "PaddingPerCell" ||
+            bool(input(op, "UseACustomTransformationMatrix", false)) || bool(input(op, "JitterInsideGridCells", false)))
+            error("Indexed GridLocation requires per-cell spacing without jitter or a custom matrix.");
     }
     if (name == "SpawnBurst_Instantaneous@1.0") {
         Variant count = input(op, "SpawnCount", 0), at = input(op, "SpawnTime", 0.0);

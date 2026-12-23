@@ -216,8 +216,12 @@ Dictionary bind_curves(const Array &operations, const Dictionary &c, const Strin
             // a pruned LUT invalidates even the independent spawn RNG bindings.
             const String mode = NBNativeValues::enum_name(Compiler::input(op, "ScaleSpriteSizeMode", "UniformCurve"));
             if (named(mode, {"NonUniformCurve", "Non-UniformCurve", "NewEnumerator3"})) {
-                direct.append("NonUniformCurveX");
-                direct.append("NonUniformCurveY");
+                if (Compiler::input(op, "Non-UniformCurveSpriteScale", Variant()).get_type() != Variant::NIL) {
+                    direct.append("Non-UniformCurveSpriteScale");
+                } else {
+                    direct.append("NonUniformCurveX");
+                    direct.append("NonUniformCurveY");
+                }
             } else if (!named(mode, {"Uniform", "NonUniform", "Non-Uniform", "NewEnumerator0", "NewEnumerator1"})) {
                 direct.append("UniformCurveSpriteScale");
             }

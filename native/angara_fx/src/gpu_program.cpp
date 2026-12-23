@@ -47,6 +47,8 @@ Dictionary Builder::build(const Dictionary &plan, const Dictionary &p) {
     reader_modules = plan.get("gpu_readers",Dictionary());
     attribute_layout = plan.get("attribute_layout", Dictionary());
     attribute_types = plan.get("attribute_types", Dictionary());
+    mesh_index_counts = plan.get("mesh_index_counts", Dictionary());
+    subuv_end_frames = plan.get("subuv_end_frames", Dictionary());
     interpolated_spawn = bool(plan.get("interpolated_spawn", false));
     Ref<Resource> emitter = plan.get("source", Variant());
     if (emitter.is_valid()) {

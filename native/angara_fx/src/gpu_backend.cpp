@@ -210,14 +210,19 @@ RID NBNativeVectorFieldGPU::create_texture(RenderingDevice *device, const Ref<Re
     data.append(bytes);
     return device->texture_create(format, view, data);
 }
-RID NBNativeVectorFieldGPU::create_sampler(RenderingDevice *device, const Vector3i &tiling) {
+RID NBNativeVectorFieldGPU::create_sampler(RenderingDevice *device, const Vector3i &tiling, const String &filter) {
     if (!device)
         return RID();
     Ref<RDSamplerState> state;
     state.instantiate();
-    state->set_min_filter(RenderingDevice::SAMPLER_FILTER_LINEAR);
-    state->set_mag_filter(RenderingDevice::SAMPLER_FILTER_LINEAR);
-    state->set_mip_filter(RenderingDevice::SAMPLER_FILTER_LINEAR);
+    // Niagara's explicit SampleLevel has no derivatives. AnisotropicPoint
+    // still uses linear texels and the nearest resident mip for this path.
+    const String kind = filter.trim_prefix("ETextureSamplerFilter::").to_lower().replace("_", "");
+    const bool point = kind == "point" || kind == "tfnearest";
+    const bool point_mip = point || kind == "bilinear" || kind == "tfbilinear" || kind == "anisotropicpoint";
+    state->set_min_filter(point ? RenderingDevice::SAMPLER_FILTER_NEAREST : RenderingDevice::SAMPLER_FILTER_LINEAR);
+    state->set_mag_filter(point ? RenderingDevice::SAMPLER_FILTER_NEAREST : RenderingDevice::SAMPLER_FILTER_LINEAR);
+    state->set_mip_filter(point_mip ? RenderingDevice::SAMPLER_FILTER_NEAREST : RenderingDevice::SAMPLER_FILTER_LINEAR);
     state->set_max_lod(32.);
     state->set_repeat_u(tiling.x ? RenderingDevice::SAMPLER_REPEAT_MODE_REPEAT
                                  : RenderingDevice::SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE);
@@ -477,7 +482,8 @@ bool NBNativeGPUBackend::ensure_local() {
     for (int n = 0; n < fields.size(); ++n) {
         Dictionary field = fields[n];
         RID texture = NBNativeVectorFieldGPU::create_texture(device, field.get("resource", Variant())),
-            sampler = NBNativeVectorFieldGPU::create_sampler(device, field.get("tiling", Vector3i(1, 1, 1)));
+            sampler = NBNativeVectorFieldGPU::create_sampler(device, field.get("tiling", Vector3i(1, 1, 1)),
+                                                            field.get("sampler_filter",""));
         field_textures.push_back(texture);
         field_samplers.push_back(sampler);
         if (!texture.is_valid() || !sampler.is_valid()) {

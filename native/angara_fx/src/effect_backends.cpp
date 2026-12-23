@@ -774,6 +774,11 @@ Dictionary build_system_values(Node *player, const Ref<Resource> &effect, const 
 
 void finish_system_state(Node *player, const Ref<NBNativeVMSystem> &system, const String &stage,
                          const Array &emitters) {
+    // FNiagaraSystemSimulation reads stateful emitter execution with
+    // GetSafe(..., Disabled). A missing column must not leave the initial
+    // Active state in place or incoming events can create phantom particles.
+    static constexpr int64_t disabled = 4;
+    static constexpr int execution_state_field = 6;
     if (stage == "SystemUpdate")
         draw_system_boxes(player, system->interface_value("@debug_boxes"));
     Ref<NBNativeVMDataset> sys_layout = system->get_update_layout();
@@ -952,8 +957,14 @@ void finish_system_state(Node *player, const Ref<NBNativeVMSystem> &system, cons
                 emitter["_sys_lc_slots"] = em_slots;
             }
             const int32_t *sp = em_slots.ptr();
+            if (sp[execution_state_field] < 0)
+                lifecycle[LC_FIELD_STRS[execution_state_field]] = disabled;
             if (rev_lc && direct_raw) {
                 auto &prev_lc = rev_lc->cached_emitter_lc_words[size_t(n)];
+                if (sp[execution_state_field] < 0) {
+                    prev_lc.words[execution_state_field] = uint32_t(disabled);
+                    prev_lc.has_word[execution_state_field] = true;
+                }
                 for (int i = 0; i < 8; ++i)
                     prev_lc.slots[i] = sp[i];
                 prev_lc.slots_ready = true;
@@ -991,6 +1002,8 @@ void finish_system_state(Node *player, const Ref<NBNativeVMSystem> &system, cons
             }
         } else {
             const Dictionary &flat = get_flat();
+            if (!flat.has(sys_lc[2 * execution_state_field]))
+                lifecycle[LC_FIELD_STRS[execution_state_field]] = disabled;
             for (int i = 0; i < sys_lc.size(); i += 2) {
                 if (flat.has(sys_lc[i]))
                     lifecycle[sys_lc[i + 1]] = flat[sys_lc[i]];

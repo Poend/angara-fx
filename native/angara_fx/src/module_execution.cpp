@@ -1,4 +1,6 @@
 #include "module_execution.h"
+#include "particle_state_ops.h"
+#include "curve_evaluator.h"
 #include "attribute_values.h"
 #include "authored_operation.h"
 #include "data_interfaces.h"
@@ -127,6 +129,48 @@ bool NBNativeParticleModules::execute(const Ref<Resource> &op, Dictionary p, Dic
         p["camera_offset"] = double(v("CameraOffsetAmount", 0.));
         return true;
     }
+    if (name == "DoOnce" || name == "Timeline") {
+        const String prefix = nbstate::prefix(op);
+        Dictionary attrs = p.get("attributes", Dictionary());
+        p["attributes"] = attrs;
+        if (name == "DoOnce") {
+            const bool reset = v("Reset", false), gate = v("TriggerCondition", false);
+            const bool latched = !reset && bool(attrs.get(prefix + String("TriggeredOnce"), false));
+            attrs[prefix + String("Execute")] = gate && !latched;
+            attrs[prefix + String("TriggeredOnce")] = gate || latched;
+            return true;
+        }
+        const double start = f(v("TimelineBeginning", 0.)), end = f(v("TimelineEnd", 1.));
+        const double initial = f(v("InitialStartTime", 0.)), step_time = f(v("TimeIncrement", delta));
+        const bool play = v("Play", true), forward_loop = v("LoopWhilePlaying", false),
+                   reverse_loop = v("LoopWhileRewinding", false);
+        double time = bool(p.get("first_frame", false)) ? initial : double(attrs.get(prefix + String("Time"), initial));
+        if (play) {
+            time = f(time + f(step_time * f(v("PlayRate", 1.))));
+            if (forward_loop && time > end)
+                time = start;
+        } else {
+            time = bool(v("InstantaneousRewind", false)) ? start : f(time - f(step_time * f(v("RewindRate", 1.))));
+            if (reverse_loop && time < start)
+                time = end;
+        }
+        time = std::min(std::max(time, start), end);
+        const double u = end > start ? f(f(time - start) / f(end - start)) : 0.;
+        attrs[prefix + String("Time")] = time;
+        attrs[prefix + String("NormalizedTime")] = u;
+        attrs[prefix + String("InverseNormalizedTime")] = f(1. - u);
+        attrs[prefix + String("IsPlaying")] = play && (forward_loop || time != end);
+        attrs[prefix + String("IsRewinding")] = !play && (reverse_loop || time != start);
+        const Array values = nbstate::floats(raw("FloatArray", Variant()));
+        if (!values.is_empty()) {
+            const double x = f(u * values.size());
+            const int last = values.size() - 1, i = std::min(int(x), last);
+            const double a = values[i], b = values[std::min(i+1, last)];
+            attrs[prefix + String("Float")] = bool(raw("InterpolateArrayOutput", true))
+                                           ? f(a + f((b - a) * (x - std::floor(x)))) : a;
+        }
+        return true;
+    }
     if (name == "KillParticles") {
         if (bool(v("KillParticles", true)))
             p["alive"] = false;
@@ -159,13 +203,35 @@ bool NBNativeParticleModules::execute(const Ref<Resource> &op, Dictionary p, Dic
         return true;
     }
     if (name == "V2/SubUVAnimation@1.0" || name == "V2/SubUVAnimation@1.1" || name == "V2/SubUVAnimation") {
-        double first = v("StartFrame", 0), last = v("EndFrame", 63),
+        const Dictionary ends = ctx.get("_nb_subuv_end_frames", Dictionary());
+        const Variant atlas_end = ends.get(op->get("stable_id"), 63.0);
+        double first = bool(raw("UseStartFrame", false)) ? v("StartFrameRangeOverride", 0.) : v("StartFrame", 0.),
+               last = bool(raw("UseEndFrame", false)) ? v("EndFrameRangeOverride", atlas_end) : v("EndFrame", atlas_end),
                index = v("SubUVLookupIndex", ctx.get("Particles.NormalizedAge", 0.)),
                loops = v("SubUVLoopCount", 1.);
         String sub_mode = NBNativeValues::enum_name(raw("SubUVAnimationMode", "Linear"));
         if (sub_mode == "Random") {
             double r = std::fmod(std::abs(double(p.get("material_random", 0.0)) + double(p.get("id", 0)) * 0.61803398875), 1.0);
             p["subimage_index"] = Math::lerp(first, last, r);
+        } else if (sub_mode == "InfiniteLoop" && nbstate::has_loop_clock(op)) {
+            const String prefix = nbstate::prefix(op);
+            Dictionary attrs = p.get("attributes", Dictionary());
+            p["attributes"] = attrs;
+            const String accum = prefix + String("AccumulatedLoopTime"), once = prefix + String("DoOnce");
+            double time = attrs.get(accum, 0.);
+            if (!bool(attrs.get(once, false)))
+                time = f(time + double(v("StartTimeOffset", 0.)));
+            const double scale = bool(raw("UsePlayRateScale", false)) ? double(v("PlayRateScale", 1.)) : 1.;
+            time = f(time + f(f(double(v("PlayRate", 1.)) * scale) * double(v("PlaybackTime", delta))));
+            attrs[accum] = time;
+            attrs[once] = true;
+            const double span = std::abs(last - first);
+            double offset = v("StartFrameOffset", 0.);
+            if (bool(raw("RandomStartFrame", false))) {
+                const double r = std::fmod(std::abs(double(p.get("material_random", 0.)) + double(p.get("id", 0)) * 0.61803398875), 1.);
+                offset += std::floor(r * (std::floor(span) + 1.));
+            }
+            p["subimage_index"] = f(first + f((last - first) * f(time + f(offset / std::max(span, 1.)))));
         } else if (sub_mode == "InfiniteLoop") {
             double fps = double(v("FramesPerSecond", 24.0));
             double age = double(ctx.get("Particles.Age", 0.0));
@@ -190,6 +256,11 @@ bool NBNativeParticleModules::execute(const Ref<Resource> &op, Dictionary p, Dic
             p["presolve_position"] = position;
             p["presolve_velocity"] = velocity;
             p["presolve_force"] = force;
+        }
+        if (!bool(v("WritetoIntrinsicProperties", true))) {
+            p["force"] = Vector3();
+            p["drag"] = 0.;
+            return true;
         }
         p["previous_velocity"] = velocity;
         Vector3 accel = force * inverse;
@@ -272,6 +343,17 @@ bool NBNativeParticleModules::execute(const Ref<Resource> &op, Dictionary p, Dic
                 factor *= Vector2(u, u);
             } else if (sm == "NonUniform" || sm == "Non-Uniform" || sm == "NewEnumerator1") {
                 factor *= NBNativeValues::vector2(v("ScaleFactor", Vector2(1, 1)), Vector2(1, 1));
+            } else if ((sm == "NonUniformCurve" || sm == "Non-UniformCurve" || sm == "NewEnumerator3") &&
+                       raw("Non-UniformCurveSpriteScale",Variant()).get_type() != Variant::NIL) {
+                const Variant authored = raw("Non-UniformCurveSpriteScale",Variant());
+                const String key = NBNativeRuntimeOperations::fast_stable_id(op) + String("/Non-UniformCurveSpriteScale/0");
+                const Dictionary curves = ctx.get("source_curves",Dictionary());
+                const Dictionary pair = curves.has(key) ? Dictionary(curves[key]) :
+                    authored.get_type() == Variant::STRING ? Dictionary(NBNativeCurves::prepare(authored,"DI<Vector2DCurve>")) :
+                    NBNativeValues::resolve_curve(authored,ctx);
+                const double time = v("Non-UniformCurveIndex", ctx.get("Particles.NormalizedAge", 0.));
+                factor *= NBNativeCurves::sample_vector2(pair,time) *
+                          NBNativeValues::vector2(v("Non-UniformCurveScale",Vector2(1,1)),Vector2(1,1));
             } else if (sm == "NonUniformCurve" || sm == "Non-UniformCurve" || sm == "NewEnumerator3") {
                 Dictionary cx = curve(op, "NonUniformCurveX", ctx);
                 Dictionary cy = curve(op, "NonUniformCurveY", ctx);

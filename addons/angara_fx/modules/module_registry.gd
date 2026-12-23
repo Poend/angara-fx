@@ -23,6 +23,10 @@ const LIVE_INPUTS := {
 	"ParticleState@1.0": {"Lifetime":"float", "DeltaTime":"float"},
 	"ParticleState@1.1": {"Lifetime":"float", "DeltaTime":"float"},
 	"KillParticles": {"KillParticles":"bool"},
+	"DoOnce": {"TriggerCondition":"bool", "Reset":"bool"},
+	"Timeline": {"Play":"bool", "PlayRate":"float", "LoopWhilePlaying":"bool", "RewindRate":"float",
+		"InstantaneousRewind":"bool", "LoopWhileRewinding":"bool", "InitialStartTime":"float",
+		"TimelineBeginning":"float", "TimelineEnd":"float", "TimeIncrement":"float"},
 	"Color": {"Color":"color", "ScaleColor":"vec3", "ScaleAlpha":"float"},
 	"ScaleColor@1.0": {"ColorValueToScale":"color", "ScaleRGB#1":"vec3", "ScaleAlpha":"float"},
 	"ScaleSpriteSize": {"UniformCurveScale":"float"},
@@ -45,6 +49,8 @@ static func live_input_type(module: Resource, input: Resource) -> String:
 
 const ENTRIES: Array[Dictionary] = [
 	{"name": "KillParticles", "stages": ["ParticleUpdate"], "defaults": [{"name": "KillParticles", "value": false}]},
+	{"name":"DoOnce", "stages":["ParticleUpdate"], "defaults":[{"name":"TriggerCondition", "value":false}, {"name":"Reset", "value":false}]},
+	{"name":"Timeline", "stages":["ParticleUpdate"], "defaults":[{"name":"Play", "value":true}, {"name":"TimelineEnd", "value":1.0}]},
 	{"name": "SystemState", "stages": ["SystemUpdate"], "defaults": [{"name": "LoopBehavior", "value": "Infinite"}, {"name": "LoopDuration", "value": 1.0}]},
 	{"name": "EmitterState", "stages": ["EmitterUpdate"], "defaults": [{"name": "LoopBehavior", "value": "Infinite"}, {"name": "LoopDuration", "value": 1.0}, {"name": "UseLoopDelay", "value": false}]},
 	{"name": "SpawnBurst_Instantaneous", "stages": ["EmitterUpdate"], "defaults": [{"name": "SpawnCount", "value": 10}, {"name": "SpawnTime", "value": 0.0}, {"name":"SpawnGroup","value":0}, {"name": "UseSpawnProbability", "value": false}]},

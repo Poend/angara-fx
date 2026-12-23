@@ -518,7 +518,9 @@ Dictionary Context::node_scene(const String &op, const Dictionary &n, const Dict
         } else if (source == "TRANSFORMSOURCE_World" && target == "TRANSFORM_Tangent") {
             feature("tangent_frame");
             feature("world");
-            value = expression("(inverse(mat3(nb_view_tangent, (nb_renderer_kind == 3 ? -nb_view_binormal : nb_view_binormal), nb_view_normal)) * "
+            // UE's TransformWorldVectorToTangent takes three dot products.
+            // Interpolation does not preserve orthonormality across a triangle.
+            value = expression("(transpose(mat3(nb_view_tangent, (nb_renderer_kind == 3 ? -nb_view_binormal : nb_view_binormal), nb_view_normal)) * "
                                "mat3(VIEW_MATRIX) * nb_to_godot_direction(" + code(v) + "))", 3);
         } else if ((source == "TRANSFORMSOURCE_View" || source == "TRANSFORMSOURCE_Camera") && target == "TRANSFORM_World") {
             feature("world");

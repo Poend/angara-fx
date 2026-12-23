@@ -1,6 +1,7 @@
 #include "source_program.h"
 #include "effect_compiler.h"
 #include "compiler_frontend.h"
+#include "particle_state_ops.h"
 #include "vm_datasets.h"
 #include "vm_external.h"
 #include <godot_cpp/core/class_db.hpp>
@@ -34,7 +35,7 @@ Array mesh_interfaces(const Ref<Resource> &emitter, const Array &original) {
         if (owner.get_slice_count(".") < 2)
             continue;
         String alias = owner.get_slice(".", owner.get_slice_count(".") - 2);
-        Array stages = emitter->get("stages"), renderers = emitter->get("renderers");
+        Array stages = emitter->get("stages");
         int matches = 0, count = -1;
         for (int j = 0; j < stages.size(); ++j) {
             Ref<Resource> stage = stages[j];
@@ -52,17 +53,7 @@ Array mesh_interfaces(const Ref<Resource> &emitter, const Array &original) {
                     if (String(input->get("input_name")) != "MeshRendererInfo")
                         continue;
                     ++matches;
-                    String value = input->get("value").stringify();
-                    String prefix = "dfxself://renderer/" + name + "/";
-                    int start = value.find(prefix);
-                    if (start < 0)
-                        continue;
-                    String index = value.substr(start + prefix.length()).get_slice("'", 0);
-                    if (!index.is_valid_int() || index.to_int() < 0 || index.to_int() >= renderers.size())
-                        continue;
-                    Ref<Resource> renderer = renderers[int(index.to_int())];
-                    if (renderer.is_valid() && String(renderer->get("renderer_type")) == "MeshRenderer")
-                        count = Array(renderer->get("mesh_entries")).size();
+                    count = nbstate::mesh_count(emitter, input->get("value"));
                 }
             }
         }

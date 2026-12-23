@@ -1,4 +1,5 @@
 #include "gpu_program.h"
+#include "particle_state_ops.h"
 #include "effect_compiler.h"
 #include "compiler_frontend.h"
 #include "attribute_values.h"
@@ -27,6 +28,8 @@ String Builder::expression(const Variant &value, const String &type, const Strin
         return cat({zt.is_empty() ? String("float") : zt, "(0.0)"});
     };
     if (kind == "reference") {
+        if (name.begins_with("StackContext.") && attribute_rows.has(nbstate::particle_key(name)))
+            name = nbstate::particle_key(name);
         if (module_outputs.has(name))
             return typed_read(module_outputs[name], module_output_types[name], type);
         if (literal_outputs.has(name))
@@ -171,7 +174,7 @@ String Builder::expression(const Variant &value, const String &type, const Strin
             return typed_read("1.0", "float", type);
         if (name == "Particles.RotationalVelocity" || name == "Transient.PhysicsRotationalForce")
             return typed_read("vec3(0.0)", "vec3", type);
-        if (name == "Engine.System.Age" || name == "System.Age")
+        if (name == "Engine.Time" || name == "Engine.System.Age" || name == "System.Age")
             return typed_read(stage_name == "ParticleSpawn" && interpolated_spawn ?
                               "p.birth_time" : "params.data[0].y", "float", type);
         if (name == "Engine.Owner.Velocity")
@@ -327,6 +330,12 @@ String Builder::expression(const Variant &value, const String &type, const Strin
         return cat({"length((", expr(ab ? "A" : "Position1", Array::make(0, 0, 0), "vec3", ab ? "a" : "p1"), ")-(",
                     expr(ab ? "B" : "Position2", Array::make(0, 0, 0), "vec3", ab ? "b" : "p2"), "))"});
     }
+    if (name == "MakeFloatFromLinearColor" || name == "MakeFloatFromLinearColor@1.0") {
+        String channel = NBNativeValues::enum_name(arg("Channel", "R")).to_lower();
+        if (channel != "r" && channel != "g" && channel != "b" && channel != "a")
+            return unsupported("Unsupported linear color channel: " + channel);
+        return cat({"(", expr("LinearColor", Color(1, 1, 1, 1), "vec4", "linearcolor"), ").", channel});
+    }
     if (name == "MakeFloatFromVector") {
         String comp = NBNativeValues::enum_name(arg("Channel", "X")).to_lower();
         if (comp != "x" && comp != "y" && comp != "z")
@@ -336,6 +345,30 @@ String Builder::expression(const Variant &value, const String &type, const Strin
     if (name == "Multiply_FloatByInt") {
         return cat({"((", expr("Float", arg("A", 1.0), "float", "a"), ")*float(",
                     expr("Integer", arg("B", 1), "int", "b"), "))"});
+    }
+    if (name == "Lerp_Vector")
+        return cat({"mix(", expr("A", Array::make(0,0,0), "vec3", "a"), ",",
+                    expr("B", Array::make(1,1,1), "vec3", "b"), ",",
+                    expr("Alpha", 0.5, "float", "alpha"), ")"});
+    if (name == "MakeCustomIntFromBool") {
+        String value = cat({"(", expr("Bool", false, "bool", "bool"), "?",
+                            expr("TrueINT", 1, "int", "trueint"), ":",
+                            expr("FalseINT", 0, "int", "falseint"), ")"});
+        return typed_read(value, "int", type);
+    }
+    if (name == "SelectFloatFromArray") {
+        const Array values = nbstate::floats(arg("FloatSelectionArray"));
+        if (values.is_empty())
+            return "0.0";
+        const String mode = NBNativeValues::enum_name(arg("ArraySamplingMode", "Random"));
+        String index;
+        if (mode == "Random")
+            index = expression(nbstate::index_call(args, values.size()), "float", path);
+        else if (mode == "SelectByIndex" || mode == "Index")
+            index = expr("Index", 0, "int", "index");
+        else
+            return unsupported("Unsupported float array sampling mode: " + mode);
+        return cat({nbstate::constant_array(values), "[clamp(int(", index, "),0,", integer(values.size()-1), ")]"});
     }
     if (name == "SelectLinearColorFromArray") {
         Variant raw_arr = arg("ColorSelectionArray");
@@ -383,8 +416,9 @@ String Builder::expression(const Variant &value, const String &type, const Strin
         }
         bool norm_interp = bool(arg("NormalizedInterpolation", true));
         String interp = expr("Interpolation", 0.0, "float", "interpolation");
+        // The source scales by Length, then clamps each neighbor independently.
         String t_expr = norm_interp
-                            ? cat({"(clamp(", interp, ",0.0,1.0)*", number(double(n - 1)), ")"})
+                            ? cat({"(clamp(", interp, ",0.0,1.0)*", number(double(n)), ")"})
                             : cat({"clamp(", interp, ",0.0,", number(double(n - 1)), ")"});
         String res = cat({"mix(", col_lit(n - 2), ",", col_lit(n - 1), ",clamp((", t_expr, ")-", number(double(n - 2)), ",0.0,1.0))"});
         for (int i = n - 3; i >= 0; --i) {
@@ -563,6 +597,8 @@ String Builder::expression(const Variant &value, const String &type, const Strin
         return cat({"((", a, ")", op, "(", b, "))"});
     }
     if (name == "Boolean_NotOperation") {
+        if (arg("Bool").get_type() != Variant::NIL)
+            return cat({"(!(", expr("Bool", false, "bool", "bool"), "))"});
         String a = arg("A").get_type() != Variant::NIL ? expr("A", false, "bool", "a")
                                                        : expr("Boolean", false, "bool", "boolean");
         return cat({"(!(", a, "))"});

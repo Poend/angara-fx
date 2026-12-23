@@ -26,6 +26,29 @@ func operation(key: String, label: String, inputs: Dictionary) -> Resource:
 		op.inputs.append(pin)
 	return op
 
+func sample_mip(filter: String, expected: Color) -> void:
+	# Supply contrasting levels to distinguish nearest mip selection from a blend.
+	var data := PackedByteArray([255,0,0,255, 0,255,0,255, 255,0,0,255, 0,255,0,255, 0,0,255,255])
+	var texture := ImageTexture.create_from_image(Image.create_from_data(2,2,true,Image.FORMAT_RGBA8,data))
+	texture.set_meta("angara_fx_native_texture", {"srgb":false, "effective_sampler_filter":filter,
+		"descriptor_contract":{"filter":"tfdefault"}})
+	var effect: Resource = load("res://examples/embers/embers.tres").duplicate(true)
+	var ops: Array = effect.emitters[0].get_stage("ParticleUpdate").operations
+	ops.clear()
+	ops.append(operation("sample","SampleTexture",{"Texture":texture,"MipLevel":0.25,"UV":[0.375,0.25],
+		"ApplySampledRGBAtoParticleColor":true}))
+	var plan: Dictionary = Compiler.compile_effect(effect,{},{"prefer_gpu_simulation":true}).emitters[0]
+	var backend := NBNativeGPUBackend.new()
+	if not backend.initialize(plan.gpu_program):
+		check(false, "Failed to initialize %s sampler. %s" % [filter, backend.error_message])
+		return
+	var group := [{"id":1,"position":Vector3.ZERO,"age":0.2,"velocity":Vector3.ZERO,
+		"normalized_age":0.2,"lifetime":1.0,"color":Color.WHITE,"attributes":{},"alive":true}]
+	var ok := backend.run(group, 1.0/60, 0.2, 1.0, true, Transform3D.IDENTITY, {})
+	var got: Color = group[0].color
+	check(ok and Vector3(got.r, got.g, got.b).distance_to(Vector3(expected.r, expected.g, expected.b)) < 0.005,
+		"%s sampler expected %s, got %s" % [filter, expected, got])
+
 func run() -> void:
 	var origin := NBNativeCurlNoise.evaluated_curl(Vector3.ZERO)
 	# At a tie the skewed cell and the (-1,-1,-1)/6 corner both contribute.
@@ -62,5 +85,9 @@ func run() -> void:
 	check(samplers.size() == 2 and "nb_sample_vector_field(" in code, "Preserve the original baked flow")
 	check("textureLod(nb_tex_" in code and ".x+max(0.0,1.5)" in code,
 		"Resolve authored mip relative to current residency")
+	sample_mip("ETextureSamplerFilter::Point", Color.RED)
+	sample_mip("ETextureSamplerFilter::AnisotropicPoint", Color(0.75,0.25,0))
+	sample_mip("ETextureSamplerFilter::Bilinear", Color(0.75,0.25,0))
+	sample_mip("ETextureSamplerFilter::Trilinear", Color(0.5625,0.1875,0.25))
 	print("Particle sampling | checks ",checks," | failures ",failures)
 	quit(1 if failures else 0)

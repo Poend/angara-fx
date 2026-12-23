@@ -1,4 +1,5 @@
 #include "value_evaluator.h"
+#include "particle_state_ops.h"
 #include "curve_evaluator.h"
 #include "module_math.h"
 #include "user_parameters.h"
@@ -387,6 +388,8 @@ Variant NBNativeValues::evaluate_depth(const Variant &value, const Dictionary &c
     String kind = expression.get("kind", "");
     if (kind == "reference") {
         String name = name_of(expression);
+        if (name.begins_with("StackContext.") && context.has(nbstate::particle_key(name)))
+            return context[nbstate::particle_key(name)];
         Variant resolved;
         if (NBNativeUserParameters::lookup_user_parameter(context, name, resolved))
             return resolved;
@@ -511,6 +514,39 @@ Variant NBNativeValues::evaluate_depth(const Variant &value, const Dictionary &c
         return NBNativeCurves::sample_vector3(curve, time) *
                vector3(eval("ScaleCurve", Vector3(1, 1, 1), "/scale"));
     }
+    if (name == "Lerp_Vector") {
+        const Vector3 a = vector3(eval("A", Vector3(), "/a"));
+        const Vector3 b = vector3(eval("B", Vector3(1,1,1), "/b"));
+        return a.lerp(b, double(eval("Alpha", 0.5, "/alpha")));
+    }
+    if (name == "MakeFloatFromLinearColor" || name == "MakeFloatFromLinearColor@1.0") {
+        const Color value = color(eval("LinearColor", Color(1, 1, 1, 1), "/linearcolor"));
+        const String channel = enum_name(argument("Channel", "R"));
+        if (channel == "G") return value.g;
+        if (channel == "B") return value.b;
+        if (channel == "A") return value.a;
+        return value.r;
+    }
+    if (name == "MakeCustomIntFromBool") {
+        const bool select = bool(eval("Bool", false, "/bool"));
+        const int64_t yes = eval("TrueINT", 1, "/trueint");
+        const int64_t no = eval("FalseINT", 0, "/falseint");
+        return select ? yes : no;
+    }
+    if (name == "SelectFloatFromArray") {
+        const Array values = nbstate::floats(argument("FloatSelectionArray"));
+        if (values.is_empty())
+            return 0.;
+        const String mode = enum_name(argument("ArraySamplingMode", "Random"));
+        int index;
+        if (mode == "Random")
+            index = int(evaluate_depth(nbstate::index_call(arguments, values.size()), context, path, depth + 1));
+        else if (mode == "SelectByIndex" || mode == "Index")
+            index = int(eval("Index", 0, "/index"));
+        else
+            return Variant();
+        return double(values[std::clamp(index, 0, int(values.size())-1)]);
+    }
     if (name == "SelectLinearColorFromArray") {
         Variant raw_arr = argument("ColorSelectionArray");
         Array color_data;
@@ -545,7 +581,7 @@ Variant NBNativeValues::evaluate_depth(const Variant &value, const Dictionary &c
             return get_col(int(eval("Index", 0, "/index")));
         bool norm_interp = bool(argument("NormalizedInterpolation", true));
         double interp = double(eval("Interpolation", 0.0, "/interpolation"));
-        double t = norm_interp ? std::clamp(interp, 0.0, 1.0) * double(n - 1)
+        double t = norm_interp ? std::clamp(interp, 0.0, 1.0) * double(n)
                                : std::clamp(interp, 0.0, double(n - 1));
         int i0 = std::clamp(int(std::floor(t)), 0, n - 2);
         double frac = std::clamp(t - double(i0), 0.0, 1.0);
@@ -594,6 +630,11 @@ Variant NBNativeValues::evaluate_depth(const Variant &value, const Dictionary &c
         if (name == "MakeVector2D")
             return Vector2(x, y);
         return Vector3(x, y, eval("Z", 0., "/z"));
+    }
+    if (name == "MakeFloatFromVector") {
+        const Vector3 value = vector3(eval("Vector", Vector3(), "/vec"));
+        const String channel = enum_name(argument("Channel", "X"));
+        return channel == "Z" ? value.z : channel == "Y" ? value.y : value.x;
     }
     if (name == "MakeFloatFromVector2d") {
         Vector2 v = vector2(eval("Vector2D", Vector2(), "/vector"), Vector2());
@@ -691,6 +732,8 @@ Variant NBNativeValues::evaluate_depth(const Variant &value, const Dictionary &c
     if (name == "Boolean_XorOperation")
         return bool(eval("A", false, "/a")) != bool(eval("B", false, "/b"));
     if (name == "Boolean_NotOperation") {
+        if (argument("Bool").get_type() != Variant::NIL)
+            return !bool(eval("Bool", false, "/bool"));
         bool has_a = argument("A", Variant()).get_type() != Variant::NIL;
         return !bool(eval(has_a ? "A" : "Boolean", false, has_a ? "/a" : "/boolean"));
     }

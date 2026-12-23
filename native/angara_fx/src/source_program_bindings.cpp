@@ -277,7 +277,9 @@ int64_t random_count(const Variant &value) {
     Dictionary d = value;
     if (!equal(d.get("kind", Variant()), String("call")))
         return 0;
-    int64_t count = String(d.get("name", "")).begins_with("RandomRange") ? 1 : 0;
+    const String function = d.get("name", "");
+    int64_t count = function.begins_with("RandomRange") || (function == "SelectFloatFromArray" &&
+        NBNativeValues::enum_name(NBNativeValues::input_value(d.get("arguments", Array()), "ArraySamplingMode", "Random")) == "Random") ? 1 : 0;
     Array args = d.get("arguments", Array());
     for (int i = 0; i < args.size(); ++i)
         count += random_count(Dictionary(args[i]).get("value", Variant()));
@@ -291,7 +293,9 @@ Array random_leaves(const Variant &value, const String &path) {
     if (!equal(d.get("kind", Variant()), String("call")))
         return leaves;
     const String function = d.get("name", "");
-    if (named(function, {"RandomRangeFloat", "RandomRangeVector", "RandomRangeVector2D", "RandomRangeInt"})) {
+    if (named(function, {"RandomRangeFloat", "RandomRangeVector", "RandomRangeVector2D", "RandomRangeInt"}) ||
+        (function == "SelectFloatFromArray" &&
+         NBNativeValues::enum_name(NBNativeValues::input_value(d.get("arguments", Array()), "ArraySamplingMode", "Random")) == "Random")) {
         Dictionary leaf;
         leaf["path"] = path;
         leaf["value"] = value;

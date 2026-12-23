@@ -188,7 +188,9 @@ Dictionary module_programs(const Dictionary &plan, const Dictionary &packet, Dic
                 const String playback = Compiler::mode(op, "SubUVAnimationMode", "Linear");
                 if (playback == "Random")
                     bind(calls, used, bindings, id + "/$SubImage", "Particles.SubImageIndex", 1, errors);
-                else if (playback == "Linear" && bool(Compiler::input(op, "RandomStartFrame", false))) {
+                else if ((playback == "Linear" || (playback == "InfiniteLoop" &&
+                          Compiler::mode(op, "PlaybackMode", "") == "LoopsPerSecond")) &&
+                         bool(Compiler::input(op, "RandomStartFrame", false))) {
                     // The phase draw belongs to this module, even if other modules also write SubImageIndex.
                     const String path = id + "/$SubUVStart";
                     bind(calls, used, bindings, path, "Local." + alias + ".RandomNormalizedStartFrame", 1, errors);

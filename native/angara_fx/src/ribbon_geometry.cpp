@@ -182,7 +182,8 @@ Dictionary topology_with_link(const Array &particles, bool unique_id_order, doub
         Dictionary p = particles[i];
         double lo = 0.;
         bool has_lo = false;
-        if (!unique_id_order && !link_attr.is_empty()) {
+        // Niagara binds an explicit order before falling back to UniqueID or age.
+        if (!link_attr.is_empty()) {
             Dictionary attrs = p.get("attributes", Dictionary());
             Variant lv = attrs.has(link_attr) ? attrs[link_attr] : p.get("ribbon_link_order", Variant());
             if (lv.get_type() == Variant::FLOAT || lv.get_type() == Variant::INT) {
@@ -988,7 +989,7 @@ Dictionary NBNativeRibbonGeometry::build_resident(const NBRendererRows &rows, co
             multi_ribbon = true;
         double lo = 0.;
         bool has_lo = false;
-        if (!unique_id_order) {
+        if (link_attr_h >= 0 || link_field_h >= 0) {
             Variant lv;
             if (link_attr_h >= 0)
                 lv = rows.attribute(row, link_attr_h, Variant());

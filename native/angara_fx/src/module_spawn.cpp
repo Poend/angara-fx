@@ -1,4 +1,5 @@
 #include "authored_operation.h"
+#include "particle_state_ops.h"
 #include "module_execution.h"
 #include "attribute_values.h"
 #include "collision_world.h"
@@ -189,6 +190,12 @@ void initialize(const Ref<Resource> &op, Dictionary p, Dictionary ctx) {
         p["size"] = NBNativeValues::vector2(v("SpriteSize", Vector2(1, 1)));
     p["initial_size"] = p["size"];
     String mesh_mode = mode("MeshScaleMode", "Unset");
+    if (mode("MeshRendererArrayVisibilityMode", "Unset") == "DirectSet") {
+        const int64_t index = v("MeshRendererMeshIndex", 0);
+        const Dictionary counts = ctx.get("_nb_mesh_index_counts", Dictionary());
+        const int64_t count = counts.get(NBNativeRuntimeOperations::fast_stable_id(op), 0);
+        p["mesh_index"] = count > 0 ? std::abs(index) % count : index;
+    }
     if (mesh_mode == "Uniform")
         p["mesh_scale"] = Vector3(1, 1, 1) * double(v("MeshUniformScale", 1.));
     else if (mesh_mode == "NonUniform")
@@ -937,6 +944,27 @@ bool NBNativeParticleModules::execute_advanced(const Ref<Resource> &op, Dictiona
         p["position"] = NBNativeValues::vector3(p.get("position", Vector3())) + delta_pos;
         return true;
     }
+    if ((name == "GridLocation" || name == "V2/GridLocation") && raw(op, "GridXCount", Variant()).get_type() != Variant::NIL) {
+        const int64_t nx = std::max<int64_t>(1, int64_t(v("GridXCount", 1)));
+        const int64_t ny = std::max<int64_t>(1, int64_t(v("GridYCount", 1)));
+        const int64_t nz = std::max<int64_t>(1, int64_t(v("GridZCount", 1)));
+        int64_t i = ctx.get("_execution_index", p.get("spawn_execution_index", 0));
+        const Vector3 cell(i % nx, (i / nx) % ny, i / nx / ny), dims(nx, ny, nz);
+        const Vector3 spacing = NBNativeValues::vector3(v("XYZDimensions", Vector3(1,1,1)));
+        Vector3 offset = NBNativeValues::vector3(v("Offset", Vector3()));
+        if (bool(raw(op, "NormalizeOffsets", true))) offset *= spacing;
+        const Vector3 local = (cell - dims * 0.5) * spacing + offset;
+        p["position"] = NBNativeValues::vector3(v("GridOrigin", p["position"])) +
+                        transform(local, mode("CoordinateSpace", "Local"), ctx, true);
+        String alias = op->get("alias_name");
+        String prefix = "Output." + (alias.is_empty() ? String("GridLocation") : alias) + ".";
+        ctx[prefix + "GridCellCoordinate"] = cell;
+        ctx[prefix + "XYZCountAsVector"] = dims;
+        for (const char *key : {"GridUVW", "NormalizedArraylocation", "GridSpacing"})
+            ctx[prefix + String(key)] = cell / dims;
+        ctx[prefix + "XYZSpacing"] = spacing;
+        return true;
+    }
     if (name == "GridLocation") {
         Vector3 dims_v = NBNativeValues::vector3(v("GridDimension", Vector3(4, 4, 1)), Vector3(4, 4, 1));
         int64_t nx = std::max<int64_t>(1, int64_t(std::round(dims_v.x)));
@@ -1014,6 +1042,33 @@ bool NBNativeParticleModules::execute_advanced(const Ref<Resource> &op, Dictiona
         vscale *= factor.get_type() == Variant::VECTOR3 ? Vector3(factor) : Vector3(1, 1, 1) * double(factor);
         Vector3 vel = NBNativeValues::vector3(p.get("velocity", Vector3()));
         p["velocity"] = vel * vscale;
+        return true;
+    }
+    if ((name == "RotateAroundPoint" || name == "Location/RotateAroundPoint") &&
+        raw(op, "RotationPhase", Variant()).get_type() != Variant::NIL) {
+        Dictionary attributes = p.get("attributes", Dictionary());
+        const String domain = nbstate::prefix(op);
+        const String counter = domain + String("IncrementingCounter"), previous = domain + String("VectorFromCenter");
+        const Variant tick = raw(op, "DeltaTime", Variant());
+        double step = v("DeltaTime", delta);
+        if (ctx.has("_spawn_frame_delta") && (tick.get_type() == Variant::NIL ||
+            (tick.get_type() == Variant::DICTIONARY && String(Dictionary(tick).get("name","")) == "Engine.DeltaTime")))
+            step = ctx["_spawn_frame_delta"];
+        const float turns = float(double(attributes.get(counter,0.)) + step * double(v("RotationRate",0.)));
+        const float theta = (turns + float(double(v("RotationPhase",0.)))) * float(TAU);
+        Vector3 radial = NBNativeValues::vector3(v("XAxis",Vector3(1,0,0))) * std::cos(theta) +
+                         NBNativeValues::vector3(v("YAxis",Vector3(0,1,0))) * std::sin(theta);
+        radial = radial.length() < 1e-5 ? Vector3(0,0,1) : radial.normalized();
+        Vector3 forward = Vector3(attributes.get(previous,Vector3())) - radial;
+        const Vector3 position = NBNativeValues::vector3(v("RotationCenter",Vector3())) + radial * double(v("Radius",100.));
+        attributes[counter] = ctx[counter] = turns;
+        attributes[previous] = ctx[previous] = radial;
+        p["attributes"] = attributes;
+        String alias = op->get("alias_name");
+        if (alias.is_empty()) alias = "RotateAroundPoint";
+        ctx["Output." + alias + ".LocalForwardVector"] = forward.length()<1e-5 ? Vector3(0,0,1) : forward.normalized();
+        ctx["Output." + alias + ".OutputPosition"] = position;
+        if (bool(v("SetParticlePosition", true))) p["position"] = position;
         return true;
     }
     if (name == "RotateAroundPoint") {

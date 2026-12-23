@@ -2,6 +2,21 @@
 
 This file records user-visible changes to the Angara FX core. Planned work lives in the [roadmap](ROADMAP.md).
 
+## 0.2.113
+
+2026-12-23
+
+- Add persistent particle triggers and automatic-rewind timelines with array tracks. Resolve float selections, vector interpolation, Boolean integer selection, initial mesh indices and conditional solver output.
+- Honor explicit ribbon order before the UniqueID fallback. Read linear color channels and use Niagara's full array length for normalized color interpolation.
+- Bind compiled grid counts to indexed CPU and GPU particle placement and expose normalized cell coordinates for texture sampling.
+- Evaluate phase and persistent angular state when rotating particles at spawn. Read the paired nonuniform sprite-size curve from its captured Vector2D lookup table.
+- Use the sampler type supplied by a connected texture object, including normal-map decoding inside material functions.
+- Preserve the active device profile's sampler filter on exported texture payloads. Respect separate spatial and mip filters for explicit particle texture samples.
+- Derive sprite sheet bounds from the selected renderer and accumulate loop playback time per particle, including the initial time and frame offsets.
+- Treat a missing emitter execution-state column in a compiled system as disabled so that inactive event handlers cannot introduce new particles.
+- Project world vectors onto the interpolated tangent basis with the same dot products as UE materials.
+- Share renderer binding resolution across simulation and VM interface setup for both class-qualified and structured source references.
+
 ## 0.2.112
 
 2026-12-23

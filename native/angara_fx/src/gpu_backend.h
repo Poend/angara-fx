@@ -18,7 +18,8 @@ class NBNativeVectorFieldGPU : public RefCounted {
     static int64_t float32_to_half(int64_t bits);
     static PackedByteArray texture_data(const Ref<Resource> &field);
     static RID create_texture(RenderingDevice *device, const Ref<Resource> &field);
-    static RID create_sampler(RenderingDevice *device, const Vector3i &tiling = Vector3i(1, 1, 1));
+    static RID create_sampler(RenderingDevice *device, const Vector3i &tiling = Vector3i(1, 1, 1),
+                              const String &filter = String());
 };
 class NBNativeGPUBackend : public RefCounted {
     GDCLASS(NBNativeGPUBackend, RefCounted)

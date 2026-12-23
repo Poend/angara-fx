@@ -52,6 +52,7 @@ func run() -> void:
 		check(dispatch(receiver,mode,1,2,0).size() == 2, "Respect MaxEventsPerFrame")
 		check(dispatch(receiver,mode,0,0,0).is_empty(), "Zero count schedules no births")
 		check(dispatch(receiver,mode,1,0,1).is_empty(), "Inactive receivers cannot spawn")
+		check(dispatch(receiver,mode,3,0,4).is_empty(), "Disabled receivers cannot accept event births")
 	check(receiver.problems.is_empty(), "Native dispatch %s" % [receiver.problems])
 	receiver.free()
 	print("Event spawn modes | checks ", checks, " | failures ", failures)

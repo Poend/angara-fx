@@ -1,4 +1,5 @@
 #include "effect_compiler.h"
+#include "particle_state_ops.h"
 #include "authored_operation.h"
 #include "source_program.h"
 #include "fluid_source_attributes.h"
@@ -721,11 +722,37 @@ Dictionary Compiler::compile(const Ref<Resource> &effect, Dictionary p, Dictiona
                     plan["runnable"] = false;
                     continue;
                 }
+                if (name == "V2/InitializeParticle" &&
+                    mode(op, "MeshRendererArrayVisibilityMode", "Unset") == "DirectSet" &&
+                    bool(input(op, "WrapIndexByMeshCount", false))) {
+                    const int count = nbstate::mesh_count(emitter, input(op, "MeshRendererInfo", Variant()));
+                    if (count <= 0) {
+                        issue(result, emitter, op, "error", "Wrapped mesh selection requires a bound nonempty mesh renderer.");
+                        plan["runnable"] = false;
+                        continue;
+                    }
+                    Dictionary counts = plan.get("mesh_index_counts", Dictionary());
+                    counts[op->get("stable_id")] = count;
+                    plan["mesh_index_counts"] = counts;
+                }
+                if (name.begins_with("V2/SubUVAnimation") &&
+                    mode(op, "DefineSubUVSetupManually", "Manual") == "Automatic" &&
+                    mode(op, "RendererType", "Sprite") == "Sprite") {
+                    const Ref<Resource> renderer = nbstate::bound_renderer(emitter, input(op, "SpriteRenderer", Variant()), "SpriteRenderer");
+                    if (renderer.is_valid()) {
+                        const Vector2 grid = NBNativeValues::vector2(input(renderer, "SubImageSize", Array::make(1, 1)));
+                        Dictionary ends = plan.get("subuv_end_frames", Dictionary());
+                        ends[op->get("stable_id")] = double(MAX(grid.x * grid.y - 1.0f, 0.0f));
+                        plan["subuv_end_frames"] = ends;
+                    }
+                }
                 bool invalid_controls = false;
                 Array checked;
                 for (int i = 0; i < inputs.size(); ++i) {
                     Ref<Resource> item = inputs[i];
                     String key = item->get("input_name");
+                    if (name == "SolveForcesAndVelocity" && key == "WritetoIntrinsicProperties")
+                        continue;
                     bool dynamic =
                         named(name, {"DynamicMaterialParameters@1.0", "DynamicMaterialParameters@1.1", "DynamicMaterialParameters@1.2"}) &&
                         named(key.trim_suffix("1").trim_suffix("2").trim_suffix("3"),
