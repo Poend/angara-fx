@@ -443,8 +443,7 @@ Dictionary NBNativeEffectController::frame(Node *player, Dictionary emitter, dou
         bool(emitter.get("_vars_from_system_only", false))) {
         NBNativeVMParameters::OwnerValues scratch;
         const Transform3D source_end = player->get("_step_source_end");
-        const auto *owner_vals = get_owner_values(player, source_end,
-                                                  player->get("_step_source_start"), delta, scratch);
+        const auto *owner_vals = get_owner_values(player, source_end, velocity_start(player), delta, scratch);
         if (!active_step_cache->has_shared_base || active_step_cache->shared_base_time != time ||
             active_step_cache->shared_base_delta != delta) {
             Dictionary ctx_frame = get_context_frame_dict(player);
@@ -611,7 +610,7 @@ Dictionary NBNativeEffectController::frame(Node *player, Dictionary emitter, dou
     }
     NBNativeVMParameters::OwnerValues scratch;
     const auto *owner_vals = get_owner_values(player, player->get("_step_source_end"),
-                                              player->get("_step_source_start"), delta, scratch);
+                                              velocity_start(player), delta, scratch);
     NBNativeVMParameters::apply_owner_frame(values, *owner_vals, emitter["emitted"]);
     return values;
 }
@@ -621,7 +620,7 @@ Dictionary build_system_values(Node *player, const Ref<Resource> &effect, const 
     auto *rev = NBNativeEffectRevision::current_revision;
     const bool is_update = (stage == "SystemUpdate");
     const Transform3D step_end = player->get("_step_source_end");
-    const Transform3D step_start = player->get("_step_source_start");
+    const Transform3D step_start = NBNativeEffectController::velocity_start(player);
     auto &pstate = NBPlayerStateStore::get(player);
     Array &cached_src_keys = pstate.sys_src_keys;
     PackedInt32Array &cached_src_map = pstate.sys_src_map;
@@ -765,8 +764,7 @@ Dictionary build_system_values(Node *player, const Ref<Resource> &effect, const 
         values[cached_src_keys[n * 3 + 2]] = spawn_count_scale;
     }
     NBNativeVMParameters::OwnerValues scratch;
-    const auto *owner_vals = get_owner_values(player, player->get("_step_source_end"),
-                                              player->get("_step_source_start"), delta, scratch);
+    const auto *owner_vals = get_owner_values(player, step_end, step_start, delta, scratch);
     NBNativeVMParameters::apply_owner_frame(values, *owner_vals, 0);
     values["Engine.DeltaTime"] = stage == "SystemSpawn" ? Variant(0.) : player->get("_lifecycle_delta");
     return values;
@@ -1470,7 +1468,7 @@ bool NBNativeEffectController::try_prepare_vm_pod(Node *player, Dictionary emitt
             const Transform3D source_end =
                 active_step_cache->has_cached_sources ? active_step_cache->cached_source_end : Transform3D(player->get("_step_source_end"));
             const Transform3D source_start =
-                active_step_cache->has_cached_sources ? active_step_cache->cached_source_start : Transform3D(player->get("_step_source_start"));
+                active_step_cache->has_cached_sources ? active_step_cache->cached_source_start : NBNativeEffectController::velocity_start(player);
             active_step_cache->cached_source_end = source_end;
             active_step_cache->cached_source_start = source_start;
             active_step_cache->has_cached_sources = true;

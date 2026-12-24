@@ -36,6 +36,7 @@ class NBNativeEffectController : public RefCounted {
     static void collect_curve_parameters(Node *player, const Variant &value, Dictionary result);
     static Dictionary curve_parameters(Node *player, const Dictionary &plan);
     static void refresh_curves(Node *player, const Ref<Script> &gpu_program);
+    static Transform3D velocity_start(Node *player);
     static void schedule_spawn(Node *player, Dictionary emitter, double delta, bool include_initial);
     static void schedule_source(Node *player, Dictionary emitter, double delta);
     static void schedule_source_stock(Node *player, Dictionary emitter, double delta, double step_distance_cm,

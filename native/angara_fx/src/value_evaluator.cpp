@@ -1,4 +1,5 @@
 #include "value_evaluator.h"
+#include "authored_operation.h"
 #include "particle_state_ops.h"
 #include "curve_evaluator.h"
 #include "module_math.h"
@@ -395,6 +396,9 @@ Variant NBNativeValues::evaluate_depth(const Variant &value, const Dictionary &c
             return resolved;
         if (name == "Engine.System.Age" && context.has("System.Age"))
             return context["System.Age"];
+        // An unwritten particle UV has a typed initial value in the parameter map.
+        if (name == nbauthored::sampled_uv)
+            return Vector2();
         if (name == "Particles.RotationalInertia")
             return 1.0;
         if (name == "Particles.RotationalVelocity" || name == "Transient.PhysicsRotationalForce")

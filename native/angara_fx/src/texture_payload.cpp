@@ -268,6 +268,13 @@ Dictionary NBNativeTextureBuilder::build(const Dictionary &indexed, const Dictio
     // Keep this separately from authored properties for simulation samplers.
     if (payload.has("effective_sampler_filter"))
         provenance["effective_sampler_filter"] = payload["effective_sampler_filter"];
+    // The D3D12 sampler resolves both anisotropic filter names using this
+    // limit. Keep it with the validated platform payload for texture DIs.
+    const Variant limit = payload.get("source_max_anisotropy", Variant());
+    const String cvar = payload.get("max_anisotropy_cvar", "");
+    if (nbdocument::number(limit) && cvar.is_valid_float() && double(limit) == cvar.to_float() &&
+        double(limit) >= 1 && double(limit) <= 16 && double(limit) == std::floor(double(limit)))
+        provenance["source_max_anisotropy"] = int64_t(limit);
     provenance["capture_evidence"] = evidence;
     if (payload.get("force_rebuild_invoked", false) == Variant(true))
         provenance["before_recovery_mip_sha1"] = Array(payload["before_recovery_mip_sha1"]).duplicate();

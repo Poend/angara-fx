@@ -15,6 +15,21 @@
 #include <vector>
 #include <chrono>
 namespace godot {
+Transform3D NBNativeEffectController::velocity_start(Node *player) {
+    // TickInstanceParameters_GameThread can suppress initial velocity without
+    // changing either transform used for interpolated particle positions.
+    if (int64_t(player->get("_tick")) == 0) {
+        Ref<Resource> effect = player->get("effect");
+        if (effect.is_valid()) {
+            const Dictionary execution = effect->get("source_execution");
+            const Variant initial = execution.get("source_initial_owner_velocity_from_actor", Variant());
+            if (initial.get_type() == Variant::BOOL && !bool(initial))
+                return player->get("_step_source_end");
+        }
+    }
+    return player->get("_step_source_start");
+}
+
 // FNiagaraEmitterInstanceImpl::HandleCompletion / Tick reset the data set,
 // including its unprojected rows. InactiveClear (2) is a one-shot state.
 // Keep the lifetime spawn counter and layout configuration across the clear.
@@ -606,7 +621,7 @@ void NBNativeEffectController::simulate_collect_pods(Node *player, double delta,
     auto p1_dt = [&](const std::chrono::steady_clock::time_point &a, const std::chrono::steady_clock::time_point &b) {
         return profile_p1 ? std::chrono::duration<double, std::micro>(b - a).count() : 0.;
     };
-    const Transform3D step_start = player->get("_step_source_start");
+    const Transform3D step_start = velocity_start(player);
     const Transform3D step_end = player->get("_step_source_end");
     const double step_dist_cm = double(step_start.origin.distance_to(step_end.origin)) * 100.0;
     const double lc_delta_cached = double(player->get("_lifecycle_delta"));

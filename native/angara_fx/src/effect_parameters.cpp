@@ -452,7 +452,7 @@ void capacity_warning(Node *player, Dictionary emitter, const String &message) {
 void NBNativeEffectController::schedule_spawn(Node *player, Dictionary emitter, double delta,
                                               bool include_initial) {
     Dictionary plan = emitter["plan"];
-    Transform3D step_start = player->get("_step_source_start");
+    Transform3D step_start = velocity_start(player);
     Transform3D step_end = player->get("_step_source_end");
     emitter["_step_distance_cm"] = double(step_start.origin.distance_to(step_end.origin)) * 100.0;
     if (plan.has("lifecycle")) {

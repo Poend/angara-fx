@@ -1006,8 +1006,7 @@ void NBNativeGPUPersistent::rt_init(Ref<NBNativeGPUPersistent> self, Dictionary 
     for (int n = 0; n < self->vector_field_specs.size(); ++n) {
         Dictionary field = self->vector_field_specs[n];
         RID tex = NBNativeVectorFieldGPU::create_texture(rd, field.get("resource", Variant()));
-        RID samp = NBNativeVectorFieldGPU::create_sampler(rd, field.get("tiling", Vector3i(1, 1, 1)),
-                                                         field.get("sampler_filter",""));
+        RID samp = NBNativeVectorFieldGPU::create_sampler(rd, field);
         self->field_textures.push_back(tex);
         self->field_samplers.push_back(samp);
         if (!tex.is_valid() || !samp.is_valid()) {

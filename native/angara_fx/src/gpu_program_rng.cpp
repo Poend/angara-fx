@@ -1,6 +1,8 @@
 #include "gpu_program.h"
 #include "effect_compiler.h"
 #include "particle_forces.h"
+#include <charconv>
+#include <cmath>
 
 namespace godot::nbgpu {
 using nbcompiler::reference;
@@ -182,10 +184,26 @@ String Builder::curl() {
     }
     if (flag("ScaleCurlLookupByEngineOwnerScale", true))
         code += "curl_position/=nb_owner_scale(p,spawning);\n";
+    // UE's HLSL translator writes float constants with %g (six significant
+    // digits), then divides the frequency by 1000 in the curl module. Keep
+    // live parameter reads and independently authored programs unrounded.
+    String frequency = input("NoiseFrequency", 10.0) + "*0.001";
+    const Variant authored = operation->call("get_input", "NoiseFrequency", 10.0);
+    if (!source_rng.is_empty() && nbcompiler::number(authored) && std::isfinite(float(authored))) {
+        char digits[32];
+        const auto formatted = std::to_chars(digits, digits + sizeof(digits), float(authored),
+                                             std::chars_format::general, 6);
+        if (formatted.ec != std::errc())
+            return unsupported("Unable to translate the GPU curl frequency.");
+        String value = String::utf8(digits, formatted.ptr - digits);
+        if (!value.contains(".") && !value.contains("e"))
+            value += ".0";
+        frequency = value + "/1000.0";
+    }
     // Match the DXIL contraction at the offset and the field bounds. At large
     // tiled coordinates one lost mantissa bit can cross a filter weight step.
     code += cat({"vec3 curl_origin=fma(", direction, ",vec3(", phase, "),curl_position);",
-                 "precise float curl_frequency=", input("NoiseFrequency", 10.0), "*0.001;\n"});
+                 "precise float curl_frequency=", frequency, ";\n"});
     if (flag("PanNoise", false))
         code += cat({"curl_origin=curl_origin*curl_frequency-", input("PanNoiseField", Array::make(.2, .5, .9), "vec3"), "*",
                      expression(reference("Emitter.Age"), "float", "curl_age"), ";curl_frequency=1.0;\n"});

@@ -62,13 +62,17 @@ func run() -> void:
 	if begin < 0 or end <= begin:
 		quit(1)
 		return
-	var declaration := "uniform bool nb_test_edge = false;\nuniform float nb_test_ext = 0.01;\n"
+	var declaration := "uniform bool nb_test_edge = false;\nuniform bool nb_test_front = false;\nuniform float nb_test_ext = 0.01;\n"
 	var shader := Shader.new()
 	var prefix := source.left(begin).replace("void fragment() {", declaration + "void fragment() {")
+	# Supply a known half-step displacement in place of the noise texture.
+	check(prefix.count("nb_volume_jitter(nb_coord)") == 1, "A single jitter offset drives the ray samples")
+	prefix = prefix.replace("nb_volume_jitter(nb_coord)", "0.5")
 	var position := source.substr(begin, source.find(";", begin) + 1 - begin)
 	shader.code = prefix + position + """
 		vec3 nb_vol_ext = vec3(nb_test_ext);
 		vec3 nb_emit = vec3(nb_test_edge && nb_world_sample.x < -0.00001 ? 0.0 : 0.003);
+		if (nb_test_front && nb_world_sample.z < 0.40) nb_emit = vec3(0.0);
 		vec3 nb_scatter = vec3(0.0);
 	""" + source.substr(end)
 	var viewport := SubViewport.new()
@@ -114,6 +118,22 @@ func run() -> void:
 	for i in weights.size():
 		var ratio := edge.get_pixel(29+i,32).r / plateau
 		check(absf(ratio - weights[i]) < 0.008, "Bilinear and Gaussian reconstruction at x=%d expected %.3f, got %.3f" % [29+i, weights[i], ratio])
+	# A 10 cm emitting layer at the front of the box is visible only when
+	# the first 25 cm segment is sampled at entry. Its length stays 25 cm.
+	box.scale = Vector3.ONE
+	material.set_shader_parameter("nb_volume_world_to_box", box.global_transform.affine_inverse())
+	material.set_shader_parameter("nb_volume_voxels_step", Vector4(2,2,2,1))
+	material.set_shader_parameter("nb_test_edge", false)
+	material.set_shader_parameter("nb_test_front", true)
+	material.set_shader_parameter("nb_test_ext", 0.0)
+	var shifted := await draw(viewport)
+	check(shifted.get_pixel(32,32).r < 0.001, "Live volume sampling retains the half-step displacement")
+	material.set_shader_parameter("nb_volume_entry_sample", true)
+	var at_entry := await draw(viewport)
+	check(absf(at_entry.get_pixel(32,32).r - 0.075) < 0.002, "An entry sample retains the full first segment")
+	material.set_shader_parameter("nb_volume_entry_sample", false)
+	var resumed := await draw(viewport)
+	check(resumed.get_pixel(32,32).r < 0.001, "Restoring live sampling restores the displacement")
 	viewport.free()
 	print("Volume sampling | checks %d | failures %d" % [checks, failures])
 	quit(1 if failures else 0)

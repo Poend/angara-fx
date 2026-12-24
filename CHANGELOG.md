@@ -2,6 +2,17 @@
 
 This file records user-visible changes to the Angara FX core. Planned work lives in the [roadmap](ROADMAP.md).
 
+## 0.2.116
+
+2026-12-24
+
+- Match the measured ray entry position of verified revision 33 volume captures. Live volumes keep the authored noise texture and jitter setting.
+- Preserve the D3D12 anisotropy limit for particle texture inputs and match fractional GPU mip selection on Vulkan. Older resources without the source sampler settings retain their previous filtering.
+- Keep the measured sampler correction for screen-aligned masked and opaque sprites in Forward+. Leave explicit levels, single-mip views and compositor sampling unchanged.
+- Compile static GPU curl frequencies with the source HLSL literal precision and divisor. Preserve live frequency inputs and the original authored values.
+- Respect the source system's initial owner velocity setting for VM inputs and distance-based spawning. A stationary first sample leaves position interpolation intact.
+- Initialize an unwritten static mesh UV reference to the Niagara parameter map's zero vector on CPU and GPU. Preserve coordinates from mesh sampling and the texture node's separate default for an unconnected UV pin.
+
 ## 0.2.115
 
 2026-12-24

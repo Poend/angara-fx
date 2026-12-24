@@ -26,16 +26,20 @@ func operation(key: String, label: String, inputs: Dictionary) -> Resource:
 		op.inputs.append(pin)
 	return op
 
-func sample_mip(filter: String, expected: Color) -> void:
+func sample_mip(filter: String, expected: Color, rhi: String = "", level: float = 0.25, limit: int = 0) -> void:
 	# Supply contrasting levels to distinguish nearest mip selection from a blend.
 	var data := PackedByteArray([255,0,0,255, 0,255,0,255, 255,0,0,255, 0,255,0,255, 0,0,255,255])
 	var texture := ImageTexture.create_from_image(Image.create_from_data(2,2,true,Image.FORMAT_RGBA8,data))
-	texture.set_meta("angara_fx_native_texture", {"srgb":false, "effective_sampler_filter":filter,
-		"descriptor_contract":{"filter":"tfdefault"}})
+	var metadata := {"srgb":false, "effective_sampler_filter":filter, "descriptor_contract":{"filter":"tfdefault"}}
+	if not rhi.is_empty():
+		metadata.rhi = rhi
+	if limit > 0:
+		metadata.source_max_anisotropy = limit
+	texture.set_meta("angara_fx_native_texture", metadata)
 	var effect: Resource = load("res://examples/embers/embers.tres").duplicate(true)
 	var ops: Array = effect.emitters[0].get_stage("ParticleUpdate").operations
 	ops.clear()
-	ops.append(operation("sample","SampleTexture",{"Texture":texture,"MipLevel":0.25,"UV":[0.375,0.25],
+	ops.append(operation("sample","SampleTexture",{"Texture":texture,"MipLevel":level,"UV":[0.375,0.25],
 		"ApplySampledRGBAtoParticleColor":true}))
 	var plan: Dictionary = Compiler.compile_effect(effect,{},{"prefer_gpu_simulation":true}).emitters[0]
 	var backend := NBNativeGPUBackend.new()
@@ -47,7 +51,7 @@ func sample_mip(filter: String, expected: Color) -> void:
 	var ok := backend.run(group, 1.0/60, 0.2, 1.0, true, Transform3D.IDENTITY, {})
 	var got: Color = group[0].color
 	check(ok and Vector3(got.r, got.g, got.b).distance_to(Vector3(expected.r, expected.g, expected.b)) < 0.005,
-		"%s sampler expected %s, got %s" % [filter, expected, got])
+		"%s %s limit %s level %s expected %s, got %s" % [rhi, filter, limit, level, expected, got])
 
 func mask_case(level: float, low: float, high: float, override_texture: bool, expected: bool) -> void:
 	var data := PackedByteArray([255,0,0,255, 255,0,0,255, 255,0,0,255, 255,0,0,255, 0,255,0,255])
@@ -165,6 +169,21 @@ func run() -> void:
 		"Resolve authored mip relative to current residency")
 	sample_mip("ETextureSamplerFilter::Point", Color.RED)
 	sample_mip("ETextureSamplerFilter::AnisotropicPoint", Color(0.75,0.25,0))
+	# D3D12 uses the anisotropic sampler for both filter names. Compare
+	# fractional levels to independent SampleLevel readbacks of two solid mips.
+	for limit in [2,4,8,16]:
+		var weight: float = {2:51.0/256, 4:38.0/256, 8:24.0/256, 16:24.0/256}[limit]
+		var color := Color(0.75,0.25,0).lerp(Color.BLUE, weight)
+		sample_mip("ETextureSamplerFilter::AnisotropicPoint", color, "D3D12", 0.3, limit)
+		sample_mip("AnisotropicLinear", color, "D3D12", 0.3, limit)
+	sample_mip("AnisotropicPoint", Color(0.75,0.25,0), "D3D12", 0.25, 8)
+	sample_mip("AnisotropicPoint", Color(0.375,0.125,0.5), "D3D12", 0.5, 8)
+	sample_mip("AnisotropicPoint", Color.BLUE, "D3D12", 0.75, 8)
+	sample_mip("AnisotropicPoint", Color(0.5625,0.1875,0.25), "D3D12", 0.25, 1)
+	sample_mip("AnisotropicPoint", Color(0.75,0.25,0), "D3D12", 0.3)
+	sample_mip("AnisotropicPoint", Color(0.75,0.25,0), "Vulkan", 0.3, 8)
+	sample_mip("Bilinear", Color(0.75,0.25,0), "D3D12", 0.25, 8)
+	sample_mip("Point", Color.RED, "D3D12", 0.25, 8)
 	sample_mip("ETextureSamplerFilter::Bilinear", Color(0.75,0.25,0))
 	sample_mip("ETextureSamplerFilter::Trilinear", Color(0.5625,0.1875,0.25))
 	print("Particle sampling | checks ",checks," | failures ",failures)

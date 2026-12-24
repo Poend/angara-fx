@@ -210,19 +210,36 @@ RID NBNativeVectorFieldGPU::create_texture(RenderingDevice *device, const Ref<Re
     data.append(bytes);
     return device->texture_create(format, view, data);
 }
-RID NBNativeVectorFieldGPU::create_sampler(RenderingDevice *device, const Vector3i &tiling, const String &filter) {
+RID NBNativeVectorFieldGPU::create_sampler(RenderingDevice *device, const Dictionary &field) {
     if (!device)
         return RID();
     Ref<RDSamplerState> state;
     state.instantiate();
-    // Niagara's explicit SampleLevel has no derivatives. AnisotropicPoint
-    // still uses linear texels and the nearest resident mip for this path.
+    const Vector3i tiling = field.get("tiling", Vector3i(1, 1, 1));
+    const String filter = field.get("sampler_filter", "");
     const String kind = filter.trim_prefix("ETextureSamplerFilter::").to_lower().replace("_", "");
     const bool point = kind == "point" || kind == "tfnearest";
-    const bool point_mip = point || kind == "bilinear" || kind == "tfbilinear" || kind == "anisotropicpoint";
+    // UE's D3D12 backend maps both anisotropic filters to the same sampler.
+    // A limit of one selects trilinear. Preserve the legacy mip selection
+    // when the source sampler state is unknown.
+    const int64_t limit = field.get("d3d12_max_anisotropy", 0);
+    const bool native = (kind == "anisotropicpoint" || kind == "anisotropiclinear") &&
+                        (limit == 1 || limit == 2 || limit == 4 || limit == 8 || limit == 16);
+    const bool point_mip = point || kind == "bilinear" || kind == "tfbilinear" || (kind == "anisotropicpoint" && !native);
     state->set_min_filter(point ? RenderingDevice::SAMPLER_FILTER_NEAREST : RenderingDevice::SAMPLER_FILTER_LINEAR);
     state->set_mag_filter(point ? RenderingDevice::SAMPLER_FILTER_NEAREST : RenderingDevice::SAMPLER_FILTER_LINEAR);
     state->set_mip_filter(point_mip ? RenderingDevice::SAMPLER_FILTER_NEAREST : RenderingDevice::SAMPLER_FILTER_LINEAR);
+    if (native && limit > 1) {
+        state->set_use_anisotropy(true);
+        state->set_anisotropy_max(double(limit));
+        // Measured with identical seven-level SampleLevel and textureLod
+        // ramps. Vulkan starts the fractional transition earlier, by these
+        // offsets in 1/256 mip units. Integral levels still sample exactly.
+        if (RenderingServer::get_singleton()->get_current_rendering_driver_name() == "vulkan") {
+            const int offset = limit == 2 ? 42 : limit == 4 ? 54 : 64;
+            state->set_lod_bias(-double(offset) / 256.0);
+        }
+    }
     state->set_max_lod(32.);
     state->set_repeat_u(tiling.x ? RenderingDevice::SAMPLER_REPEAT_MODE_REPEAT
                                  : RenderingDevice::SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE);
@@ -482,8 +499,7 @@ bool NBNativeGPUBackend::ensure_local() {
     for (int n = 0; n < fields.size(); ++n) {
         Dictionary field = fields[n];
         RID texture = NBNativeVectorFieldGPU::create_texture(device, field.get("resource", Variant())),
-            sampler = NBNativeVectorFieldGPU::create_sampler(device, field.get("tiling", Vector3i(1, 1, 1)),
-                                                            field.get("sampler_filter",""));
+            sampler = NBNativeVectorFieldGPU::create_sampler(device, field);
         field_textures.push_back(texture);
         field_samplers.push_back(sampler);
         if (!texture.is_valid() || !sampler.is_valid()) {

@@ -51,6 +51,35 @@ func assigned(gas: Resource) -> Dictionary:
 			result[op.module_name] = op.get_input("Value")
 	return result
 
+func check_capture_sampling(host: Node, renderer: Resource) -> void:
+	var profile := {
+		"producer":"NiagaraBridgeCapture.ExecutionProfile",
+		"schema_version":1, "capture_revision":33,
+		"requested_config":{"unit_pre_exposure":true}
+	}
+	var slot := {"volume_sampler_schema":1, "volume_targets":{"VolumeTex":{"variable":"Emitter.SimRT"}}}
+	var slots := {renderer.get_instance_id():slot}
+	var selected := {"verified":true, "profile":profile, "volume_renderer_overrides":slots}
+	for variant in ["stock", "persistent", "unverified", "other_producer", "future_revision", "other_slot", "no_target", "old_sampler"]:
+		var context: Dictionary = selected.duplicate(true)
+		var bound: Dictionary = context.volume_renderer_overrides[renderer.get_instance_id()]
+		match variant:
+			"persistent": context.profile.requested_config.unit_pre_exposure = false
+			"unverified": context.verified = false
+			"other_producer": context.profile.producer = "Other"
+			"future_revision": context.profile.capture_revision = 34
+			"other_slot": context.volume_renderer_overrides.clear()
+			"no_target": bound.volume_targets.clear()
+			"old_sampler": bound.erase("volume_sampler_schema")
+		host.set_meta("_nb_execution_profile", context)
+		var draw: Dictionary = NBNativeRendererGeometry.create_renderer(host, renderer, 0, {}, 0)
+		var material: ShaderMaterial = draw.materials[0]
+		var entry: bool = material.get_shader_parameter("nb_volume_entry_sample") == true
+		check(entry == (variant in ["stock", "persistent"]), "Volume sampling follows the verified runtime slot for " + variant)
+	host.remove_meta("_nb_execution_profile")
+	var live: Dictionary = NBNativeRendererGeometry.create_renderer(host, renderer, 0, {}, 0)
+	check(live.materials[0].get_shader_parameter("nb_volume_entry_sample") != true, "Capture sampling stays on the private draw material")
+
 func run() -> void:
 	var renderer := imported_volume()
 	check(renderer != null, "Fixture supplies a volume renderer")
@@ -79,6 +108,7 @@ func run() -> void:
 	var legacy_draw: Dictionary = NBNativeRendererGeometry.create_renderer(host, renderer, 0, {}, 0)
 	check(legacy_draw.materials[0].render_priority == 127, "UE composites after translucency when the optional project setting is off")
 	check("nb_volume_world_to_cache" in legacy_draw.materials[0].shader.code, "Light lookup retains the transform of the published cache")
+	check_capture_sampling(host, renderer)
 	var source := source_graph(renderer, false)
 	var density := Gas._gas(source, renderer, {})
 	check(density != null, "Density source translated")

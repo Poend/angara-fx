@@ -984,6 +984,7 @@ uniform vec4 nb_volume_voxels_step = vec4(0.0);
 uniform vec3 nb_volume_local_size_cm = vec3(0.0);
 uniform int nb_volume_max_steps = 256;
 uniform float nb_volume_step_cm = -1.0;
+uniform bool nb_volume_entry_sample = false;
 uniform float nb_volume_max_trace_cm = 30000.0;
 uniform int nb_volume_downsample = 2;
 uniform int nb_volume_upsample = 2;
@@ -1069,7 +1070,7 @@ void fragment() {
             step_m = candidate_cm / nb_cm_per_m;
             steps = max(int(ceil((far_t-near_t)/step_m)),1);
         }
-        float nb_jitter = nb_volume_jitter(nb_coord);
+        float nb_jitter = nb_volume_entry_sample ? 0.0 : nb_volume_jitter(nb_coord);
         vec3 grid_origin = vec3(-origin.z,origin.x,origin.y);
         vec3 grid_dir = vec3(-dir.z,dir.x,dir.y);
         vec3 tr = vec3(1.0);

@@ -3,6 +3,7 @@
 #include "effect_compiler.h"
 #include "compiler_frontend.h"
 #include "attribute_values.h"
+#include "authored_operation.h"
 #include "value_evaluator.h"
 #include <godot_cpp/classes/json.hpp>
 
@@ -160,6 +161,11 @@ String Builder::expression(const Variant &value, const String &type, const Strin
             return typed_read("0.0", "float", type);
         if (name == "Particles.SampleTexture.SampledColor")
             return unsupported("sampled color read without a bound SampleTexture output");
+        // MapSpawn initializes this float2 even when the mesh module is absent.
+        // A real writer was resolved through attribute_rows above. An unlinked
+        // texture UV pin still uses its own sampler default.
+        if (name == nbauthored::sampled_uv)
+            return typed_read("vec2(0.0)", "vec2", type);
         if (ring_frame && (name == "StackContext.ShapeLocation.ShapeTangent" || name == "Particles.ShapeLocation.ShapeTangent"))
             return typed_read("nb_ring_tangent", "vec3", type);
         if (ring_frame && (name == "StackContext.ShapeLocation.ShapeNormal" || name == "Particles.ShapeLocation.ShapeNormal"))

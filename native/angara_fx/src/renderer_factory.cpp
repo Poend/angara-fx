@@ -846,14 +846,25 @@ Dictionary NBNativeRendererGeometry::create_renderer(Node3D *host, const Ref<Res
     // Keep its graph and uniforms and integrate it on the exit faces of a unit box.
     if (kind == "VolumeRenderer" && materials.size() == 1) {
         Ref<ShaderMaterial> mat = materials[0];
+        bool entry_sample = false;
         if (mat.is_valid() && host) {
             const Dictionary profile = host->get_meta("_nb_execution_profile", Dictionary());
             if (bool(profile.get("verified", false))) {
                 const Dictionary slots = profile.get("volume_renderer_overrides", Dictionary());
                 const Dictionary receipt = slots.get(int64_t(renderer->get_instance_id()), Dictionary());
                 const Dictionary sites = receipt.get("volume_targets", Dictionary());
-                if (!sites.is_empty())
+                if (!sites.is_empty()) {
                     mat->set_meta("_nb_live_volume_sites", sites);
+                    // UE's capture commandlet can bind black in place of the
+                    // scalar noise texture (GetBlueNoiseGlobalParameters).
+                    // Revision 33 samples the segment entry even with jitter
+                    // enabled. Other hosts keep the authored sampling policy.
+                    const Dictionary capture = profile.get("profile", Dictionary());
+                    entry_sample = capture.get("producer", "") == Variant("NiagaraBridgeCapture.ExecutionProfile") &&
+                                   int64_t(capture.get("schema_version", 0)) == 1 &&
+                                   int64_t(capture.get("capture_revision", 0)) == 33 &&
+                                   int64_t(receipt.get("volume_sampler_schema", 0)) == 1;
+                }
             }
         }
         Ref<Shader> original = mat.is_valid() ? mat->get_shader() : Ref<Shader>();
@@ -992,6 +1003,7 @@ Dictionary NBNativeRendererGeometry::create_renderer(Node3D *host, const Ref<Res
             for (const Variant &key : selected_uniforms.keys())
                 mat->set_shader_parameter(String(key), selected_uniforms[key]);
             mat->set_meta("_nb_grid_box", true);
+            mat->set_shader_parameter("nb_volume_entry_sample", entry_sample);
             // UE composites its heterogeneous volume buffer as a separate
             // pass on either side of translucency, independently of draw rank.
             const int64_t composition = volume_sampling.get("composition", 1);

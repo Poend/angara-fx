@@ -1085,9 +1085,9 @@ Dictionary Context::texture(const Dictionary &n, const Dictionary &scope, const 
                                              : String();
             body.append("float " + bias + " = (all(equal(" + signature + ", vec2(1.859375, 2.4609375)))" +
                         spatial_check + ") ? -0.25 : 0.0;");
-            if (sprite_view) {
-                // Screen-aligned footprints already match. Use the projected
-                // sample UVs so rotated sprites and panners share one rule.
+            if (sprite_view && !spatial_sprite) {
+                // Only the compositor matches at axis-aligned footprints.
+                // Forward+ retains the measured mip shift there as well.
                 const String dx = scale + String("_dx"), dy = scale + String("_dy");
                 body.append("vec2 " + dx + " = abs(dFdx(" + raw_coord + "));");
                 body.append("vec2 " + dy + " = abs(dFdy(" + raw_coord + "));");

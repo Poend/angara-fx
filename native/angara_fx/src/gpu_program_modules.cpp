@@ -670,6 +670,8 @@ String Builder::module() {
             field["resource"] = tex;
             field["mip_parameter"] = level["name"];
             field["sampler_filter"] = metadata.get("effective_sampler_filter", contract.get("filter", ""));
+            if (metadata.get("rhi", Variant()) == Variant("D3D12") && metadata.has("source_max_anisotropy"))
+                field["d3d12_max_anisotropy"] = metadata["source_max_anisotropy"];
             field["tiling"] = Vector3i(String(contract.get("address_x","")) == "tawrap",
                                         String(contract.get("address_y","")) == "tawrap", 0);
             vector_fields.append(field);
