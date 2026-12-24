@@ -1,4 +1,5 @@
 #include "composite_renderer.h"
+#include "texture_residency.h"
 #include <godot_cpp/classes/image_texture.hpp>
 #include "player_runtime_state.h"
 #include "renderer_geometry.h"
@@ -568,25 +569,7 @@ void sync_instance_views(Node3D *host, const Dictionary &records) {
                         row.get("source_package_sha256", "") != info.get("package_sha256", Variant()) ||
                         int(row.get("resident_mips", 0)) + level != int(info.get("mip_count", -1)))
                         level = 0;
-                    if (level <= 0) {
-                        if (texture != original)
-                            mat->set_shader_parameter(name, original);
-                        continue;
-                    }
-                    if (level == int(texture->get_meta("_nb_view_level", 0)))
-                        continue;
-                    Ref<Image> image = original->get_image();
-                    if (image.is_null() || level > image->get_mipmap_count())
-                        continue;
-                    Ref<Image> tail = Image::create_from_data(std::max(1, image->get_width() >> level),
-                        std::max(1, image->get_height() >> level), level < image->get_mipmap_count(),
-                        image->get_format(), image->get_data().slice(image->get_mipmap_offset(level)));
-                    if (tail.is_null() || tail->is_empty())
-                        continue;
-                    Ref<ImageTexture> view = ImageTexture::create_from_image(tail);
-                    view->set_meta("_nb_view_source", original);
-                    view->set_meta("_nb_view_level", level);
-                    mat->set_shader_parameter(name, view);
+                    nbtexture::bind_view(mat, name, texture, original, level);
                 }
             }
         }

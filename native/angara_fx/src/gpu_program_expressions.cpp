@@ -28,7 +28,8 @@ String Builder::expression(const Variant &value, const String &type, const Strin
         return cat({zt.is_empty() ? String("float") : zt, "(0.0)"});
     };
     if (kind == "reference") {
-        if (name.begins_with("StackContext.") && attribute_rows.has(nbstate::particle_key(name)))
+        if (name.begins_with("StackContext.") && (attribute_rows.has(nbstate::particle_key(name)) ||
+                                                  module_outputs.has(nbstate::particle_key(name))))
             name = nbstate::particle_key(name);
         if (module_outputs.has(name))
             return typed_read(module_outputs[name], module_output_types[name], type);
@@ -106,13 +107,18 @@ String Builder::expression(const Variant &value, const String &type, const Strin
             if ((name == "System.Age" || name == "Engine.System.Age") &&
                 stage_name == "ParticleSpawn" && interpolated_spawn)
                 text = cat({"(", text, "-(params.data[0].y-p.birth_time))"});
-            const bool user_value = name.begins_with("User.") &&
+            // Niagara interpolates numeric emitter attributes (including
+            // emitter-script outputs) from their previous dispatch value just
+            // like user inputs. Lifecycle fields have separate clock history.
+            const bool emitter_input = name.begins_with("Emitter.") && user_parameters.has(name) &&
+                                       !fields.has(name.get_slice(".", 1));
+            const bool sampled_value = (name.begins_with("User.") || emitter_input) &&
                 (actual == "float" || actual == "vec2" || actual == "vec3" || actual == "vec4") &&
                 user_parameters.get(name, Variant()).get_type() != Variant::QUATERNION;
-            if ((user_value || name == "Emitter.Age" || name == "Emitter.LoopedAge" || name == "Emitter.NormalizedLoopAge") &&
+            if ((sampled_value || name == "Emitter.Age" || name == "Emitter.LoopedAge" || name == "Emitter.NormalizedLoopAge") &&
                 stage_name == "ParticleSpawn" && interpolated_spawn) {
-                const String previous_key = user_value ? String("_NB.Previous.") + name :
-                                                        String("_NB.PreviousEmitter") + name.get_slice(".", 1);
+                const String previous_key = sampled_value ? String("_NB.Previous.") + name :
+                                                           String("_NB.PreviousEmitter") + name.get_slice(".", 1);
                 int previous = -1;
                 for (int i = 0; i < parameters.size(); ++i)
                     if (nbcompiler::equal(Dictionary(parameters[i])["name"], previous_key))
@@ -121,12 +127,12 @@ String Builder::expression(const Variant &value, const String &type, const Strin
                     previous = parameters.size();
                     Dictionary parameter;
                     parameter["name"] = previous_key;
-                    parameter["type"] = user_value ? actual : String("float");
-                    if (user_value)
+                    parameter["type"] = sampled_value ? actual : String("float");
+                    if (sampled_value)
                         parameter["previous_user"] = name;
                     parameters.append(parameter);
                 }
-                const String channels = !user_value || actual == "float" ? ".x" :
+                const String channels = !sampled_value || actual == "float" ? ".x" :
                                         actual == "vec2" ? ".xy" : actual == "vec3" ? ".xyz" : "";
                 text = cat({"mix(params.data[", integer(8 + previous), "]", channels, ",", text,
                             ",params.data[0].x>0.0?(p.birth_time-params.data[0].y+params.data[0].x)/"
@@ -137,7 +143,7 @@ String Builder::expression(const Variant &value, const String &type, const Strin
         if (name == "Transient.PhysicsDeltaTime")
             return typed_read("dt", "float", type);
         if (name == "Particles.Previous.Position")
-            return typed_read("p.presolve_position", "vec3", type);
+            return typed_read("p.previous_position", "vec3", type);
         if (name == "Engine.InverseDeltaTime")
             return typed_read("(dt>0.0?1.0/dt:0.0)", "float", type);
         if (name == "Transient.PhysicsDrag")
@@ -154,8 +160,6 @@ String Builder::expression(const Variant &value, const String &type, const Strin
             return typed_read("0.0", "float", type);
         if (name == "Particles.SampleTexture.SampledColor")
             return unsupported("sampled color read without a bound SampleTexture output");
-        if (name == "Particles.CylinderLocation.CylinderNormal")
-            return typed_read("normalize(vec3(p.position.xy,0.0)+vec3(1e-5,0.0,0.0))", "vec3", type);
         if (ring_frame && (name == "StackContext.ShapeLocation.ShapeTangent" || name == "Particles.ShapeLocation.ShapeTangent"))
             return typed_read("nb_ring_tangent", "vec3", type);
         if (ring_frame && (name == "StackContext.ShapeLocation.ShapeNormal" || name == "Particles.ShapeLocation.ShapeNormal"))
@@ -179,9 +183,16 @@ String Builder::expression(const Variant &value, const String &type, const Strin
         if (name == "Output.SampleParticlesFromOtherEmitter.SampledColor")
             return typed_read("p.color", "vec4", type);
         if (name == "Particles.RotationalInertia" && !attribute_rows.has(name))
-            return typed_read("1.0", "float", type);
-        if (name == "Particles.RotationalVelocity" || name == "Transient.PhysicsRotationalForce")
+            return typed_read(mesh_torque ? "p.mass" : "1.0", "float", type);
+        if (name == "Transient.PhysicsRotationalForce")
+            return typed_read("p.angular_force", "vec3", type);
+        if (name == "Particles.RotationalVelocity") {
+            if (cache_slots.has("Particles.RotationalVelocity/Solver")) {
+                String index = integer(Dictionary(cache_slots["Particles.RotationalVelocity/Solver"])["index"]);
+                return typed_read(cat({"p.cache[", index, "].xyz"}), "vec3", type);
+            }
             return typed_read("vec3(0.0)", "vec3", type);
+        }
         if (name == "Engine.Time" || name == "Engine.System.Age" || name == "System.Age")
             return typed_read(stage_name == "ParticleSpawn" && interpolated_spawn ?
                               "p.birth_time" : "params.data[0].y", "float", type);
@@ -354,7 +365,9 @@ String Builder::expression(const Variant &value, const String &type, const Strin
         return cat({"((", expr("Float", arg("A", 1.0), "float", "a"), ")*float(",
                     expr("Integer", arg("B", 1), "int", "b"), "))"});
     }
-    if (name == "Lerp_Vector")
+    if (name == "Frac_Float")
+        return cat({"fract(", expr("Float", 0.0, "float", "float"), ")"});
+    if (name == "Lerp_Vector" || name == "LerpPosition")
         return cat({"mix(", expr("A", Array::make(0,0,0), "vec3", "a"), ",",
                     expr("B", Array::make(1,1,1), "vec3", "b"), ",",
                     expr("Alpha", 0.5, "float", "alpha"), ")"});

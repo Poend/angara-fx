@@ -34,7 +34,16 @@ func verify(mode: String) -> void:
 			"a":{"class":"MaterialExpressionConstant","authored_properties":{"R":1.0}}},
 		"outputs":{"MP_EmissiveColor":{"expression":"p","mask_enabled":true,"components":"rgb"},
 			"MP_Opacity":{"expression":"a"}}}
+	if mode == "arithmetic":
+		input.value.nodes.ratio = {"class":"MaterialExpressionDivide"}
+		input.value.nodes.complement = {"class":"MaterialExpressionSubtract",
+			"inputs":[{"name":"B", "expression":"ratio"}]}
+		input.value.nodes.p = {"class":"MaterialExpressionAdd",
+			"inputs":[{"name":"A", "expression":"complement"}]}
+		input.value.outputs.MP_EmissiveColor = {"expression":"p"}
 	renderer.properties.append(input)
+	if mode == "user":
+		renderer.bindings.append({"name":"RendererEnabled", "value":"User.Project"})
 	effect.emitters[0].renderers.assign([renderer])
 	effect.emit_changed()
 	var player := Player.new()
@@ -42,6 +51,7 @@ func verify(mode: String) -> void:
 	player.effect = effect
 	if mode == "user":
 		player.set_user_parameter("Tint", Vector4(0.25, 0.5, 0.75, 1.0), false)
+		player.set_user_parameter("Project", true, false)
 	root.add_child(player)
 	player.restart()
 	for i in range(4):
@@ -68,13 +78,83 @@ func verify(mode: String) -> void:
 			expected = Vector3(0.75,0.25,0.125)
 		if mode == "default":
 			expected = Vector3.ZERO
+		if mode == "arithmetic":
+			expected = Vector3.ONE * 1.5
 		var value: Vector3 = variants.values()[0].sample_trace.center.raw_emissive_linear
 		check(value.is_equal_approx(expected), "%s RGB %s expected %s" % [mode,value,expected])
 		check((pool[0].texture_emission != null) == (expected != Vector3.ZERO), mode + " emission texture")
+		if mode == "user":
+			check(pool[0].visible, "An enabled decal projects its live rows")
+			player.set_user_parameter("Project", false, false)
+			player._tick += 1
+			player._sync_renderers()
+			check(not pool[0].visible, "A disabled renderer clears a previously visible projector")
+			player.set_user_parameter("Project", true, false)
+			player._tick += 1
+			player._sync_renderers()
+			check(pool[0].visible, "Re-enabling a renderer restores the projector without a restart")
 	player.free()
 
+const Receiver = preload("res://addons/angara_fx/runtime/scene_receiver.gd")
+
+func projected_surface() -> void:
+	var receiver := Receiver.new()
+	receiver.mesh = PlaneMesh.new()
+	receiver.layers = 4
+	root.add_child(receiver)
+	var decal := Decal.new()
+	root.add_child(decal)
+	var source := ShaderMaterial.new()
+	source.shader = Shader.new()
+	source.shader.code = """
+shader_type spatial;
+uniform vec4 nb_decal_color;
+uniform float nb_decal_lifetime_opacity;
+uniform float simulation_time;
+uniform float test_scalar;
+void vertex() { }
+void fragment() { ALBEDO=vec3(UV, test_scalar); ALPHA=nb_decal_lifetime_opacity * nb_decal_color.r; }
+"""
+	source.set_shader_parameter("test_scalar", 0.25)
+	var program := {"shader_sha256":NBNativeMaterialPrograms.shader_code_sha256(source.shader),
+		"bindings":[{"parameter":"Strength", "uniform":"test_scalar"}]}
+	source.set_meta("angara_fx_material_program", program)
+	var recipe := {"blend_mode":"BLEND_Translucent", "outputs":{"MP_Opacity":{}, "MP_BaseColor":{}}}
+	var axes := Vector3(1, 1, -1)
+	var tint := Color(2, 1, 3, 0.35)
+	var pose := Transform3D(Basis(Vector3.UP, 0.5), Vector3(0.1, 0.2, 0.1))
+	var size := Vector3(1.0, 3.0, 2.0)
+	var first := Receiver.project(decal, source, recipe, pose, size, axes, tint, 0.8, 0.2, {"Strength":0.5}, 4)
+	check(first != null and first != source, "Direct decal shader belongs to this projector")
+	if first:
+		var surface := decal.get_child(0) as MeshInstance3D
+		check(surface.mesh == receiver.mesh and surface.layers == 4, "Projection tracks the selected receiver layer")
+		check(first.get_shader_parameter("test_scalar") == 0.5 and source.get_shader_parameter("test_scalar") == 0.25,
+			"Projector overrides stay local")
+		check(first.get_shader_parameter("nb_projector_axes") == axes, "Source axes survive projector transforms")
+		var inverse: Transform3D = first.get_shader_parameter("nb_world_to_projector")
+		check((inverse * (pose * (size * 0.5))).is_equal_approx(Vector3.ONE * 0.5), "Projection bounds use the oriented box")
+		decal.hide()
+		check(not surface.is_visible_in_tree(), "Returning a projector to its pool hides the receiver overlay")
+		decal.show()
+		receiver.position = Vector3(0.1, 0.1, 0.1)
+		var next := Receiver.project(decal, source, recipe, pose, size, axes, tint, 0.2, 0.5, {}, 4)
+		check(first == next and decal.get_child_count() == 1, "The same projector reuses the shader and overlay")
+		check(next.get_shader_parameter("test_scalar") == 0.25, "Removed bindings revert to source values")
+		check(surface.global_transform == receiver.global_transform, "Moving geometry updates the projection surface")
+		check(Receiver.project(decal, source, recipe, pose, size, axes, tint, 1.0, 0.0, {}, 1) == null and not surface.visible,
+			"Unmatched receiver layers use the stock decal")
+		check(Receiver.project(decal, source, recipe, pose, Vector3.ZERO, axes, tint, 1.0, 0.0, {}, 4) == null,
+			"Singular boxes cannot leave a stale projection")
+		source.shader.code += "\n// Edited in place"
+		check(Receiver.project(decal, source, recipe, pose, size, axes, tint, 1.0, 0.0, {}, 4) == null,
+			"An edited source cannot reuse the previous sealed projection")
+	decal.free()
+	receiver.free()
+
 func run() -> void:
-	for mode: String in ["default", "alias", "resolved", "user", "cached"]:
+	projected_surface()
+	for mode: String in ["default", "alias", "resolved", "user", "cached", "arithmetic"]:
 		verify(mode)
 	print("Decal binding checks %d/%d" % [checks - failures, checks])
 	quit(1 if failures else 0)

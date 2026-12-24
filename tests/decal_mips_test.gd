@@ -41,6 +41,12 @@ func sample(player: Node, row: Dictionary, expected: Color, label: String) -> vo
 		check(value.is_equal_approx(expected), "%s sample %s expected %s" % [label,value,expected])
 
 func run() -> void:
+	run_view(false)
+	run_view(true)
+	print("Decal streaming and addressing checks %d/%d" % [checks - failures, checks])
+	quit(1 if failures else 0)
+
+func run_view(mirrored: bool) -> void:
 	var effect: Resource = ResourceLoader.load("res://examples/embers/embers.tres", "", ResourceLoader.CACHE_MODE_IGNORE_DEEP).duplicate(true)
 	var renderer := Renderer.new()
 	renderer.renderer_type = "DecalRenderer"
@@ -52,6 +58,17 @@ func run() -> void:
 		"nodes":{"t":{"class":"MaterialExpressionTextureSample", "effective_texture_path":TEX},
 			"a":{"class":"MaterialExpressionConstant", "authored_properties":{"R":1.0}}},
 		"outputs":{"MP_EmissiveColor":{"expression":"t"}, "MP_Opacity":{"expression":"a"}}}
+	if mirrored:
+		var image := Image.create(2, 2, false, Image.FORMAT_RGBA8)
+		image.fill(Color.RED)
+		image.set_pixel(0, 1, Color.GREEN)
+		var mirror := ImageTexture.create_from_image(image)
+		mirror.set_meta("angara_fx_native_texture", {"source_path":TEX,
+			"descriptor_contract":{"address_x":"tamirror", "address_y":"tamirror", "srgb":false}})
+		input.value.textures[TEX] = mirror
+		input.value.nodes.uv = {"class":"MaterialExpressionConstant2Vector", "authored_properties":{"R":-0.25, "G":1.25}}
+		input.value.nodes.t.inputs = [{"name":"Coordinates", "expression":"uv"}]
+		input.value.graph_sha256 = "mirrored-sampler"
 	renderer.properties.append(input)
 	effect.emitters[0].renderers.assign([renderer])
 	effect.emit_changed()
@@ -64,6 +81,10 @@ func run() -> void:
 		player.advance(1.0 / 60.0)
 	var record := {"texture_path":TEX, "source_package_sha256":SOURCE_HASH, "resource_state_valid":true, "verified":true,
 		"asset_mips":6, "first_resident_asset_mip":3, "resident_mips":3, "first_view_size_x":4, "first_view_size_y":4}
+	if mirrored:
+		sample(player, {}, Color.GREEN, "Imported mirrored addressing on both axes")
+		player.free()
+		return
 	sample(player, {}, Color.RED, "Full imported image")
 	sample(player, record, Color.GREEN, "Resident offset from first imported level")
 	sample(player, record.merged({"first_resident_asset_mip":4, "resident_mips":2, "first_view_size_x":2, "first_view_size_y":2}, true), Color.BLUE, "Second streaming view")
@@ -74,5 +95,3 @@ func run() -> void:
 	sample(player, record, Color.GREEN, "Cached resident image")
 	sample(player, {}, Color.RED, "Restored top level")
 	player.free()
-	print("Decal streaming checks %d/%d" % [checks - failures, checks])
-	quit(1 if failures else 0)

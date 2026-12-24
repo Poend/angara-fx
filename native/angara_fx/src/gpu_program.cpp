@@ -72,7 +72,10 @@ Dictionary Builder::build(const Dictionary &plan, const Dictionary &p) {
     Array spawn_ops = all_stages.get("ParticleSpawn", Array());
     for (int i = 0; i < spawn_ops.size(); ++i) {
         Ref<Resource> op = spawn_ops[i];
-        if (op.is_null() || !bool(op->get("enabled")) || String(op->get("module_name")) != "V2/InitializeParticle")
+        if (op.is_null() || !bool(op->get("enabled")))
+            continue;
+        const String initializer = op->get("module_name");
+        if (initializer != "V2/InitializeParticle" && initializer != "InitializeRibbon@1.0")
             continue;
         operation = op;
         auto reserve = [&](const String &name, const String &type) {
@@ -85,6 +88,11 @@ Dictionary Builder::build(const Dictionary &plan, const Dictionary &p) {
             entry["slot"] = rows.size();
             rows.append(entry);
         };
+        if (initializer == "InitializeRibbon@1.0") {
+            reserve("Particles.RibbonWidth", "float");
+            reserve("Particles.RibbonTwist", "float");
+            continue;
+        }
         if (mode("RibbonWidthMode", "Unset") == "DirectSet")
             reserve("Particles.RibbonWidth", "float");
         if (nbcompiler::named(mode("RibbonFacingMode", "Unset"), {"Custom", "DirectSet"}))
@@ -105,6 +113,13 @@ Dictionary Builder::build(const Dictionary &plan, const Dictionary &p) {
             continue;
         String mn = op->get("module_name");
         if (mn == "SpawnParticlesFromOtherEmitter" || mn == "SpawnParticlesFromOtherEmitter@1.0") {
+            // SpawnOutputInfo and NumParticlesInOtherEmitter are scoped to
+            // the function alias. The particle reader DI is bound separately.
+            const String alias = op->get("alias_name");
+            const bool canonical = alias.is_empty() || alias == "SpawnParticlesFromOtherEmitter";
+            has_default_reader_spawn_info |= canonical;
+            if (!canonical && !default_reader_emitter.is_empty())
+                continue;
             Variant rr = op->call("get_input", "AttributeReader", Variant());
             if (rr.get_type() == Variant::STRING && String(rr).begins_with("{"))
                 rr = JSON::parse_string(String(rr));
@@ -117,7 +132,7 @@ Dictionary Builder::build(const Dictionary &plan, const Dictionary &p) {
             } else if (rr.get_type() == Variant::STRING) {
                 default_reader_emitter = rr;
             }
-            if (!default_reader_emitter.is_empty())
+            if (canonical && !default_reader_emitter.is_empty())
                 break;
         }
     }
@@ -214,6 +229,7 @@ String Builder::stage(const Array &operations) {
     curl_pending = gravity_after_curl = false;
     bool uses_curl = false;
     ring_frame = false;
+    mesh_torque = false;
     bool needs_ring_frame = false;
     module_outputs.clear();
     module_output_types.clear();
@@ -222,6 +238,11 @@ String Builder::stage(const Array &operations) {
         if (!bool(op->get("enabled")))
             continue;
         Dictionary names = NBNativeCompilerAttributes::module_outputs(op, contracts["module_schemas"]);
+        Dictionary reader = reader_modules.get(op->get("stable_id"), Dictionary());
+        Dictionary writes = reader.get("outputs", Dictionary());
+        Array fields = writes.keys();
+        for (int n = 0; n < fields.size(); ++n)
+            names["Particles." + String(fields[n])] = writes[fields[n]];
         Array keys = names.keys();
         for (int n = 0; n < keys.size(); ++n) {
             if (module_outputs.has(keys[n]))

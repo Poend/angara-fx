@@ -75,7 +75,7 @@ target_sources(angara_fx_native PRIVATE src/texture_builder.cpp src/texture_payl
 
 target_sources(angara_fx_native PRIVATE src/t3d_parser.cpp src/material_graph_loader.cpp)
 
-target_sources(angara_fx_native PRIVATE src/material_values.cpp src/custom_arithmetic.cpp src/material_nodes.cpp src/material_math.cpp src/material_scene_nodes.cpp src/material_support.cpp src/material_textures.cpp src/material_compile.cpp src/material_custom_shader.cpp)
+target_sources(angara_fx_native PRIVATE src/material_values.cpp src/custom_arithmetic.cpp src/material_nodes.cpp src/material_math.cpp src/material_scene_nodes.cpp src/material_noise.cpp src/material_support.cpp src/material_textures.cpp src/material_compile.cpp src/material_custom_shader.cpp)
 target_sources(angara_fx_native PRIVATE src/vm_volume_controls.cpp)
 
 target_sources(angara_fx_native PRIVATE src/material_programs.cpp src/material_authoring.cpp src/raster_material_program.cpp src/material_composer.cpp src/material_derived.cpp)

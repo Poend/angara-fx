@@ -198,9 +198,16 @@ Dictionary decal_deferred_variant(Dictionary renderer, const Ref<Texture2D> &alb
                                   const Vector3 &camera_world_pos = Vector3(),
                                   const Vector3 &camera_forward = Vector3(0, 0, -1)) {
     if (String(recipe.get("type", "")) == "deferred_decal_graph") {
+        // Niagara sets the proxy's one-second fade-out from the particle
+        // binding. FDeferredDecalProxy retains its default fade-in from
+        // world time zero. DecalRenderingShared bypasses both at time zero.
+        // Compute this before selecting a cached variant, even without a Time node.
+        if (cg_graph.uses_fade && recipe.has("projector_contract"))
+            fade = time == 0.0 ? 1.0 : std::clamp(std::min(time, fade), 0.0, 1.0);
         constexpr int max_variants = 96;
+        constexpr int cache_texels = max_variants * 192 * 192;
         const int texture_size = std::clamp(
-            recipe.has("texture_size") ? int(recipe["texture_size"]) : target_texture_size, 32, 192);
+            recipe.has("texture_size") ? int(recipe["texture_size"]) : target_texture_size, 32, 512);
 
         const bool surface_dependent = cg_graph.uses_receiver_surface;
         const bool has_explicit_plane = receiver_plane.has("origin") && receiver_plane.has("normal");
@@ -430,8 +437,7 @@ Dictionary decal_deferred_variant(Dictionary renderer, const Ref<Texture2D> &alb
                     if (!eval.set_receiver_fragment(world_pt, world_n, projector_world_godot, projector_size_godot, depth_cm))
                         continue;
                 } else {
-                    eval.u = cg_graph.flip_u ? (1.0f - u_cur) : u_cur;
-                    eval.v = cg_graph.flip_v ? (1.0f - v_cur) : v_cur;
+                    eval.set_projected_uv(u_cur, v_cur);
                     eval.has_receiver_sample = false;
                 }
                 ++eval.cur_stamp;
@@ -574,8 +580,17 @@ Dictionary decal_deferred_variant(Dictionary renderer, const Ref<Texture2D> &alb
         result["sample_trace"] = sample_trace;
         {
             Dictionary variants = renderer["decal_v2_variants"];
-            if (variants.size() >= max_variants)
-                variants.erase(variants.keys()[0]);
+            // Keep the same total texel budget when a close view needs
+            // a larger projection. Cached sizes may differ as the camera moves.
+            const Array keys = variants.keys();
+            int remaining = cache_texels - texture_size * texture_size;
+            for (int i = keys.size() - 1; i >= 0; --i) {
+                const int side = Dictionary(variants[keys[i]]).get("bake_size", 192);
+                remaining -= side * side;
+                if (remaining < 0 || i <= keys.size() - max_variants)
+                    variants.erase(keys[i]);
+            }
+            result["bake_size"] = texture_size;
             variants[key] = result;
         }
         return result;
@@ -1706,11 +1721,61 @@ void NBNativeRendererGeometry::synchronize_player(Node3D *host, const Ref<Script
                                                          space.xform(NBNativeValues::unreal_to_godot(position)));
                             const Vector3 proj_sz(std::max(0.01f, size.x), std::max(0.01f, size.y), std::max(0.01f, size.z));
                             int target_res = 96;
-                            if (camera) {
-                                const float dist = std::max(0.1f, camera->get_global_position().distance_to(proj_world.origin));
+                            if (camera && camera->get_viewport()) {
                                 const float span = std::max(proj_sz.x, proj_sz.z);
-                                const float angular = span / dist;
-                                target_res = angular > 0.75f ? 192 : (angular > 0.25f ? 128 : 64);
+                                const Transform3D view = camera->get_camera_transform();
+                                const float depth = camera->get_projection() == Camera3D::PROJECTION_ORTHOGONAL
+                                                        ? 1.f
+                                                        : std::max(0.1f, (view.origin - proj_world.origin).dot(view.basis.get_column(2)));
+                                const Projection clip = camera->get_camera_projection();
+                                const Vector2 pixels = camera->get_viewport()->get_visible_rect().size;
+                                const float focal = 0.5f * std::max(std::abs(clip.columns[0].x) * pixels.x,
+                                                                     std::abs(clip.columns[1].y) * pixels.y);
+                                const float projected = span * focal / depth;
+                                target_res = 64;
+                                while (target_res < 512 && float(target_res) < projected)
+                                    target_res *= 2;
+                            }
+                            if (recipe.has("projector_contract") && decal_graph.needs_fragment_projection(target_res) &&
+                                normal.is_null() && orm.is_null() && host->has_method("_project_receiver_material")) {
+                                const Vector3 axes(decal_graph.swap_uv ? 1.0f : 0.0f,
+                                                   decal_graph.flip_u ? -1.0f : 1.0f, decal_graph.flip_v ? -1.0f : 1.0f);
+                                const int64_t mask_bits = int64_t(source->call("get_input", "CullMask", 0xfffff)) &
+                                                          ~int64_t(1u << 19);
+                                const double opacity = mat_time == 0.0 ? 1.0 : std::clamp(std::min(double(mat_time), fade), 0.0, 1.0);
+                                Ref<ShaderMaterial> surface = host->call("_project_receiver_material", decal,
+                                    source->get("material"), recipe, proj_world, proj_sz, axes, color, opacity,
+                                    mat_time, live_decal_params, mask_bits);
+                                if (surface.is_valid()) {
+                                    const Dictionary residency = host->get_meta("_nb_verified_residency", Dictionary());
+                                    const TypedArray<Dictionary> params = surface->get_shader()->get_shader_uniform_list();
+                                    for (int j = 0; j < params.size(); ++j) {
+                                        const Dictionary param = params[j];
+                                        if (int64_t(param.get("type", 0)) != Variant::OBJECT)
+                                            continue;
+                                        const StringName name = param["name"];
+                                        const Ref<Texture2D> texture = surface->get_shader_parameter(name);
+                                        if (texture.is_null())
+                                            continue;
+                                        const Ref<Texture2D> original = texture->get_meta("_nb_view_source", texture);
+                                        const Dictionary info = original->get_meta("angara_fx_native_texture", Dictionary());
+                                        nbtexture::bind_view(surface, name, texture, original,
+                                            nbtexture::resident_level(original, info, residency));
+                                    }
+                                    decal->set_global_transform(proj_world);
+                                    decal->set("size", proj_sz);
+                                    decal->set("texture_emission", Variant());
+                                    decal->set("cull_mask", int64_t(0));
+                                    decal->show();
+                                    continue;
+                                }
+                            }
+                            if (decal->has_meta("_nb_surface_projection")) {
+                                const Dictionary state = decal->get_meta("_nb_surface_projection");
+                                const Array overlays = state.get("overlays", Array());
+                                for (int j = 0; j < overlays.size(); ++j)
+                                    if (auto *node = Object::cast_to<Node3D>(overlays[j].get_validated_object()))
+                                        node->hide();
                             }
                             Dictionary recv_plane;
                             PhysicsDirectSpaceState3D *phys_space = nullptr;
@@ -1733,7 +1798,7 @@ void NBNativeRendererGeometry::synchronize_player(Node3D *host, const Ref<Script
                                 has_cam ? -camera->get_global_transform().basis.get_column(2).normalized()
                                         : Vector3(0, 0, -1);
                             Dictionary baked = decal_deferred_variant(renderer, albedo, emission_tex, mask, noise,
-                                                                      recipe, decal_graph, color, fade, sim_time,
+                                                                      recipe, decal_graph, color, fade, mat_time,
                                                                       position, ue_size, live_decal_params,
                                                                       proj_world, proj_sz, target_res, recv_plane,
                                                                       phys_space, phys_mask, has_cam, cam_pos, cam_fwd);

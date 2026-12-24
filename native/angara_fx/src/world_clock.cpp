@@ -1,4 +1,5 @@
 #include "world_clock.h"
+#include "player_runtime_state.h"
 #include <cstdlib>
 #include <godot_cpp/classes/scene_tree.hpp>
 #include <godot_cpp/classes/window.hpp>
@@ -44,6 +45,11 @@ Dictionary NBNativeWorldClock::snapshot() const {
     return result;
 }
 void NBNativeWorldClock::read_times(Node *host, float &out_time, float &out_real_time) {
+    const auto *state = host ? NBPlayerStateStore::find(host) : nullptr;
+    if (state && state->manual_step_time >= 0.0) {
+        out_time = out_real_time = float(state->manual_step_time);
+        return;
+    }
     if (!host || !host->is_inside_tree()) {
         out_time = 0.f;
         out_real_time = 0.f;
@@ -60,29 +66,17 @@ void NBNativeWorldClock::read_times(Node *host, float &out_time, float &out_real
     }
     auto *clock = memnew(NBNativeWorldClock);
     clock->set_name("NiagaraBridgeWorldClock");
+    // A player's first request may occur during the root's child-ready traversal.
     root->call_deferred("add_child", clock);
     root->set_meta(key, clock);
     clock->read_snapshot(out_time, out_real_time);
 }
 Dictionary NBNativeWorldClock::values(Node *host) {
-    if (!host || !host->is_inside_tree()) {
-        Dictionary fallback;
-        fallback["Engine.Time"] = float(0.0);
-        fallback["Engine.RealTime"] = float(0.0);
-        return fallback;
-    }
-    Window *root = host->get_tree()->get_root();
-    const StringName key("_angara_fx_world_clock");
-    if (root->has_meta(key)) {
-        auto *clock = Object::cast_to<NBNativeWorldClock>(root->get_meta(key));
-        if (clock)
-            return clock->snapshot();
-    }
-    auto *clock = memnew(NBNativeWorldClock);
-    clock->set_name("NiagaraBridgeWorldClock");
-    // A player's first request may occur during the root's child-ready traversal.
-    root->call_deferred("add_child", clock);
-    root->set_meta(key, clock);
-    return clock->snapshot();
+    float gt, rt;
+    read_times(host, gt, rt);
+    Dictionary result;
+    result["Engine.Time"] = gt;
+    result["Engine.RealTime"] = rt;
+    return result;
 }
 } // namespace godot

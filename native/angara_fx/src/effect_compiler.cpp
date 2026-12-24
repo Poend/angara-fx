@@ -83,6 +83,26 @@ Variant NBNativeEffectCompiler::invoke(const String &method, const Array &a, con
 } // namespace godot
 
 namespace godot::nbcompiler {
+// The enum-based Dynamic Material Parameters module emits an empty function
+// when all four modes are Off. Explicitly require every selector. A missing
+// first selector defaults to Float in Niagara and cannot be elided.
+static bool inactive_material_parameters(const Ref<Resource> &op) {
+    if (op->get("module_name") != Variant("DynamicMaterialParameters") ||
+        Array(op->get("inputs")).size() != 4)
+        return false;
+    for (int i = 0; i < 4; ++i) {
+        const Variant value = op->call("get_input", String("WriteParameterIndex") + String::num_int64(i));
+        if (value.get_type() == Variant::BOOL && !bool(value))
+            continue;
+        if (value.get_type() != Variant::DICTIONARY)
+            return false;
+        const Dictionary mode = value;
+        if (mode.get("kind", "") != Variant("reference") || mode.get("name", "") != Variant("Off"))
+            return false;
+    }
+    return true;
+}
+
 Dictionary Compiler::compile(const Ref<Resource> &effect, Dictionary p, Dictionary options) const {
     options = options.duplicate();
     const int64_t inc_start = int64_t(options.get("incremental_start", 0));
@@ -535,6 +555,15 @@ Dictionary Compiler::compile(const Ref<Resource> &effect, Dictionary p, Dictiona
             scoped[row["name"]] = NBNativeAttributeValues::zero(row["type"]);
         }
         Dictionary outputs = layout["outputs"];
+        // Niagara may trim particle map writes after a stage's last local read.
+        // Keep these typed temporaries available to subsequent modules.
+        Array readers = gpu_readers.values();
+        for (int n = 0; n < readers.size(); ++n) {
+            Dictionary writes = Dictionary(readers[n]).get("outputs", Dictionary());
+            Array fields = writes.keys();
+            for (int j = 0; j < fields.size(); ++j)
+                outputs["Particles." + String(fields[j])] = writes[fields[j]];
+        }
         keys = outputs.keys();
         for (int i = 0; i < keys.size(); ++i)
             scoped[keys[i]] = NBNativeAttributeValues::zero(outputs[keys[i]]);
@@ -612,8 +641,13 @@ Dictionary Compiler::compile(const Ref<Resource> &effect, Dictionary p, Dictiona
                 stage_values = scoped.duplicate();
                 stage_values.merge(source_defaults[stage_name], true);
             }
-            Array ops = stage->get("operations");
-            plan_stages[stage_name] = ops.duplicate(false);
+            Array ops = Array(stage->get("operations")).duplicate(false);
+            if (stage_name == "ParticleSpawn" || stage_name == "ParticleUpdate") {
+                for (int i = ops.size() - 1; i >= 0; --i)
+                    if (inactive_material_parameters(ops[i]))
+                        ops.remove_at(i);
+            }
+            plan_stages[stage_name] = ops;
             if (stage_name.begins_with("SimulationStage:")) continue;
             for (int o = 0; o < ops.size(); ++o) {
                 Ref<Resource> op = ops[o];

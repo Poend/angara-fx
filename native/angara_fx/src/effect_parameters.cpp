@@ -946,7 +946,8 @@ void NBNativeEffectController::schedule_source(Node *player, Dictionary emitter,
         Dictionary sp = se.get("plan", Dictionary());
         Ref<Resource> ss = sp.get("source", Variant());
         if (ss.is_valid())
-            sibling_counts[String(ss->get("display_name"))] = se.has("_reader_estimate")
+            sibling_counts[String(ss->get("display_name"))] = se.has("_reader_spawn_count")
+                ? int64_t(se["_reader_spawn_count"]) : se.has("_reader_estimate")
                 ? int64_t(se["_reader_estimate"]) : NBNativeParticleView::particle_count(se);
     }
     emitter["_sibling_emitter_counts"] = sibling_counts;

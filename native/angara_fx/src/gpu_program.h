@@ -26,6 +26,7 @@ class Builder {
     Ref<Resource> operation;
     String stage_name;
     bool curl_pending = false, gravity_after_curl = false;
+    bool mesh_torque = false;
     bool interpolated_spawn = false;
     bool emitter_deterministic = false, subimage_blend = false;
     int64_t emitter_seed = 0, cache_limit = 16, stride = 48;
@@ -37,6 +38,7 @@ class Builder {
     Dictionary scene_collision;
     Array reader_columns;
     String default_reader_emitter;
+    bool has_default_reader_spawn_info = false;
     int initial_velocity_slot = -1;
     bool ring_frame = false, mesh_basis = false;
     String assignment();

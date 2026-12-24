@@ -42,9 +42,7 @@ Array mesh_interfaces(const Ref<Resource> &emitter, const Array &original) {
             Array operations = stage->get("operations");
             for (int m = 0; m < operations.size(); ++m) {
                 Ref<Resource> op = operations[m];
-                String op_alias = op->get("alias_name");
-                if (op_alias.is_empty())
-                    op_alias = String(op->get("module_name")).get_file();
+                const String op_alias = nbsource::source_alias(op);
                 if (!bool(op->get("enabled")) || alias.is_empty() || op_alias != alias)
                     continue;
                 Array inputs = op->get("inputs");

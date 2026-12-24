@@ -10,7 +10,22 @@ Dictionary Context::node_map(const Array &nodes) {
 }
 Dictionary Context::root_pin(const String &name, const Dictionary &fallback, const Dictionary &scope) {
     Dictionary outputs = property("outputs");
-    return outputs.has(name) ? pin(outputs[name], scope, fallback) : fallback;
+    if (!outputs.has(name))
+        return fallback;
+    const Dictionary input = outputs[name];
+    // FMaterialInput::CompileWithDefault tests the inline constant before
+    // the expression. The editor retains wires when that switch is set.
+    // Match MaterialTranslatorUtils::IsValidPropertyForInlineConst.
+    if (bool(input.get("use_constant", false))) {
+        if (name != "WorldPositionOffset" && name != "Anisotropy" &&
+            name != "PixelDepthOffset" && name != "Displacement") {
+            const Variant value = input.get("constant", Variant());
+            return value.get_type() == Variant::NIL ? fallback : constant(value);
+        }
+        if (text(input, "source").is_empty())
+            return fallback;
+    }
+    return pin(input, scope, fallback);
 }
 Dictionary Context::pin(const Dictionary &value, const Dictionary &scope, const Dictionary &fallback) {
     String id = text(value, "source");

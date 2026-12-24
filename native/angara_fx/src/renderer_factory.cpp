@@ -52,6 +52,39 @@ void bind_opaque_depth(const Ref<ShaderMaterial> &material) {
     material->set_meta("angara_fx_material_program", program);
 }
 
+// Opaque and masked sprites bypass the compositor. Rebuild their sealed
+// spatial material with the same source sampler checks as the native pass.
+void bind_sprite_view(const Ref<ShaderMaterial> &material) {
+    if (material.is_null() || !material->has_meta("angara_fx_material_program"))
+        return;
+    Ref<Shader> source = material->get_shader();
+    if (source.is_null() || !source->get_code().contains("filter_linear_mipmap_anisotropic"))
+        return;
+    Dictionary program = material->get_meta("angara_fx_material_program");
+    Ref<Resource> graph = program.get("graph", Variant());
+    if (graph.is_null() || program.get("shader_sha256", Variant()) != Variant(NBNativeMaterialPrograms::shader_code_sha256(source)))
+        return;
+    const String blend = Dictionary(graph->get("material_properties")).get("BlendMode", "BLEND_Opaque");
+    if (blend != "BLEND_Masked" && blend != "BLEND_Opaque")
+        return;
+    Dictionary opts;
+    opts["embedded"] = true;
+    opts["spatial_sprite"] = true;
+    opts["values"] = NBNativeMaterialPrograms::current_values(material);
+    opts["native_texture_formats"] = program.get("native_texture_formats", Dictionary());
+    const Dictionary rebuilt = NBNativeMaterialCompiler::compile(graph, Dictionary(), opts, Dictionary());
+    const String code = rebuilt.get("shader_code", "");
+    if (!code.contains("nb_view_bias_") || !Array(rebuilt.get("diagnostics", Array())).is_empty())
+        return;
+    Ref<Shader> revised;
+    revised.instantiate();
+    revised->set_code(code);
+    material->set_shader(revised);
+    program = program.duplicate();
+    program["shader_sha256"] = code.sha256_text();
+    material->set_meta("angara_fx_material_program", program);
+}
+
 // NiagaraMeshVertexFactory.ush uses ParticleToWorldNoScale for the whole
 // tangent frame. The compositor already does this in particle_rotation().
 // Specialize the sealed spatial material clone here, where the renderer kind
@@ -145,6 +178,7 @@ void bind_mesh_frame(Node3D *host, const Ref<ShaderMaterial> &material) {
     // UE's tangent Y is the negative of the imported Godot binormal.
     // BumpOffset already handles the sign on its own view-space projection.
     String updated = code.replace("+ nb_view_binormal * (", "- nb_view_binormal * (")
+                         .replace("(nb_nol * (1.0 - METALLIC) / PI)", "(nb_nol / PI)")
                          .replace("MODEL_NORMAL_MATRIX * NORMAL", "nb_mesh_rotation * NORMAL")
                          .replace("MODELVIEW_NORMAL_MATRIX * NORMAL", "nb_mesh_view_rotation * NORMAL")
                          .replace("(MODELVIEW_MATRIX * vec4(TANGENT,0.0)).xyz", "nb_mesh_view_rotation * TANGENT")
@@ -162,6 +196,18 @@ void bind_mesh_frame(Node3D *host, const Ref<ShaderMaterial> &material) {
     if (code.contains("cull_disabled"))
         updated = updated.replace("NORMAL = normalize(nb_view_tangent *",
                                   "NORMAL = (FRONT_FACING ? 1.0 : -1.0) * normalize(nb_view_tangent *");
+    // NiagaraMeshVertexFactory strips scale from every particle basis axis
+    // before transforming TangentZ, including when the Normal input is open.
+    // Pass the same basis to direct lighting as to vertex normal expressions.
+    const bool implicit_normal = updated.contains("void light() {") && updated.contains("dot(NORMAL, LIGHT)") &&
+                                 !updated.contains("NORMAL = ") && !updated.contains("NORMAL_MAP = ") &&
+                                 !updated.contains("varying vec3 nb_mesh_lighting_normal;");
+    if (implicit_normal) {
+        const String sign = code.contains("cull_disabled") ? "(FRONT_FACING ? 1.0 : -1.0) * " : "";
+        updated = updated.replace(start, String("varying vec3 nb_mesh_lighting_normal;\n") + start)
+                      .replace("void fragment() {", String("void fragment() {\n    NORMAL = ") + sign +
+                                                        String("normalize(nb_mesh_lighting_normal);"));
+    }
     // Only sealed lit materials with a connected pixel normal use the camera
     // pass. AO belongs on base-pass emission, before direct lighting.
     const bool screen_ao = updated.contains("vec3 nb_pixel_world_normal =") &&
@@ -202,7 +248,9 @@ vec4 nb_split_normal_sample(sampler2D src, vec2 coords, float limit) {
         vec3 basis_axis = nb_mesh_rotation[axis];
         nb_mesh_rotation[axis] = basis_axis * inversesqrt(max(dot(basis_axis, basis_axis), 1e-30));
     }
-    mat3 nb_mesh_view_rotation = mat3(VIEW_MATRIX) * nb_mesh_rotation;)NB"));
+    mat3 nb_mesh_view_rotation = mat3(VIEW_MATRIX) * nb_mesh_rotation;)NB") +
+                        (implicit_normal ? String("\n    nb_mesh_lighting_normal = nb_mesh_view_rotation * NORMAL;")
+                                         : String()));
     Ref<Shader> shader;
     shader.instantiate();
     shader->set_code(updated);
@@ -640,6 +688,23 @@ Dictionary permutation_options(const Dictionary &program, const Dictionary &valu
     return opts;
 }
 } // namespace
+Dictionary NBNativeMaterialCompiler::compile_fluid_surface(const Ref<ShaderMaterial> &material) {
+    if (material.is_null() || material->get_shader().is_null() ||
+        !material->has_meta("angara_fx_material_program"))
+        return {};
+    const Dictionary program = material->get_meta("angara_fx_material_program");
+    const Ref<Resource> graph = program.get("graph", Variant());
+    if (graph.is_null() || program.get("shader_sha256", Variant()) !=
+                               Variant(NBNativeMaterialPrograms::shader_code_sha256(material->get_shader())) ||
+        program.get("graph_sha256", Variant()) != Variant(NBNativeMaterialPrograms::graph_hash(graph)))
+        return {};
+    // The simulation supplies the ray intersection. Rebuilding the remaining
+    // graph changes uniform ordinals, so reuse the renderer permutation map.
+    Dictionary options = permutation_options(program, NBNativeMaterialPrograms::current_values(material));
+    options["symbol_prefix"] = "nb_surface_";
+    nbmaterial::Context context(graph, Dictionary(), options);
+    return context.fluid_surface();
+}
 void NBNativeRendererGeometry::apply_surface_switches(Node3D *host, const Ref<Resource> &renderer,
                                                        const Ref<Material> &copy) {
     Ref<ShaderMaterial> material = copy;
@@ -995,6 +1060,8 @@ Dictionary NBNativeRendererGeometry::create_renderer(Node3D *host, const Ref<Res
             continue;
         if (kind == "MeshRenderer")
             bind_mesh_frame(host, material);
+        else if (kind == "SpriteRenderer")
+            bind_sprite_view(material);
         bind_opaque_depth(material);
         material->set_shader_parameter("nb_renderer_kind", kind == "SpriteRenderer" ? 1
                                                            : kind == "MeshRenderer" ? 3

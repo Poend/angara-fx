@@ -41,22 +41,43 @@ String Builder::module() {
     if (nbcompiler::equal(operation->get("operation_kind"), String("assignment")))
         return assignment();
     String name = operation->get("module_name");
-    if (reader_modules.has(operation->get("stable_id"))) {
-        Dictionary reader = reader_modules[operation->get("stable_id")], column;
-        column["source"] = reader["source"];
-        column["attribute"] = reader["attribute"];
-        column["has_attribute"] = reader["has_attribute"];
-        if (reader.has("fixed_index")) column["fixed_index"] = reader["fixed_index"];
+    auto reader_slot = [&](const Dictionary &column) -> int {
         if (reader_columns.is_empty())
-            helpers.append("void nb_read_vector(int col,int index,out bool valid,out vec3 value){\n"
+            helpers.append("void nb_read_vector4(int col,int index,out bool valid,out vec4 value){\n"
                 "  ivec3 h=floatBitsToInt(params.data[NB_READER_BASE+col].xyz);\n"
-                "  valid=index>=h.z && index-h.z<h.y; value=vec3(0.0);\n"
-                "  if(valid) value=params.data[NB_READER_BASE+h.x+(index-h.z)].xyz;\n}");
+                "  valid=index>=h.z && index-h.z<h.y; value=vec4(0.0);\n"
+                "  if(valid) value=params.data[NB_READER_BASE+h.x+(index-h.z)];\n}\n"
+                "void nb_read_vector(int col,int index,out bool valid,out vec3 value){\n"
+                "  vec4 v; nb_read_vector4(col,index,valid,v); value=v.xyz;\n}\n"
+                "void nb_read_quat(int col,int index,out bool valid,out vec4 value){\n"
+                "  nb_read_vector4(col,index,valid,value); if(!valid) value=vec4(0,0,0,1);\n}");
         int slot = reader_columns.find(column);
         if (slot < 0) { slot = reader_columns.size(); reader_columns.append(column); }
+        return slot;
+    };
+    if (reader_modules.has(operation->get("stable_id"))) {
+        Dictionary reader = reader_modules[operation->get("stable_id")];
+        String code = reader["code"];
+        Array reads = reader.get("reads", Array::make(reader));
+        for (int i = 0; i < reads.size(); ++i) {
+            Dictionary read = reads[i], column;
+            column["source"] = reader["source"];
+            column["attribute"] = read["attribute"];
+            column["has_attribute"] = read["has_attribute"];
+            if (read.has("fixed_index")) column["fixed_index"] = read["fixed_index"];
+            const int slot = reader_slot(column);
+            code = code.replace("NB_COLUMN_" + integer(i) + ",", integer(slot) + ",");
+            if (reads.size() == 1) code = code.replace("NB_COLUMN,", integer(slot) + ",");
+        }
+        Dictionary outputs = reader.get("outputs", Dictionary());
+        Array fields = outputs.keys();
+        for (int i = 0; i < fields.size(); ++i) {
+            const String key = fields[i];
+            const String output = module_outputs["Particles." + key];
+            code = code.replace(cat({"NB_OUTPUT_", key, " "}), cat({output, " "}));
+        }
         Dictionary pins = reader["pins"];
         Array keys = pins.keys();
-        String code = String(reader["code"]).replace("NB_COLUMN",integer(slot));
         for (int i = 0; i < keys.size(); ++i) {
             String key = keys[i];
             code = code.replace("NB_INPUT_" + key + " ", "(" + input(key,Variant(),pins[key]) + ") ");
@@ -121,6 +142,26 @@ String Builder::module() {
     }
     if (name == "V2/InitializeParticle")
         return initialize();
+    if (name == "InitializeRibbon@1.0") {
+        String code = cat({
+            "if(", input("WriteLifetime", true, "bool"), ") p.lifetime=", input("Lifetime", 1.0), ";\n",
+            "if(", input("WriteColor", true, "bool"), ") p.color=", input("Color", Array::make(1, 1, 1, 1), "vec4"), ";\n",
+            "if(", input("WriteMass", true, "bool"), ") p.mass=", input("Mass", 1.0), ";\n",
+            "if(", input("WriteRibbonWidth", true, "bool"), ") p.attributes[",
+            integer(Dictionary(attribute_rows["Particles.RibbonWidth"])["slot"]), "].x=", input("RibbonWidth", 5.0), ";\n",
+            "if(", input("WriteRibbonTwist", false, "bool"), ") p.attributes[",
+            integer(Dictionary(attribute_rows["Particles.RibbonTwist"])["slot"]), "].x=", input("RibbonTwist", 0.0), ";\n",
+            "if(", input("WritePosition", false, "bool"), ") p.position=",
+            input("Position", reference("Engine.Emitter.SimulationPosition"), "vec3"), ";\n"});
+        const Variant enabled = nbcompiler::Compiler::input(operation, "WriteMaterialRandom", true);
+        if (enabled.get_type() != Variant::BOOL || bool(enabled)) {
+            const String random = nbcompiler::Compiler::input(operation, "MaterialRandom", Variant()).get_type() == Variant::NIL
+                                      ? intrinsic("MaterialRandom", {"0.0", "1.0"}, "float")
+                                      : input("MaterialRandom", 0.0);
+            code += cat({"if(", input("WriteMaterialRandom", true, "bool"), ") p.material_random=", random, ";\n"});
+        }
+        return code;
+    }
     if (name == "TorusLocation")
         return torus();
     if (name == "BoxLocation") {
@@ -154,6 +195,8 @@ String Builder::module() {
     }
     if (name == "ShapeLocation") {
         String inner = shape();
+        String vector = module_outputs[nbstate::prefix(operation) + String("ShapeVector")];
+        inner += cat({"\n", vector, "=shape_vector;\n"});
         if (flag("MaskSpawnGroup", false))
             inner = cat({"if(p.spawn_group==", input("SpawnGroupMask", 0, "int"), "){\n", inner, "\n}"});
         return inner;
@@ -322,6 +365,22 @@ String Builder::module() {
              "; p.mesh_scale=", input("InitialMeshScale", reference("Particles.Initial.Scale"), "vec3"),
              "*p.mesh_scale_factor;"});
     if (named(name, {"V2/MeshRotationForce", "MeshRotationForce", "V2/MeshRotationForce@1.0"})) {
+        if (operation->call("get_input", "Rotation", Variant()).get_type() != Variant::NIL) {
+            const String key = "Particles.RotationalVelocity/Solver";
+            if (!cache_slots.has(key)) {
+                Dictionary slot;
+                slot["index"] = cache_slots.size();
+                slot["type"] = "vec4";
+                slot["purpose"] = "orientation_state";
+                cache_slots[key] = slot;
+            }
+            if (int64_t(Dictionary(cache_slots[key])["index"]) >= cache_limit)
+                return unsupported("Mesh torque requires a free angular velocity slot.");
+            mesh_torque = true;
+            return cat({"{float lever_m=(", input("LeverRadius(cm)", 100.0), ")*0.01;",
+                        "p.angular_force+=nb_transform((lever_m*lever_m)*(", input("Rotation", Array::make(0, 0, 0), "vec3"),
+                        "),", space("CoordinateSpace", "Simulation"), ",false,p,spawning);}"});
+        }
         String rate_key = operation->call("get_input", "RotationRate", Variant()).get_type() != Variant::NIL
                               ? "RotationRate"
                               : (operation->call("get_input", "RotationForce", Variant()).get_type() != Variant::NIL
@@ -392,21 +451,24 @@ String Builder::module() {
         code += "vec3 forced=fma(accel,vec3(solver_dt),velocity); "
                 "float d=max(p.ignore_mass?p.drag:p.drag*inverse_mass,0.0); "
                 "p.velocity=(forced-p.advection)/(1.0+d*solver_dt)+p.advection;\n";
-        if (cache_slots.has("Particles.RotationalVelocity/AerodynamicDrag")) {
-            String slot = integer(Dictionary(cache_slots["Particles.RotationalVelocity/AerodynamicDrag"])["index"]);
-            code += cat({"if(p.aero_pivot_enabled && solver_dt>0.0){vec4 q=p.mesh_orientation;",
-                         "vec3 lever=p.aero_pivot+2.0*cross(q.xyz,cross(q.xyz,p.aero_pivot)+q.w*p.aero_pivot);",
-                         "vec3 torque=cross(lever,(p.velocity-forced)*(0.01/solver_dt));",
-                         "vec3 angular=p.cache[", slot, "].xyz;vec3 prior=angular;",
-                         "angular=(angular+torque*solver_dt/max(", input("RotationalInertia", 1.0),
+        if (cache_slots.has("Particles.RotationalVelocity/Solver")) {
+            String slot = integer(Dictionary(cache_slots["Particles.RotationalVelocity/Solver"])["index"]);
+            // SolveForcesAndVelocity advances orientation using the incoming
+            // angular velocity, then saves the torque update for the next step.
+            code += cat({"if((", mesh_torque ? "true" : "p.aero_pivot_enabled", ") && solver_dt>0.0){vec4 q=p.mesh_orientation;",
+                         "vec3 torque=", input("RotationalForce", reference("Transient.PhysicsRotationalForce"), "vec3"), ";",
+                         "if(p.aero_pivot_enabled){vec3 lever=p.aero_pivot+2.0*cross(q.xyz,cross(q.xyz,p.aero_pivot)+q.w*p.aero_pivot);",
+                         "torque+=cross(lever,(p.velocity-forced)*(0.01/solver_dt));}",
+                         "vec3 angular=", input("RotationalVelocity", reference("Particles.RotationalVelocity"), "vec3"), ";vec3 prior=angular;",
+                         "angular=(angular+torque*solver_dt/max(", input("RotationalInertia", reference("Particles.RotationalInertia")),
                          ",1e-5))/(1.0+max(p.rotational_drag,0.0)*solver_dt);",
                          "p.cache[", slot, "]=vec4(angular,0);p.mesh_orientation=nb_rotation_vector(prior,solver_dt/6.283185307179586,q);",
-                         "p.rotational_drag=0.0;}\n"});
+                         "p.rotational_drag=0.0;p.angular_force=vec3(0.0);}\n"});
         }
         if (flag("ClampVelocity", false))
             code += cat({"float max_vel=", input("MaxVelocity", 0.0),
                          "; if(max_vel>0.0 && dot(p.velocity,p.velocity)>max_vel*max_vel) p.velocity=normalize(p.velocity)*max_vel;\n"});
-        if (flag("ManuallyEnableRotationalSolver", false))
+        if (!mesh_torque && flag("ManuallyEnableRotationalSolver", false))
             code += cat({"vec3 ang_v=", input("AngularVelocity", Array::make(0, 0, 180), "vec3"),
                          "; float rdrag=max(p.rotational_drag,0.0); ang_v/=(1.0+rdrag*solver_dt);"
                          " float aspd=length(ang_v); if(aspd>1e-5){ float ar=radians(aspd*solver_dt);"
@@ -427,12 +489,16 @@ String Builder::module() {
         const String last = flag("UseEndFrame", false) ? input("EndFrameRangeOverride", atlas_end)
                                                        : input("EndFrame", atlas_end);
         if (sub_mode == "Random") {
-            // Niagara uses CalculateRandomRangeFloat even with blending off.
+            // Both integer frame draws and continuous atlas coordinates occur
+            // in Niagara, independently of the renderer's blend preference.
+            const String path = cat({operation->get("stable_id"), "/$SubImage"});
+            const Dictionary calls = Dictionary(source_rng.get("stages", Dictionary())).get(stage_name, Dictionary());
+            if (calls.has(path) && nbcompiler::equal(Dictionary(calls[path]).get("primitive", ""), String("rand_int")))
+                return cat({"p.subimage=", native_range(path, {first, last}, "float", true), ";"});
             String lo = cat({"min(", first, ",", last, ")"});
             String hi = cat({"max(", first, ",", last, ")", subimage_blend ? "" : "+0.99"});
             if (!source_rng.is_empty())
-                return cat({"p.subimage=", native_range(cat({operation->get("stable_id"), "/$SubImage"}),
-                    {lo, hi}, "float"), ";"});
+                return cat({"p.subimage=", native_range(path, {lo, hi}, "float"), ";"});
             return cat({"float r=fract(abs(p.material_random+p.id*0.61803398875)); p.subimage=mix(",
                         lo, ",", hi, ",r);"});
         }
@@ -491,8 +557,8 @@ String Builder::module() {
     }
     if (named(name, {"Collision", "Collision@1.0", "Collision@1.1", "Collision@2.0"})) {
         if (mode("GPUCollisionType", "") == "GPUDepthBuffer") {
-            // A depth-buffer query has no virtual floor. The compositor
-            // samples scene depth. Offscreen time advances per simulation tick.
+            // The compositor samples valid depth. The simulation tracks view
+            // eligibility and the compiled query's offscreen lifetime rules.
             Variant enabled = operation->call("get_input", "CollisionEnabled", true);
             if (enabled.get_type() == Variant::BOOL && !bool(enabled))
                 return "";
@@ -504,7 +570,10 @@ String Builder::module() {
             };
             scene_collision["restitution"] = property("Restitution", 0.5);
             scene_collision["friction"] = property("Friction", 0.2);
-            if (!flag("KillOffscreenParticles", false))
+            const bool kill_outside = flag("KillOffscreenParticles", false);
+            const bool kill_bounce = !flag("AllowOffscreenDepthBufferCollisionParticlesToLiveAfteraBounce", true) &&
+                                     mode("RadiusCalculationType", "") == "Sprite";
+            if (!kill_outside && !kill_bounce)
                 return "";
             const String path = cat({operation->get("stable_id"), "/OffscreenCounter"});
             if (!cache_slots.has(path)) {
@@ -533,14 +602,30 @@ String Builder::module() {
             };
             const String x = clip("_NB.ClipX"), y = clip("_NB.ClipY"), w = clip("_NB.ClipW");
             const String timer = cat({"p.cache[", integer(index), "].x"});
-            return cat({"{vec4 wRow=", w, ";if(", input("CollisionEnabled",true,"bool"),
+            String query = cat({"{vec4 wRow=", w, ";if(", input("CollisionEnabled",true,"bool"),
                         " && any(notEqual(wRow,vec4(0.0)))){"
                         "vec4 world=vec4(nb_transform_between(p.position,0,2,true,true,p,spawning),1.0);"
                         "float clipW=dot(wRow,world);vec2 clipXY=vec2(dot(", x, ",world),dot(", y, ",world));"
-                        "bool visibleInView=clipW!=0.0 && all(lessThanEqual(abs(clipXY),vec2(abs(clipW))));"
-                        "float outside=visibleInView?0.0:((p.first_frame?0.0:", timer, ")+",
+                        "bool visibleInView=clipW!=0.0 && all(lessThanEqual(abs(clipXY),vec2(abs(clipW))));"});
+            if (kill_outside)
+                query += cat({"float outside=visibleInView?0.0:((p.first_frame?0.0:", timer, ")+",
                         input("DeltaTime", reference("Engine.DeltaTime")), ");", timer, "=outside;"
-                        "if(outside>=", input("Maximumtimeoffscreen",1.0), ")p.alive=0.0;}}\n"});
+                        "if(outside>=", input("Maximumtimeoffscreen",1.0), ")p.alive=0.0;"});
+            if (kill_bounce) {
+                // QuerySceneDepthGPU returns a zero position and +Z normal
+                // outside the view. SceneDepthTest still evaluates the swept
+                // sphere against those values before its next visibility test.
+                const String hit = cat({"p.cache[", integer(index), "].y"});
+                query += cat({"if(p.first_frame)", hit, "=0.0;if(!visibleInView){if(", hit, ">0.0)p.alive=0.0;",
+                              "float radius=max(0.5*length(p.size)*(", input("ParticleRadiusScale", 1.0), "),1e-6);",
+                              "vec3 vel=p.velocity+p.force*(dt/max(p.mass,1e-6));",
+                              "float drag=max(p.ignore_mass?p.drag:p.drag/max(p.mass,1e-6),0.0);",
+                              "vec3 travel=((vel-p.advection)/(1.0+drag*dt)+p.advection)*dt;",
+                              "vec3 delta=nb_transform_between(travel,0,2,false,false,p,spawning);",
+                              "if(length(world.xyz)<=(", input("MaxDistanceToCollisionPlane", 1.0e7),
+                              ")&&world.z>=radius && delta.z<0.0 && world.z+delta.z<=radius)", hit, "=1.0;}"});
+            }
+            return query + "}}\n";
         }
         String code = cat({"{\nvec3 c_n=normalize(", input("AnalyticalPlaneNormal", Array::make(0, 0, 1), "vec3"),
                            "); vec3 c_p=", input("AnalyticalPlanePosition", Array::make(0, 0, 0), "vec3"),
@@ -799,31 +884,24 @@ String Builder::module() {
             src_emitter = default_reader_emitter;
         if (src_emitter.is_empty())
             return "";
+        const bool sequential = mode("EmitterSamplingMode", "Random") == "Sequential";
+        // This module reads Emitter.SpawnParticlesFromOtherEmitter.*.
+        // An aliased writer still provides a DI, but its output struct
+        // cannot populate the unsuffixed parameters (zero by default).
+        const bool unbound_spawn_info = sequential && !has_default_reader_spawn_info &&
+                                        !default_reader_emitter.is_empty();
         auto add_col = [&](const String &attr) -> int {
             Dictionary column;
             column["source"] = src_emitter;
             column["attribute"] = attr;
             column["has_attribute"] = true;
-            if (reader_columns.is_empty())
-                helpers.append("void nb_read_vector(int col,int index,out bool valid,out vec3 value){\n"
-                    "  ivec3 h=floatBitsToInt(params.data[NB_READER_BASE+col].xyz);\n"
-                    "  valid=index>=h.z && index-h.z<h.y; value=vec3(0.0);\n"
-                    "  if(valid) value=params.data[NB_READER_BASE+h.x+(index-h.z)].xyz;\n}\n"
-                    "void nb_read_vector4(int col,int index,out bool valid,out vec4 value){\n"
-                    "  ivec3 h=floatBitsToInt(params.data[NB_READER_BASE+col].xyz);\n"
-                    "  valid=index>=h.z && index-h.z<h.y; value=vec4(0.0);\n"
-                    "  if(valid) value=params.data[NB_READER_BASE+h.x+(index-h.z)];\n}");
-            int slot = reader_columns.find(column);
-            if (slot < 0) {
-                slot = reader_columns.size();
-                reader_columns.append(column);
-            }
-            return slot;
+            if (sequential && !unbound_spawn_info && attr == "Position")
+                column["spawn_count"] = true;
+            return reader_slot(column);
         };
         int pos_slot = add_col("Position");
         int prev_pos_slot = add_col("Previous.Position");
         int vel_slot = add_col("Velocity");
-        String sample_mode = mode("EmitterSamplingMode", "Random");
         String pos_mode = mode("PositionSampling", "ApplytoAttribute");
         String vel_mode = mode("VelocitySampling", "Disabled");
         String vel_app = mode("VelocityApplication", "Overwrite");
@@ -832,8 +910,8 @@ String Builder::module() {
         bool reject_invalid = flag("RejectParticleIfSampledIndexIsInvalid", true);
         String pos_offset = input("AppliedPositionOffset", Array::make(0.0, 0.0, 0.0), "vec3");
         String vel_scale = input("AppliedVelocityScale", 1.0, "float");
-        String idx_expr = (sample_mode == "Sequential")
-                              ? String("_srh.z+clamp(int(p.id)%max(_srh.y,1),0,_srh.y-1)")
+        String idx_expr = sequential
+                              ? String(unbound_spawn_info ? "_srh.z" : "_srh.z+int(p.id)%max(_srh.w,1)")
                               : String("_srh.z+min(_srh.y-1,int(nb_random(p)*float(_srh.y)))");
         String alias = operation->get("alias_name");
         if (alias.is_empty())
@@ -842,7 +920,7 @@ String Builder::module() {
                                             module_outputs.get("Output.SampleParticlesFromOtherEmitter.SampledPosition", String()));
         String out_vel = module_outputs.get("Output." + alias + ".SampledVelocity",
                                             module_outputs.get("Output.SampleParticlesFromOtherEmitter.SampledVelocity", String()));
-        String code = cat({"{\n  ivec3 _srh=floatBitsToInt(params.data[NB_READER_BASE+", integer(pos_slot), "].xyz);\n"
+        String code = cat({"{\n  ivec4 _srh=floatBitsToInt(params.data[NB_READER_BASE+", integer(pos_slot), "]);\n"
                            "  if(_srh.y>0){\n"
                            "    int _sri=", idx_expr, ";\n"
                            "    bool _srv=false; vec4 _srp4=vec4(0.0);\n"
@@ -853,10 +931,11 @@ String Builder::module() {
                            "    float _sr_dt=max(params.data[0].x,1e-6);\n"
                            // UE scales InterpStartDt and IntervalDt by the source population,
                            // then divides only the execution index by that population.
-                           "    float _sr_n=float(_srh.y);"
-                           "    float _sr_t=p.spawn_info.z==1.0?"
+                           "    float _sr_n=float(max(", sequential ? "_srh.w" : "_srh.y", ",1));"
+                           "    float _sr_t=", unbound_spawn_info ? "0.0" :
+                           "p.spawn_info.z==1.0?"
                            "(p.spawn_info.x*_sr_n+(p.spawn_info.y*_sr_n)*(p.spawn_execution.x/_sr_n))*(1.0/_sr_dt):"
-                           "clamp(1.0-(params.data[0].y-p.birth_time)/_sr_dt,0.0,1.0);\n"
+                           "clamp(1.0-(params.data[0].y-p.birth_time)/_sr_dt,0.0,1.0)", ";\n"
                            "    vec3 _srp_interp=(_srvp && _srage>=params.data[0].x)?mix(_srpp,_srp,_sr_t):_srp;\n"
                            "    vec3 _srp_final=_srv?_srp_interp:p.position;\n"});
         if (!out_pos.is_empty())
@@ -1002,10 +1081,29 @@ String Builder::module() {
                     space("CoordinateSpace", "World"), ",false,p,spawning);"});
     }
     if (name == "SpringForce") {
-        String tgt = input("SpringTarget", Array::make(0, 0, 0), "vec3");
-        String k = input("SpringStrength", 10.0);
-        String damp = input("SpringDamping", 1.0);
-        return cat({"p.force+=(", tgt, "-p.position)*(", k, ")-p.velocity*(", damp, ");"});
+        auto legacy = [&](const String &key, const Variant &fallback) -> Variant {
+            return operation->call("get_input", key, fallback);
+        };
+        String alias = operation->get("alias_name");
+        if (alias.is_empty()) alias = name;
+        const String prefix = "Output." + alias + ".";
+        const String force = module_outputs[prefix + String("SpringForce")];
+        const String energy = module_outputs[prefix + String("PotentialEnergy")];
+        // UE applies the signed multiplier to the elastic and relative damping
+        // terms together. Potential energy uses the unscaled displacement.
+        return cat({"{\nvec3 spring_delta=", input("ParticlePosition", reference("Particles.Position"), "vec3"),
+                    "-(", input("ParticleEquilibriumPosition", legacy("SpringTarget", Array::make(0, 0, 0)), "vec3"), ");\n",
+                    "float spring_d2=dot(spring_delta,spring_delta);vec3 spring_stretch=vec3(0.0);\n"
+                    "if(spring_d2>=1e-10){float inv_d=inversesqrt(spring_d2);"
+                    "spring_stretch=(spring_delta*inv_d)*(1.0/inv_d-(",
+                    input("DesiredMinimumSeparationDistance", 0.0), "));}\n",
+                    "float spring_k=", input("SpringTightness", legacy("SpringStrength", 10.0)), ";\n",
+                    "vec3 relative_velocity=", input("ParticleVelocity", reference("Particles.Velocity"), "vec3"),
+                    "-(", input("AttachmentPointVelocity", Array::make(0, 0, 0), "vec3"), ");\n",
+                    force, "=(-spring_k*spring_stretch-(", input("DampeningCoefficient", legacy("SpringDamping", 1.0)),
+                    ")*relative_velocity)*(", input("ForceStrength", 1.0), ");\n",
+                    energy, "=0.5*spring_k*dot(spring_stretch,spring_stretch);\n",
+                    "if(", input("WritetoIntrinsicParameters", true, "bool"), ")p.force+=", force, ";\n}"});
     }
     if (name == "Location/RotateAroundPoint" || name == "RotateAroundPoint") {
         if (operation->call("get_input", "RotationPhase", Variant()).get_type() != Variant::NIL) {
@@ -1080,39 +1178,56 @@ String Builder::module() {
         String mask = flag("MaskSpawnGroup", false)
                           ? cat({"if(p.spawn_group==", input("SpawnGroupMask", 0, "int"), ") "})
                           : String();
-        if (!source_rng.is_empty() && !surf &&
+        const String prefix = nbstate::prefix(operation);
+        const String normal = module_outputs[prefix + String("CylinderNormal")];
+        const String vector = module_outputs[prefix + String("CylinderVector")];
+        const String position = module_outputs[prefix + String("CylinderPosition")];
+        const bool bound = !source_rng.is_empty() &&
             Dictionary(Dictionary(source_rng["stages"]).get(stage_name, Dictionary())).has(
-                cat({operation->get("stable_id"), "/$CylinderPoint"}))) {
-            // Niagara samples the unit disk before dimensional scaling, then
-            // aligns its positive Z axis to the chosen simulation-space vector.
-            const String axis = input("CylinderAxis", Array::make(0, 0, 1), "vec3");
-            return cat({"{vec3 u=", intrinsic("CylinderPoint", {"vec3(0)", "vec3(1)"}, "vec3"),
-                        ";float a=6.28318530718*(u.y+", input("RotationAngle", 0.0), ");",
-                        "float r=sqrt(u.x),radius=", input("CylinderRadius", 100.0), ";",
-                        "vec3 v=vec3((r*cos(a))*radius,(r*sin(a))*radius,(u.z-", input("CylinderHeightMidpoint", 0.5),
-                        ")*", input("CylinderHeight", 200.0), ")*", input("NonUniformScale", Array::make(1,1,1), "vec3"),
-                        flag("UseOwnerScale", false) ? "*nb_owner_scale(p,spawning)" : "",
-                        ";vec3 axis=", gpu_xform(axis, mode("RotationCoordinateSpace", "Local"), false),
-                        ";vec4 q=nb_find_between(vec3(0,0,1),dot(axis,axis)<1e-10?vec3(0,0,1):axis);",
-                        mask, "p.position=", input("CylinderOrigin", reference("Particles.Position"), "vec3"),
-                        "+(q.xyz*(2.0*dot(q.xyz,v))+(q.w*q.w-dot(q.xyz,q.xyz))*v"
-                        "+cross(q.xyz,v)*(2.0*q.w));}"});
-        }
+                cat({operation->get("stable_id"), "/$CylinderPoint"}));
         String seed_save, seed_restore;
-        if (flag("OverrideSeed", false)) {
+        if (!bound && flag("OverrideSeed", false)) {
             bool fixed = flag("FixedRandomSeed", false);
             seed_save = cat({"uint _nb_prev_seed=p.seed; p.seed=uint(", input("RandomSeed", 0, "int"),
                              ")*2654435761u^0x9e3779b9u",
                              fixed ? String(";\n") : String("^(uint(p.id)*0x45d9f3bu);\n")});
             seed_restore = "p.seed=_nb_prev_seed;\n";
         }
-        return cat({"{\n", seed_save, "float h=", input("CylinderHeight", 200.0), "; float rad=max(",
-                    input("CylinderRadius", 100.0), ",0.0);\n"
-                    "float ang=nb_range(p,0.0,6.28318530718);\n"
-                    "float r=", surf ? String("rad") : String("rad*sqrt(nb_range(p,0.0,1.0))"), ";\n"
-                    "float z=(nb_range(p,0.0,1.0)-0.5)*h;\n"
-                    "vec3 lp=vec3(cos(ang)*r,sin(ang)*r,z)+", input("CylinderOffset", Array::make(0, 0, 0), "vec3"), ";\n",
-                    mask, "p.position+=", gpu_xform("lp", space, true), ";\n", seed_restore, "}"});
+        // The legacy module samples a unit disk or its rim. Its normal is
+        // computed before scaling, then rotated with the unshifted vector.
+        // Reconstructing it from the final position loses both axis and origin.
+        String point = (bound || source_rng.is_empty())
+            ? intrinsic("CylinderPoint", {"vec3(0)", "vec3(1)"}, "vec3", 1)
+            : String("vec3(nb_random(p),nb_random(p),nb_random(p))");
+        String code = cat({"{\n", seed_save, "vec3 u=", point, ";\n",
+                           "float a=6.283185307179586*u.y;vec3 n=vec3(cos(a),sin(a),0.0);\n",
+                           "float r=", surf ? "1.0" : "sqrt(u.x)", ";float radius=", input("CylinderRadius",100.0), ";\n",
+                           "vec3 v=vec3((r*n.xy)*radius,(u.z-", input("CylinderHeightMidpoint",0.5), ")*",
+                           input("CylinderHeight",200.0), ");\n"});
+        if (bound || source_rng.is_empty())
+            code += cat({"float choice=",intrinsic("CylinderChoice",{"0.0","1.0"},"float",2),";\n"});
+        if (mode("RotationMode", "AxisAngle") == "AxisAngle" &&
+            operation->call("get_input", "CylinderAxis", Variant()).get_type() != Variant::NIL) {
+            const String axis = input("CylinderAxis", Array::make(0, 0, 1), "vec3");
+            const String unit = mode("RotationAngleType", "NormalizedAngle");
+            const String radians = unit == "Radians" ? "1.0" : unit == "Degrees" ? "0.017453292519943295" : "6.283185307179586";
+            code += cat({"v*=", input("NonUniformScale", Array::make(1,1,1), "vec3"),
+                         flag("UseOwnerScale", false) ? "*nb_owner_scale(p,spawning)" : "",
+                         ";vec3 axis=", gpu_xform(axis, mode("RotationCoordinateSpace", "Local"), false), ";\n",
+                         "float ha=0.5*", radians, "*", input("RotationAngle",0.0), ";",
+                         "vec4 q=nb_quat_mul(nb_find_between(vec3(0,0,1),dot(axis,axis)<1e-10?vec3(0,0,1):axis),",
+                         "vec4(0,0,sin(ha),cos(ha)));\n",
+                         "v+=2.0*cross(q.xyz,cross(q.xyz,v)+q.w*v);",
+                         "n+=2.0*cross(q.xyz,cross(q.xyz,n)+q.w*n);\n"});
+        } else {
+            code += cat({"v=",gpu_xform("v",space,true),";n=",gpu_xform("n",space,false),";\n"});
+        }
+        code += cat({"v+=",gpu_xform(input("CylinderOffset", Array::make(0,0,0),"vec3"),space,true),";\n",
+                     mask,"{", normal,"=n;",vector,"=v;",position,"=",
+                     input("CylinderOrigin", reference("Particles.Position"), "vec3"),"+v;"});
+        if (mode("ApplyToParticlePosition", "Apply") == "Apply")
+            code += cat({"p.position=",position,";"});
+        return code + String("}\n") + seed_restore + "}";
     }
     if (name == "NeighborGrid3D") {
         String mask_open = flag("MaskSpawnGroup", false)
@@ -1412,7 +1527,7 @@ String Builder::module() {
         if (flag("UseRotationalDrag", false))
             code += cat({"p.rotational_drag=(p.rotational_drag+100.0*", input("AerodynamicRotationalDrag", 0.05), ")*0.01;\n"});
         if (operation->call("get_input", "PivotOffsetMinimum", Variant()).get_type() != Variant::NIL) {
-            const String key = "Particles.RotationalVelocity/AerodynamicDrag";
+            const String key = "Particles.RotationalVelocity/Solver";
             if (!cache_slots.has(key)) {
                 Dictionary slot;
                 slot["index"] = cache_slots.size();

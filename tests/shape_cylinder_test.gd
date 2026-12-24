@@ -69,5 +69,35 @@ func run() -> void:
 	var plan: Dictionary = Compiler.compile_effect(effect, {}, {"prefer_gpu_simulation":true}).emitters[0]
 	var shader: String = plan.get("gpu_program",{}).get("source","")
 	check(plan.runnable and "abs(v_pos)" in shader and "fract(" in shader, "GPU folds the direct height before scaling")
+	var legacy := Module.new()
+	legacy.module_name = "CylinderLocation"
+	legacy.stable_id = "cylinder"
+	legacy.alias_name = "Side"
+	var center := Vector3(100,-50,25)
+	var pins := {"CylinderRadius":8.0,"CylinderHeight":6.0,"CylinderHeightMidpoint":0.0,"CylinderOrigin":center,
+		"CylinderAxis":Vector3.RIGHT,"RotationCoordinateSpace":"Simulation","RotationMode":"AxisAngle",
+		"RotationAngle":0.25,"SurfaceOnly":true,"UseEndcapsInSurfaceOnlyMode":false}
+	for key in pins:
+		var pin := Pin.new()
+		pin.input_name = key
+		pin.value = pins[key]
+		legacy.inputs.append(pin)
+	for n in 8:
+		var p := {"rng":rng,"id":n,"position":Vector3(4,5,6),"attributes":{},"alive":true}
+		NBNativeParticleModules.execute(legacy,p,{"rng":rng},1.0/60.0,{})
+		var v: Vector3 = p.position - center
+		var normal: Vector3 = p.attributes.get("Particles.Side.CylinderNormal",Vector3.ZERO)
+		check(v.x >= 0.0 and v.x <= 6.0,"Cylinder height follows its authored axis")
+		check(Vector3(0.0,v.y,v.z).distance_to(8.0*normal)<0.0001 and normal.is_normalized(),"The normal is radial about the shifted origin")
+		check(p.attributes.get("Particles.Side.CylinderPosition") == p.position,"Expose the final position")
+		check(v.distance_to(p.attributes.get("Particles.Side.CylinderVector",Vector3.ZERO))<0.0001,"Expose the relative vector")
+	var sites: Array = []
+	for target in ["RandomVector01","RandomFloat01"]:
+		sites.append({"primitive":"rand","semantic_targets":["Local.Side."+target],"components":3 if sites.is_empty() else 1,
+			"seed1_expression":"Map.Particles.UniqueID","seed3_expression":"Map.Emitter.RandomSeed",
+			"call_id":sites.size(),"counter":1})
+	var surface := compiled(legacy,sites,"gpu_compute")
+	check(surface.supported and surface.stages.ParticleSpawn.size() == 2,"Bind the lateral surface random sites %s" % [surface.errors])
+	check(not compiled(legacy,sites.slice(0,1),"gpu_compute").supported,"A missing endcap draw cannot be silently reassigned")
 	print("Shape Location cylinder | checks ", checks, " | failures ", failures)
 	quit(1 if failures else 0)

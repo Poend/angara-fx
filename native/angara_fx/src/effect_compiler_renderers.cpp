@@ -53,6 +53,13 @@ void Compiler::renderer(const Ref<Resource> &effect, const Ref<Resource> &emitte
     }
     if (kind == "DecalRenderer" || kind == "ComponentRenderer" || kind == "VolumeRenderer" ||
         kind == "VolumeTextureRenderer") {
+        // The projector handles its size, orientation and visibility tag, but
+        // RendererEnabled is a host binding evaluated before any row is drawn.
+        if (kind == "DecalRenderer") {
+            Dictionary filter = NBNativeRendererFilter::configuration(source, plan["renderer_parameter_types"]);
+            store("renderer_filters", filter);
+            errors(filter["errors"]);
+        }
         renderers.append(source);
         return;
     }

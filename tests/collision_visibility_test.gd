@@ -101,6 +101,11 @@ func run() -> void:
 	check(no_timer.has("scene_collision") and "visibleInView" not in no_timer.get("source",""),
 		"Depth remains enabled without the timer")
 	settings.CollisionEnabled = false
+	settings.AllowOffscreenDepthBufferCollisionParticlesToLiveAfteraBounce = false
+	settings.RadiusCalculationType = {"kind":"reference","name":"Sprite"}
+	var bounce := program(settings.merged({"CollisionEnabled":true},true))
+	check("world.z+delta.z<=radius" in bounce.get("source","") and not "float outside=" in bounce.get("source",""),
+		"Track the source depth query after an offscreen bounce without starting an expiry timer")
 	check(not program(settings).has("scene_collision"), "Disabled source collision has no depth dependency")
 	var plane := program({"GPUCollisionType":"AnalyticalPlane"})
 	check(not plane.has("scene_collision") and "vec3 c_n=" in plane.get("source",""),

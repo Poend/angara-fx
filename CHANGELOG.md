@@ -2,6 +2,25 @@
 
 This file records user-visible changes to the Angara FX core. Planned work lives in the [roadmap](ROADMAP.md).
 
+## 0.2.115
+
+2026-12-24
+
+- Evaluate material noise with the authored gradient, simplex, value or Voronoi function, including octave weights, turbulence, filter width, tiling and output range.
+- Keep a CPU source's last event dataset readable during a direct transition from active to complete when the particle buffer is empty.
+- Restore mesh-local positions for vertex and pixel material expressions after the renderer combines particle meshes into one draw.
+- Run the legacy Initialize Ribbon 1.0 spawn graph on CPU and GPU, preserving particle values when their write switches are disabled.
+- Shade FLIP surfaces with imported depth, whitewater, normal and impact inputs. Honor constant overrides on wired material function inputs.
+- Preserve cylinder and cone distributions, orientation, shape vectors and random draw order on CPU and GPU.
+- Resolve converted module aliases and numbered dynamic inputs, interpolate emitter values on particle spawn and include the last random subimage.
+- Remove scale from mesh tangent frames, preserve two-sided view angles and apply metallic diffuse attenuation once. Match source anisotropic filtering on opaque and masked sprites when the sampler probe detects a different mip transition.
+- Keep sampled positions, orientations and vectors on the same source index and read previous positions by particle ID. Distinguish the reported spawn count from the live contents of the particle buffer.
+- Advance VM world time for each manual simulation step without moving the shared scene clock.
+- Apply authored spring strength, tightness and damping, integrate mesh torque with the lever radius, and preserve angular velocity between simulation steps.
+- Honor depth collision survival after a bounce and the pre-render view used by verified GPU capture profiles.
+- Honor renderer enable bindings, signed projector axes, lifetime opacity and radial UVs for deferred decals. Choose texture resolution from projected size and bound the variant cache by texel count.
+- Use Unreal arithmetic defaults and mirrored texture addressing in deferred materials. Evaluate fine textures and negative powers at the imported receiver surface with the verified texture mip range.
+
 ## 0.2.114
 
 2026-12-23

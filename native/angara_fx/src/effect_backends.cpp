@@ -1836,7 +1836,20 @@ void NBNativeEffectController::run_gpu(Node *player, Dictionary emitter, double 
         parameters["_NB.ClipY"] = Vector4();
         parameters["_NB.ClipW"] = Vector4();
         auto *camera = NBNativeRendererGeometry::render_camera(Object::cast_to<Node3D>(player));
-        if (camera && camera->get_viewport()) {
+        // FlushPendingTicks uses FCachedViewInitOptions before any primary
+        // render. A capture camera alone is not a primary simulation view.
+        const Dictionary selected = player->get_meta("_nb_execution_profile", Dictionary());
+        const Dictionary profile = selected.get("profile", Dictionary());
+        const Dictionary config = profile.get("requested_config", Dictionary());
+        const bool pending_view = bool(selected.get("verified", false)) &&
+                                  profile.get("producer", "") == Variant("NiagaraBridgeCapture.ExecutionProfile") &&
+                                  !config.is_empty() && !bool(config.get("gpu_scene_depth_view", false)) &&
+                                  !config.has("gpu_distance_field_scene") && !config.has("gpu_distance_field_probe_cm");
+        if (pending_view) {
+            parameters["_NB.ClipX"] = Vector4(1, 0, 0, 0);
+            parameters["_NB.ClipY"] = Vector4(0, 1, 0, 0);
+            parameters["_NB.ClipW"] = Vector4(0, 0, 0, 1);
+        } else if (camera && camera->get_viewport()) {
             const Projection clip = camera->get_camera_projection() * Projection(camera->get_camera_transform().affine_inverse());
             // Reorder source centimetres (X forward, Y right, Z up) to Godot
             // metres before applying the actual camera's projection.

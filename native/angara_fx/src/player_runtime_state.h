@@ -20,6 +20,7 @@ struct NBPlayerRuntimeState {
 
     double resolved_material_time = 0.0;
     bool has_resolved_material_time = false;
+    double manual_step_time = -1.0;
 
     bool skip_render_sync = false;
     bool scoped_sig_locked = false;

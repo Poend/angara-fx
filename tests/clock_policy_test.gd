@@ -6,6 +6,13 @@ const DEMO = "res://examples/embers/embers.tres"
 const DT = 1.0 / 60.0
 var failures := 0
 
+class ClockProbe extends Player:
+	var observed: Array[float] = []
+
+	func _step(delta: float) -> void:
+		observed.append(NBNativeWorldClock.values(self)["Engine.Time"])
+		super._step(delta)
+
 func _initialize() -> void:
 	run.call_deferred()
 
@@ -35,6 +42,19 @@ func ticks_for(fluid: bool, frames: int, dt: float) -> int:
 	return ticks
 
 func run() -> void:
+	var probe := ClockProbe.new()
+	probe.autoplay = false
+	probe.effect = load(DEMO)
+	root.add_child(probe)
+	probe.restart()
+	var shared: float = NBNativeWorldClock.values(probe)["Engine.Time"]
+	probe.advance(DT)
+	probe.advance(DT)
+	check(probe.observed.size() == 2 and is_equal_approx(probe.observed[0], DT)
+		and is_equal_approx(probe.observed[1], 2.0 * DT), "Manual VM steps see the advancing timeline")
+	check(is_equal_approx(shared, NBNativeWorldClock.values(probe)["Engine.Time"]),
+		"A manual step leaves the shared world clock unchanged")
+	probe.free()
 	check(ticks_for(true, 60, 1.0 / 60.0) == 60, "water 60 x 1/60 gives 60 ticks")
 	check(ticks_for(true, 30, 1.0 / 30.0) == 60, "water 30 x 1/30 gives 60 ticks")
 	check(ticks_for(true, 20, 1.0 / 20.0) == 60, "water 20 x 1/20 gives 60 ticks")

@@ -244,6 +244,16 @@ Dictionary Context::shader_support() {
         if (lp_frag)
             header.append("varying vec3 nb_local_position;");
         vertex.append(String(lp_frag ? "" : "vec3 ") + "nb_local_position = VERTEX;");
+        if (batch) {
+            // The compositor already applied the particle transform to VERTEX.
+            // Recover the mesh vertex before evaluating either material stage.
+            vertex.append("if (nb_renderer_kind == 3) {\n"
+                          "    mat3 nb_basis = mat3(nb_geometry_local_to_world);\n"
+                          "    if (abs(determinant(nb_basis)) > 1e-20) {\n"
+                          "        nb_local_position = inverse(nb_basis) * (VERTEX - nb_geometry_local_to_world[3].xyz);\n"
+                          "    }\n"
+                          "}");
+        }
     }
     if (features.has("fragment_world_to_local") || features.has("fragment_local_to_world")) {
         bool forward = features.has("fragment_local_to_world");

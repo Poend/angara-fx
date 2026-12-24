@@ -3,6 +3,7 @@
 #include "texture_builder.h"
 #include <vector>
 namespace godot {
+class ShaderMaterial;
 class NBNativeMaterialCompiler : public RefCounted {
     GDCLASS(NBNativeMaterialCompiler, RefCounted)
   protected:
@@ -10,6 +11,7 @@ class NBNativeMaterialCompiler : public RefCounted {
 
   public:
     static String integrate_volume(const String &code, const String &legacy_sampler);
+    static Dictionary compile_fluid_surface(const Ref<ShaderMaterial> &material);
     static Dictionary compile(const Ref<Resource> &graph, const Dictionary &textures,
                               const Dictionary &options, Dictionary trace);
     static Dictionary support_for_features(const Dictionary &features, bool batch);
@@ -49,6 +51,7 @@ struct Context {
         : graph(g), textures(t), options(o) {}
     Dictionary property(const StringName &name) const;
     Dictionary run();
+    Dictionary fluid_surface();
     Dictionary root_pin(const String &name, const Dictionary &fallback, const Dictionary &scope);
     Dictionary node_map(const Array &nodes);
     Dictionary pin(const Dictionary &pin, const Dictionary &scope, const Dictionary &fallback);
@@ -56,6 +59,7 @@ struct Context {
                      const Dictionary &fallback);
     Dictionary node(const Dictionary &node, const Dictionary &scope, int output = 0);
     Dictionary node_math(const String &op, const Dictionary &node, const Dictionary &scope, bool &handled);
+    Dictionary noise(const Dictionary &node, const Dictionary &scope);
     Dictionary node_scene(const String &op, const Dictionary &node, const Dictionary &scope, int output,
                           bool &handled);
     Dictionary function_call(const Dictionary &node, const Dictionary &scope, int output);

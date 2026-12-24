@@ -361,7 +361,15 @@ Vector3 cone_velocity(const Ref<Resource> &op, const Dictionary &p, Dictionary c
     if (rng.is_null())
         return Vector3();
     auto v = [&](const String &key, const Variant &fallback) { return value(op, key, fallback, ctx); };
-    double outer = Math::deg_to_rad(double(v("ConeAngle", 0.)) * .5),
+    double angle = v("ConeAngle", 0.);
+    if (bool(v("UseVelDistribution", false))) {
+        const double distribution = std::clamp(double(v("DistributionAlongConeAxis", 0.)), 0., 1.);
+        const double lower = 1. - 1.5 * distribution;
+        const double draw = ctx.has("source_rng") ? random_range(op, "Cone/0", lower, 1., ctx)
+                                                   : rng->randf_range(lower, 1.);
+        angle *= std::clamp(draw, 0., 1.);
+    }
+    double outer = Math::deg_to_rad(angle * .5),
            inner = Math::deg_to_rad(double(v("InnerConeAngle", 0.)) * .5),
            cosine = rng->randf_range(UtilityFunctions::cos(outer), UtilityFunctions::cos(inner)),
            azimuth = rng->randf_range(0., TAU), sine = std::sqrt(std::max(1. - cosine * cosine, 0.));
@@ -383,7 +391,14 @@ Vector3 cone_velocity(const Ref<Resource> &op, const Dictionary &p, Dictionary c
             return Vector3();
     }
     direction = Quaternion(Vector3(0, 0, 1), axis.normalized()).xform(direction);
-    return direction * double(v("VelocitySpeed", 0.));
+    double speed = v("VelocitySpeed", 0.);
+    if (bool(v("UseConeFalloff", false))) {
+        const double amount = std::clamp(double(v("SpeedFalloffFromConeAxis", 0.)), 0., 1.);
+        const double alignment = std::clamp(double(direction.dot(axis.normalized())), 0., 1.);
+        if (amount > 0.)
+            speed *= 1. + amount * (std::pow(alignment, 10. * amount) - 1.);
+    }
+    return direction * speed;
 }
 static bool nb_spawn_group_ok(const Ref<Resource> &op, const Dictionary &p, const Dictionary &ctx) {
     if (!bool(raw(op, "MaskSpawnGroup", false)))
@@ -539,6 +554,34 @@ bool NBNativeParticleModules::execute_advanced(const Ref<Resource> &op, Dictiona
         initialize(op, p, ctx);
         return true;
     }
+    if (name == "InitializeRibbon@1.0") {
+        // The legacy graph selects each output independently. A disabled
+        // write must preserve the value supplied by the previous module.
+        auto v = [&](const String &key, const Variant &fallback) { return value(op, key, fallback, ctx); };
+        if (bool(v("WriteLifetime", true)))
+            p["lifetime"] = double(v("Lifetime", 1.));
+        if (bool(v("WriteColor", true))) {
+            p["color"] = NBNativeValues::color(v("Color", Color(1, 1, 1, 1)));
+            p["initial_color"] = p["color"];
+        }
+        if (bool(v("WriteMass", true)))
+            p["mass"] = double(v("Mass", 1.));
+        if (bool(v("WriteRibbonWidth", true)))
+            p["ribbon_width"] = double(v("RibbonWidth", 5.));
+        if (bool(v("WriteRibbonTwist", false))) {
+            Dictionary attrs = p.get("attributes", Dictionary());
+            attrs["Particles.RibbonTwist"] = double(v("RibbonTwist", 0.));
+            p["attributes"] = attrs;
+        }
+        if (bool(v("WritePosition", false)))
+            p["position"] = NBNativeValues::vector3(v("Position", ctx.get("Engine.Emitter.SimulationPosition", Vector3())));
+        if (bool(v("WriteMaterialRandom", true))) {
+            p["material_random"] = raw(op, "MaterialRandom", Variant()).get_type() == Variant::NIL
+                                       ? random_range(op, "MaterialRandom", 0., 1., ctx)
+                                       : v("MaterialRandom", 0.);
+        }
+        return true;
+    }
     if (name == "TorusLocation") {
         torus_location(op, p, ctx);
         return true;
@@ -565,6 +608,10 @@ bool NBNativeParticleModules::execute_advanced(const Ref<Resource> &op, Dictiona
         if (NBNativeValues::enum_name(raw(op, "OffsetMode", "Default")) == "Default")
             shape_vector += transform(NBNativeValues::vector3(value(op, "Offset", Vector3(), ctx)),
                                       NBNativeValues::enum_name(raw(op, "OffsetCoordinateSpace", "Local")), ctx, false);
+        const String vector_key = nbstate::prefix(op) + String("ShapeVector");
+        Dictionary attrs = p.get("attributes", Dictionary());
+        attrs[vector_key] = ctx[vector_key] = shape_vector;
+        p["attributes"] = attrs;
         p["position"] = origin + shape_vector;
         return true;
     }
@@ -936,12 +983,39 @@ bool NBNativeParticleModules::execute_advanced(const Ref<Resource> &op, Dictiona
         double r_u = seeded.is_valid() ? seeded->randf_range(0., 1.) : double(random_range(op, "CylRadius", 0., 1., ctx));
         double h_u = seeded.is_valid() ? seeded->randf_range(0., 1.) : double(random_range(op, "CylHeight", 0., 1., ctx));
         double r = surface_only ? radius : radius * std::sqrt(std::max(0., r_u));
-        double z = (h_u - 0.5) * height;
-        Vector3 local_pt(std::cos(angle) * r, std::sin(angle) * r, z);
-        local_pt += NBNativeValues::vector3(v("CylinderOffset", Vector3()));
+        double z = (h_u - double(v("CylinderHeightMidpoint", 0.5))) * height;
+        Vector3 normal(std::cos(angle), std::sin(angle), 0);
+        Vector3 delta_pos(normal.x * r, normal.y * r, z);
         String space = mode("CoordinateSpace", "Local");
-        Vector3 delta_pos = transform(local_pt, space, ctx, true);
-        p["position"] = NBNativeValues::vector3(p.get("position", Vector3())) + delta_pos;
+        if (mode("RotationMode", "AxisAngle") == "AxisAngle" &&
+            raw(op, "CylinderAxis", Variant()).get_type() != Variant::NIL) {
+            const Vector3 up(0, 0, 1), one(1, 1, 1);
+            delta_pos *= NBNativeValues::vector3(v("NonUniformScale", one), one);
+            if (bool(v("UseOwnerScale", false)))
+                delta_pos *= NBNativeValues::vector3(v("ApplyOwnerScale", ctx.get("Engine.Owner.Scale", one)), one);
+            Vector3 axis = transform(NBNativeValues::vector3(v("CylinderAxis", up)),
+                                     mode("RotationCoordinateSpace", "Local"), ctx, false);
+            const String units = mode("RotationAngleType", "NormalizedAngle");
+            const double radians = units == "Radians" ? 1.0 : units == "Degrees" ? 0.017453292519943295 : TAU;
+            const Quaternion rotation =
+                NBNativeMeshOrientation::find_between(up, axis.length_squared() < 1.e-10 ? up : axis) *
+                Quaternion(up, double(v("RotationAngle", 0.0)) * radians);
+            delta_pos = rotation.xform(delta_pos);
+            normal = rotation.xform(normal);
+        } else {
+            delta_pos = transform(delta_pos, space, ctx, true);
+            normal = transform(normal, space, ctx, false);
+        }
+        delta_pos += transform(NBNativeValues::vector3(v("CylinderOffset", Vector3())), space, ctx, true);
+        const Vector3 position = NBNativeValues::vector3(v("CylinderOrigin", p.get("position", Vector3()))) + delta_pos;
+        const String domain = nbstate::prefix(op);
+        Dictionary attrs = p.get("attributes", Dictionary());
+        attrs[domain + String("CylinderNormal")] = ctx[domain + String("CylinderNormal")] = normal;
+        attrs[domain + String("CylinderVector")] = ctx[domain + String("CylinderVector")] = delta_pos;
+        attrs[domain + String("CylinderPosition")] = ctx[domain + String("CylinderPosition")] = position;
+        p["attributes"] = attrs;
+        if (mode("ApplyToParticlePosition", "Apply") == "Apply")
+            p["position"] = position;
         return true;
     }
     if ((name == "GridLocation" || name == "V2/GridLocation") && raw(op, "GridXCount", Variant()).get_type() != Variant::NIL) {

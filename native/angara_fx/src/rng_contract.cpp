@@ -223,7 +223,8 @@ Dictionary NBNativeRNGContract::extract(const String &hlsl, const String &entry_
             String name = function_names[i];
             if (!name.ends_with("_Emitter_Func") || !body.contains(name + "(Context);")) continue;
             String module_body = Dictionary(functions[name])["body"];
-            if (!module_body.contains("GetVectorByIndex_")) continue;
+            if (!module_body.contains("GetVectorByIndex_") && !module_body.contains("GetPositionByIndex_") &&
+                !module_body.contains("GetQuaternionByIndex_")) continue;
             String alias = name.trim_suffix("_Emitter_Func");
             Dictionary reader = nbreader::lower(module_body, map, alias);
             if (!reader.is_empty()) readers[alias] = reader;

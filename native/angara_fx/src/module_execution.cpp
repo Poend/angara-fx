@@ -182,6 +182,32 @@ bool NBNativeParticleModules::execute(const Ref<Resource> &op, Dictionary p, Dic
         p["rotation"] = Math::deg_to_rad(degrees);
         return true;
     }
+    if (name == "SpringForce") {
+        const Vector3 position = NBNativeValues::vector3(v("ParticlePosition", p.get("position", Vector3())));
+        const Vector3 origin = NBNativeValues::vector3(v("ParticleEquilibriumPosition", raw("SpringTarget", Vector3())));
+        const Vector3 velocity = NBNativeValues::vector3(v("ParticleVelocity", p.get("velocity", Vector3())));
+        const Vector3 attachment = NBNativeValues::vector3(v("AttachmentPointVelocity", Vector3()));
+        const Vector3 offset = position - origin;
+        const float d2 = offset.length_squared();
+        Vector3 stretch;
+        if (d2 >= 1e-10f) {
+            const float inv = 1.0f / std::sqrt(d2);
+            stretch = offset * inv * (1.0f / inv - float(v("DesiredMinimumSeparationDistance", 0.0)));
+        }
+        const float k = v("SpringTightness", raw("SpringStrength", 10.0));
+        const float damping = v("DampeningCoefficient", raw("SpringDamping", 1.0));
+        const Vector3 force = (-stretch * k - (velocity - attachment) * damping) * float(v("ForceStrength", 1.0));
+        const float energy = 0.5f * k * stretch.length_squared();
+        String alias = NBNativeRuntimeOperations::fast_alias_name(op);
+        if (alias.is_empty()) alias = name;
+        ctx["Output." + alias + ".SpringForce"] = force;
+        ctx["Output." + alias + ".PotentialEnergy"] = energy;
+        if (bool(v("WritetoIntrinsicParameters", true))) {
+            p["force"] = Vector3(p.get("force", Vector3())) + force;
+            ctx["Transient.PhysicsPotentialEnergy"] = float(ctx.get("Transient.PhysicsPotentialEnergy", 0.0)) + energy;
+        }
+        return true;
+    }
     if (name == "GravityForce" || name == "AccelerationForce") {
         const bool gravity = name == "GravityForce";
         Vector3 force = NBNativeValues::vector3(gravity ? v("Gravity", Vector3(0, 0, -980))
@@ -283,7 +309,20 @@ bool NBNativeParticleModules::execute(const Ref<Resource> &op, Dictionary p, Dic
         }
         p["velocity"] = solved;
         p["position"] = position + solved * dt;
-        if (bool(raw("ManuallyEnableRotationalSolver", false))) {
+        if (bool(p.get("mesh_torque_enabled", false))) {
+            const Vector3 prior = p.get("rotational_velocity", Vector3());
+            const Vector3 torque = p.get("rotational_force", Vector3());
+            const float inertia = std::max(1e-5f, float(p.get("rotational_inertia", p.get("mass", 1.0))));
+            const float drag = std::max(0.0f, float(p.get("rotational_drag", 0.0)));
+            const Vector3 delta_rotation = prior * dt;
+            if (delta_rotation.length_squared() >= 1e-10f) {
+                const Quaternion step(delta_rotation.normalized(), delta_rotation.length());
+                p["mesh_orientation"] = step * Quaternion(p.get("mesh_orientation", Quaternion()));
+            }
+            p["rotational_velocity"] = (prior + (torque / inertia) * dt) / (1.0 + drag * dt);
+            p["rotational_force"] = Vector3();
+            p["rotational_drag"] = 0.0;
+        } else if (bool(raw("ManuallyEnableRotationalSolver", false))) {
             Vector3 ang_vel = NBNativeValues::vector3(v("AngularVelocity", p.get("angular_velocity", Vector3(0, 0, 180))));
             double rdrag = std::max(0.0, number(p, "rotational_drag"));
             ang_vel /= (1.0 + rdrag * dt);
@@ -935,6 +974,15 @@ bool NBNativeParticleModules::execute(const Ref<Resource> &op, Dictionary p, Dic
         return true;
     }
     if (name == "V2/MeshRotationForce" || name == "MeshRotationForce" || name == "V2/MeshRotationForce@1.0") {
+        if (raw("Rotation", Variant()).get_type() != Variant::NIL) {
+            const float lever_m = 0.01f * float(v("LeverRadius(cm)", 100.0));
+            Vector3 torque = NBNativeValues::vector3(v("Rotation", Vector3())) * (lever_m * lever_m);
+            torque = NBNativeValues::transform_between(
+                torque, NBNativeValues::enum_name(raw("CoordinateSpace", "Simulation")), "Simulation", ctx, false);
+            p["mesh_torque_enabled"] = true;
+            p["rotational_force"] = Vector3(p.get("rotational_force", Vector3())) + torque;
+            return true;
+        }
         String rate_key = raw("RotationRate", Variant()).get_type() != Variant::NIL
                               ? "RotationRate"
                               : (raw("RotationForce", Variant()).get_type() != Variant::NIL ? "RotationForce" : "Torque");

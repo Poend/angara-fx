@@ -1,4 +1,6 @@
 #pragma once
+#include <godot_cpp/classes/image_texture.hpp>
+#include <godot_cpp/classes/shader_material.hpp>
 #include <godot_cpp/classes/texture2d.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
 #include <algorithm>
@@ -27,5 +29,32 @@ inline int resident_level(const Ref<Texture2D> &texture, const Dictionary &info,
         int(row.get("first_view_size_y", 0)) != std::max(1, texture->get_height() >> level))
         return 0;
     return level;
+}
+
+// Bind a physical texture view so explicit and derivative-based samples share
+// the same first mip. Only the instance material owns the view.
+inline void bind_view(const Ref<ShaderMaterial> &material, const StringName &name, const Ref<Texture2D> &texture,
+                      const Ref<Texture2D> &original, int level) {
+    if (level <= 0) {
+        if (texture != original)
+            material->set_shader_parameter(name, original);
+        return;
+    }
+    if (level == int(texture->get_meta("_nb_view_level", 0)))
+        return;
+    Ref<Image> image = original->get_image();
+    if (image.is_null() || level > image->get_mipmap_count())
+        return;
+    Ref<Image> tail = Image::create_from_data(std::max(1, image->get_width() >> level),
+        std::max(1, image->get_height() >> level), level < image->get_mipmap_count(),
+        image->get_format(), image->get_data().slice(image->get_mipmap_offset(level)));
+    if (tail.is_null() || tail->is_empty())
+        return;
+    Ref<ImageTexture> view = ImageTexture::create_from_image(tail);
+    if (view.is_null())
+        return;
+    view->set_meta("_nb_view_source", original);
+    view->set_meta("_nb_view_level", level);
+    material->set_shader_parameter(name, view);
 }
 } // namespace godot::nbtexture

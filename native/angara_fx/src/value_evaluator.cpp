@@ -514,7 +514,11 @@ Variant NBNativeValues::evaluate_depth(const Variant &value, const Dictionary &c
         return NBNativeCurves::sample_vector3(curve, time) *
                vector3(eval("ScaleCurve", Vector3(1, 1, 1), "/scale"));
     }
-    if (name == "Lerp_Vector") {
+    if (name == "Frac_Float") {
+        const float input = float(double(eval("Float", 0., "/float")));
+        return input - std::floor(input);
+    }
+    if (name == "Lerp_Vector" || name == "LerpPosition") {
         const Vector3 a = vector3(eval("A", Vector3(), "/a"));
         const Vector3 b = vector3(eval("B", Vector3(1,1,1), "/b"));
         return a.lerp(b, double(eval("Alpha", 0.5, "/alpha")));

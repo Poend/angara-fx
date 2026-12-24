@@ -17,6 +17,7 @@ class NBNativeSourceProgram : public RefCounted {
     static Variant invoke(const String &method, const Array &arguments);
 };
 namespace nbsource {
+String source_alias(const Ref<Resource> &operation);
 bool signed32(const Variant &value);
 Dictionary instance_int_parameter(const Dictionary &contract, const String &expression);
 bool colliding_particle_field(const String &field, const Array &operations);

@@ -72,6 +72,8 @@ String NBNativeCompilerAttributes::value_type(const Variant &v, const Dictionary
         if (!equal(d.get("kind", Variant()), String("call"))) return "";
         if (named(name, {"ModuloFloat", "RandomRangeFloat", "FloatFromCurve", "ReturnNormalizedExecIndex", "Add_Float", "Multiply_Float", "Multiply_FloatByInt", "Divide_Float", "DistanceBetweenPositions", "MakeFloatFromVector2d", "MakeFloatFromVector", "Round_Float", "ClampFloat", "MakeCustomFloatFromBool", "NormalizeDistanceRange", "Sine", "Cosine", "MakeFloatFromInt"})) return "float";
         if (name == "Lerp_Vector") return "vec3";
+        if (name == "Frac_Float") return "float";
+        if (name == "LerpPosition") return "position";
         if (named(name, {"SelectFloatFromArray", "MakeFloatFromLinearColor", "MakeFloatFromLinearColor@1.0"}))
             return "float";
         if (named(name, {"RandomRangeInt", "MakeIntFromFloat", "MakeCustomIntFromBool"})) return "int";
@@ -125,6 +127,17 @@ Dictionary NBNativeCompilerAttributes::module_outputs(const Ref<Resource> &op, c
         result["Output.SpinPosition.SweepParam"] = "float";
     if (module.begins_with("V2/CurlNoiseForce"))
         result["Output.CurlNoiseForce.CurlNoiseForce"] = "vec3";
+    if (module == "SpringForce") {
+        result["Output." + alias + ".SpringForce"] = "vec3";
+        result["Output." + alias + ".PotentialEnergy"] = "float";
+    }
+    if (module == "CylinderLocation") {
+        const String domain = nbstate::prefix(op);
+        for (const char *field : {"CylinderNormal", "CylinderVector", "CylinderPosition"})
+            result[domain + String(field)] = "vec3";
+    }
+    if (module == "ShapeLocation")
+        result[nbstate::prefix(op) + String("ShapeVector")] = "vec3";
     if (named(module, {"RotateAroundPoint", "Location/RotateAroundPoint"}) &&
         op->call("get_input", "RotationPhase", Variant()).get_type() != Variant::NIL) {
         result["Output." + alias + ".OutputPosition"] = "vec3";

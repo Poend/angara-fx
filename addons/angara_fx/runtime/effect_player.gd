@@ -1821,6 +1821,10 @@ func _sorted_particles(particles: Array, renderer: Resource, camera: Camera3D, s
 
 const SceneReceiver = preload("scene_receiver.gd")
 
+func _project_receiver_material(decal: Decal, material: Material, recipe: Dictionary, pose: Transform3D,
+		size: Vector3, axes: Vector3, color: Color, fade: float, time: float, parameters: Dictionary, mask: int) -> ShaderMaterial:
+	return SceneReceiver.project(decal, material as ShaderMaterial, recipe, pose, size, axes, color, fade, time, parameters, mask)
+
 func _bind_masked_occlusion(material: ShaderMaterial) -> void:
 	if not is_inside_tree():
 		return

@@ -113,7 +113,8 @@ Dictionary Context::node_scene(const String &op, const Dictionary &n, const Dict
                                                    : rotated,
                            width(coordinates) == 3 ? 3 : 2);
     } else if (op == "PixelDepth") {
-        String depth = vertex ? "-(MODELVIEW_MATRIX * vec4(VERTEX,1.0)).z" : "-VERTEX.z";
+        String depth = vertex ? "-(MODELVIEW_MATRIX * vec4(VERTEX,1.0)).z"
+                              : (options.has("liquid_hit_id") ? "-nb_liquid_vertex.z" : "-VERTEX.z");
         value = expression("(" + depth + " * 100.0)", 1);
         value["uniform"] = false;
     } else if (op == "ScreenPosition") {
@@ -239,13 +240,7 @@ Dictionary Context::node_scene(const String &op, const Dictionary &n, const Dict
         Dictionary v = input(n, "Value", scope, constant(0.0));
         value = expression((op == "DDX" ? String("dFdx(") : String("dFdy(")) + code(v) + ")", width(v));
     } else if (op == "Noise") {
-        feature("world");
-        Dictionary pos = inputs.has("Position")
-                             ? cast(input(n, "Position", scope, constant(0.0)), 3)
-                             : expression("(nb_to_ue_direction(nb_original_world_position) * 100.0)", 3);
-        double scale = double(p.get("Scale", 1.0));
-        String ps = "(" + code(pos) + " * " + code(constant(scale)) + ")";
-        value = expression("(fract(sin(dot(floor(" + ps + "), vec3(12.9898, 78.233, 37.719))) * 43758.5453) * 2.0 - 1.0)", 1);
+        value = noise(n, scope);
     } else if (op == "TextureSampleParameterCube") {
         value = expression("vec4(0.5, 0.5, 0.5, 1.0)", 4);
     } else if (op == "ParticlePositionWS") {
@@ -295,7 +290,11 @@ Dictionary Context::node_scene(const String &op, const Dictionary &n, const Dict
     } else if (op == "LocalPosition") {
         feature("local_position");
         feature("world");
-        String pos = vertex ? String("VERTEX") : String("nb_local_position");
+        if (batch) {
+            feature("particle");
+            feature("instance_transform");
+        }
+        String pos = vertex && !batch ? String("VERTEX") : String("nb_local_position");
         value = expression("(nb_to_ue_direction(" + pos + ") * 100.0)", 3);
     } else if (op == "BumpOffset") {
         feature("tangent_frame");
@@ -457,6 +456,8 @@ Dictionary Context::node_scene(const String &op, const Dictionary &n, const Dict
                                  : (mode == "WPT_ExcludeAllShaderOffsets"
                                         ? String("nb_original_world_position")
                                         : String("(INV_VIEW_MATRIX * vec4(VERTEX,1.0)).xyz"));
+        if (!vertex && mode == "WPT_Default" && options.has("liquid_hit_id"))
+            position = "(INV_VIEW_MATRIX * vec4(nb_liquid_vertex,1.0)).xyz";
         value = expression("(nb_to_ue_direction(" + position + ") * 100.0)", 3);
     } else if (op == "TransformPosition") {
         feature("world");
@@ -621,6 +622,17 @@ Dictionary Context::view_property(const String &name, int output) {
 }
 Dictionary Context::custom(const Dictionary &n, const Dictionary &scope, int output_index) {
     Dictionary p = n["properties"], inputs = n["inputs"];
+    if (options.has("liquid_hit_id") && n["id"] == options["liquid_hit_id"] && text(scope, "id") == "root") {
+        switch (output_index) {
+            case 0: return expression("vec4(nb_liquid_normal, 1.0)", 4);
+            case 1: return expression("nb_liquid_depth", 1);
+            case 2: return expression("nb_liquid_whitewater", 1);
+            case 3: return expression("nb_liquid_hit", 3);
+            default:
+                error("liquid_trace_output", "Unsupported liquid ray intersection output.");
+                return constant(0.0);
+        }
+    }
     String source_raw = text(p, "Code");
     String authored = source_raw.replace("\r", "").strip_edges();
     String compiled = authored.contains("return") ? authored : "return " + authored + ";";
@@ -654,7 +666,8 @@ Dictionary Context::custom(const Dictionary &n, const Dictionary &scope, int out
         return constant(0.0);
     if (source_raw.contains("Opacity >= 65000") || source_raw.contains("clip(-1)"))
         return constant(0.0);
-    // Verified builtin lowerings for Niagara Fluid WaterSDF / M_RFX_WaterSurface custom expressions
+    // Placeholder intersection for the material preview. The FLIP renderer
+    // evaluates the surface graph with its simulated intersection above.
     if (source_raw.contains("VolumeTexture.SampleLevel") && source_raw.contains("WorldGridExtents")) {
         if (output_index == 3) return constant(list({0.0, 0.0, 0.0}));
         if (output_index == 1 || output_index == 2) return constant(0.0);
@@ -664,16 +677,6 @@ Dictionary Context::custom(const Dictionary &n, const Dictionary &scope, int out
         if (output_index == 1) return input(n, "WorldRayStart", scope, constant(list({0.0, 0.0, 0.0})));
         if (output_index == 2) return input(n, "WorldRayDir", scope, constant(list({0.0, 0.0, 1.0})));
         return constant(0.0);
-    }
-    if (source_raw.contains("CrestRadiance") && source_raw.contains("SkyScatter")) {
-        Dictionary sky_sc = cast(input(n, "SkyScatter", scope, constant(list({0.025, 0.088, 0.095}))), 3);
-        return sky_sc;
-    }
-    if (source_raw.contains("float2 fine=float2(") && inputs.has("N")) {
-        return cast(input(n, "N", scope, constant(list({0.0, 0.0, 1.0}))), 3);
-    }
-    if (source_raw.contains("float rise=smoothstep(") && inputs.has("Base")) {
-        return cast(input(n, "Base", scope, constant(list({0.097, 0.289, 0.304}))), 3);
     }
     String compact_pre = authored.replace(" ", "").replace("\n", "").replace("\t", "");
     // Verified builtin lowering for piecewise spider leg pivot selector (M_Vortex_Spider_Small):

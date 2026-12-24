@@ -1,8 +1,69 @@
 #include "material_compiler.h"
+#include <godot_cpp/classes/shader_material.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <algorithm>
 #include <cmath>
 namespace godot::nbmaterial {
+Dictionary Context::fluid_surface() {
+    const Dictionary properties = property("material_properties");
+    if (shading_model(properties) != "MSM_SingleLayerWater" ||
+        bool(properties.get("tangent_space_normal", properties.get("bTangentSpaceNormal", true))))
+        return {};
+    const Dictionary nodes = node_map(graph->get("nodes"));
+    // Only replace the Niagara direct volume trace. Screen-space normals,
+    // mesh water, and other Custom nodes have different input contracts.
+    for (const Variant &raw : nodes.values()) {
+        const Dictionary n = raw;
+        if (text(n, "op") != "Custom")
+            continue;
+        const Dictionary inputs = n.get("inputs", Dictionary()), p = n.get("properties", Dictionary());
+        const Array outputs = p.get("AdditionalOutputs", Array());
+        if (!inputs.has("VolumeTexture") || !inputs.has("WorldGridExtents") || !inputs.has("LocalRayStart") ||
+            !inputs.has("LocalRayDir") || !inputs.has("SceneDepth") || !inputs.has("ComputeNormals") ||
+            text(p, "OutputType") != "CMOT_Float4" || outputs.size() < 2 || outputs.size() > 3 ||
+            text(outputs[0], "OutputName") != "Depth" || text(outputs[1], "OutputName") != "Whitewater" ||
+            (outputs.size() == 3 && text(outputs[2], "OutputType") != "CMOT_Float3"))
+            continue;
+        if (options.has("liquid_hit_id"))
+            return {};
+        options["liquid_hit_id"] = n["id"];
+    }
+    if (!options.has("liquid_hit_id"))
+        return {};
+    const Dictionary scope = dict({{"id", "root"}, {"nodes", nodes}, {"bindings", Dictionary()},
+                                   {"function_paths", Array()}, {"stage", "fragment"}});
+    const Dictionary black = constant(list({0.0, 0.0, 0.0}));
+    auto output = [&](const String &name, const String &target, const Dictionary &fallback, int channels) {
+        const Dictionary value = cast(root_pin(name, fallback, scope), channels);
+        body.append(target + String(" = ") + code(value) + ";");
+    };
+    output("BaseColor", "nb_liquid_color", black, 3);
+    output("Normal", "nb_liquid_shading_normal", expression("nb_liquid_normal", 3), 3);
+    output("EmissiveColor", "nb_liquid_emission", black, 3);
+    output("Opacity", "nb_liquid_opacity", constant(1.0), 1);
+    output("Metallic", "nb_liquid_metallic", constant(0.0), 1);
+    output("Specular", "nb_liquid_specular", constant(0.5), 1);
+    output("Roughness", "nb_liquid_roughness", constant(0.5), 1);
+    if (!errors.is_empty())
+        return dict({{"diagnostics", errors}});
+    // The liquid proxy is a box, not the material's displaced quad. Supply
+    // the pre-depth-offset vertex in view space and keep world queries local
+    // to the fragment instead of interpolating the corners of that box.
+    const String fragment = join(body, "\n");
+    if (!fragment.contains("nb_liquid_normal") && !fragment.contains("nb_liquid_hit"))
+        return {};
+    options["_prune_varyings"] = true;
+    options["_frag_refs"] = fragment.replace("nb_original_world_position", "");
+    options["_vert_refs"] = "";
+    const Dictionary generated = shader_support();
+    if (!vertex_body.is_empty() || !Array(generated["vertex"]).is_empty()) {
+        error("liquid_vertex", "Surface requires vertex data unavailable from a volume intersection.");
+        return dict({{"diagnostics", errors}});
+    }
+    return dict({{"body", fragment}, {"header", text(generated, "header") + "\n" + join(declarations, "\n")},
+                 {"uniforms", uniforms}, {"parameter_bindings", bindings}});
+}
+
 Dictionary Context::run() {
     Dictionary result = dict({{"shader_code", ""},
                               {"uniforms", uniforms},
@@ -539,7 +600,7 @@ Dictionary Context::run() {
             if (disable_direct_specular) {
                 light = "\nvoid light() {\n"
                         "\tfloat nb_nol = max(dot(NORMAL, LIGHT), 0.0);\n"
-                        "\tDIFFUSE_LIGHT += LIGHT_COLOR * ATTENUATION * (nb_nol * (1.0 - METALLIC) / PI);\n"
+                        "\tDIFFUSE_LIGHT += LIGHT_COLOR * ATTENUATION * (nb_nol / PI);\n"
                         "}\n";
             } else {
                 const String spec_varying = "nb_mat_specular";
@@ -548,7 +609,7 @@ Dictionary Context::run() {
                 light = String("\nvoid light() {\n"
                         "\tfloat nb_nol = max(dot(NORMAL, LIGHT), 0.0);\n"
                         "\tvec3 nb_incident = LIGHT_COLOR * ATTENUATION;\n"
-                        "\tDIFFUSE_LIGHT += nb_incident * (nb_nol * (1.0 - METALLIC) / PI);\n"
+                        "\tDIFFUSE_LIGHT += nb_incident * (nb_nol / PI);\n"
                         "\tfloat nb_light_spec = max(SPECULAR_AMOUNT, 0.0);\n"
                         "\tfloat nb_light_norm = max(nb_direct_light_scale, 0.0);\n"
                         "\tif (nb_nol > 0.0 && nb_light_spec > 0.0 && nb_light_norm > 0.0) {\n"
@@ -626,13 +687,17 @@ Dictionary Context::run() {
             } else {
                 light = "\nvoid light() {\n"
                         "\tfloat nb_nol = max(dot(NORMAL, LIGHT), 0.0);\n"
-                        "\tDIFFUSE_LIGHT += LIGHT_COLOR * ATTENUATION * (nb_nol * (1.0 - METALLIC) / PI);\n"
+                        "\tDIFFUSE_LIGHT += LIGHT_COLOR * ATTENUATION * (nb_nol / PI);\n"
                         "}\n";
             }
         } else {
             const String spec_varying = "nb_mat_specular";
             declarations.append(String("varying float ") + spec_varying + String(";"));
             outputs.append(spec_varying + String(" = SPECULAR;"));
+            // The spatial renderer may widen roughness between fragment() and
+            // light(). The source BRDF takes the material's original value.
+            declarations.append("varying float nb_mat_roughness;");
+            outputs.append("nb_mat_roughness = ROUGHNESS;");
             const bool has_aniso = connected("Anisotropy");
             if (has_aniso) {
                 declarations.append("varying float nb_mat_anisotropy;");
@@ -641,10 +706,17 @@ Dictionary Context::run() {
                 outputs.append("nb_mat_tangent = TANGENT;");
                 outputs.append("if (nb_renderer_kind == 3) { nb_mat_tangent = nb_view_tangent; }");
             }
+            // Forward+ multiplies DIFFUSE_LIGHT by ALBEDO and (1 - METALLIC)
+            // after light(). Only the source microfacet preservation remains.
+            // ShadingEnergyConservationTemplate uses directional albedo
+            // luminance for transmission through the specular layer. Applying
+            // this term per channel suppresses saturated metallic highlights.
             String diff_stmt = disable_direct_diffuse
                                    ? String("")
-                                   : String("\tvec3 nb_diff_preserve = clamp(vec3(1.0) - (nb_f0 * nb_ab.x + vec3(nb_ab.y)), vec3(0.0), vec3(1.0));\n"
-                                            "\tDIFFUSE_LIGHT += nb_incident * (nb_nol * (1.0 - METALLIC) / PI) * nb_diff_preserve;\n");
+                                   : String("\tfloat nb_f90 = clamp(50.0 * max(nb_f0.r, max(nb_f0.g, nb_f0.b)), 0.0, 1.0);\n"
+                                            "\tvec3 nb_energy = nb_ec * (nb_f0 * nb_ab.x + vec3(nb_f90 * nb_ab.y));\n"
+                                            "\tfloat nb_diff_preserve = clamp(1.0 - dot(nb_energy, vec3(0.2126390059, 0.7151686788, 0.0721923154)), 0.0, 1.0);\n"
+                                            "\tDIFFUSE_LIGHT += nb_incident * (nb_nol / PI) * nb_diff_preserve;\n");
             String aniso_block = has_aniso
                                      ? String("\t\tfloat nb_aniso = clamp(nb_mat_anisotropy, -1.0, 1.0);\n"
                                               "\t\tif (nb_aniso != 0.0) {\n"
@@ -666,11 +738,13 @@ Dictionary Context::run() {
             light = String("\nvoid light() {\n"
                     "\tfloat nb_nol = max(dot(NORMAL, LIGHT), 0.0);\n"
                     "\tvec3 nb_incident = LIGHT_COLOR * ATTENUATION;\n"
-                    "\tfloat nb_nov = max(abs(dot(NORMAL, VIEW)), 0.00001);\n"
-                    "\tfloat nb_r = max(ROUGHNESS, 0.04);\n"
+                    "\tfloat nb_signed_nov = dot(NORMAL, VIEW);\n"
+                    "\tfloat nb_nov = min(abs(nb_signed_nov) + 0.00001, 1.0);\n"
+                    "\tfloat nb_r = max(nb_mat_roughness, 0.04);\n"
                     "\tfloat nb_mat_spec = clamp(") + spec_varying + String(", 0.0, 1.0);\n"
                     "\tvec3 nb_f0 = mix(vec3(0.08 * nb_mat_spec), ALBEDO, METALLIC);\n"
-                    "\tvec2 nb_ab = nb_env_brdf_approx(nb_r, nb_nov);\n") +
+                    "\tvec2 nb_ab = nb_env_brdf_approx(nb_r, nb_nov);\n"
+                    "\tvec3 nb_ec = vec3(1.0) + nb_f0 * (1.0 / max(nb_ab.x + nb_ab.y, 0.0001) - 1.0);\n") +
                     diff_stmt +
                     String("\tfloat nb_light_spec = max(SPECULAR_AMOUNT, 0.0);\n"
                     "\tfloat nb_light_norm = max(nb_direct_light_scale, 0.0);\n"
@@ -683,7 +757,7 @@ Dictionary Context::run() {
                     "\t\tfloat nb_sin_a = 0.0; if (LIGHT_IS_DIRECTIONAL) { nb_sin_a = sin(radians(nb_source_angle_degrees) * 0.5); vec3 world_light = mat3(INV_VIEW_MATRIX) * LIGHT; float closest = 0.9999; for (int i = 0; i < 8; i++) { vec4 extent = nb_directional_extent[i]; float alignment = dot(world_light,extent.xyz); if (alignment > closest) { closest = alignment; nb_sin_a = extent.w; } } }\n"
                     "\t\tfloat nb_new_a2 = nb_a2 + 0.25 * nb_sin_a * (3.0 * nb_a + nb_sin_a) / (nb_voh + 0.001);\n"
                     "\t\tfloat nb_enorm = nb_a2 / nb_new_a2;\n"
-                    "\t\tfloat nb_noh = nb_sin_a > 0.0 ? nb_sphere_max_noh(nb_nov, nb_nol, dot(VIEW, LIGHT), nb_sin_a) : nb_noh_raw;\n"
+                    "\t\tfloat nb_noh = nb_sin_a > 0.0 ? nb_sphere_max_noh(nb_signed_nov, nb_nol, dot(VIEW, LIGHT), nb_sin_a) : nb_noh_raw;\n"
                     "\t\tfloat nb_denom = (nb_noh * nb_noh) * (nb_a2 - 1.0) + 1.0;\n"
                     "\t\tfloat nb_d = (nb_a2 * nb_enorm) / (PI * nb_denom * nb_denom);\n"
                     "\t\tfloat nb_vis_v = nb_nol * (nb_nov * (1.0 - nb_a) + nb_a);\n"
@@ -692,7 +766,6 @@ Dictionary Context::run() {
                     aniso_block +
                     String("\t\tfloat nb_fc = pow(1.0 - nb_voh, 5.0);\n"
                     "\t\tvec3 nb_f = clamp(50.0 * nb_f0.g, 0.0, 1.0) * nb_fc + (1.0 - nb_fc) * nb_f0;\n"
-                    "\t\tvec3 nb_ec = vec3(1.0) + nb_f0 * (1.0 / max(nb_ab.x + nb_ab.y, 0.0001) - 1.0);\n"
                     "\t\tSPECULAR_LIGHT += nb_incident * nb_nol * (nb_d * nb_vis) * nb_f * nb_ec * (nb_light_spec * nb_light_norm);\n"
                     "\t}\n"
                     "}\n");
@@ -724,14 +797,16 @@ Dictionary Context::run() {
             if (!energy || !setting("r.Shading.EnergyPreservation", 1))
                 light = light.replace(" * nb_diff_preserve;", ";");
             if (!energy || !setting("r.Shading.EnergyConservation", 1))
-                light = light.replace("* nb_f * nb_ec *", "* nb_f *");
+                light = light.replace("* nb_f * nb_ec *", "* nb_f *").replace("nb_energy = nb_ec * ", "nb_energy = ");
             const int format = setting("r.GBufferFormat", 1);
             String inputs;
             if (!adaptive && format < 5) {
                 // Godot applies decals before light() and multiplies DIFFUSE_LIGHT
                 // by ALBEDO afterwards. Preserve that split for the packed sRGB8
                 // base color and UNORM8 material properties.
+                const bool authored_roughness = light.contains("nb_mat_roughness");
                 light = light.replace("ALBEDO", "nb_gbuffer_rgb")
+                             .replace("nb_mat_roughness", "nb_gbuffer_roughness")
                              .replace("ROUGHNESS", "nb_gbuffer_roughness")
                              .replace("METALLIC", "nb_gbuffer_metallic")
                              .replace("clamp(nb_mat_specular, 0.0, 1.0)", "roundEven(clamp(nb_mat_specular, 0.0, 1.0) * 255.0) / 255.0")
@@ -744,6 +819,8 @@ Dictionary Context::run() {
     float nb_gbuffer_roughness = roundEven(clamp(ROUGHNESS, 0.0, 1.0) * 255.0) / 255.0;
     float nb_gbuffer_metallic = roundEven(clamp(METALLIC, 0.0, 1.0) * 255.0) / 255.0;
 )NB";
+                if (authored_roughness)
+                    inputs = inputs.replace("clamp(ROUGHNESS,", "clamp(nb_mat_roughness,");
                 if (format != 3) {
                     light = light.replace("dot(NORMAL,", "dot(nb_surface_normal,");
                     inputs += String("    const float nb_normal_max = ") + (format == 0 ? "255.0;" : "1023.0;") + R"NB(
@@ -1077,6 +1154,8 @@ Dictionary NBNativeMaterialCompiler::support_for_features_pruned(const Dictionar
     return support;
 }
 void NBNativeMaterialCompiler::_bind_methods() {
+    ClassDB::bind_static_method("NBNativeMaterialCompiler", D_METHOD("compile_fluid_surface", "material"),
+                                &NBNativeMaterialCompiler::compile_fluid_surface);
     ClassDB::bind_static_method("NBNativeMaterialCompiler",
                                 D_METHOD("compile", "graph", "textures", "options", "trace"),
                                 &NBNativeMaterialCompiler::compile);

@@ -116,6 +116,7 @@ void NBNativeEffectController::advance(Node3D *player, double seconds, const Ref
                 source = player->get("_source_transform");
     const bool stock_step = NBNativeParticleView::stock_player_method(player, "_step");
     const bool stock_bounds = NBNativeParticleView::stock_player_method(player, "_advance_native_bounds");
+    const bool manual = !bool(player->get("autoplay")) || !bool(player->get("playing"));
     for (int64_t index = 0; index < steps; ++index) {
         player->set("_step_source_start", source.interpolate_with(target, double(index) / double(steps)));
         player->set("_step_source_end", source.interpolate_with(target, double(index + 1) / double(steps)));
@@ -129,11 +130,22 @@ void NBNativeEffectController::advance(Node3D *player, double seconds, const Ref
             }
             player->set("_simulation_started", true);
         }
+        // A scrub or explicit advance can run several simulation steps in
+        // one SceneTree frame. Supply the end of each step to the VM and
+        // restore the previous scope for nested advances.
+        double saved_time = -1.0;
+        if (manual) {
+            auto &state = NBPlayerStateStore::get(player);
+            saved_time = state.manual_step_time;
+            state.manual_step_time = double(player->get("simulation_time")) + step_delta;
+        }
         mark("clock_before_step");
         if (stock_step)
             step(player, step_delta);
         else
             player->call("_step", step_delta);
+        if (manual)
+            NBPlayerStateStore::get(player).manual_step_time = saved_time;
         mark("simulation");
         if (stock_bounds)
             advance_bounds(player, seconds);

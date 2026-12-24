@@ -17,7 +17,8 @@ struct Particle {
  float mass; float uv_flip; float uv_flip_y; float subimage; float material_random; float camera_offset;
  vec3 force; float drag; vec3 previous_velocity; float alive;
  vec3 presolve_position; float birth_time; vec3 presolve_velocity; float id;
- vec3 presolve_force; float rotational_drag; vec3 advection; bool ignore_mass;
+ vec3 previous_position;
+ vec3 presolve_force; float rotational_drag; vec3 angular_force; vec3 advection; bool ignore_mass;
  vec2 size_factor; uint seed; uint cache_mask; int spawn_group; mat3 birth_linear; mat3 birth_rotation;
  vec3 mesh_scale; vec3 initial_mesh_scale; vec3 mesh_scale_factor; float mesh_index;
  vec4 mesh_orientation; vec4 initial_mesh_orientation; vec4 initial_rotation;
@@ -63,7 +64,11 @@ float nb_ue_gpu_acos(float x) {
  float angle=(((-0.0187293*a+0.0742610)*a-0.2121144)*a+1.5707288)*sqrt(1.0-a);
  return x<0.0?3.141592653589793-angle:angle;
 }
-vec3 nb_ue_cone(float cosine_sample,float azimuth,vec3 axis,float speed) {
+float nb_cone_speed(float speed,float cosine,float amount) {
+ if(amount<=0.0) return speed;
+ return speed*mix(1.0,pow(clamp(cosine,0.0,1.0),10.0*amount),amount);
+}
+vec3 nb_ue_cone(float cosine_sample,float azimuth,vec3 axis,float speed,float falloff) {
  float theta=nb_ue_gpu_acos(cosine_sample);
  vec3 direction=vec3(cos(azimuth)*sin(theta),sin(azimuth)*sin(theta),cos(theta));
  axis=length(axis)>0.00001?normalize(axis):vec3(1,0,0);
@@ -72,7 +77,7 @@ vec3 nb_ue_cone(float cosine_sample,float azimuth,vec3 axis,float speed) {
  vec4 q=w>=0.000001*norm_ab?vec4(cross(from,axis),w):vec4(0,-1,0,0);
  q=norm_ab<0.000001?vec4(0,0,0,1):normalize(q);
  vec3 rotated=q.xyz*(dot(q.xyz,direction)*2.0)+(q.w*q.w-dot(q.xyz,q.xyz))*direction+cross(q.xyz,direction)*(q.w*2.0);
- return rotated*speed;
+ return rotated*nb_cone_speed(speed,direction.z,falloff);
 }
 vec3 nb_unit(vec3 v) { float s=length(v); return s>0.0 ? v/s : vec3(0.0); }
 float nb_wave_phase(float angle, float period) { return abs(period)>0.000001 ? angle*(6.28318530718/period) : 0.0; }
@@ -143,7 +148,7 @@ vec4 nb_stabilize(vec3 facing,vec3 side,vec3 up,int mode,vec3 reference) {
  y=cross(z,x); y=dot(y,y)<0.0000000001?vec3(0):normalize(y);
  return nb_matrix_quaternion(x,y,z);
 }
-vec3 nb_cone(inout Particle p,float angle,float inner_angle,vec3 axis,float speed) {
+vec3 nb_cone(inout Particle p,float angle,float inner_angle,vec3 axis,float speed,float falloff) {
  float cosine=nb_range(p,cos(radians(angle*0.5)),cos(radians(inner_angle*0.5)));
  float azimuth=nb_range(p,0.0,6.283185307179586);
  float sine=sqrt(max(1.0-cosine*cosine,0.0));
@@ -152,10 +157,10 @@ vec3 nb_cone(inout Particle p,float angle,float inner_angle,vec3 axis,float spee
  axis=normalize(axis);
  if(axis.z < -0.999999) direction=vec3(direction.x,-direction.y,-direction.z);
  else { vec3 k=cross(vec3(0,0,1),axis); direction+=cross(k,direction)+cross(k,cross(k,direction))/(1.0+axis.z); }
- return direction*speed;
+ return direction*nb_cone_speed(speed,cosine,falloff);
 }
 Particle nb_load(uint base) {
- Particle p; p.aero_pivot_enabled=false; p.aero_pivot=vec3(0);
+ Particle p; p.aero_pivot_enabled=false; p.aero_pivot=vec3(0); p.angular_force=vec3(0);
  p.position=particles.data[base].xyz; p.age=particles.data[base].w;
  p.velocity=particles.data[base+1].xyz; p.lifetime=particles.data[base+1].w;
  p.alignment=particles.data[base+2].xyz; p.rotation=particles.data[base+2].w;
@@ -221,8 +226,10 @@ void main() {
  uint base=index*/*NB_STRIDE*/; Particle p=nb_load(base);
  bool newborn=p.alive<0.0;
  p.spawned_this_dispatch=newborn;
+ p.previous_position=p.position;
  p.spawn_info=newborn?particles.data[base+47].xyz:vec3(0);
  if(newborn) { p.alive=1.0; nb_spawn(p,0.0,p.birth_time); p.initial_mesh_scale=p.mesh_scale; p.initial_mesh_orientation=p.mesh_orientation; p.initial_position=p.position; p.initial_color=p.color; p.initial_size=p.size; /*NB_ATTRIBUTE_INITIAL*/ }
+ if(newborn) p.previous_position=p.position;
  float frame_delta=params.data[0].x; float time=params.data[0].y;
  if(frame_delta>0.0 /*NB_BIRTH_UPDATE*/) {
   float dt=frame_delta;
@@ -230,7 +237,7 @@ void main() {
    float spawn_time=p.spawn_info.x+p.spawn_info.y*p.spawn_execution.x;
    dt=p.spawn_info.z==1.0?frame_delta-spawn_time:clamp(time-p.birth_time,0.0,frame_delta);
   }
-  p.force=vec3(0); p.drag=0.0; p.rotational_drag=0.0;
+  p.force=vec3(0); p.drag=0.0; p.rotational_drag=0.0; p.angular_force=vec3(0);
   p.ignore_mass=true; p.advection=vec3(0); p.size_factor=vec2(1); p.mesh_scale_factor=vec3(1);
   p.execution=newborn?p.spawn_execution:p.update_execution;
   nb_update(p,dt,time);

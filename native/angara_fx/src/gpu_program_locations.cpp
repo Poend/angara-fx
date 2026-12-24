@@ -310,19 +310,32 @@ String Builder::velocity() {
         return point_velocity();
     String value;
     if (vmode == "InCone" || vmode == "NewEnumerator1") {
-        value = cat({"nb_cone(p,", input("ConeAngle", 0.0), ",", input("InnerConeAngle", 0.0), ",",
-                     input("ConeAxis", Array::make(0, 0, 1), "vec3"), ",", input("VelocitySpeed", 0.0), ")"});
-        if (!source_rng.is_empty()) {
+        String angle = input("ConeAngle", 0.0);
+        // The distribution selects an outer angle before sampling the cone.
+        // Its independent signed draw precedes the shape's radius and angles.
+        const String distribution = input("UseVelDistribution", false, "bool");
+        if (distribution != "false") {
+            const String lower = cat({"mix(1.0,-0.5,clamp(", input("DistributionAlongConeAxis", 0.0), ",0.0,1.0))"});
+            const String draw = source_rng.is_empty()
+                                    ? cat({"nb_range(p,", lower, ",1.0)"})
+                                    : native_range(cat({operation->get("stable_id"), "/$Cone/0"}), {lower, "1.0"}, "float");
+            angle = cat({"(", angle, "*(", distribution, "?clamp(", draw, ",0.0,1.0):1.0))"});
+        }
+        const String falloff = cat({"(", input("UseConeFalloff", false, "bool"), "?clamp(",
+                                    input("SpeedFalloffFromConeAxis", 0.0), ",0.0,1.0):0.0)"});
+        const String speed = input("VelocitySpeed", 0.0);
+        const String axis = input("ConeAxis", Array::make(0, 0, 1), "vec3");
+        if (source_rng.is_empty()) {
+            value = cat({"nb_cone(p,", angle, ",", input("InnerConeAngle", 0.0), ",", axis, ",", speed, ",", falloff, ")"});
+        } else {
             String cosine = native_range(
                 cat({operation->get("stable_id"), "/$Cone/2"}),
-                {cat({"cos(radians(", input("ConeAngle", 0.0), "*0.5))"}),
+                {cat({"cos(radians(", angle, "*0.5))"}),
                  cat({"cos((1.0-", input("InnerConeAngle", 0.0), "*0.5/360.0)*6.283185307179586)"})},
                 "float");
             String azimuth = native_range(cat({operation->get("stable_id"), "/$Cone/3"}),
                                           {"0.0", "6.283185307179586"}, "float");
-            value =
-                cat({"nb_ue_cone(", cosine, ",", azimuth, ",",
-                     input("ConeAxis", Array::make(0, 0, 1), "vec3"), ",", input("VelocitySpeed", 0.0), ")"});
+            value = cat({"nb_ue_cone(", cosine, ",", azimuth, ",", axis, ",", speed, ",", falloff, ")"});
         }
     } else
         value = cat({"(", input("Velocity", Array::make(0, 0, 0), "vec3"), "*",

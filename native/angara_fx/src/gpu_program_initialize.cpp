@@ -17,6 +17,7 @@ String Builder::initialize() {
     else
         return unsupported("lifetime mode");
     String color = mode("ColorMode", "DirectSet");
+    String color_adjustment;
     if (color == "DirectSet")
         code += cat({"p.color=", input("Color", Array::make(1, 1, 1, 1), "vec4"), ";\n"});
     else if (color == "RandomRange") {
@@ -39,11 +40,15 @@ String Builder::initialize() {
                 adjustments[i] = intrinsic("Color" + component, {range + ".x", range + ".y"}, "float");
             }
         }
-        code += cat({"p.color=nb_hue_shift(", input("Color", Array::make(1, 1, 1, 1), "vec4"), ",",
-                     adjustments[0], ",", adjustments[1], ",", adjustments[2],
-                     "); p.color.a*=", adjustments[3], ";\n"});
+        // UE binds the dynamic inputs (including MaterialRandom) before
+        // entering InitializeParticle and drawing its HSV adjustments.
+        code += cat({"vec4 color_input=", input("Color", Array::make(1, 1, 1, 1), "vec4"), ";\n"});
+        color_adjustment = cat({"p.color=nb_hue_shift(color_input,",
+                                adjustments[0], ",", adjustments[1], ",", adjustments[2],
+                                "); p.color.a*=", adjustments[3], ";\n"});
     }
-    code += "p.initial_color=p.color;\n";
+    if (color_adjustment.is_empty())
+        code += "p.initial_color=p.color;\n";
     String size = mode("SpriteSizeMode", "Uniform");
     if (size == "RandomNonUniform")
         code += cat({"p.size=",
@@ -146,6 +151,8 @@ String Builder::initialize() {
     }
     if (flag("WriteMaterialRandom", false))
         code += cat({"p.material_random=", intrinsic("MaterialRandom", {"0.0", "1.0"}, "float"), ";"});
+    if (!color_adjustment.is_empty())
+        code += color_adjustment + "p.initial_color=p.color;\n";
     return code;
 }
 } // namespace godot::nbgpu

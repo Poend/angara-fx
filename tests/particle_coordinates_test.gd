@@ -66,6 +66,77 @@ func verify_geometry(material: ShaderMaterial) -> void:
 	batch.dispose()
 	node.free()
 
+func verify_local_position() -> void:
+	var graph := Graph.new()
+	graph.material_properties = {"ShadingModel":"MSM_Unlit", "BlendMode":"BLEND_Translucent", "MaterialDomain":"MD_Surface"}
+	graph.nodes.assign([
+		{"id":"position", "op":"LocalPosition", "properties":{"LocalOrigin":"Instance", "IncludedOffsets":"ExcludeOffsets"}, "inputs":{}},
+		{"id":"meters", "op":"Constant", "properties":{"R":0.01}, "inputs":{}},
+		{"id":"scaled", "op":"Multiply", "properties":{}, "inputs":{"A":{"source":"position"}, "B":{"source":"meters"}}},
+		{"id":"offset", "op":"Constant", "properties":{"R":0.25}, "inputs":{}},
+		{"id":"move", "op":"Multiply", "properties":{}, "inputs":{"A":{"source":"position"}, "B":{"source":"offset"}}},
+		{"id":"bias", "op":"Constant", "properties":{"R":0.5}, "inputs":{}},
+		{"id":"color", "op":"Add", "properties":{}, "inputs":{"A":{"source":"scaled"}, "B":{"source":"bias"}}}
+	])
+	graph.outputs = {"EmissiveColor":{"source":"color"}, "WorldPositionOffset":{"source":"move"}}
+	graph.parameters = {"scalar":{}, "vector":{}, "texture":{}, "static_switch":{}, "static_component_mask":{}}
+	var result: Dictionary = NBNativeMaterialCompiler.compile(graph, {}, {"embedded":true}, {})
+	check(result.diagnostics.is_empty(), "Instance position graph %s" % [result.diagnostics])
+	var material := ShaderMaterial.new()
+	material.shader = Shader.new()
+	material.shader.code = result.shader_code
+	for key in result.uniforms:
+		material.set_shader_parameter(key, result.uniforms[key])
+	result.graph = graph
+	material.set_meta("angara_fx_material_program", NBNativeMaterialPrograms.seal(result))
+	var contexts: Array[Dictionary] = [{"material":material, "renderer_kind":3, "subimage_size":Vector2.ONE, "dynamic_mask":0, "subimage_blend":false}]
+	var composed: Dictionary = NBNativeMaterialComposer.build(contexts, "surface", Graph)
+	check(composed.get("supported", false), "Compose instance position %s" % [composed.get("errors", [])])
+	if not composed.get("supported", false):
+		return
+	var viewport := SubViewport.new()
+	viewport.size = Vector2i(100, 100)
+	viewport.own_world_3d = true
+	viewport.use_hdr_2d = true
+	viewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
+	root.add_child(viewport)
+	var camera := Camera3D.new()
+	camera.projection = Camera3D.PROJECTION_ORTHOGONAL
+	camera.size = 2.0
+	camera.position.z = 2.0
+	camera.environment = Environment.new()
+	camera.environment.tonemap_mode = Environment.TONE_MAPPER_LINEAR
+	viewport.add_child(camera)
+	var node := Node3D.new()
+	viewport.add_child(node)
+	var batch := NBNativeCompositeRenderer.new()
+	batch.configure(node, composed.material, 0, 0.0)
+	var surface := QuadMesh.new().get_mesh_arrays()
+	var records: Array[Dictionary] = []
+	for i in 2:
+		var basis := Basis(Vector3.BACK, 0.6 - 1.4 * i).scaled(Vector3(0.43, 0.76, 1.2))
+		var pose := Transform3D(basis, Vector3(i - 0.5, 0.1, 0.2 - i * 0.4))
+		records.append({"transform":pose, "arrays":surface, "context_slot":0})
+	batch.update(records, 0.0, null)
+	viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
+	await process_frame
+	RenderingServer.force_draw(false)
+	var image := viewport.get_texture().get_image()
+	for i in 2:
+		var pose: Transform3D = records[i].transform
+		# WPO adds a quarter of the untransformed position in world axes.
+		var displaced := Basis(pose.basis.x + 0.25 * Vector3.RIGHT, pose.basis.y + 0.25 * Vector3.UP, pose.basis.z)
+		for delta in [Vector2i(-6, 5), Vector2i(8, -4)]:
+			var px := Vector2i(25 + i * 50, 45) + Vector2i(delta)
+			var world := camera.project_position(Vector2(px) + Vector2(0.5, 0.5), camera.position.z - pose.origin.z)
+			var local := displaced.inverse() * (world - pose.origin)
+			var expected := Vector3(-local.z, local.x, local.y) + Vector3.ONE * 0.5
+			var color := image.get_pixelv(px)
+			var rgb := Vector3(color.r, color.g, color.b)
+			check(rgb.distance_to(expected) < 0.006, "Mesh %d at %s expected %s, got %s" % [i, px, expected, rgb])
+	batch.dispose()
+	viewport.free()
+
 func run() -> void:
 	var contexts: Array[Dictionary] = []
 	var textures: Array[Texture2D] = []
@@ -101,6 +172,7 @@ func run() -> void:
 				check(uniforms.get(prefix + "extra_uv") == textures[i] and uniforms.get(prefix + "extra_uv_channels") == i + 2 and uniforms.get(prefix + "extra_uv_enabled") == true, pass_name + " retains source UV binding %d" % i)
 				check(uniforms.get(prefix + "uv1_fallback_to_uv0") == (i == 0), pass_name + " retains fallback %d" % i)
 		verify_geometry(batch)
+	await verify_local_position()
 	print("Particle coordinate checks %d/%d" % [checks - failures, checks])
 	quit(1 if failures else 0)
 

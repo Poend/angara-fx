@@ -180,9 +180,42 @@ struct CompiledGraph {
     float coverage_cutoff = 1e-4f;
     bool flip_u = false;
     bool flip_v = false;
+    bool swap_uv = false;
+    bool depth_along_local_x = false;
     bool uses_time = false;
     bool uses_fade = false;
     bool uses_receiver_surface = false;
+
+    // Prefer the deferred projector to preserve the receiving surface's
+    // lighting. Baking cannot represent sub-texel detail or the singular
+    // response near zero in a negative power before the opacity multiply.
+    bool needs_fragment_projection(int resolution) const {
+        if (images.empty())
+            return false;
+        for (const auto &image : images)
+            if (image && std::max(image->w, image->h) >= resolution)
+                return true;
+        for (const CompiledOp &op : ops) {
+            if (op.kind != OP_POW)
+                continue;
+            int n = op.in[1].node;
+            if (n < 0 && op.f0 < 0.0f)
+                return true;
+            for (size_t i = 0; i < ops.size() && n >= 0 && size_t(n) < ops.size(); ++i) {
+                const CompiledOp &exponent = ops[n];
+                if (exponent.kind == OP_PASSTHROUGH) {
+                    n = exponent.in[0].node;
+                    continue;
+                }
+                if (exponent.kind == OP_CONST)
+                    for (int k = 0; k < exponent.cval.ch; ++k)
+                        if (exponent.cval.get(k) < 0.0f)
+                            return true;
+                break;
+            }
+        }
+        return false;
+    }
     bool uses_camera_depth = false;
     bool use_projector_signed_depth = false;
 
@@ -295,11 +328,18 @@ struct CompiledGraph {
             Dictionary sstate = sampler_states.has(tk) && sampler_states[tk].get_type() == Variant::DICTIONARY
                                     ? Dictionary(sampler_states[tk])
                                     : Dictionary();
-            const AddrMode ax = parse_addr_mode(String(sstate.get("address_x", prov.get("address_x", "TA_Wrap"))));
-            const AddrMode ay = parse_addr_mode(String(sstate.get("address_y", prov.get("address_y", "TA_Wrap"))));
+            // TextureBuilder stores UE addressing in the original descriptor.
+            // Keep explicit sampler overrides and older flat metadata usable.
+            Dictionary descriptor = prov.get("descriptor_contract", Dictionary());
+            auto address = [&](const String &key) {
+                return parse_addr_mode(String(sstate.get(key, prov.get(key, descriptor.get(key, "TA_Wrap")))));
+            };
+            const AddrMode ax = address("address_x");
+            const AddrMode ay = address("address_y");
             int level = nbtexture::resident_level(t2d, prov, records);
             const int srgb = sstate.has("srgb") ? int(bool(sstate["srgb"])) :
-                             prov.has("srgb") ? int(bool(prov["srgb"])) : -1;
+                             prov.has("srgb") ? int(bool(prov["srgb"])) :
+                             descriptor.has("srgb") ? int(bool(descriptor["srgb"])) : -1;
             ImageKey cache_key(t2d->get_instance_id(), level, ax, ay, srgb);
             std::shared_ptr<CachedImage> cached;
             {
@@ -573,8 +613,9 @@ struct CompiledGraph {
             } else if (cls == "Add" || cls == "Subtract" || cls == "Multiply" || cls == "Divide" || cls == "Max" || cls == "Min") {
                 op.kind = cls == "Add" ? OP_ADD : cls == "Subtract" ? OP_SUB : cls == "Multiply" ? OP_MUL
                         : cls == "Divide" ? OP_DIV : cls == "Max" ? OP_MAX : OP_MIN;
-                op.f0 = float(double(props.get("ConstA", 0.0)));
-                op.f1 = float(double(props.get("ConstB", (cls == "Multiply" || cls == "Divide") ? 1.0 : 0.0)));
+                // Default-valued input properties may be omitted by the UE exporter.
+                op.f0 = float(double(props.get("ConstA", (cls == "Divide" || cls == "Subtract") ? 1.0 : 0.0)));
+                op.f1 = float(double(props.get("ConstB", cls == "Divide" ? 2.0 : 1.0)));
                 op.in[0] = find_in(inputs, "A");
                 op.in[1] = find_in(inputs, "B");
             } else if (cls == "Power") {
@@ -668,9 +709,8 @@ struct CompiledGraph {
                     if (op.in[4].node < 0) op.in[4] = find_in(inputs, "InvertDensity");
                 } else if (fpath.contains("VectorToRadialValue")) {
                     op.kind = OP_FN_VEC_TO_RADIAL;
-                    op.f0 = 0.5f;
-                    op.f1 = 2.0f;
                     op.in[0] = find_in(inputs, "Vector or UVs");
+                    op.in[1] = find_in(inputs, "Swizzle Coordinate Output");
                 } else if (fpath.contains("CustomRotator")) {
                     op.kind = OP_FN_CUSTOM_ROT;
                     op.in[0] = find_in(inputs, "UVs");
@@ -793,8 +833,6 @@ struct CompiledGraph {
                        (cls == "Custom" && (String(props.get("Code", "")).contains("atan2") ||
                                             String(props.get("Description", "")).contains("VectorToRadialValue")))) {
                 op.kind = OP_FN_VEC_TO_RADIAL;
-                op.f0 = 0.0f;
-                op.f1 = 1.0f;
                 op.in[0] = find_in(inputs, "Vector or UVs");
                 if (op.in[0].node < 0) op.in[0] = find_in(inputs, "Input");
                 if (op.in[0].node < 0 && inputs.size() > 0) op.in[0] = compile_pin(inputs[0]);
@@ -818,8 +856,17 @@ struct CompiledGraph {
             blend_by_output = Dictionary(recipe["blend_by_output"]);
         if (recipe.has("coverage_cutoff"))
             coverage_cutoff = std::max(0.0f, float(double(recipe["coverage_cutoff"])));
-        flip_u = bool(recipe.get("flip_u", false));
-        flip_v = bool(recipe.get("flip_v", false));
+        // The projector basis maps Godot +X to source +Y, -Y to +X and
+        // -Z to +Z. DeferredDecal.usf addresses the box in Z,Y order.
+        const Dictionary projector = recipe.get("projector_contract", Dictionary());
+        const Array axes = projector.get("uv_axes", Array());
+        const Array flips = projector.get("uv_flip", Array());
+        const Dictionary depth = projector.get("projector_depth", Dictionary());
+        depth_along_local_x = depth.get("axis", "") == Variant("local_x");
+        swap_uv = axes.size() == 2 && axes[0] == Variant("local_z") && axes[1] == Variant("local_y");
+        const bool yz = axes.size() == 2 && axes[0] == Variant("local_y") && axes[1] == Variant("local_z");
+        flip_u = bool(recipe.get("flip_u", flips.size() == 2 && bool(flips[0]))) != swap_uv;
+        flip_v = bool(recipe.get("flip_v", flips.size() == 2 && bool(flips[1]))) != yz;
         String depth_type = String(recipe.get("depth_type", "")).to_lower();
         use_projector_signed_depth =
             (depth_type == "projector_signed_depth" || depth_type == "projector_depth" || depth_type == "local_depth");
@@ -859,6 +906,13 @@ struct CompiledGraph {
         EvalCtx(const CompiledGraph &graph)
             : g(graph), unmeasured_nodes(graph.ops.size(), 0), cache(graph.ops.size()), stamp(graph.ops.size(), 0) {}
 
+        inline void set_projected_uv(float raw_u, float raw_v) {
+            const float x = g.swap_uv ? raw_v : raw_u;
+            const float y = g.swap_uv ? raw_u : raw_v;
+            u = g.flip_u ? (1.0f - x) : x;
+            v = g.flip_v ? (1.0f - y) : y;
+        }
+
         // Configure EvalCtx from an actual receiver fragment in Godot world space and projector world transform.
         inline bool set_receiver_fragment(const Vector3 &recv_world_godot, const Vector3 &recv_normal_godot,
                                           const Transform3D &projector_world_godot, const Vector3 &projector_size_godot,
@@ -869,11 +923,10 @@ struct CompiledGraph {
             float sz = std::max(1e-5f, projector_size_godot.z);
             float raw_u = local.x / sx + 0.5f;
             float raw_v = local.z / sz + 0.5f;
-            u = g.flip_u ? (1.0f - raw_u) : raw_u;
-            v = g.flip_v ? (1.0f - raw_v) : raw_v;
+            set_projected_uv(raw_u, raw_v);
             receiver_world_pos_ue = godot_to_ue_cm(recv_world_godot);
             receiver_world_normal_ue = godot_dir_to_ue(recv_normal_godot);
-            receiver_local_depth_cm = local.y * 100.0f;
+            receiver_local_depth_cm = local.y * (g.depth_along_local_x ? -100.0f : 100.0f);
             has_camera_depth = (camera_view_depth_cm >= 0.0f && std::isfinite(camera_view_depth_cm));
             // Keep cameraViewDepth strictly independent from projector-local signedDepth;
             // if missing, leave unmeasured (-1.0) so dependent SceneDepth nodes are marked unmeasured.
@@ -1010,7 +1063,8 @@ struct CompiledGraph {
                         if (op.kind == OP_ADD) r.v[i] = av + bv;
                         else if (op.kind == OP_SUB) r.v[i] = av - bv;
                         else if (op.kind == OP_MUL) r.v[i] = av * bv;
-                        else if (op.kind == OP_DIV) r.v[i] = std::abs(bv) > 1e-7f ? av / bv : 0.0f;
+                        else if (op.kind == OP_DIV)
+                            r.v[i] = av / (std::abs(bv) < 1e-5f ? (bv < 0.0f ? -1e-5f : 1e-5f) : bv);
                         else if (op.kind == OP_MAX) r.v[i] = std::max(av, bv);
                         else r.v[i] = std::min(av, bv);
                     }
@@ -1022,7 +1076,9 @@ struct CompiledGraph {
                     Val b = eval_pin(op.in[1], Val::s(op.f0));
                     int ch = std::max(a.ch, b.ch);
                     r.ch = ch;
-                    for (int i = 0; i < ch; ++i) r.v[i] = std::pow(std::max(0.0f, a.get(i)), b.get(i));
+                    // Common.ush PositiveClampedPow also guards a zero base with a negative exponent.
+                    for (int i = 0; i < ch; ++i)
+                        r.v[i] = a.get(i) <= 2.980233e-8f ? 0.0f : std::pow(a.get(i), b.get(i));
                     if (ch == 1) r.v[1] = r.v[2] = r.v[3] = r.v[0];
                     break;
                 }
@@ -1148,27 +1204,27 @@ struct CompiledGraph {
                     Val inv = eval_pin(op.in[4], Val::s(0.0f));
                     float dx = uv.get(0) - ctr.get(0), dy = uv.get(1) - ctr.get(1);
                     float rv = std::max(1e-6f, rad.get(0));
-                    float r_norm = std::clamp(std::sqrt(dx * dx + dy * dy) / rv, 0.0f, 1.0f);
-                    float dv = std::max(0.0f, den.get(0));
-                    // UE5 RadialGradientExponential: InvertDensity=false -> 1 - pow(r, Density);
-                    // InvertDensity=true -> pow(1 - r, Density).
-                    float res = inv.get(0) > 0.5f
-                        ? std::pow(1.0f - r_norm, dv)
-                        : std::clamp(1.0f - std::pow(r_norm, dv), 0.0f, 1.0f);
-                    r = Val::s(res);
+                    // The source function calls ExponentialDensity with
+                    // radius or one minus radius, then selects its complement.
+                    const float radius = std::sqrt(dx * dx + dy * dy) / rv;
+                    const bool invert = inv.get(0) > 0.5f;
+                    const float distance = invert ? radius : std::max(0.0f, 1.0f - radius);
+                    const float term = distance * den.get(0);
+                    const float transmission = std::exp(-(term * term));
+                    r = Val::s(invert ? transmission : 1.0f - transmission);
                     break;
                 }
                 case OP_FN_VEC_TO_RADIAL: {
-                    Val uv = eval_pin(op.in[0], Val::v2(u, v));
-                    float ctr = op.f0;
-                    float rscale = op.f1 > 0.0f ? op.f1 : 1.0f;
-                    float vx = uv.get(0) - ctr, vy = uv.get(1) - ctr;
+                    // The UE function's disconnected input uses TexCoord * 2 - 1.
+                    // An explicit vector already includes the caller's transform.
+                    Val uv = eval_pin(op.in[0], Val::v2(u * 2.0f - 1.0f, v * 2.0f - 1.0f));
+                    float vx = uv.get(0), vy = uv.get(1);
                     float ang = std::atan2(vy, vx) / 6.28318530718f;
                     if (ang < 0.0f) ang += 1.0f;
-                    float dist = std::sqrt(vx * vx + vy * vy) * rscale;
-                    if (out_idx == 1) r = Val::v2(dist, ang);
+                    float dist = std::sqrt(vx * vx + vy * vy);
+                    if (out_idx == 1 || out_idx == 3) r = Val::s(ang);
                     else if (out_idx == 2) r = Val::s(dist);
-                    else if (out_idx == 3) r = Val::s(ang);
+                    else if (eval_pin(op.in[1], Val::s(0.0f)).get(0) > 0.5f) r = Val::v2(dist, ang);
                     else r = Val::v2(ang, dist);
                     break;
                 }

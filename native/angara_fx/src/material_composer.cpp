@@ -151,7 +151,9 @@ Dictionary NBNativeMaterialComposer::build(const TypedArray<Dictionary> &context
                                      {"values", values},
                                      {"native_texture_formats", program["native_texture_formats"]},
                                      {"render_pass", component_pass}});
-        comp_opts["native_refractive_ribbon"] = kind == 2 && has_refraction && component_pass == "native_surface";
+        // Both native passes sample the same UVs and resident mip chain.
+        comp_opts["native_refractive_ribbon"] = kind == 2 && has_refraction &&
+                                                (component_pass == "native_surface" || component_pass == "distortion");
         comp_opts["native_sprite"] = kind == 1 && component_pass == "native_surface";
         Dictionary vr_map;
         auto merge_dict_residency = [&](const Dictionary &src) {

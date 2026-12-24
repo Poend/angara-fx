@@ -1334,6 +1334,7 @@ func _test_iter7_parity() -> void:
 	}))
 	var ps: Resource = em.get_stage("ParticleSpawn")
 	ps.operations.append(_make_op("SampleParticlesFromOtherEmitter@1.0", {
+		"EmitterSamplingMode": {"kind": "reference", "name": "Sequential"},
 		"PositionSampling": {"kind": "reference", "name": "ApplytoAttribute"},
 		"AppliedPositionOffset": [0.0, 0.0, 0.0],
 	}))
@@ -1344,6 +1345,16 @@ func _test_iter7_parity() -> void:
 	var rcols: Array = gpu_prog.get("reader_columns", [])
 	check(not rcols.is_empty() and str(rcols[0].get("source", "")) == "Base",
 		"Iter7 GPU SampleParticlesFromOtherEmitter inherits Base from EmitterUpdate SpawnParticlesFromOtherEmitter (rcols=%s)" % str(rcols))
+	check(not rcols.is_empty() and rcols[0].get("spawn_count", false),
+		"A sequential reader uses the reported population for the canonical writer")
+	eu.operations.back().alias_name = "SpawnParticlesFromOtherEmitter002"
+	eff.emit_changed()
+	compiled = comp_script.call("compile_effect", eff, {}, {"prefer_gpu_simulation": true})
+	gpu_prog = compiled.emitters[0].gpu_program
+	rcols = gpu_prog.get("reader_columns", [])
+	check(not rcols.is_empty() and rcols[0].get("source", "") == "Base" and not rcols[0].get("spawn_count", false)
+			and "float _sr_t=0.0;" in gpu_prog.source,
+		"A renamed writer still provides the reader, but leaves the canonical spawn interval unbound")
 
 func _test_iter8_parity() -> void:
 	print("--- Test 14: Iteration 8 (BrambleTusk SampleParticlesFromOtherEmitter velocity scale + Initial.Velocity + bounds slot ID) ---")
@@ -1390,8 +1401,8 @@ func _test_iter8_parity() -> void:
 		if str(row.get("name", "")) == "Particles.Initial.Velocity":
 			has_init_vel_slot = true
 	check(has_prev_pos, "Iter8 SampleParticlesFromOtherEmitter requests Previous.Position reader column")
-	check(gpu_src.contains("int(p.id)%max(_srh.y,1)"),
-		"Iter8 SampleParticlesFromOtherEmitter uses Sequential index (not nb_random)")
+	check(gpu_src.contains("int(p.id)%max(_srh.w,1)") and gpu_src.contains("index-h.z<h.y"),
+		"Sequential samples use the scheduled population and validate against the live rows")
 	check(gpu_src.contains("p.velocity=_srvel*(0.001") and gpu_src.contains("=_srvel;"),
 		"Iter8 SampleParticlesFromOtherEmitter applies AppliedVelocityScale only to p.velocity while preserving raw SampledVelocity")
 	check(gpu_src.contains("_srvp && _srage>=params.data[0].x"),
@@ -2543,8 +2554,10 @@ func _test_iter25_parity() -> void:
 	var og := _make_graph(opq_props, opq_nodes, opq_out)
 	var oc_on: Dictionary = NBNativeMaterialCompiler.compile(og, {}, {"embedded": true}, {})
 	var sh_on: String = String(oc_on.get("shader_code", ""))
-	check(sh_on.contains("void light()") and sh_on.contains("varying float nb_mat_specular;") and sh_on.contains("nb_mat_specular = SPECULAR;") and sh_on.contains("nb_f0 = mix(vec3(0.08 * nb_mat_spec), ALBEDO, METALLIC)") and sh_on.contains("max(ROUGHNESS, 0.04)") and sh_on.contains("SPECULAR_LIGHT +="),
+	check(sh_on.contains("void light()") and sh_on.contains("varying float nb_mat_specular;") and sh_on.contains("nb_mat_specular = SPECULAR;") and sh_on.contains("nb_f0 = mix(vec3(0.08 * nb_mat_spec), ALBEDO, METALLIC)") and sh_on.contains("max(nb_mat_roughness, 0.04)") and sh_on.contains("SPECULAR_LIGHT +="),
 		"Iter25/26: Opaque MSM_DefaultLit emits UE5 DefaultLit GGX BRDF with fragment->light nb_mat_specular varying")
+	check(sh_on.contains("varying float nb_mat_roughness;") and sh_on.contains("nb_mat_roughness = ROUGHNESS;"),
+		"DefaultLit receives authored roughness before the renderer's roughness limiter")
 	var oc_off: Dictionary = NBNativeMaterialCompiler.compile(og, {}, {"embedded": true, "direct_specular_enabled": false}, {})
 	var sh_off: String = String(oc_off.get("shader_code", ""))
 	check(sh_off.contains("specular_disabled") and not sh_off.contains("SPECULAR_LIGHT +="),
@@ -2621,7 +2634,13 @@ func _test_iter26_parity() -> void:
 	var og := _make_graph(opq_props, opq_nodes, opq_out)
 	var oc: Dictionary = NBNativeMaterialCompiler.compile(og, {}, {"embedded": true}, {})
 	var sh_code: String = String(oc.get("shader_code", ""))
+	check(sh_code.contains("DIFFUSE_LIGHT += nb_incident * (nb_nol / PI) * nb_diff_preserve;")
+		and sh_code.contains("float nb_diff_preserve = clamp(1.0 - dot(nb_energy,")
+		and not sh_code.contains("nb_nol * (1.0 - METALLIC)"),
+		"Forward+ applies the diffuse metallic factor once after the custom light function")
 	check(sh_code.contains("varying float nb_mat_specular;") and sh_code.contains("nb_mat_specular = SPECULAR;")
+		and sh_code.contains("nb_mat_roughness = ROUGHNESS;") and sh_code.contains("max(nb_mat_roughness, 0.04)")
+		and sh_code.contains("nb_sphere_max_noh(nb_signed_nov, nb_nol,")
 		and sh_code.contains("nb_light_spec = max(SPECULAR_AMOUNT, 0.0)")
 		and sh_code.contains("if (nb_nol > 0.0 && nb_light_spec > 0.0 && nb_light_norm > 0.0)")
 		and sh_code.contains("* (nb_light_spec * nb_light_norm);"),

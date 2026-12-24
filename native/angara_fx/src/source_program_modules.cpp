@@ -8,6 +8,43 @@ using nbcompiler::Compiler;
 using nbcompiler::equal;
 using nbcompiler::named;
 
+String source_alias(const Ref<Resource> &operation) {
+    const String alias = operation->get("alias_name");
+    if (!alias.is_empty())
+        return alias;
+    // A lowered module executes the canonical implementation, but its emitted
+    // fields and call scopes still belong to the original Niagara function.
+    const String module = operation->get("module_name");
+    const Variant metadata = operation->get_meta("niagara_custom_module_lowering", Dictionary());
+    if (metadata.get_type() == Variant::DICTIONARY) {
+        const Dictionary receipt = metadata;
+        const Variant source = receipt.get("source_call", Variant());
+        if (equal(receipt.get("canonical_module", Variant()), module) && source.get_type() == Variant::DICTIONARY) {
+            const Dictionary call = source;
+            const Variant name = call.get("function_name", Variant());
+            if (name.get_type() == Variant::STRING && String(name).is_valid_identifier() &&
+                equal(call.get("enabled", true), true))
+                return name;
+        }
+    }
+    return module.get_slice("@", 0).get_file();
+}
+
+// Niagara appends digits to repeated function aliases. Match the complete
+// owner and pin, allowing the generated suffix only. The caller still
+// requires a single site in the enclosing expression's signed data flow.
+static bool instance_pin(const String &target, const String &owner, const String &pin) {
+    if (!target.begins_with(owner) || !target.ends_with(pin))
+        return false;
+    const int end = target.length() - pin.length();
+    if (end < owner.length())
+        return false;
+    for (int i = owner.length(); i < end; ++i)
+        if (target[i] < '0' || target[i] > '9')
+            return false;
+    return true;
+}
+
 // Older imports attested the helper body and its unused circle output on the
 // sphere call only. Keep the circle's ordinal: UE still advances the counter.
 static bool restore_circle_marks(Array &calls, const Array &diagnostics) {
@@ -102,9 +139,7 @@ Dictionary module_programs(const Dictionary &plan, const Dictionary &packet, Dic
             Ref<Resource> op = operations[i];
             if (!bool(op->get("enabled")))
                 continue;
-            String module = op->get("module_name"), alias = op->get("alias_name"), id = op->get("stable_id");
-            if (alias.is_empty())
-                alias = module.get_slice("@", 0).get_file();
+            String module = op->get("module_name"), alias = source_alias(op), id = op->get("stable_id");
             if (backend == "gpu_compute" && stage_name == "ParticleSpawn" &&
                 named(module, {"GridLocation", "V2/GridLocation"}) &&
                 Compiler::input(op, "GridXCount", Variant()).get_type() != Variant::NIL &&
@@ -213,15 +248,16 @@ Dictionary module_programs(const Dictionary &plan, const Dictionary &packet, Dic
                         errors.append("SubUV random start requires an integer RNG site.");
                 }
             }
-            // Legacy CylinderLocation draws a second scalar even for a filled cylinder.
-            // Keep it in the contract so the next module retains the compiled ordinal.
+            // Both a filled cylinder and a lateral surface draw a vector and a
+            // scalar, even when neither the radius nor the endcap choice is used.
             if (backend == "gpu_compute" && module == "CylinderLocation" &&
                 Compiler::mode(op, "CylinderDistribution", "Random") == "Random" &&
                 Compiler::mode(op, "RotationMode", "AxisAngle") == "AxisAngle" &&
                 Compiler::mode(op, "RotationAngleType", "NormalizedAngle") == "NormalizedAngle" &&
                 Compiler::mode(op, "OffsetMode", "None") == "None" &&
                 Compiler::mode(op, "ApplyToParticlePosition", "Apply") == "Apply" &&
-                !bool(Compiler::input(op, "SurfaceOnly", false)) &&
+                !(bool(Compiler::input(op, "SurfaceOnly", false)) &&
+                  bool(Compiler::input(op, "UseEndcapsInSurfaceOnlyMode", false))) &&
                 !bool(Compiler::input(op, "HemicircleX", false)) &&
                 !bool(Compiler::input(op, "HemicircleY", false)) &&
                 !bool(Compiler::input(op, "EnableLatheProfile", false))) {
@@ -335,6 +371,12 @@ Dictionary module_programs(const Dictionary &plan, const Dictionary &packet, Dic
             if (module == "V3/InitialMeshOrientation" &&
                 Compiler::mode(op, "MeshOrientationMode", "Random") == "Random")
                 bind_orientation(calls, used, bindings, op, alias, errors);
+            if (module == "InitializeRibbon@1.0" &&
+                Compiler::input(op, "MaterialRandom", Variant()).get_type() == Variant::NIL) {
+                const Variant enabled = Compiler::input(op, "WriteMaterialRandom", true);
+                if (enabled.get_type() != Variant::BOOL || bool(enabled))
+                    bind(calls, used, bindings, id + "/$MaterialRandom", "Particles.MaterialRandom", 1, errors);
+            }
             if (module == "V2/InitializeParticle") {
                 Array required;
                 if (Compiler::mode(op, "ColorMode", "DirectSet") == "RandomRange") {
@@ -465,9 +507,7 @@ Dictionary module_programs(const Dictionary &plan, const Dictionary &packet, Dic
                                 Ref<Resource> other = operations[j];
                                 if (!bool(other->get("enabled")))
                                     continue;
-                                String other_alias = other->get("alias_name");
-                                if (other_alias.is_empty())
-                                    other_alias = String(other->get("module_name")).get_slice("@", 0);
+                                const String other_alias = source_alias(other);
                                 if (other_alias.get_file() != alias.get_file())
                                     continue;
                                 Array pins = other->get("inputs");
@@ -509,16 +549,16 @@ Dictionary module_programs(const Dictionary &plan, const Dictionary &packet, Dic
                                      (rel.begins_with("float/") && targets.has("Multiply_VectorByFloat.FLOAT_VAR")));
                                 for (int ti = 0; ti < targets.size(); ++ti) {
                                     String t = targets[ti];
-                                    if (root == "Multiply_Float" && t.begins_with("Multiply_Float")) {
-                                        if (rel == "a" && t.ends_with(".A")) match = true;
-                                        if (rel == "b" && t.ends_with(".B")) match = true;
+                                    if (root == "Multiply_Float") {
+                                        if (rel == "a" && instance_pin(t, "Multiply_Float", ".A")) match = true;
+                                        if (rel == "b" && instance_pin(t, "Multiply_Float", ".B")) match = true;
                                     }
                                     if (root == "Multiply_Float" && rel.contains("/scale/") &&
-                                        t.begins_with("FloatFromCurve") && t.ends_with(".ScaleCurve")) match = true;
+                                        instance_pin(t, "FloatFromCurve", ".ScaleCurve")) match = true;
                                     if (root == "Multiply_Vector" &&
-                                        ((rel.ends_with("/period") && t == "Sine.Period") ||
-                                         (rel.ends_with("/scale") && t == "Sine.Scale") ||
-                                         (rel.ends_with("/value/a") && t == "Multiply_Float.A"))) match = true;
+                                        ((rel.ends_with("/period") && instance_pin(t, "Sine", ".Period")) ||
+                                         (rel.ends_with("/scale") && instance_pin(t, "Sine", ".Scale")) ||
+                                         (rel.ends_with("/value/a") && instance_pin(t, "Multiply_Float", ".A")))) match = true;
                                 }
                                 if (match) candidates.append(ci);
                             }
@@ -630,11 +670,9 @@ Dictionary module_programs(const Dictionary &plan, const Dictionary &packet, Dic
             Dictionary scopes = math["scopes"];
             for (int i = 0; i < operations.size(); ++i) {
                 Ref<Resource> op = operations[i];
-                String alias = op->get("alias_name");
-                if (alias.is_empty())
-                    alias = String(op->get("module_name")).get_slice("@", 0).get_file();
-                if (scopes.has(alias + "_Emitter_Func"))
-                    first[op->get("stable_id")] = Dictionary(scopes[alias + "_Emitter_Func"]).duplicate(true);
+                const String scope = source_alias(op) + String("_Emitter_Func");
+                if (scopes.has(scope))
+                    first[op->get("stable_id")] = Dictionary(scopes[scope]).duplicate(true);
             }
         }
         result_math["InterpolatedUpdate"] = first;

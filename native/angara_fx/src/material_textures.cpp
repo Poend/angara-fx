@@ -1063,7 +1063,8 @@ Dictionary Context::texture(const Dictionary &n, const Dictionary &scope, const 
         // A second sample can already be bound to the rebased mip tail.
         // The sampler transition also applies when the full mip chain
         // starts at level zero. Keep single-level atlas views unchanged.
-        const bool sprite_view = bool(options.get("native_sprite", false)) && !tex_no_mips &&
+        const bool spatial_sprite = bool(options.get("spatial_sprite", false));
+        const bool sprite_view = (spatial_sprite || bool(options.get("native_sprite", false))) && !tex_no_mips &&
                                  view_mip_count > 1;
         if (!in_vertex && (bool(options.get("native_refractive_ribbon", false)) || sprite_view) &&
             text(descriptor, "effective_sampler_filter").contains("Anisotropic") &&
@@ -1071,10 +1072,19 @@ Dictionary Context::texture(const Dictionary &n, const Dictionary &scope, const 
             sample == "texture(" + uniform + ", " + raw_coord + ")") {
             const String scale = "nb_probe_scale_" + String::num_int64(serial++);
             const String bias = "nb_view_bias_" + String::num_int64(serial++);
-            body.append("vec2 " + scale + " = gl_FragCoord.x / vec2(textureSize(" + uniform + ", 0));");
-            body.append("float " + bias + " = (textureQueryLod(" + uniform + ", " + scale +
-                        " * vec2(16.0)).y == 1.859375 && textureQueryLod(" + uniform + ", " + scale +
-                        " * vec2(32.0,16.0)).y == 2.4609375) ? -0.25 : 0.0;");
+            const String coord = spatial_sprite ? "FRAGCOORD" : "gl_FragCoord";
+            body.append("vec2 " + scale + " = " + coord + ".x / vec2(textureSize(" + uniform + ", 0));");
+            const String signature = scale + String("_lod");
+            body.append("vec2 " + signature + " = vec2(textureQueryLod(" + uniform + ", " + scale +
+                        " * vec2(16.0)).y, textureQueryLod(" + uniform + ", " + scale +
+                        " * vec2(32.0,16.0)).y);");
+            // The compositor and Forward+ bind separate samplers. Both show
+            // the same early fractional transition at different axis limits.
+            const String spatial_check = spatial_sprite
+                                             ? String(" || all(equal(") + signature + String(", vec2(2.75, 3.40234375)))")
+                                             : String();
+            body.append("float " + bias + " = (all(equal(" + signature + ", vec2(1.859375, 2.4609375)))" +
+                        spatial_check + ") ? -0.25 : 0.0;");
             if (sprite_view) {
                 // Screen-aligned footprints already match. Use the projected
                 // sample UVs so rotated sprites and panners share one rule.

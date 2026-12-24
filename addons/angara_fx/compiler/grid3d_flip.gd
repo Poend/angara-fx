@@ -385,7 +385,36 @@ static func _translate_secondary_emitter(source: Resource, sec_cfg: Dictionary) 
 	]
 	return out
 
-static func _extract_water_material_params(source: Resource, effect: Resource) -> Dictionary:
+# Resolve only materials belonging to this emitter. The direct SDF pass can
+# share a material with an inactive debug slice or a screen-space renderer.
+static func _water_material(source: Resource) -> ShaderMaterial:
+	var fallback: ShaderMaterial
+	for renderer in source.renderers:
+		if renderer == null or not renderer.enabled:
+			continue
+		var binding: Variant = renderer.get_input("RendererEnabledBinding")
+		var gate := ""
+		if binding is Dictionary:
+			var name := str(binding.get("dataSetName", binding.get("rootName", "")))
+			gate = name.get_slice(".", name.count("."))
+		if gate == "DebugSliceRender":
+			continue
+		var candidates: Array = []
+		candidates.append_array(renderer.surface_materials)
+		candidates.append(renderer.material)
+		for candidate in candidates:
+			if not candidate is ShaderMaterial:
+				continue
+			var program: Dictionary = candidate.get_meta("angara_fx_material_program", {})
+			var graph: Resource = program.get("graph")
+			if gate == "UseDirectSDFRendering":
+				return candidate
+			if graph != null and graph.material_properties.get("ShadingModel") == "MSM_SingleLayerWater":
+				if fallback == null or gate == "UseMeshRendering":
+					fallback = candidate
+	return fallback
+
+static func _extract_water_material_params(chosen_mat: ShaderMaterial) -> Dictionary:
 	var mp := {
 		"source_material": "",
 		"base_color": Vector3(0.381193, 0.697917, 0.649109),
@@ -398,110 +427,21 @@ static func _extract_water_material_params(source: Resource, effect: Resource) -
 		"surface_roughness": 0.02,
 		"whitewater": 0.0,
 		"refraction_strength": 0.0,
-		"sky_scatter_radiance": Vector3.ZERO,
-		"capillary_strength": 0.0,
-		"capillary_frequency": 0.018,
-		"glint_radiance": 1.0,
 		"sdf_tolerance": 0.005,
 		"max_steps": 300,
 	}
-	var chosen_mat: ShaderMaterial = null
-	var best_score := -1
-	for r in source.renderers:
-		if r == null or not bool(r.enabled):
-			continue
-		var candidates: Array = []
-		if r.surface_materials is Array:
-			candidates.append_array(r.surface_materials)
-		if r.material != null:
-			candidates.append(r.material)
-		var is_mesh := str(r.renderer_type) == "MeshRenderer"
-		for cand in candidates:
-			if not (cand is ShaderMaterial):
-				continue
-			var sm := cand as ShaderMaterial
-			var cmeta: Variant = sm.get_meta("angara_fx_conversion", {})
-			var src_mat_str := str((cmeta as Dictionary).get("source_material", "")).to_lower() if cmeta is Dictionary else ""
-			var rname := sm.resource_name.to_lower()
-			var rpath := sm.resource_path.to_lower()
-			if rname.contains("debug") or rpath.contains("debug") or src_mat_str.contains("debug"):
-				continue
-			var score := 10 if is_mesh else 1
-			if rname.contains("watersurface") or rpath.contains("watersurface") or src_mat_str.contains("watersurface") or rname.contains("redefinefx_water") or src_mat_str.contains("redefinefx_water"):
-				score += 120
-			elif rname.contains("watersdf") or rpath.contains("watersdf") or src_mat_str.contains("watersdf"):
-				score += 100
-			elif rname.contains("watermesh") or rpath.contains("watermesh") or src_mat_str.contains("watermesh"):
-				score += 50
-			if score > best_score:
-				best_score = score
-				chosen_mat = sm
-	if chosen_mat == null and effect != null and effect.get("import_profile") != null:
-		var prof: Resource = effect.get("import_profile")
-		var mbindings: Variant = prof.get("material_bindings")
-		if mbindings is Array:
-			for b in mbindings:
-				if b != null and str(b.get("source_path")).contains("WaterSDF") and b.get("material") is ShaderMaterial:
-					chosen_mat = b.get("material") as ShaderMaterial
-					break
 	if chosen_mat == null:
-		var fallback_json := _find_source_material_json(effect, ["water"])
-		if not fallback_json.is_empty():
-			_apply_water_json_params(mp, fallback_json)
 		return mp
-
-	var meta: Variant = chosen_mat.get_meta("angara_fx_conversion", {})
-	if meta is Dictionary:
-		mp["source_material"] = str((meta as Dictionary).get("source_material", chosen_mat.resource_name))
-
-	# 1. Load exact Single Layer Water parameters from the sibling .graph.tres if available.
-	var mpath := chosen_mat.resource_path
-	var gpath := ""
-	if mpath.ends_with(".tres"):
-		gpath = mpath.trim_suffix(".tres") + ".graph.tres"
-	elif effect != null and not effect.resource_path.is_empty():
-		var mat_name := chosen_mat.resource_name
-		if mat_name.is_empty() and meta is Dictionary:
-			mat_name = str((meta as Dictionary).get("source_material", "")).get_file().get_basename()
-		if not mat_name.is_empty():
-			var cand_g := effect.resource_path.get_base_dir().path_join("materials/" + mat_name + ".graph.tres")
-			if ResourceLoader.exists(cand_g):
-				gpath = cand_g
-	if not gpath.is_empty() and ResourceLoader.exists(gpath):
-			var gres := ResourceLoader.load(gpath)
-			var gparams: Variant = gres.get("parameters") if gres != null else null
-			if gparams is Dictionary:
-				var scalars: Variant = (gparams as Dictionary).get("scalar", {})
-				var vectors: Variant = (gparams as Dictionary).get("vector", {})
-				if scalars is Dictionary:
-					var sd := scalars as Dictionary
-					if sd.has("Opacity"): mp["surface_opacity"] = clampf(_num(sd["Opacity"], 0.0), 0.0, 1.0)
-					if sd.has("Specular"): mp["water_specular"] = clampf(_num(sd["Specular"], 0.255), 0.0, 1.0)
-					if sd.has("Metallic"): mp["surface_metallic"] = clampf(_num(sd["Metallic"], 0.0), 0.0, 1.0)
-					if sd.has("Roughness"): mp["surface_roughness"] = clampf(_num(sd["Roughness"], 0.02), 0.0, 1.0)
-					if sd.has("Phase"): mp["phase_g"] = clampf(_num(sd["Phase"], 0.0), -0.95, 0.95)
-					if sd.has("Whitewater"): mp["whitewater"] = maxf(0.0, _num(sd["Whitewater"], 0.0))
-					if sd.has("Capillary strength"): mp["capillary_strength"] = clampf(_num(sd["Capillary strength"], 0.0), 0.0, 2.0)
-					if sd.has("Capillary frequency"): mp["capillary_frequency"] = clampf(_num(sd["Capillary frequency"], 0.018), 0.001, 1.0)
-					if sd.has("Glint radiance"): mp["glint_radiance"] = clampf(_num(sd["Glint radiance"], 1.0), 0.0, 5.0)
-					if sd.has("Tolerance"): mp["sdf_tolerance"] = clampf(_num(sd["Tolerance"], 0.005), 0.0001, 0.2)
-					if sd.has("NumSteps"): mp["max_steps"] = clampi(int(round(_num(sd["NumSteps"], 300.0))), 16, 512)
-					if sd.has("RefractionStrength"):
-						mp["refraction_strength"] = clampf(_num(sd["RefractionStrength"], 0.0), 0.0, 0.2)
-					elif sd.has("Refraction") or sd.has("IOR") or sd.has("IndexOfRefraction"):
-						var ior := _num(sd.get("Refraction", sd.get("IOR", sd.get("IndexOfRefraction", 1.0))), 1.0)
-						mp["refraction_strength"] = clampf(maxf(ior - 1.0, 0.0) * 0.12, 0.0, 0.2)
-				if vectors is Dictionary:
-					var vd := vectors as Dictionary
-					if vd.has("Base Color"): mp["base_color"] = _vec3(vd["Base Color"], mp["base_color"])
-					if vd.has("Absorption"): mp["absorption"] = _vec4(vd["Absorption"], mp["absorption"])
-					if vd.has("Scattering"): mp["scattering"] = _vec4(vd["Scattering"], mp["scattering"])
-					if vd.has("Sky scatter radiance"): mp["sky_scatter_radiance"] = _vec3(vd["Sky scatter radiance"], mp["sky_scatter_radiance"])
-					if vd.has("ColorScaleBehindWater"): mp["color_scale_behind_water"] = _vec3(vd["ColorScaleBehindWater"], Vector3.ONE)
-
-	# 2. Apply any live uniform overrides stored directly on the ShaderMaterial.
-	if meta is Dictionary and (meta as Dictionary).get("parameter_bindings") is Array:
-		for bind in (meta as Dictionary)["parameter_bindings"]:
+	var meta: Dictionary = chosen_mat.get_meta("angara_fx_conversion", {})
+	mp["source_material"] = str(meta.get("source_material", chosen_mat.resource_name))
+	var program: Dictionary = chosen_mat.get_meta("angara_fx_material_program", {})
+	var graph: Resource = program.get("graph")
+	if graph != null:
+		_apply_water_graph_params(mp, graph.parameters)
+	# Overrides belong to the selected material and take precedence over graph defaults.
+	var bindings: Variant = program.get("bindings", meta.get("parameter_bindings", []))
+	if bindings is Array:
+		for bind in bindings:
 			if not (bind is Dictionary):
 				continue
 			var pname := str(bind.get("parameter", ""))
@@ -523,14 +463,11 @@ static func _extract_water_material_params(source: Resource, effect: Resource) -
 				"Whitewater": mp["whitewater"] = maxf(0.0, _num(uval, mp["whitewater"]))
 				"Tolerance": mp["sdf_tolerance"] = clampf(_num(uval, mp["sdf_tolerance"]), 0.0001, 0.2)
 				"NumSteps": mp["max_steps"] = clampi(int(round(_num(uval, float(mp["max_steps"])))), 16, 512)
-	var mat_json := _find_source_material_json(effect, ["water"])
-	if not mat_json.is_empty():
-		_apply_water_json_params(mp, mat_json)
 	return mp
 
-static func _apply_water_json_params(mp: Dictionary, data: Dictionary) -> void:
-	var scalars: Variant = data.get("scalar_parameters", data.get("scalar", {}))
-	var vectors: Variant = data.get("vector_parameters", data.get("vector", {}))
+static func _apply_water_graph_params(mp: Dictionary, data: Dictionary) -> void:
+	var scalars: Variant = data.get("scalar", {})
+	var vectors: Variant = data.get("vector", {})
 	if scalars is Dictionary:
 		var sd := scalars as Dictionary
 		if sd.has("Opacity"): mp["surface_opacity"] = clampf(_num(sd["Opacity"], mp["surface_opacity"]), 0.0, 1.0)
@@ -539,15 +476,14 @@ static func _apply_water_json_params(mp: Dictionary, data: Dictionary) -> void:
 		if sd.has("Roughness"): mp["surface_roughness"] = clampf(_num(sd["Roughness"], mp["surface_roughness"]), 0.0, 1.0)
 		if sd.has("Phase"): mp["phase_g"] = clampf(_num(sd["Phase"], mp["phase_g"]), -0.95, 0.95)
 		if sd.has("Whitewater"): mp["whitewater"] = maxf(0.0, _num(sd["Whitewater"], mp["whitewater"]))
-		if sd.has("Capillary strength"): mp["capillary_strength"] = clampf(_num(sd["Capillary strength"], mp["capillary_strength"]), 0.0, 2.0)
-		if sd.has("Capillary frequency"): mp["capillary_frequency"] = clampf(_num(sd["Capillary frequency"], mp["capillary_frequency"]), 0.001, 1.0)
-		if sd.has("Glint radiance"): mp["glint_radiance"] = clampf(_num(sd["Glint radiance"], mp["glint_radiance"]), 0.0, 5.0)
+		if sd.has("Tolerance"): mp["sdf_tolerance"] = clampf(_num(sd["Tolerance"], 0.005), 0.0001, 0.2)
+		if sd.has("NumSteps"): mp["max_steps"] = clampi(int(round(_num(sd["NumSteps"], 300.0))), 16, 512)
+		if sd.has("RefractionStrength"): mp["refraction_strength"] = clampf(_num(sd["RefractionStrength"], 0.0), 0.0, 0.2)
 	if vectors is Dictionary:
 		var vd := vectors as Dictionary
 		if vd.has("Base Color"): mp["base_color"] = _vec3(vd["Base Color"], mp["base_color"])
 		if vd.has("Absorption"): mp["absorption"] = _vec4(vd["Absorption"], mp["absorption"])
 		if vd.has("Scattering"): mp["scattering"] = _vec4(vd["Scattering"], mp["scattering"])
-		if vd.has("Sky scatter radiance"): mp["sky_scatter_radiance"] = _vec3(vd["Sky scatter radiance"], mp["sky_scatter_radiance"])
 		if vd.has("ColorScaleBehindWater"): mp["color_scale_behind_water"] = _vec3(vd["ColorScaleBehindWater"], Vector3.ONE)
 
 static func _translate_flip_emitter(source: Resource, effect: Resource, params: Dictionary, sec_cfg: Dictionary) -> Resource:
@@ -850,10 +786,22 @@ static func _translate_flip_emitter(source: Resource, effect: Resource, params: 
 	elif quality_profile == "fast":
 		max_particles = mini(max_particles, 200000)
 
-	var mat_params := _extract_water_material_params(source, effect)
+	var water_source := _water_material(source)
+	var mat_params := _extract_water_material_params(water_source)
 	if params.has("User.RefractionStrength") or params.has("refraction_strength"):
 		mat_params["refraction_strength"] = clampf(_num(params.get("refraction_strength", params.get("User.RefractionStrength", 0.0)), 0.0), 0.0, 0.2)
 	var mat := WaterSurfaceMaterial.duplicate(false) as ShaderMaterial
+	if water_source != null:
+		var surface := NBNativeMaterialCompiler.compile_fluid_surface(water_source)
+		if surface.has("body"):
+			var shader := Shader.new()
+			shader.code = mat.shader.code.replace("// NB_LIQUID_HEADER", surface.header).replace("// NB_LIQUID_BODY", surface.body)
+			mat.shader = shader
+			for key in surface.uniforms:
+				mat.set_shader_parameter(key, surface.uniforms[key])
+			mat_params["surface_graph"] = true
+		elif surface.has("diagnostics"):
+			mat_params["surface_diagnostics"] = surface.diagnostics
 	mat.set_shader_parameter("base_color", mat_params["base_color"])
 	mat.set_shader_parameter("absorption", mat_params["absorption"])
 	mat.set_shader_parameter("scattering", mat_params["scattering"])
@@ -864,10 +812,6 @@ static func _translate_flip_emitter(source: Resource, effect: Resource, params: 
 	mat.set_shader_parameter("surface_roughness", mat_params["surface_roughness"])
 	mat.set_shader_parameter("whitewater", mat_params["whitewater"])
 	mat.set_shader_parameter("refraction_strength", mat_params["refraction_strength"])
-	mat.set_shader_parameter("sky_scatter_radiance", mat_params.get("sky_scatter_radiance", Vector3.ZERO))
-	mat.set_shader_parameter("capillary_strength", mat_params.get("capillary_strength", 0.0))
-	mat.set_shader_parameter("capillary_frequency", mat_params.get("capillary_frequency", 0.018))
-	mat.set_shader_parameter("glint_radiance", mat_params.get("glint_radiance", 1.0))
 	if mat_params.has("color_scale_behind_water"):
 		mat.set_shader_parameter("color_scale_behind_water", mat_params["color_scale_behind_water"])
 	mat.set_shader_parameter("sdf_tolerance", mat_params["sdf_tolerance"])

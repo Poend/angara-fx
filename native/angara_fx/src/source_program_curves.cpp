@@ -77,11 +77,22 @@ Dictionary curve_sample(const Dictionary &c, const String &target, const Array &
             if (!child)
                 roots.append(node);
         }
-        if (roots.size() != 1 || calls.is_empty())
+        if (calls.is_empty())
             return Dictionary();
-        String owner = String(Dictionary(roots[0])["function"]).trim_suffix("_Emitter_Func"),
-               expected = curve_identifier(calls[0]);
-        if (owner != expected && !(owner.begins_with(expected) && owner.trim_prefix(expected).is_valid_int()))
+        // Multiple modules can write the same particle field. Only a root
+        // matching the authored call can own the next argument in its path.
+        const String expected = curve_identifier(calls[0]);
+        String owner;
+        for (const Variant &root : roots) {
+            const String candidate = String(Dictionary(root)["function"]).trim_suffix("_Emitter_Func");
+            if (candidate != expected &&
+                !(candidate.begins_with(expected) && candidate.trim_prefix(expected).is_valid_int()))
+                continue;
+            if (!owner.is_empty())
+                return Dictionary();
+            owner = candidate;
+        }
+        if (owner.is_empty())
             return Dictionary();
         if (!arguments.is_empty()) {
             String arg = String(arguments[0]);
@@ -207,9 +218,7 @@ Dictionary bind_curves(const Array &operations, const Dictionary &c, const Strin
         Ref<Resource> op = operations[i];
         if (!bool(op->get("enabled")))
             continue;
-        String alias = op->get("alias_name"), module = op->get("module_name"), id = op->get("stable_id");
-        if (alias.is_empty())
-            alias = module.get_slice("@", 0).get_file();
+        String alias = source_alias(op), module = op->get("module_name"), id = op->get("stable_id");
         Array direct;
         if (module == "ScaleSpriteSize") {
             // Niagara statically removes the unselected curve inputs. Requiring
@@ -264,8 +273,6 @@ Dictionary bind_curves(const Array &operations, const Dictionary &c, const Strin
                 if (sample.is_empty() && (target.contains("(") || target.contains(")")))
                     sample = curve_sample(c, target.replace("(", "ASC40").replace(")", "ASC41"),
                                           path, leaf["call_path"]);
-                if (sample.is_empty() && alias == "ScaleColor" && key == "ScaleRGB")
-                    sample = curve_sample(c, "NMS_Color_Core.ScaleRGB", path, leaf["call_path"]);
                 if (sample.is_empty()) {
                     String joined;
                     for (int p = 0; p < path.size(); ++p) {

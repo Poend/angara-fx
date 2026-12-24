@@ -1,6 +1,7 @@
 #include "particle_view.h"
 #include "effect_controller.h"
 #include "gpu_backend.h"
+#include "gpu_particle_reader.h"
 #include "effect_revision.h"
 #include "player_runtime_state.h"
 #include "runtime_control.h"
@@ -17,16 +18,16 @@ namespace godot {
 // FNiagaraEmitterInstanceImpl::HandleCompletion / Tick reset the data set,
 // including its unprojected rows. InactiveClear (2) is a one-shot state.
 // Keep the lifetime spawn counter and layout configuration across the clear.
-// A CPU emitter draining its final particle becomes Complete on the
-// following system update. Downstream handlers can still see that last
-// update dataset on this transition (before the next frame swaps it).
+// ShouldTick skips an empty source that has just become Complete. Its
+// last event data stays visible to other emitters until HandleCompletion
+// runs after their ticks. A burst may go straight from Active to Complete.
 static void handle_event_transition(Object *events, Dictionary emitter, int64_t state) {
     auto *buffers = Object::cast_to<NBNativeVMEvents>(events);
     if (!buffers)
         return;
-    const int64_t prior = emitter.get("event_source_state", 0);
+    const int64_t prior = emitter.get("event_source_state", 3);
     emitter["event_source_state"] = state;
-    if (prior == 1 && state == 3 && NBNativeParticleView::particle_count(emitter) == 0) {
+    if ((prior == 0 || prior == 1) && state == 3 && NBNativeParticleView::particle_count(emitter) == 0) {
         Ref<Resource> source = Dictionary(emitter["plan"])["source"];
         buffers->retain_inactive(source->get("display_name"));
     }
@@ -44,6 +45,9 @@ static void reset_emitter_dataset(Dictionary emitter, int64_t state = 3,
     emitter["bounds_post_tick_completed"] = false;
     emitter.erase("gpu_last_looped_age");
     emitter.erase("gpu_last_normalized_loop_age");
+    emitter.erase("_reader_spawn_history");
+    emitter.erase("_reader_spawn_count");
+    emitter.erase("_reader_previous_positions");
     if (state == 2) {
         Dictionary lifecycle = emitter["lifecycle"];
         lifecycle["ExecutionState"] = 1;
@@ -225,6 +229,7 @@ void NBNativeEffectController::simulate(Node *player, double delta) {
     Object *events = player->get("_native_events");
     if (!events)
         return;
+    nbreader::snapshot_spawn_counts(emitters);
     events->call("begin_frame");
     readers->set("phase", "particles");
     Array order = player->get("_event_execution_order");
@@ -552,6 +557,7 @@ void NBNativeEffectController::simulate_collect_pods(Node *player, double delta,
     Object *events = player->get("_native_events");
     if (!events)
         return;
+    nbreader::snapshot_spawn_counts(emitters);
     if (auto *ev_native = Object::cast_to<NBNativeVMEvents>(events))
         ev_native->begin_frame();
     else
