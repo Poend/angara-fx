@@ -163,7 +163,11 @@ Dictionary Context::run() {
     bool volume_domain = domain == "MD_Volume";
     bool single_layer_water = shading == "MSM_SingleLayerWater";
     bool alpha_composite = blend == "BLEND_AlphaComposite";
-    bool transparent = blend == "BLEND_Translucent" || blend == "BLEND_Additive" || alpha_composite || volume_domain || single_layer_water;
+    const bool translucent = blend == "BLEND_Translucent" || blend == "BLEND_Additive" || alpha_composite;
+    bool transparent = translucent || volume_domain || single_layer_water;
+    translucent_surface = domain == "MD_Surface" && translucent;
+    two_sided = bool(properties.get("TwoSided", false)) || bool(properties.get("bTwoSided", false)) ||
+                bool(properties.get("two_sided", false));
     if (domain != "MD_Surface" && domain != "MD_DeferredDecal" && !volume_domain)
         error("material_domain", "Only Surface, DeferredDecal and Volume material domains are implemented.");
     if (domain == "MD_DeferredDecal")
@@ -528,8 +532,6 @@ Dictionary Context::run() {
     if (!errors.is_empty())
         return result;
     TypedArray<String> modes;
-    bool two_sided = bool(properties.get("TwoSided", false)) || bool(properties.get("bTwoSided", false)) ||
-                     bool(properties.get("two_sided", false));
     modes.append(two_sided ? "cull_disabled" : "cull_back");
     if (shading == "MSM_Unlit")
         modes.append("unshaded");
@@ -555,14 +557,19 @@ Dictionary Context::run() {
         body = TypedArray<String>();
         Dictionary normal_scope = scope.duplicate();
         normal_scope["id"] = "surface_normal";
-        options["_normal_pass"] = true;
+        computing_pixel_normal = true;
         Dictionary normal = root_pin("Normal", constant(list({0.0, 0.0, 1.0})), normal_scope);
-        options.erase("_normal_pass");
+        computing_pixel_normal = false;
         String v = width(normal) == 2 ? "vec3(" + code(normal) + ", 0.0)" : code(cast(normal, 3));
         if (bool(properties.get("bTangentSpaceNormal", true))) {
             feature("tangent_frame");
+            // Translucent passes do not go through the opaque mesh adapter.
+            // Match Transform(Tangent, World) for mesh and sprite tangent Y.
+            const String bitangent = translucent_surface
+                                         ? "(nb_renderer_kind == 3 ? -nb_view_binormal : nb_view_binormal)"
+                                         : "nb_view_binormal";
             body.append("vec3 nb_pixel_world_normal = normalize(mat3(INV_VIEW_MATRIX) * "
-                        "(nb_view_tangent * (" + v + ").x + nb_view_binormal * (" + v +
+                        "(nb_view_tangent * (" + v + ").x + " + bitangent + " * (" + v +
                         ").y + nb_view_normal * (" + v + ").z));");
         } else {
             feature("world");

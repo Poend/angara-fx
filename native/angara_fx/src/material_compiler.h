@@ -47,6 +47,9 @@ struct Context {
     std::vector<bool> uniform_stack;
     std::vector<int> vi_pack_used;
     int64_t serial = 0;
+    bool translucent_surface = false;
+    bool two_sided = false;
+    bool computing_pixel_normal = false;
     Context(const Ref<Resource> &g = {}, const Dictionary &t = {}, const Dictionary &o = {})
         : graph(g), textures(t), options(o) {}
     Dictionary property(const StringName &name) const;

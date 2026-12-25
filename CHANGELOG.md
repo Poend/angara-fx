@@ -2,6 +2,14 @@
 
 This file records user-visible changes to the Angara FX core. Planned work lives in the [roadmap](ROADMAP.md).
 
+## 0.2.118
+
+2026-12-25
+
+- Use the material's shaded normal for an unwired Fresnel input on translucent, additive and alpha-composite surfaces. Imported meshes now use the same tangent handedness as an explicit tangent-to-world transform. Explicit Fresnel inputs and the deferred mesh adapter keep their existing behavior.
+- Align tube ribbon seams and multi-plane sections with the source renderer. Shaped ribbons preserve the projected width under twist, and accurate multi-plane geometry now produces the reverse faces with matching normals.
+- Recognize the legacy scalar random range helper when an emitter defaults to unseeded GPU draws. Reimport affected effects to bind the compiled velocity cone draws during ordinary playback.
+
 ## 0.2.117
 
 2026-12-25

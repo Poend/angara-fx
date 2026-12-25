@@ -8,6 +8,9 @@ namespace {
 constexpr const char *INFO = "2580a7fc4dbf69afc6eff2aaea5c79e72b70585b78d0498c3eeca76f6746155d";
 constexpr const char *SCALAR = "b497fe66e2cd172129ce11beb3fed277ac5d0f4bfd59d41ef4bf37701ff5b2f0";
 constexpr const char *FIXED_SEED_SCALAR = "285bb8c9697623c62efa441b4e32e75565de8ed86e271c7490bc612d4aa6a1c4";
+// The legacy scalar helper also emits the emitter's false default as a
+// local constant. Both draws execute before the result is selected.
+constexpr const char *FIXED_SEED_SCALAR_DEFAULT_OFF = "5bbe918d3464cc1bab2892c216fcc10d41e76c8a4e736a3fd5bc187a82e29cad";
 Ref<RegEx> rx(const String &pattern) {
     return RegEx::create_from_string(pattern);
 }
@@ -51,13 +54,14 @@ Dictionary NBNativeLegacyRNGShape::inspect(const String &name, const Dictionary 
         return Dictionary();
     Dictionary definition = functions[name];
     String shape = signature(definition["body"]), type;
+    const bool fixed_seed_scalar = shape == FIXED_SEED_SCALAR || shape == FIXED_SEED_SCALAR_DEFAULT_OFF;
     // UE 5.8 RandomRangeInteger evaluates both rand_int overloads, then
     // selects the result with GetRandomInfo. Its upper bound is inclusive.
     if (shape == "3433d9b3c629c79378cfa298e8cc606ae10fc8eca66638a58a60e3854ce87f02")
         type = "int";
     else if (shape == SCALAR || shape == "f6903ffde5d0253be400cadcec752945cf532356112f8986065dfeb5955f4a68" ||
         shape == "7a151da5ff0085b87ccae271baaae14a7aa973d8dc8500f6ce74f8acfec7d4ce" ||
-        shape == FIXED_SEED_SCALAR)
+        fixed_seed_scalar)
         type = "float";
     else if (shape == "e20fdef635a8b3e059d248bd899962e53351f900dd4ccb6bd60b552bf896ead6" ||
              shape == "51aa85abbdf29f6b5600fdad62e1d70bdc54620c2ff92c6086bcc6b09ff26b7b")
@@ -77,6 +81,8 @@ Dictionary NBNativeLegacyRNGShape::inspect(const String &name, const Dictionary 
     bool default_unseeded = info_shape == "7a19403f4655778fcfe5e6ad411eb6e0e4910d820eaed477470b7b3f29d1b502";
     if (info_shape != INFO && !default_unseeded)
         return Dictionary();
+    if (shape == FIXED_SEED_SCALAR_DEFAULT_OFF && !default_unseeded)
+        return Dictionary();
     auto argument = [&](const String &pin) {
         return Dictionary(env.get(pin, Dictionary())).get("value", "").stringify();
     };
@@ -84,7 +90,8 @@ Dictionary NBNativeLegacyRNGShape::inspect(const String &name, const Dictionary 
     if (!nbcompiler::named(mode, {"0", "1"}) || !nbcompiler::named(override_seed, {"true", "false"}))
         return Dictionary();
     // Legacy scalar overloads without this input hardcode false inside the signed helper.
-    if (((type != "float" && type != "int") || shape == SCALAR || shape == FIXED_SEED_SCALAR) && !env.has("In_FixedOverrideSeed"))
+    if (((type != "float" && type != "int") || shape == SCALAR || fixed_seed_scalar) &&
+        !env.has("In_FixedOverrideSeed"))
         return Dictionary();
     String fixed = env.has("In_FixedOverrideSeed") ? argument("In_FixedOverrideSeed") : String("false");
     if (!nbcompiler::named(fixed, {"true", "false"}))

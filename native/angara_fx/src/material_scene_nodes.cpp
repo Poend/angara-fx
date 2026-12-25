@@ -178,18 +178,18 @@ Dictionary Context::node_scene(const String &op, const Dictionary &n, const Dict
                 return constant(0.0);
             }
             normal = "normalize(nb_original_world_normal)";
-            if (connected("Normal") && !bool(options.get("_normal_pass", false))) {
-                // Keep the legacy path available until deferred and forward lighting
-                // agree on masked surfaces. The diagnostic path evaluates MP_Normal
-                // in its own scope without renumbering any material parameters.
-                if (bool(options.get("implicit_fresnel_pixel_normal", false))) {
+            if (connected("Normal") && !computing_pixel_normal) {
+                // UE's unwired Fresnel input reads PixelNormalWS. Translucent
+                // surfaces compile MP_Normal first, while deferred meshes keep
+                // their renderer-specific normal and lighting policy.
+                if (translucent_surface || bool(options.get("implicit_fresnel_pixel_normal", false))) {
                     feature("pixel_world_normal");
                     normal = "nb_pixel_world_normal";
                 } else {
                     require("fresnel_uses_interpolated_world_normal_with_connected_material_normal");
                 }
             }
-            if (bool(property("material_properties").get("TwoSided", false)))
+            if (two_sided)
                 normal = "(" + normal + " * (FRONT_FACING ? 1.0 : -1.0))";
         }
         Dictionary exponent = cast(input(n, "ExponentIn", scope, constant(p.get("Exponent", 5.0))), 1);

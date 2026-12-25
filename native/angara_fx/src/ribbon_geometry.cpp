@@ -428,11 +428,14 @@ Dictionary build_from_samples(const std::vector<RibbonSample> &samples,
     String shape = enum_name(input(source, "Shape", "Plane"));
     const bool is_tube = shape == "Tube";
     const bool is_multiplane = shape == "MultiPlane";
+    const bool shaped = is_tube || is_multiplane;
+    const bool accurate = is_multiplane && bool(input(source, "bEnableAccurateGeometry", false));
     int width_segments = input(source, "WidthSegmentationCount", 1);
     if (width_segments < 1 || width_segments > 16)
         return result;
     int tube_subdivs = std::clamp<int>(int(input(source, "TubeSubdivisions", 6)), 3, 16);
-    int plane_count = is_multiplane ? std::clamp<int>(int(input(source, "MultiPlaneCount", 2)), 2, 8) : 1;
+    const int front_planes = is_multiplane ? std::clamp<int>(int(input(source, "MultiPlaneCount", 2)), 2, 8) : 1;
+    const int plane_count = accurate ? 2 * front_planes : front_planes;
     int ring_segments = is_tube ? tube_subdivs : width_segments;
     int verts_per_plane = ring_segments + 1;
     int verts_per_slice = verts_per_plane * plane_count;
@@ -479,40 +482,50 @@ Dictionary build_from_samples(const std::vector<RibbonSample> &samples,
                          (-2 * a3 + 3 * a2) * right.position + (a3 - a2) * t1 * length;
         center = space.xform(to_godot(center));
         Vector3 direction = direction_basis.xform(to_godot(t0.lerp(t1, alpha))).normalized();
-        Vector3 facing = camera ? (camera_position - center).normalized() : Vector3(0, 0, 1);
+        const Vector3 view = camera ? (camera_position - center).normalized() : Vector3(0, 0, 1);
+        Vector3 facing = view;
         bool authored_facing_valid = false;
         if (facing_mode != "Screen" && left.has_facing && right.has_facing) {
-            Vector3 authored = left.facing.lerp(right.facing, alpha);
-            if (authored.length_squared() > 1e-8) {
-                Vector3 candidate = direction_basis.xform(Vector3(authored.y, authored.z, -authored.x));
-                if (candidate.length_squared() > 1e-8) {
-                    facing = candidate.normalized();
-                    authored_facing_valid = true;
-                }
+            const Vector3 authored = left.facing.lerp(right.facing, alpha);
+            const Vector3 candidate = direction_basis.xform(Vector3(authored.y, authored.z, -authored.x));
+            // Shaped sections retain a zero facing. Planes keep their camera fallback.
+            if (shaped || (authored.length_squared() > 1e-8 && candidate.length_squared() > 1e-8)) {
+                facing = candidate.normalized();
+                authored_facing_valid = true;
             }
         }
         Vector3 side = direction.cross(facing).normalized();
-        if (facing_mode == "CustomSideVector" && authored_facing_valid) {
+        if (facing_mode == "CustomSideVector" && (shaped || authored_facing_valid)) {
             Vector3 custom_side = -facing;
             facing = side;
             side = custom_side;
         }
-        if (side.is_zero_approx() && !direction.is_zero_approx()) {
+        if (!shaped && side.is_zero_approx() && !direction.is_zero_approx()) {
             Vector3 fallback_axis = std::abs(direction.y) < 0.9 ? Vector3(0, 1, 0) : Vector3(1, 0, 0);
             side = direction.cross(fallback_axis).normalized();
         }
-        Vector3 normal = (geometry_normals ? -direction.cross(side) : facing).normalized();
-        if (facing_mode != "Screen" && normal.is_zero_approx())
-            normal = Vector3(0, 1, 0); // Source safe-normalization fallback is world +Z.
-        double twist_rad = lerp(left.twist, right.twist, alpha);
-        if (std::abs(twist_rad) > 1e-6 && !direction.is_zero_approx()) {
-            Basis twist_rot(direction, twist_rad);
-            side = twist_rot.xform(side).normalized();
-            normal = twist_rot.xform(normal).normalized();
+        const double twist_rad = lerp(left.twist, right.twist, alpha);
+        Vector3 normal, up;
+        if (shaped) {
+            // The vertex factory twists in the right/facing frame. An oblique
+            // facing can change the projected width, so preserve these lengths.
+            if (twist_rad != 0.0) {
+                const auto c = static_cast<real_t>(std::cos(twist_rad));
+                const auto s = static_cast<real_t>(std::sin(twist_rad));
+                side = side * c + facing * s;
+            }
+            // The Unreal -> Godot axis conversion reverses the cross product.
+            up = side.cross(direction);
+        } else {
+            normal = (geometry_normals ? -direction.cross(side) : facing).normalized();
+            if (facing_mode != "Screen" && normal.is_zero_approx())
+                normal = Vector3(0, 1, 0); // Source safe-normalization fallback is world +Z.
+            if (std::abs(twist_rad) > 1e-6 && !direction.is_zero_approx()) {
+                Basis twist_rot(direction, twist_rad);
+                side = twist_rot.xform(side).normalized();
+                normal = twist_rot.xform(normal).normalized();
+            }
         }
-        Vector3 up = direction.cross(side).normalized();
-        if (up.is_zero_approx())
-            up = normal;
         double width = lerp(left.width, right.width, alpha) * .01;
         Color color = left.color.lerp(right.color, alpha);
         std::array<Color, 4> dynamic;
@@ -521,20 +534,30 @@ Dictionary build_from_samples(const std::vector<RibbonSample> &samples,
         double along = lerp(distances[segment], distances[segment + 1], alpha);
         for (int plane = 0; plane < plane_count; ++plane) {
             Vector3 p_side = side, p_normal = normal;
-            if (is_multiplane && plane > 0 && !direction.is_zero_approx()) {
-                double p_angle = (PI * double(plane)) / double(plane_count);
-                Basis prot(direction, p_angle);
-                p_side = prot.xform(side).normalized();
-                p_normal = prot.xform(normal).normalized();
+            if (is_multiplane) {
+                const double angle = PI * (plane % front_planes) / front_planes;
+                const auto c = static_cast<real_t>(std::cos(angle));
+                const auto s = static_cast<real_t>(std::sin(angle));
+                p_side = side * c + up * s;
+                p_normal = (up * c - side * s).normalized();
+                if (plane >= front_planes)
+                    p_normal = -p_normal;
+                if (p_normal.is_zero_approx())
+                    p_normal = Vector3(0, 1, 0);
+                if (!accurate && p_normal.dot(view) < 0)
+                    p_normal = -p_normal;
             }
             for (int across = 0; across <= ring_segments; ++across) {
                 double v = double(across) / double(ring_segments);
                 int index = slice * verts_per_slice + plane * verts_per_plane + across;
                 if (is_tube) {
-                    double theta = v * (2.0 * PI);
-                    Vector3 radial = (side * std::cos(theta) + up * std::sin(theta)).normalized();
+                    // A tube starts at (-1, 0) and rotates clockwise as V increases.
+                    const double theta = v * (2.0 * PI);
+                    const auto c = static_cast<real_t>(std::cos(theta));
+                    const auto s = static_cast<real_t>(std::sin(theta));
+                    const Vector3 radial = up * s - side * c;
                     out_vertices[index] = center + radial * (0.5 * width);
-                    out_normals[index] = radial;
+                    out_normals[index] = radial.is_zero_approx() ? Vector3(0, 1, 0) : radial.normalized();
                 } else {
                     out_vertices[index] = center + p_side * (v - .5) * width;
                     out_normals[index] = p_normal;
@@ -582,6 +605,10 @@ Dictionary build_from_samples(const std::vector<RibbonSample> &samples,
                 int base = slice_base + plane * verts_per_plane;
                 for (int across = 0; across < ring_segments; ++across) {
                     int a = base + across, b = a + 1, c = a + verts_per_slice, d = c + 1;
+                    if (plane >= front_planes) {
+                        std::swap(a, b);
+                        std::swap(c, d);
+                    }
                     for (int index : {a, c, b, b, c, d})
                         out_indices[at++] = index;
                 }
