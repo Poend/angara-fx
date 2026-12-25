@@ -45,6 +45,59 @@ static bool instance_pin(const String &target, const String &owner, const String
     return true;
 }
 
+// Legacy RandomVectorInCone uses independent radius, distribution and polar
+// angle samples. The three results all reach the same final velocity. Locate
+// them inside a single helper invocation by the signed intermediate uses.
+static bool bind_legacy_cone(const Array &calls, Array used, Dictionary bindings,
+                             const String &id, const String &alias) {
+    int sites[] = {-1, -1, -1};
+    String helper;
+    for (int i = 0; i < calls.size(); ++i) {
+        const Dictionary call = calls[i];
+        const Array stack = call.get("call_stack", Array());
+        if (stack.size() != 4 || !equal(stack[0], String("SimulateMapSpawn")) ||
+            !equal(stack[1], alias + String("_Emitter_Func")) ||
+            !String(stack[2]).begins_with("RandomVectorInCone_") ||
+            !String(stack[3]).begins_with("RandomRangeFloat_"))
+            continue;
+        const Array targets = call.get("semantic_targets", Array());
+        if (used.has(i) || int64_t(call.get("components", 0)) != 1 ||
+            !equal(call.get("primitive", ""), String("rand_float")) ||
+            Array(call.get("legacy_helper_shapes", Array())).size() != 2 ||
+            !targets.has("Local." + alias + ".ConeVector") ||
+            !targets.has("Local." + alias + ".DotBetweenConeVectorAndAxis") ||
+            !targets.has("Particles.Velocity"))
+            return false;
+        if (!helper.is_empty() && !equal(stack[2], helper))
+            return false;
+        helper = stack[2];
+        bool radius = false, theta = false, direction = false, rotated = false;
+        const Array uses = call.get("parameter_uses", Array());
+        for (int u = 0; u < uses.size(); ++u) {
+            const Dictionary use = uses[u];
+            const String function = use.get("function", ""), pin = use.get("parameter", "");
+            if (function.begins_with("PolarToCartesianCoordinates_")) {
+                radius |= pin == "In_Radius";
+                theta |= pin == "In_Theta";
+            }
+            direction |= function.begins_with("DirectionAndLengthSafe_") && pin == "In_V";
+            rotated |= function.begins_with("MultiplyVectorWithQuaternion_") && pin == "In_VECTOR_VAR";
+        }
+        const int role = radius ? 0 : theta ? 2 : 1;
+        if (!direction || !rotated || (radius && theta) || sites[role] >= 0)
+            return false;
+        sites[role] = i;
+    }
+    if (sites[0] < 0 || sites[1] != sites[0] + 1 || sites[2] != sites[1] + 1)
+        return false;
+    const char *keys[] = {"/$ConeRadius", "/$ConeDistribution", "/$ConeTheta"};
+    for (int i = 0; i < 3; ++i) {
+        used.append(sites[i]);
+        bindings[id + String(keys[i])] = calls[sites[i]];
+    }
+    return true;
+}
+
 // Older imports attested the helper body and its unused circle output on the
 // sphere call only. Keep the circle's ordinal: UE still advances the counter.
 static bool restore_circle_marks(Array &calls, const Array &diagnostics) {
@@ -248,6 +301,9 @@ Dictionary module_programs(const Dictionary &plan, const Dictionary &packet, Dic
                         errors.append("SubUV random start requires an integer RNG site.");
                 }
             }
+            if (backend == "gpu_compute" && stage_name == "ParticleSpawn" && module == "AddVelocityInCone" &&
+                !bind_legacy_cone(calls, used, bindings, id, alias))
+                emit_error("Unverified compiled velocity cone sequence: " + alias, "rng_expression_ambiguous");
             // Both a filled cylinder and a lateral surface draw a vector and a
             // scalar, even when neither the radius nor the endcap choice is used.
             if (backend == "gpu_compute" && module == "CylinderLocation" &&
@@ -561,6 +617,20 @@ Dictionary module_programs(const Dictionary &plan, const Dictionary &packet, Dic
                                          (rel.ends_with("/value/a") && instance_pin(t, "Multiply_Float", ".A")))) match = true;
                                 }
                                 if (match) candidates.append(ci);
+                            }
+                            // A vector product can lose its component tags at the
+                            // destination. Intersect the existing owner and pin
+                            // candidates with the lane at the multiply input.
+                            if (backend == "gpu_compute" && candidates.size() > 1 && components == 1 &&
+                                root == "Multiply_VectorByFloat" && named(rel, {"vector/x", "vector/y", "vector/z"})) {
+                                const String lane = "Multiply_VectorByFloat.VECTOR_VAR." + rel.get_slice("/", 1);
+                                Array matches;
+                                for (int k = 0; k < candidates.size(); ++k) {
+                                    const Dictionary call = calls[int64_t(candidates[k])];
+                                    if (Array(call.get("semantic_targets", Array())).has(lane))
+                                        matches.append(candidates[k]);
+                                }
+                                candidates = matches;
                             }
                             if (candidates.size() == 1 && !used.has(candidates[0])) {
                                 used.append(candidates[0]);

@@ -8,11 +8,13 @@ Dictionary Context::node_map(const Array &nodes) {
     }
     return result;
 }
+bool Context::connected(const String &name) const {
+    return output_pins.has(name) && !text(output_pins[name], "source").is_empty();
+}
 Dictionary Context::root_pin(const String &name, const Dictionary &fallback, const Dictionary &scope) {
-    Dictionary outputs = property("outputs");
-    if (!outputs.has(name))
+    if (!output_pins.has(name))
         return fallback;
-    const Dictionary input = outputs[name];
+    const Dictionary input = output_pins[name];
     // FMaterialInput::CompileWithDefault tests the inline constant before
     // the expression. The editor retains wires when that switch is set.
     // Match MaterialTranslatorUtils::IsValidPropertyForInlineConst.

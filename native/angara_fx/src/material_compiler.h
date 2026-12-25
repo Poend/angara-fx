@@ -41,7 +41,7 @@ String join(const Array &values, const String &separator);
 struct Context {
     Ref<Resource> graph;
     Dictionary memo, active, uniform_keys, uniforms, features, textures, options, aliases;
-    Dictionary custom_results;
+    Dictionary custom_results, output_pins;
     TypedArray<String> declarations, body, requirements, used_ops, vertex_body;
     TypedArray<Dictionary> bindings, errors;
     std::vector<bool> uniform_stack;
@@ -52,6 +52,8 @@ struct Context {
     Dictionary property(const StringName &name) const;
     Dictionary run();
     Dictionary fluid_surface();
+    void resolve_outputs(const Dictionary &properties, const Dictionary &nodes_dict);
+    bool connected(const String &name) const;
     Dictionary root_pin(const String &name, const Dictionary &fallback, const Dictionary &scope);
     Dictionary node_map(const Array &nodes);
     Dictionary pin(const Dictionary &pin, const Dictionary &scope, const Dictionary &fallback);

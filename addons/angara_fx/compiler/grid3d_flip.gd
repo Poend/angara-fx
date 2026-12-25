@@ -486,6 +486,48 @@ static func _apply_water_graph_params(mp: Dictionary, data: Dictionary) -> void:
 		if vd.has("Scattering"): mp["scattering"] = _vec4(vd["Scattering"], mp["scattering"])
 		if vd.has("ColorScaleBehindWater"): mp["color_scale_behind_water"] = _vec3(vd["ColorScaleBehindWater"], Vector3.ONE)
 
+static func _sim_size(extent_cm: Vector3, longest: int) -> Vector3i:
+	# Grid3D_SetResolution extends short axes to cover the domain when the
+	# longest axis is unique. A tie leaves all three floor results in place.
+	var side := maxf(extent_cm.x, maxf(extent_cm.y, extent_cm.z))
+	var cell := side / float(longest)
+	var dominant := int(extent_cm.x == side) + int(extent_cm.y == side) + int(extent_cm.z == side) == 1
+	var size := Vector3i()
+	for axis in 3:
+		var n := floori(extent_cm[axis] / cell)
+		if extent_cm[axis] == side:
+			n = longest
+		elif dominant and absf(cell * n - extent_cm[axis]) > 1.0e-8:
+			n += 1
+		size[axis] = maxi(4, n)
+	return size
+
+static func _surface_size(size: Vector3i, multiplier: float) -> Vector3i:
+	# SetNumCells receives the scaled floats as integer arguments.
+	return Vector3i(Vector3(size) * multiplier).clampi(8, 512)
+
+static func _tank_layers(height_cm: float, extent_cm: float, cells: int) -> int:
+	# UnitToFloatIndex is relative to cell centers, then Tank Spawn uses ceil.
+	return clampi(ceili(height_cm / extent_cm * float(cells) - 0.5), 0, cells)
+
+static func _tank_random(packet: Dictionary) -> Dictionary:
+	var stage: Dictionary = packet.get("ParticleSpawn", {})
+	if stage.get("source_backend") != "gpu_compute" or not packet.has("emitter_seed"):
+		return {}
+	var selected := {}
+	for draw: Dictionary in stage.get("calls", []):
+		var path: Array = draw.get("call_stack", [])
+		if not path.any(func(site): return str(site).begins_with("Grid3D_Flip_GridParticles_")):
+			continue
+		if not selected.is_empty() or draw.get("primitive") != "rand" or draw.get("components") != 3:
+			return {}
+		if draw.get("seed1_expression") != "Context.MapSpawn.Particles.UniqueID" or draw.get("seed3_expression") != "Context.MapSpawn.Emitter.RandomSeed":
+			return {}
+		if not draw.get("call_id") is int or int(draw.get("counter", 0)) <= 0:
+			return {}
+		selected = {"call_id":draw.call_id, "counter":draw.counter, "emitter_seed":packet.emitter_seed}
+	return selected
+
 static func _translate_flip_emitter(source: Resource, effect: Resource, params: Dictionary, sec_cfg: Dictionary) -> Resource:
 	var controls: Resource = null
 	var spawn_rate_op: Resource = null
@@ -497,6 +539,7 @@ static func _translate_flip_emitter(source: Resource, effect: Resource, params: 
 	var vel_assign_op: Resource = null
 	var collider_finder_op: Resource = null
 	var tank_spawn_op: Resource = null
+	var pressure_on_reset := true
 	var integrate_vel_op: Resource = null
 	var kernel_op: Resource = null
 	var boundary_ops: Array[Resource] = []
@@ -544,6 +587,10 @@ static func _translate_flip_emitter(source: Resource, effect: Resource, params: 
 				collider_finder_op = op
 			elif mn.contains("Grid3D_FLIP_Tank_Spawn"):
 				tank_spawn_op = op
+			elif mn.contains("Grid3D_PressureIteration") and st.simulation_settings.get("enabled", true):
+				for arg in st.simulation_settings.get("arguments", []):
+					if arg.get("name") == "ExecuteBehavior":
+						pressure_on_reset = _enum_name(arg.get("value")) != "NotOnSimulationReset"
 			elif mn.contains("Grid3D_FLIP_IntegrateParticleVelocity"):
 				integrate_vel_op = op
 			elif mn.contains("Grid3D_CreateConvolutionKernel"):
@@ -582,19 +629,21 @@ static func _translate_flip_emitter(source: Resource, effect: Resource, params: 
 		max_axis = 64
 		profile_adjustments.append("NumCellsMaxAxis clamped %d -> 64 (fast profile)" % authored_max_axis)
 
-	var max_ext_m := maxf(size_m.x, maxf(size_m.y, size_m.z))
-	var nx := maxi(4, int(round(size_m.x / max_ext_m * float(max_axis))))
-	var ny := maxi(4, int(round(size_m.y / max_ext_m * float(max_axis))))
-	var nz := maxi(4, int(round(size_m.z / max_ext_m * float(max_axis))))
+	var sim_size := _sim_size(Vector3(ext_ue.y, ext_ue.z, ext_ue.x), max_axis)
+	var nx := sim_size.x
+	var ny := sim_size.y
+	var nz := sim_size.z
 
 	var authored_render_mult := _num(_resolve_value(controls.get_input("RenderGridResolutionMult"), params, 2.0), 2.0)
 	var render_mult := clampf(authored_render_mult, 0.5, 4.0)
 	if quality_profile == "fast" and render_mult > 1.5:
 		render_mult = 1.5
 		profile_adjustments.append("RenderGridResolutionMult %.2f -> 1.50 (fast profile)" % authored_render_mult)
-	var sdf_nx := clampi(int(round(float(nx) * render_mult)), 8, 512)
-	var sdf_ny := clampi(int(round(float(ny) * render_mult)), 8, 512)
-	var sdf_nz := clampi(int(round(float(nz) * render_mult)), 8, 512)
+	var surface_size := _surface_size(sim_size, render_mult)
+	# Niagara takes dx from UE X before converting the scaled cell counts
+	# to integers. All three distances in the raster kernel use that dx.
+	var sim_dx_cm := ext_ue.x / float(nz)
+	var raster_dx_cm := ext_ue.x / clampf(float(nz) * render_mult, 8.0, 512.0)
 
 	var authored_smooth_r := int(round(_num(_resolve_value(controls.get_input("SDFSmoothingRadius"), params, 1.0), 1.0)))
 	var smooth_r := clampi(authored_smooth_r, 0, 6)
@@ -770,14 +819,16 @@ static func _translate_flip_emitter(source: Resource, effect: Resource, params: 
 			cone_dist_exp = maxf(0.05, _num(_resolve_value(_get_op_input_ci(add_cone_op, ["VelocityDistributionAlongConeAxis"], 0.5), params, 0.5), 0.5))
 
 	# Compute required particle buffer budget before GPU allocation.
-	var dy_m := size_m.y / float(ny)
+	var tank_layers := _tank_layers(water_height_cm, ext_ue.z, ny) if tank_spawn_op != null else -1
+	var tank_random := _tank_random(source.source_rng_contracts) if tank_layers > 0 and tank_oversampling == 0 else {}
 	var ix_cells := maxi(0, nx - (0 if open_back else boundary_width) - (0 if open_front else boundary_width))
 	var iz_cells := maxi(0, nz - (0 if open_right else boundary_width) - (0 if open_left else boundary_width))
 	var iy_min := 0 if open_down else boundary_width
-	var iy_max_tank := mini(ny - (0 if open_up else boundary_width), int(ceil(water_height_m / maxf(dy_m, 1e-4))))
+	var fill := tank_layers if tank_layers >= 0 else ceili(water_height_m * float(ny) / size_m.y)
+	var iy_max_tank := mini(ny - (0 if open_up else boundary_width), fill)
 	var iy_cells := maxi(0, iy_max_tank - iy_min)
 	var eff_ppc := maxi(particles_per_cell, tank_oversampling + 1) if tank_oversampling > 0 else particles_per_cell
-	var tank_est := ix_cells * iy_cells * iz_cells * eff_ppc if water_height_m > 0.005 else 0
+	var tank_est := ix_cells * iy_cells * iz_cells * eff_ppc if tank_layers > 0 or water_height_m > 0.005 else 0
 	var stream_horizon_s := 12.0 if quality_profile == "source" else 6.0
 	var stream_est := int(ceil(emit_rate * stream_horizon_s))
 	var max_particles := clampi(tank_est + stream_est + burst_count + 16384, 65536, 2200000)
@@ -872,7 +923,8 @@ static func _translate_flip_emitter(source: Resource, effect: Resource, params: 
 		"quality_profile": quality_profile,
 		"profile_adjustments": profile_adjustments,
 		"sim_grid": [nx, ny, nz],
-		"sdf_grid": [sdf_nx, sdf_ny, sdf_nz],
+		"sdf_grid": [surface_size.x, surface_size.y, surface_size.z],
+		"tank_height_cells": tank_layers,
 		"domain_size_m": [size_m.x, size_m.y, size_m.z],
 		"neighbor_grid_transfer": neighbor_transfer,
 		"boundary_width": boundary_width,
@@ -915,6 +967,9 @@ static func _translate_flip_emitter(source: Resource, effect: Resource, params: 
 		"boundary_width": boundary_width,
 		"open_faces": open_faces,
 		"water_height_m": water_height_m,
+		"tank_height_cells": tank_layers,
+		"tank_random": tank_random,
+		"pressure_on_reset": pressure_on_reset,
 		"particles_per_cell": particles_per_cell,
 		"tank_oversampling": tank_oversampling,
 		"seed_tank_gpu": true,
@@ -949,7 +1004,9 @@ static func _translate_flip_emitter(source: Resource, effect: Resource, params: 
 		"authored_parameters": authored_record,
 		"effective_parameters": effective_record,
 		"surface_sdf": {
-			"size": Vector3i(sdf_nx, sdf_ny, sdf_nz),
+			"size": surface_size,
+			"sim_dx_cm": sim_dx_cm,
+			"raster_dx_cm": raster_dx_cm,
 			"smoothing_radius": smooth_r,
 			"smoothing_kernel": smoothing_kernel,
 			"half_bandwidth": half_bw,

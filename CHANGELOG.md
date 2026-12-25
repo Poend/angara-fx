@@ -2,6 +2,19 @@
 
 This file records user-visible changes to the Angara FX core. Planned work lives in the [roadmap](ROADMAP.md).
 
+## 0.2.117
+
+2026-12-25
+
+- Bind scalar GPU random inputs by the compiled vector lane before a vector-by-float product. Ambiguous lanes still produce a diagnostic.
+- Follow the verified legacy velocity cone's three compiled random draws, axis space, distribution and speed falloff. Preserve the existing sampling path for standalone effects.
+- Apply the authored quaternion and inversion flag to a velocity increment in simulation space. Preserve the direction of small velocities read by other emitters.
+- Compile the resolved material attribute and front material pins through the same paths as direct connections. This restores opacity, emission and vertex offsets on projected translucent meshes.
+- Match the current emitter's three CPU spawn parameters using Niagara's case-insensitive names. This preserves spawn intervals, start times and group numbers when the compiled spelling differs.
+- Use the compiled FLIP simulation and surface grid sizes, fill complete layers from cell centers and seed tank particles with the original grid indices and random draw when available.
+- Honor the FLIP pressure stage's reset policy and the full first interior cell at closed tank walls. Surface distances now use Niagara's single index-space scale on rectangular grids.
+- Evaluate the force and movement probes in order for offscreen sprite collisions. A first-probe hit can retire the particle during the same update.
+
 ## 0.2.116
 
 2026-12-24

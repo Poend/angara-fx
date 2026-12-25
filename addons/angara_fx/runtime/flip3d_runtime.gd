@@ -16,7 +16,8 @@ static func _to_vec3_ue(v: Variant, fallback: Vector3) -> Vector3:
 
 static func _seed_tank(cfg: Dictionary) -> PackedFloat32Array:
 	var h_m: float = float(cfg.get("water_height_m", 0.0))
-	if h_m <= 0.005:
+	var layers := int(cfg.get("tank_height_cells", -1))
+	if layers == 0 or (layers < 0 and h_m <= 0.005):
 		return PackedFloat32Array()
 	var bmin: Vector3 = cfg.get("bounds_min", Vector3(-2, 0, -2))
 	var bmax: Vector3 = cfg.get("bounds_max", Vector3(2, 2, 2))
@@ -38,6 +39,10 @@ static func _seed_tank(cfg: Dictionary) -> PackedFloat32Array:
 	var iz_max: int = nz if (open_faces & 32) != 0 else (nz - bw)
 
 	var max_y: float = minf(bmin.y + h_m, bmax.y - (0.0 if (open_faces & 8) != 0 else float(bw) * dy))
+	if layers >= 0:
+		iy_max = mini(iy_max, layers)
+		max_y = bmax.y
+	var draw: Dictionary = cfg.get("tank_random", {})
 	var ppc: int = clampi(int(cfg.get("particles_per_cell", 8)), 1, 16)
 	var oversamp: int = maxi(0, int(cfg.get("tank_oversampling", 0)))
 	var eff_ppc: int = clampi(maxi(ppc, oversamp + 1) if oversamp > 0 else ppc, 1, 16)
@@ -63,11 +68,20 @@ static func _seed_tank(cfg: Dictionary) -> PackedFloat32Array:
 				for pi in range(eff_ppc):
 					if out.size() / 6 >= max_parts:
 						return out
-					var base: Vector3 = SUB_OFF[pi & 7]
-					var jit := 0.35 if pi < 8 else 0.75
-					var px := x0 + clampf(base.x + (rng.randf() - 0.5) * jit, 0.04, 0.96) * dx
-					var py := y0 + clampf(base.y + (rng.randf() - 0.5) * jit, 0.04, 0.96) * dy
-					var pz := z0 + clampf(base.z + (rng.randf() - 0.5) * jit, 0.04, 0.96) * dz
+					var offset := Vector3(0.5, 0.5, 0.5)
+					if layers > 0 and not draw.is_empty():
+						if pi > 0:
+							var id := nz - 1 - iz + nz * (ix + nx * (iy + layers * pi))
+							var sample := NBNativeNiagaraRNG.rand3(id, draw.call_id, draw.emitter_seed, draw.counter)
+							offset = Vector3(sample.y, sample.z, 1.0 - sample.x)
+					else:
+						var base: Vector3 = SUB_OFF[pi & 7]
+						var jit := 0.35 if pi < 8 else 0.75
+						for axis in 3:
+							offset[axis] = clampf(base[axis] + (rng.randf() - 0.5) * jit, 0.04, 0.96)
+					var px := x0 + offset.x * dx
+					var py := y0 + offset.y * dy
+					var pz := z0 + offset.z * dz
 					if py > max_y:
 						continue
 					out.append(px)
@@ -388,6 +402,8 @@ static func setup(emitters: Array, existing: Array) -> Array:
 		if src == null or not src.has_meta("flip3d_config"):
 			continue
 		var cfg: Dictionary = (src.get_meta("flip3d_config") as Dictionary).duplicate(true)
+		if emitter.has("source_profile_seed") and not cfg.get("tank_random", {}).is_empty():
+			cfg.tank_random.emitter_seed = emitter.source_profile_seed
 		var flip := NBNativeFLIPFluid.new()
 		var use_gpu_seed := bool(cfg.get("seed_tank_gpu", true))
 		var initial := PackedFloat32Array() if use_gpu_seed else _seed_tank(cfg)

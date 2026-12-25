@@ -664,6 +664,14 @@ bool NBNativeParticleModules::execute_advanced(const Ref<Resource> &op, Dictiona
             Vector3 ypr = NBNativeValues::vector3(value(op, "RotationYawPitchRoll", value(op, "Rotation", Vector3(), ctx), ctx));
             Basis rot = Basis::from_euler(Vector3(ypr.y, ypr.z, ypr.x) * (3.14159265358979323846 / 180.0));
             velocity = rot.xform(velocity);
+        } else if (rmode == "Quaternion" && raw(op, "RotationQuaternion", Variant()).get_type() != Variant::NIL) {
+            // Match the quaternion transform stack used by the GPU path.
+            const Quaternion q = NBNativeAttributeValues::coerce(value(op, "RotationQuaternion", Quaternion(), ctx), "quat");
+            const Vector3 xyz(q.x, q.y, q.z);
+            const real_t w = bool(value(op, "InvertRotationQuaternion", false, ctx)) ? -q.w : q.w;
+            velocity = xyz * (2 * xyz.dot(velocity)) + velocity * (w * w - xyz.dot(xyz)) +
+                       xyz.cross(velocity) * (2 * w);
+            already_sim_space = true;
         } else if (rmode == "Quaternion" || rmode == "DirectSet") {
             Variant qv = value(op, "RotationQuaternion", value(op, "Quaternion", Quaternion(), ctx), ctx);
             if (qv.get_type() == Variant::QUATERNION)

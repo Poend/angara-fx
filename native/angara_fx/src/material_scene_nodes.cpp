@@ -172,15 +172,13 @@ Dictionary Context::node_scene(const String &op, const Dictionary &n, const Dict
             // Niagara supplies world-space normals in Unreal coordinates, including non-unit inputs.
             normal = "nb_to_godot_direction(" + code(input_normal) + ")";
         } else {
-            Dictionary roots = property("outputs");
-            Dictionary normal_pin = roots.get("Normal", Dictionary());
             if (vertex) {
                 error("fresnel_pixel_normal", "Implicit Fresnel normal requires the fragment surface normal; "
                       "vertex use requires an explicit normal path.");
                 return constant(0.0);
             }
             normal = "normalize(nb_original_world_normal)";
-            if (!text(normal_pin, "source").is_empty() && !bool(options.get("_normal_pass", false))) {
+            if (connected("Normal") && !bool(options.get("_normal_pass", false))) {
                 // Keep the legacy path available until deferred and forward lighting
                 // agree on masked surfaces. The diagnostic path evaluates MP_Normal
                 // in its own scope without renumbering any material parameters.

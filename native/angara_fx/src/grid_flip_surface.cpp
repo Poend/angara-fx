@@ -256,8 +256,13 @@ String Execution::initialize_sdf(RenderingDevice *rd, const Dictionary &config) 
     const Vector3 vox_cm(100.0f * extent.x / float(sdf_size.x),
                          100.0f * extent.y / float(sdf_size.y),
                          100.0f * extent.z / float(sdf_size.z));
-    const float cell_cm = vox_cm[longest];
-    const float sim_cm = 100.0f * extent[longest] / float(grid_size[longest]);
+    const float cell_cm = float(double(config.get("raster_dx_cm", vox_cm[longest])));
+    const float sim_cm = float(double(config.get("sim_dx_cm", 100.0f * extent[longest] / float(grid_size[longest]))));
+    if (!(cell_cm > 0.0f && sim_cm > 0.0f) || !std::isfinite(cell_cm) || !std::isfinite(sim_cm))
+        return "Invalid FLIP surface cell spacing.";
+    // The imported particle raster measures length in index space, then
+    // converts to centimeters with a single step, even on non-cubic grids.
+    const Vector3 spacing = config.has("raster_dx_cm") ? Vector3(cell_cm, cell_cm, cell_cm) : vox_cm;
     const float particle_radius_vox = std::max(0.5f, 0.5f * sim_cm * scale * scale / std::max(cell_cm, 1e-4f));
     const float particle_radius_cm = particle_radius_vox * cell_cm;
     const float band_cm = float(band) * cell_cm;
@@ -277,7 +282,7 @@ String Execution::initialize_sdf(RenderingDevice *rd, const Dictionary &config) 
         sdf_raster_constants.encode_float(4 * i, bounds_min[i]);
         sdf_raster_constants.encode_float(16 + 4 * i, 1.0f / extent[i]);
         sdf_raster_constants.encode_s32(32 + 4 * i, sdf_size[i]);
-        sdf_raster_constants.encode_float(80 + 4 * i, vox_cm[i]);
+        sdf_raster_constants.encode_float(80 + 4 * i, spacing[i]);
     }
     sdf_raster_constants.encode_s32(44, particle_count);
     sdf_raster_constants.encode_float(48, particle_radius_cm);

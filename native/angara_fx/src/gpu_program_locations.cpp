@@ -340,6 +340,14 @@ String Builder::velocity() {
     } else
         value = cat({"(", input("Velocity", Array::make(0, 0, 0), "vec3"), "*",
                      input("VelocitySpeedScale", 1.0), ")"});
+    if (mode("RotationMode", "Default") == "Quaternion" &&
+        operation->call("get_input", "RotationQuaternion", Variant()).get_type() != Variant::NIL) {
+        // The quaternion stack returns a simulation-space increment. Niagara
+        // multiplies q * v * conjugate(q) without normalizing the input.
+        return cat({"vec3 v=", value, ";vec4 q=", input("RotationQuaternion", Array::make(0,0,0,1), "vec4"), ";\n",
+                    "if(", input("InvertRotationQuaternion", false, "bool"), ")q.w=-q.w;\n",
+                    "p.velocity+=q.xyz*(2.0*dot(q.xyz,v))+(q.w*q.w-dot(q.xyz,q.xyz))*v+cross(q.xyz,v)*(2.0*q.w);"});
+    }
     return cat({"vec3 v=", value, "; p.velocity+=nb_transform(v,", space("RotationCoordinateSpace", "Local"),
                 ",false,p,spawning);"});
 }

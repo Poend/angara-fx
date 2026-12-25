@@ -612,18 +612,27 @@ String Builder::module() {
                         input("DeltaTime", reference("Engine.DeltaTime")), ");", timer, "=outside;"
                         "if(outside>=", input("Maximumtimeoffscreen",1.0), ")p.alive=0.0;"});
             if (kill_bounce) {
-                // QuerySceneDepthGPU returns a zero position and +Z normal
-                // outside the view. SceneDepthTest still evaluates the swept
-                // sphere against those values before its next visibility test.
+                // Outside the view QuerySceneDepthGPU supplies the origin and
+                // +Z. Both queries test the same integrated sphere. The first
+                // trace follows the force contribution, the second the motion.
+                // Each query reads HasCollided before recording its own hit.
                 const String hit = cat({"p.cache[", integer(index), "].y"});
                 query += cat({"if(p.first_frame)", hit, "=0.0;if(!visibleInView){if(", hit, ">0.0)p.alive=0.0;",
                               "float radius=max(0.5*length(p.size)*(", input("ParticleRadiusScale", 1.0), "),1e-6);",
-                              "vec3 vel=p.velocity+p.force*(dt/max(p.mass,1e-6));",
+                              "vec3 impulse=p.force*(dt/max(p.mass,1e-6));",
+                              "vec3 vel=p.velocity+impulse;",
                               "float drag=max(p.ignore_mass?p.drag:p.drag/max(p.mass,1e-6),0.0);",
                               "vec3 travel=((vel-p.advection)/(1.0+drag*dt)+p.advection)*dt;",
                               "vec3 delta=nb_transform_between(travel,0,2,false,false,p,spawning);",
                               "if(length(world.xyz)<=(", input("MaxDistanceToCollisionPlane", 1.0e7),
-                              ")&&world.z>=radius && delta.z<0.0 && world.z+delta.z<=radius)", hit, "=1.0;}"});
+                              ")&&world.z>=-radius && world.z+delta.z<=radius){",
+                              "vec3 forceStep=nb_transform_between(impulse,0,2,false,false,p,spawning);",
+                              "for(int probe=0;probe<2;probe++){",
+                              "vec3 ray=probe==0?forceStep:delta;",
+                              "vec3 offset=radius*(dot(ray,ray)<1e-10?vec3(0,0,-1):normalize(ray));",
+                              "vec3 endStep=ray+offset;if(dot(endStep,endStep)<1e-10)endStep=vec3(0,0,-1);",
+                              "if(world.z+endStep.z<=radius && endStep.z+offset.z<0.0){",
+                              "if(probe==0)p.alive=0.0;else ", hit, "=1.0;break;}}}}"});
             }
             return query + "}}\n";
         }
@@ -1161,6 +1170,30 @@ String Builder::module() {
                     "p.position=rc+off*ca+cross(ra,off)*sa+ra*dot(ra,off)*(1.0-ca);\n}"});
     }
     if (name == "AddVelocityInCone") {
+        if (!source_rng.is_empty() &&
+            Dictionary(Dictionary(source_rng["stages"]).get(stage_name, Dictionary())).has(
+                cat({operation->get("stable_id"), "/$ConeRadius"}))) {
+            // The compiled legacy module projects a disk from +X, normalizes
+            // the result and then rotates it into the requested simulation
+            // space. Retain the radius draw for its small-vector fallback.
+            const String axis = gpu_xform(input("ConeAxis", Array::make(1, 0, 0), "vec3"),
+                                          mode("ConeAxisCoordinateSpace", "Local"), false);
+            return cat({"{\nfloat angle=max(", input("ConeAngle", 45.0), ",1e-5);\n",
+                        "float r=", intrinsic("ConeRadius", {"0.0","1.0"}, "float"), ";\n",
+                        "float u=", intrinsic("ConeDistribution", {"0.0","1.0"}, "float"), ";\n",
+                        "float theta=", intrinsic("ConeTheta", {"0.0","1.0"}, "float"), "*6.283185307179586;\n",
+                        "float scale=pow(max(0.0,u),", input("VelocityDistributionAlongConeAxis", 0.5), ");\n",
+                        "float slope=tan(radians(min(angle,179.875)*0.5));\n",
+                        "vec3 v=vec3(r,scale*(slope*(r*vec2(cos(theta),sin(theta)))));\n",
+                        "vec3 d=dot(v,v)<1e-10?vec3(1,0,0):normalize(v);\n",
+                        "float speed=", input("VelocityStrength", 200.0), ";\n",
+                        "if(", input("UseVelocityFalloffOnConeAxis", false, "bool"), "){\n",
+                        "float edge=cos(radians(angle*0.5));\n",
+                        "float weight=edge<1.0?clamp((d.x-edge)/(1.0-edge),0.0,1.0):1.0;\n",
+                        "speed*=pow(weight,max(", input("VelocityFalloffAwayFromConeAxis", 2.0), ",1e-4));}\n",
+                        "vec4 q=nb_find_between(vec3(1,0,0),", axis, ");\n",
+                        "d+=2.0*cross(q.xyz,cross(q.xyz,d)+q.w*d);p.velocity+=d*speed;\n}"});
+        }
         String space = mode("CoordinateSpace", "Local");
         String axis = gpu_xform(input("ConeAxis", Array::make(0, 0, 1), "vec3"), space, false);
         return cat({"{\nvec3 ax=", axis, "; float al=length(ax); ax=al>1e-5?ax/al:vec3(0,0,1);\n"

@@ -1039,6 +1039,32 @@ TypedArray<String> NBNativeVMParticles::configure(const Dictionary &program, con
             else if (cf.name.begins_with("DynamicMaterialParameter")) cf.special = 3;
             compiled_view_fields.push_back(std::move(cf));
         }
+        // The spawn batch uses the display spelling. UE FName may retain a
+        // different spelling in the compiled particle script. Resolve just
+        // these external inputs once, on this adapter's private bindings.
+        const String emitter = contract.get("spawn_emitter", "");
+        if (!emitter.is_empty()) {
+            const String fields[] = {emitter + String(".SpawnInterval"), emitter + String(".InterpSpawnStartDt"),
+                                     emitter + String(".SpawnGroup")};
+            const Array constants = program["constants"];
+            for (size_t i = 0; i < executor->constants.size(); ++i) {
+                auto &binding = executor->constants[i];
+                if (binding.literal || binding.is_user)
+                    continue;
+                for (const String &field : fields) {
+                    if (binding.name_str.length() != field.length() || binding.name_str == field ||
+                        binding.name_str.nocasecmp_to(field) != 0)
+                        continue;
+                    if (Dictionary(constants[int(i)]).get("buffer", "") != Variant("external"))
+                        break;
+                    if (external_defaults.has(binding.name_str) && !external_defaults.has(field))
+                        external_defaults[field] = external_defaults[binding.name_str];
+                    binding.name_str = field;
+                    binding.name_sn = StringName(field);
+                    break;
+                }
+            }
+        }
         executor->bake_default_constants(external_defaults, default_const_words, has_default_const);
     }
     return errors;

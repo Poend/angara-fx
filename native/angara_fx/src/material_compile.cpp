@@ -30,6 +30,7 @@ Dictionary Context::fluid_surface() {
     }
     if (!options.has("liquid_hit_id"))
         return {};
+    resolve_outputs(properties, nodes);
     const Dictionary scope = dict({{"id", "root"}, {"nodes", nodes}, {"bindings", Dictionary()},
                                    {"function_paths", Array()}, {"stage", "fragment"}});
     const Dictionary black = constant(list({0.0, 0.0, 0.0}));
@@ -64,74 +65,12 @@ Dictionary Context::fluid_surface() {
                  {"uniforms", uniforms}, {"parameter_bindings", bindings}});
 }
 
-Dictionary Context::run() {
-    Dictionary result = dict({{"shader_code", ""},
-                              {"uniforms", uniforms},
-                              {"parameter_bindings", bindings},
-                              {"requirements", requirements},
-                              {"used_operations", used_ops},
-                              {"diagnostics", errors},
-                              {"visual_parity", "unverified"}});
-    if (graph.is_null()) {
-        error("material_graph", "Material graph is missing.");
-        return result;
-    }
-    Array diagnostics = graph->get("diagnostics");
-    for (int64_t i = 0; i < diagnostics.size(); ++i) {
-        Dictionary item = diagnostics[i];
-        if (item.get("severity", Variant()) == Variant("error"))
-            errors.append(item.duplicate(true));
-    }
-    Dictionary properties = property("material_properties"), roots = property("outputs");
-    String shading = shading_model(properties),
-           blend = text(properties, "BlendMode", "BLEND_Opaque");
-    String domain = text(properties, "MaterialDomain", "MD_Surface");
-    bool volume_domain = domain == "MD_Volume";
-    bool single_layer_water = shading == "MSM_SingleLayerWater";
-    bool alpha_composite = blend == "BLEND_AlphaComposite";
-    bool transparent = blend == "BLEND_Translucent" || blend == "BLEND_Additive" || alpha_composite || volume_domain || single_layer_water;
-    if (domain != "MD_Surface" && domain != "MD_DeferredDecal" && !volume_domain)
-        error("material_domain", "Only Surface, DeferredDecal and Volume material domains are implemented.");
-    if (domain == "MD_DeferredDecal")
-        require("deferred_decal_material_domain_compiled_as_surface");
-    if (volume_domain)
-        require("volume_material_domain_compiled_as_translucent_proxy");
-    if (volume_domain && properties.has("volume_sampling")) {
-        const Dictionary policy = properties["volume_sampling"];
-        // Register the view resource before graph traversal so folding static
-        // material branches cannot change its embedded texture slot.
-        if (int64_t(policy.get("jitter", 0)) != 0) {
-            Dictionary sample = dict({
-                {"op", "TextureSample"}, {"raw_sampler", true}, {"inputs", Dictionary()},
-                {"properties", dict({{"Texture", text(policy, "blue_noise")},
-                                     {"SamplerType", "SAMPLERTYPE_LinearGrayscale"}})}
-            });
-            Dictionary noise = texture(sample, Dictionary());
-            if (width(noise) != -1 || text(noise, "texture_type") != "Texture2D") {
-                error("volume_jitter", "The scalar blue-noise texture must be a bound 2D texture.");
-            } else {
-                declarations.append("uniform int nb_volume_frame = 0;\n"
-                                    "float nb_volume_jitter(ivec2 pixel) {\n"
-                                    "    ivec2 size_xy = textureSize(" + code(noise) + ", 0);\n"
-                                    "    int layers = max(size_xy.y / size_xy.x, 1);\n"
-                                    "    ivec2 address = pixel % ivec2(size_xy.x);\n"
-                                    "    address.y += ((nb_volume_frame & 7) % layers) * size_xy.x;\n"
-                                    "    return texelFetch(" + code(noise) + ", address, 0).r;\n"
-                                    "}");
-            }
-        } else {
-            declarations.append("float nb_volume_jitter(ivec2 pixel) { return 0.0; }");
-        }
-    }
-    if (shading != "MSM_Unlit" && shading != "MSM_DefaultLit" && !single_layer_water)
-        error("shading_model", "Unsupported shading model: " + shading);
-    if (blend != "BLEND_Opaque" && blend != "BLEND_Masked" && blend != "BLEND_Translucent" &&
-        blend != "BLEND_Additive" && !alpha_composite)
-        error("blend_mode", "Unsupported blend mode: " + blend);
-    auto connected = [&](const String &name) {
-        return roots.has(name) && !text(roots[name], "source").is_empty();
-    };
-    Dictionary nodes_dict = node_map(graph->get("nodes"));
+// Resolve the graph once per compilation. Nested functions, the vertex and
+// fragment stages and the isolated normal pass all read these same pins.
+// Only mutate a private copy when a wrapper needs expansion.
+void Context::resolve_outputs(const Dictionary &properties, const Dictionary &nodes_dict) {
+    output_pins = property("outputs");
+    Dictionary &roots = output_pins;
     if (bool(properties.get("bUseMaterialAttributes", false))) {
         bool unwrapped = false;
         if (connected("MaterialAttributes")) {
@@ -149,7 +88,7 @@ Dictionary Context::run() {
                 for (const char *pin : {"BaseColor", "Metallic", "Specular", "Roughness", "Anisotropy",
                                          "EmissiveColor", "Opacity", "OpacityMask", "Normal", "Tangent",
                                          "WorldPositionOffset", "SubsurfaceColor", "ClearCoat",
-                                         "AmbientOcclusion", "Refraction"}) {
+                                         "AmbientOcclusion", "Refraction", "PixelDepthOffset"}) {
                     if (ma_inputs.has(pin) && !mapped_roots.has(pin))
                         mapped_roots[pin] = ma_inputs[pin];
                 }
@@ -197,6 +136,74 @@ Dictionary Context::run() {
             require("substrate_front_material_mapped_to_standard_pbr");
         }
     }
+}
+
+Dictionary Context::run() {
+    Dictionary result = dict({{"shader_code", ""},
+                              {"uniforms", uniforms},
+                              {"parameter_bindings", bindings},
+                              {"requirements", requirements},
+                              {"used_operations", used_ops},
+                              {"diagnostics", errors},
+                              {"visual_parity", "unverified"}});
+    if (graph.is_null()) {
+        error("material_graph", "Material graph is missing.");
+        return result;
+    }
+    Array diagnostics = graph->get("diagnostics");
+    for (int64_t i = 0; i < diagnostics.size(); ++i) {
+        Dictionary item = diagnostics[i];
+        if (item.get("severity", Variant()) == Variant("error"))
+            errors.append(item.duplicate(true));
+    }
+    Dictionary properties = property("material_properties");
+    String shading = shading_model(properties),
+           blend = text(properties, "BlendMode", "BLEND_Opaque");
+    String domain = text(properties, "MaterialDomain", "MD_Surface");
+    bool volume_domain = domain == "MD_Volume";
+    bool single_layer_water = shading == "MSM_SingleLayerWater";
+    bool alpha_composite = blend == "BLEND_AlphaComposite";
+    bool transparent = blend == "BLEND_Translucent" || blend == "BLEND_Additive" || alpha_composite || volume_domain || single_layer_water;
+    if (domain != "MD_Surface" && domain != "MD_DeferredDecal" && !volume_domain)
+        error("material_domain", "Only Surface, DeferredDecal and Volume material domains are implemented.");
+    if (domain == "MD_DeferredDecal")
+        require("deferred_decal_material_domain_compiled_as_surface");
+    if (volume_domain)
+        require("volume_material_domain_compiled_as_translucent_proxy");
+    if (volume_domain && properties.has("volume_sampling")) {
+        const Dictionary policy = properties["volume_sampling"];
+        // Register the view resource before graph traversal so folding static
+        // material branches cannot change its embedded texture slot.
+        if (int64_t(policy.get("jitter", 0)) != 0) {
+            Dictionary sample = dict({
+                {"op", "TextureSample"}, {"raw_sampler", true}, {"inputs", Dictionary()},
+                {"properties", dict({{"Texture", text(policy, "blue_noise")},
+                                     {"SamplerType", "SAMPLERTYPE_LinearGrayscale"}})}
+            });
+            Dictionary noise = texture(sample, Dictionary());
+            if (width(noise) != -1 || text(noise, "texture_type") != "Texture2D") {
+                error("volume_jitter", "The scalar blue-noise texture must be a bound 2D texture.");
+            } else {
+                declarations.append("uniform int nb_volume_frame = 0;\n"
+                                    "float nb_volume_jitter(ivec2 pixel) {\n"
+                                    "    ivec2 size_xy = textureSize(" + code(noise) + ", 0);\n"
+                                    "    int layers = max(size_xy.y / size_xy.x, 1);\n"
+                                    "    ivec2 address = pixel % ivec2(size_xy.x);\n"
+                                    "    address.y += ((nb_volume_frame & 7) % layers) * size_xy.x;\n"
+                                    "    return texelFetch(" + code(noise) + ", address, 0).r;\n"
+                                    "}");
+            }
+        } else {
+            declarations.append("float nb_volume_jitter(ivec2 pixel) { return 0.0; }");
+        }
+    }
+    if (shading != "MSM_Unlit" && shading != "MSM_DefaultLit" && !single_layer_water)
+        error("shading_model", "Unsupported shading model: " + shading);
+    if (blend != "BLEND_Opaque" && blend != "BLEND_Masked" && blend != "BLEND_Translucent" &&
+        blend != "BLEND_Additive" && !alpha_composite)
+        error("blend_mode", "Unsupported blend mode: " + blend);
+    Dictionary nodes_dict = node_map(graph->get("nodes"));
+    resolve_outputs(properties, nodes_dict);
     for (const char *name : {"MaterialAttributes", "FrontMaterial", "Displacement"})
         if (connected(name))
             error("material_output", String("Output requires a dedicated implementation: ") + name);

@@ -141,6 +141,11 @@ Dictionary NBNativeMaterialComposer::build(const TypedArray<Dictionary> &context
         Ref<Resource> graph = program["graph"];
         String prefix = "nb_m" + String::num_int64(index) + "_";
         Dictionary roots = graph->get("outputs");
+        if (roots.has("MaterialAttributes") || roots.has("FrontMaterial")) {
+            nbmaterial::Context links(graph);
+            links.resolve_outputs(graph->get("material_properties"), links.node_map(graph->get("nodes")));
+            roots = links.output_pins;
+        }
         bool has_refraction = roots.has("Refraction") && !text(roots["Refraction"], "source").is_empty();
         refractive |= has_refraction;
         String component_pass =

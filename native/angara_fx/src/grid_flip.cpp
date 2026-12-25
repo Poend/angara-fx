@@ -55,9 +55,9 @@ layout(push_constant,std430) uniform Push {
     vec4 cell_sz_pad;    // xyz=cell_size, w=0
     ivec4 cmin_ppc;      // xyz=cell_min (ix0, iy0, iz0), w=ppc
     ivec4 cspan_seed;    // xyz=cell_span (nx_f, ny_f, nz_f), w=rng_seed
-    ivec4 cap_pad;       // x=tank_count, y=max_particles, zw=0
+    ivec4 cap_pad;       // x=tank_count, y=max_particles, zw=compiled call ID and counter
     vec4 init_vel_flag;  // xyz=initial_vel_m_s, w=rfx_tank_profile_flag
-    ivec4 gsize_pad;     // xyz=grid_size (nx, ny, nz), w=0
+    ivec4 gsize_pad;     // xyz=grid_size (nx, ny, nz), w=emitter seed
 } pc;
 uint pcg_hash(uint v) {
     uint state = v * 747796405u + 2891336453u;
@@ -67,6 +67,20 @@ uint pcg_hash(uint v) {
 float rand01(inout uint s) {
     s = pcg_hash(s);
     return float(s & 0x00ffffffu) / float(0x01000000u);
+}
+vec3 tank_offset(ivec3 cell, int layer) {
+    // The first pass places one particle at every cell center. UE assigns
+    // IDs over the full tank before rejecting the closed boundary cells.
+    if (layer == 0) return vec3(0.5);
+    int height = pc.cmin_ppc.y + pc.cspan_seed.y;
+    int row = cell.x + pc.gsize_pad.x * (cell.y + height * layer);
+    uint id = uint(pc.gsize_pad.z - 1 - cell.z + pc.gsize_pad.z * row);
+    uvec3 v = uvec3(id, uint(pc.cap_pad.z), uint(pc.cap_pad.w) | (uint(pc.gsize_pad.w) << 16u));
+    v = v * 1664525u + 1013904223u;
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    vec3 draw = vec3(v >> 8u) * (1.0 / 16777216.0);
+    return vec3(draw.y, draw.z, 1.0 - draw.x);
 }
 void main() {
     uint idx = gl_GlobalInvocationID.x;
@@ -92,10 +106,15 @@ void main() {
         vec3(0.75, 0.25, 0.25), vec3(0.25, 0.75, 0.25),
         vec3(0.25, 0.25, 0.75), vec3(0.75, 0.75, 0.75)
     );
-    uint s = uint(pc.cspan_seed.w) ^ (idx * 1664525u + 1013904223u);
-    vec3 base = sub < 8 ? SUB_OFF[sub] : vec3(rand01(s), rand01(s), rand01(s));
-    vec3 jitter = vec3(rand01(s) - 0.5, rand01(s) - 0.5, rand01(s) - 0.5) * 0.35;
-    vec3 local_u = clamp(base + jitter, vec3(0.05), vec3(0.95));
+    vec3 local_u;
+    if (pc.cap_pad.w > 0) {
+        local_u = tank_offset(ivec3(ix, iy, iz), sub);
+    } else {
+        uint s = uint(pc.cspan_seed.w) ^ (idx * 1664525u + 1013904223u);
+        vec3 base = sub < 8 ? SUB_OFF[sub] : vec3(rand01(s), rand01(s), rand01(s));
+        vec3 jitter = vec3(rand01(s) - 0.5, rand01(s) - 0.5, rand01(s) - 0.5) * 0.35;
+        local_u = clamp(base + jitter, vec3(0.05), vec3(0.95));
+    }
     vec3 x0 = pc.bmin_maxy.xyz + vec3(float(ix), float(iy), float(iz)) * pc.cell_sz_pad.xyz;
     vec3 pos = x0 + local_u * pc.cell_sz_pad.xyz;
     float max_y = pc.bmin_maxy.w;
@@ -988,8 +1007,11 @@ void main() {
 
     if (neighbor_mode) {
         int bw = max((pc.gsize.w >> 7) & 31, 1);
-        vec3 wall_lo = pc.bmin_cnt.xyz + cell_sz * (float(bw) + 0.05);
-        vec3 wall_hi = pc.bmax_dt.xyz - cell_sz * (float(bw) + 0.05);
+        // A source tank keeps the full extent of its first interior cell.
+        // An inset here would move particles that have never hit a wall.
+        float inset = (pc.gsize.w & (1 << 12)) != 0 ? 0.0 : 0.05;
+        vec3 wall_lo = pc.bmin_cnt.xyz + cell_sz * (float(bw) + inset);
+        vec3 wall_hi = pc.bmax_dt.xyz - cell_sz * (float(bw) + inset);
         ivec3 here = clamp(ivec3(floor(uvw * vec3(sz))), ivec3(0), sz - 1);
         float here_w = vnew.v[here.x + sz.x * (here.y + sz.y * here.z)].w;
         bool here_in_floor = (here.y < bw);
@@ -1568,9 +1590,12 @@ String Execution::initialize(RenderingDevice *rd, const Dictionary &config, cons
     Vector3i gpu_cmin(0, 0, 0), gpu_cspan(0, 0, 0);
     float gpu_max_y = bounds_min.y;
     int computed_gpu_tank = 0;
+    const int tank_height = std::clamp<int>(int(config.get("tank_height_cells", -1)), -1, grid_size.y);
+    indexed_tank = tank_height > 0;
+    tank_reset_pending = indexed_tank && !bool(config.get("pressure_on_reset", true));
     if (seed_gpu) {
         float water_h = float(double(config.get("water_height_m", 0.0)));
-        if (water_h > 0.005f) {
+        if (tank_height >= 0 ? tank_height > 0 : water_h > 0.005f) {
             Vector3 ext = bounds_max - bounds_min;
             Vector3 csz(ext.x / float(grid_size.x), ext.y / float(grid_size.y), ext.z / float(grid_size.z));
             int bw = neighbor_transfer ? boundary_width : 1;
@@ -1580,11 +1605,18 @@ String Execution::initialize(RenderingDevice *rd, const Dictionary &config, cons
             int iy1_cap = (neighbor_transfer && (open_faces & 8)) ? grid_size.y : (grid_size.y - bw);
             int iz0 = (neighbor_transfer && (open_faces & 16)) ? 0 : bw;
             int iz1 = (neighbor_transfer && (open_faces & 32)) ? grid_size.z : (grid_size.z - bw);
-            gpu_max_y = std::min(bounds_min.y + water_h, bounds_min.y + float(iy1_cap) * csz.y);
             int ny_fill = 0;
-            for (int iy = iy0; iy < iy1_cap; ++iy) {
-                if (bounds_min.y + float(iy) * csz.y < gpu_max_y - 1e-5f)
-                    ++ny_fill;
+            if (tank_height >= 0) {
+                // The source spawn index includes entire layers. Never cull
+                // individual jittered particles against the unrounded height.
+                ny_fill = std::min(iy1_cap, tank_height) - iy0;
+                gpu_max_y = bounds_max.y;
+            } else {
+                gpu_max_y = std::min(bounds_min.y + water_h, bounds_min.y + float(iy1_cap) * csz.y);
+                for (int iy = iy0; iy < iy1_cap; ++iy) {
+                    if (bounds_min.y + float(iy) * csz.y < gpu_max_y - 1e-5f)
+                        ++ny_fill;
+                }
             }
             if (ix1 > ix0 && iz1 > iz0 && ny_fill > 0) {
                 gpu_cmin = Vector3i(ix0, iy0, iz0);
@@ -1819,6 +1851,12 @@ String Execution::initialize(RenderingDevice *rd, const Dictionary &config, cons
         spc.encode_s32(64, computed_gpu_tank); spc.encode_s32(68, max_particles);
         spc.encode_float(80, rfx_initial_flow.x); spc.encode_float(84, rfx_initial_flow.y); spc.encode_float(88, rfx_initial_flow.z); spc.encode_float(92, rfx_tank_profile ? 1.0f : 0.0f);
         spc.encode_s32(96, grid_size.x); spc.encode_s32(100, grid_size.y); spc.encode_s32(104, grid_size.z); spc.encode_s32(108, 0);
+        const Dictionary tank_random = config.get("tank_random", Dictionary());
+        if (tank_height > 0 && tank_random.has("call_id") && tank_random.has("emitter_seed")) {
+            spc.encode_s32(72, int32_t(tank_random["call_id"]));
+            spc.encode_s32(76, int32_t(tank_random.get("counter", 0)));
+            spc.encode_s32(108, int32_t(tank_random["emitter_seed"]));
+        }
         int64_t slist = rd->compute_list_begin();
         rd->compute_list_bind_compute_pipeline(slist, p_seed_tank.pipeline);
         rd->compute_list_bind_uniform_set(slist, p_seed_tank.sets[0], 0);
@@ -2091,7 +2129,11 @@ String Execution::step(RenderingDevice *rd, float dt, bool local) {
         rd->buffer_clear(sec_counter_buf, 0, 4);
     }
     clear_sdf_raster(rd);
-    if (particle_count <= 0) {
+    // An imported tank can schedule pressure and velocity projection only
+    // after the reset tick. Publish the seeded surface on that tick.
+    const bool tank_reset = tank_reset_pending && particle_count == tank_particle_count;
+    tank_reset_pending = false;
+    if (particle_count <= 0 || tank_reset) {
         int64_t list = rd->compute_list_begin();
         draw_sdf(rd, list);
         rd->compute_list_end();
@@ -2241,6 +2283,7 @@ String Execution::step(RenderingDevice *rd, float dt, bool local) {
         Vector3 acceleration = neighbor_transfer ? gravity * dt : Vector3();
         pc.encode_float(32, flip_ratio); pc.encode_float(36, acceleration.x); pc.encode_float(40, acceleration.y); pc.encode_float(44, acceleration.z);
         int gmode = (neighbor_transfer ? 1 : 0) | ((open_faces & 63) << 1) | ((boundary_width & 31) << 7);
+        if (indexed_tank) gmode |= 1 << 12;
         pc.encode_s32(48, grid_size.x); pc.encode_s32(52, grid_size.y); pc.encode_s32(56, grid_size.z); pc.encode_s32(60, gmode);
         rd->compute_list_bind_compute_pipeline(list, p_g2p.pipeline);
         rd->compute_list_bind_uniform_set(list, p_g2p.sets[vel_idx], 0);

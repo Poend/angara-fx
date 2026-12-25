@@ -40,6 +40,8 @@ class Execution {
     float relaxation = 0.9f;
     float collision_velocity_mult = 1.0f;
     bool neighbor_transfer = false;
+    bool indexed_tank = false;
+    bool tank_reset_pending = false;
     int boundary_width = 2;
     int open_faces = 8;
     int particles_per_cell = 8;

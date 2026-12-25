@@ -238,6 +238,8 @@ Dictionary NBNativeSourceProgram::build(const Ref<Resource> &effect, const Dicti
             Dictionary stage;
             stage["program"] = program;
             stage["interfaces"] = interfaces;
+            if (name == "ParticleSpawn")
+                stage["spawn_emitter"] = emitter->get("display_name");
             stage["external_parameter_defaults"] = contract.get("external_parameter_defaults", Array());
             stage["external_parameter_defaults_producer"] =
                 contract.get("external_parameter_defaults_producer", "");
