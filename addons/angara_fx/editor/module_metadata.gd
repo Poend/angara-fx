@@ -9,6 +9,7 @@ const Stage = preload("res://addons/angara_fx/document/nb_stage.gd")
 const Renderer = preload("res://addons/angara_fx/document/nb_renderer.gd")
 
 static var _camel_regex: RegEx
+static var _acronym_regex: RegEx
 
 static func _get_camel_regex() -> RegEx:
 	if _camel_regex == null:
@@ -20,11 +21,20 @@ static func human_module_name(value: String) -> String:
 	var clean: String = value.get_file().get_slice("@", 0).replace("_", " ")
 	if clean.begins_with("Particles."):
 		clean = "Set " + clean.trim_prefix("Particles.")
-	return _get_camel_regex().sub(clean, "$1 $2", true)
+	return _split_words(clean)
 
 static func human_input_name(value: String) -> String:
 	var clean: String = value.replace("_", " ").replace("/", " / ")
-	return _get_camel_regex().sub(clean, "$1 $2", true)
+	return _split_words(clean)
+
+static func _split_words(clean: String) -> String:
+	if _acronym_regex == null:
+		_acronym_regex = RegEx.new()
+		_acronym_regex.compile("([A-Z])([A-Z][a-z]+)")
+	# Some Niagara names concatenate the acronym and the preposition.
+	clean = clean.replace("RGBAto", "RGBA to").replace("RGBto", "RGB to")
+	clean = _get_camel_regex().sub(clean, "$1 $2", true)
+	return _acronym_regex.sub(clean, "$1 $2", true)
 
 const MODULE_META := {
 	"SystemState": {
@@ -578,6 +588,10 @@ static func input_visible_for_module(module: Resource, input_name: String) -> bo
 	return true
 
 const CATEGORY_ORDER := [
+	"Texture",
+	"Lifetime",
+	"Color",
+	"Sprite Attributes",
 	"Simulation & Grid",
 	"Solver & Pressure",
 	"Emission & Spawn",
@@ -587,9 +601,6 @@ const CATEGORY_ORDER := [
 	"Rendering & Material",
 	"Lifecycle & Looping",
 	"Position & Mass",
-	"Lifetime",
-	"Color",
-	"Sprite Attributes",
 	"Mesh Attributes",
 	"Ribbon Attributes",
 	"Box Dimensions",
@@ -600,23 +611,25 @@ const CATEGORY_ORDER := [
 	"Lifecycle",
 	"Parameter Index 0",
 	"General",
+	"Advanced",
+	"Source info",
 ]
 
 static func category_sort_index(category: String) -> int:
 	var idx := CATEGORY_ORDER.find(category)
-	return idx if idx >= 0 else 999
+	return idx if idx >= 0 else CATEGORY_ORDER.find("General")
 
 static func input_group_for_module(module_name: String, input_name: String) -> String:
 	if module_name == "V2/InitializeParticle":
-		if input_name.begins_with("Lifetime"):
+		if input_name.contains("Lifetime"):
 			return "Lifetime"
-		if input_name.begins_with("Color"):
+		if input_name.contains("Color") or input_name.contains("Hue") or input_name.contains("Saturation") or input_name in ["AdjustAlpha", "AdjustValue", "AlphaRange", "ValueRange"]:
 			return "Color"
-		if input_name.begins_with("Sprite") or input_name == "UniformSpriteSize":
+		if input_name.contains("Sprite"):
 			return "Sprite Attributes"
-		if input_name.begins_with("Mesh"):
+		if input_name.contains("Mesh"):
 			return "Mesh Attributes"
-		if input_name.begins_with("Ribbon"):
+		if input_name.contains("Ribbon"):
 			return "Ribbon Attributes"
 		return "Position & Mass"
 	if module_name == "BoxLocation":
@@ -636,8 +649,19 @@ static func input_group_for_module(module_name: String, input_name: String) -> S
 			return "Parameter Index 0"
 	return parameter_category(module_name, input_name)
 
-static func parameter_category(_context_name: String, input_name: String) -> String:
+static func parameter_category(context_name: String, input_name: String) -> String:
 	var key := _normalize_param_key(input_name)
+	if key in ["texture", "texture2d", "textureobject", "miplevel"]:
+		return "Texture"
+	if context_name != "UserParameters":
+		for token in ["sourcepath", "exporter", "versionid", "metadat", "sourcehash"]:
+			if key.contains(token):
+				return "Source info"
+		for token in ["binding", "debug", "diagnostic", "platform", "execution", "determinism", "culling", "scalability", "interpolatedspawn", "randomseed", "warmup", "fixedbounds", "initialownervelocity"]:
+			if key.contains(token):
+				return "Advanced"
+	if context_name == "Renderer" and key not in ["alignment", "facingmode", "subimagesize", "material", "sortmode", "pivotinuvspace", "uvscale", "motionvectorsetting", "sourcemode"]:
+		return "Advanced"
 	if key.contains("whitewater") or key.contains("foam") or key.contains("spray") or key.contains("bubble") or key.contains("splash") or key.contains("secondary"):
 		return "Whitewater & Secondary"
 	if key.contains("pressure") or key.contains("picflip") or key.contains("solver") or key.contains("substep") or key.contains("relaxation") or key.contains("viscosity") or key.contains("divergence") or key.contains("rasterizationgridforvelocity"):

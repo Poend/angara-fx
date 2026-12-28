@@ -1,6 +1,9 @@
 @tool
 extends VBoxContainer
 
+const Studio = preload("res://addons/angara_fx/editor/niagara_theme.gd")
+const AssetField = preload("res://addons/angara_fx/editor/asset_field.gd")
+
 signal mesh_requested
 signal mesh_cleared
 signal remove_requested
@@ -16,14 +19,30 @@ func _ready() -> void:
 	$Actions/Choose.pressed.connect(func(): mesh_requested.emit())
 	$Actions/Clear.pressed.connect(func(): mesh_cleared.emit())
 	$Header/Remove.pressed.connect(func(): remove_requested.emit())
-	$Expand.toggled.connect(func(expanded): $Fields.visible = expanded)
+	$Expand.toggled.connect(_expand)
+	_expand(false)
+	$Header/Remove.icon = Studio.icon("trash", Studio.TEXT_SECONDARY, 14)
+	Studio.apply_ghost_button($Header/Remove, Studio.BG_HOVER, 6, 4)
+	Studio.apply_ghost_button($Expand, Studio.BG_HOVER, 4, 4)
+	$Fields/Source.add_theme_color_override("font_color", Studio.TEXT_SECONDARY)
+	$Fields/Hint.add_theme_color_override("font_color", Studio.TEXT_MUTED)
+	Studio.numeric($Fields/Source, Studio.CAPTION)
+	Studio.numeric($Fields/LOD)
+	Studio.apply_primary($Fields/Apply, 8, 5)
+	for field in [$Fields/Rotation, $Fields/Scale, $Fields/Pivot]:
+		for axis in ["X", "Y", "Z"]:
+			Studio.numeric(field.get_node(axis))
+			var ink: Color = {"X": Studio.AXIS_X, "Y": Studio.AXIS_Y, "Z": Studio.AXIS_Z}[axis]
+			field.get_node(axis + "Label").add_theme_color_override("font_color", ink)
 	$Fields/Apply.pressed.connect(_commit)
+
+func _expand(expanded: bool) -> void:
+	$Fields.visible = expanded
+	$Expand.icon = Studio.icon("chevron_down" if expanded else "chevron_right", Studio.TEXT_SECONDARY, 14)
 
 func configure(value: Resource, index: int, resource_label: String) -> void:
 	entry = value
-	$Header/Title.text = "Mesh %s" % index
-	$Resource.text = resource_label
-	$Actions/Clear.disabled = value.mesh == null
+	AssetField.style_assignment(self, "Mesh %s" % index, value.mesh, resource_label, true)
 	$Fields/Source.text = "Source: " + (value.source_path if not value.source_path.is_empty() else "none")
 	if value.mesh != null and not value.mesh.resource_path.is_empty(): $Fields/Source.text += "\nGodot: " + value.mesh.resource_path
 	$Fields/Binding.text = value.user_parameter

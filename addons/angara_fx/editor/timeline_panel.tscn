@@ -13,11 +13,9 @@ theme_override_constants/separation = 8
 [node name="Lifecycle" type="Label" parent="TopBar"]
 layout_mode = 2
 size_flags_horizontal = 3
-text = "Select an emitter. Click ruler or bar to seek; drag bar edge to resize loop."
-clip_text = true
-text_overrun_behavior = 3
-theme_override_colors/font_color = Color(0.61, 0.65, 0.71, 1)
-theme_override_font_sizes/font_size = 11
+text = "Select an emitter to inspect its duration."
+theme_override_font_sizes/font_size = 12
+autowrap_mode = 3
 
 [node name="DurationControls" type="HBoxContainer" parent="TopBar"]
 layout_mode = 2
@@ -26,12 +24,11 @@ theme_override_constants/separation = 6
 [node name="Caption" type="Label" parent="TopBar/DurationControls"]
 layout_mode = 2
 text = "Loop"
-theme_override_colors/font_color = Color(0.61, 0.65, 0.71, 1)
-theme_override_font_sizes/font_size = 11
+theme_override_font_sizes/font_size = 12
 
 [node name="LoopDuration" type="SpinBox" parent="TopBar/DurationControls"]
 layout_mode = 2
-custom_minimum_size = Vector2(96, 0)
+custom_minimum_size = Vector2(112, 0)
 min_value = 0.01
 max_value = 3600.0
 step = 0.01
@@ -47,13 +44,14 @@ disabled = true
 
 [node name="Scroll" type="ScrollContainer" parent="."]
 layout_mode = 2
-custom_minimum_size = Vector2(0, 96)
+custom_minimum_size = Vector2(0, 94)
 size_flags_vertical = 3
 horizontal_scroll_mode = 0
 
 [node name="Timeline" type="Control" parent="Scroll"]
-custom_minimum_size = Vector2(220, 56)
+custom_minimum_size = Vector2(220, 58)
 layout_mode = 2
 size_flags_horizontal = 3
 mouse_filter = 0
 script = ExtResource("1")
+size_flags_vertical = 3

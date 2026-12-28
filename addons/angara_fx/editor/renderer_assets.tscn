@@ -4,34 +4,44 @@
 layout_mode = 2
 theme_override_constants/separation = 8
 
-[node name="Title" type="Label" parent="."]
+[node name="MeshHeader" type="HBoxContainer" parent="."]
 layout_mode = 2
-text = "MESHES / MATERIAL SLOTS"
-theme_override_colors/font_color = Color(0.83, 0.66, 0.35, 1)
+
+[node name="Title" type="Label" parent="MeshHeader"]
+layout_mode = 2
+size_flags_horizontal = 3
+autowrap_mode = 3
+text = "Meshes"
+
+[node name="AddEntry" type="Button" parent="MeshHeader"]
+layout_mode = 2
+text = "Add"
+accessibility_name = "Add a mesh entry"
 
 [node name="Entries" type="VBoxContainer" parent="."]
 layout_mode = 2
 theme_override_constants/separation = 8
 
-[node name="AddEntry" type="Button" parent="."]
+[node name="SlotHeader" type="HBoxContainer" parent="."]
 layout_mode = 2
-text = "Add mesh entry"
 
-[node name="SlotsTitle" type="Label" parent="."]
+[node name="SlotsTitle" type="Label" parent="SlotHeader"]
 layout_mode = 2
-text = "SURFACE MATERIALS"
-theme_override_colors/font_color = Color(0.83, 0.66, 0.35, 1)
+size_flags_horizontal = 3
+autowrap_mode = 3
+text = "Surface materials"
+
+[node name="AddSlot" type="Button" parent="SlotHeader"]
+layout_mode = 2
+text = "Add"
+accessibility_name = "Add a surface material slot"
 
 [node name="Slots" type="VBoxContainer" parent="."]
 layout_mode = 2
 theme_override_constants/separation = 10
 
-[node name="AddSlot" type="Button" parent="."]
-layout_mode = 2
-text = "Add material slot"
-
 [node name="Note" type="Label" parent="."]
 layout_mode = 2
-text = "Slot parameters take precedence over slot materials and the all-surface override. Imported source paths are preserved. Execution diagnostics still report unsupported configurations."
+text = "A user binding overrides its surface material. The all-surface material is the fallback."
 autowrap_mode = 3
-theme_override_font_sizes/font_size = 11
+theme_override_font_sizes/font_size = 12

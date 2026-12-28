@@ -20,6 +20,7 @@ static var _cache_valid: bool = false
 var _search: LineEdit
 var _list: ItemList
 var _count_label: Label
+var _path: Label
 var _mode: String = "any" # "any", "static_mesh", "skeletal_mesh"
 var _current_path: String = ""
 var _filtered: Array[Dictionary] = []
@@ -32,12 +33,13 @@ func _ready() -> void:
 	gui_snap_controls_to_pixels = true
 	transparent_bg = false
 	wrap_controls = false
-	size = Vector2i(420, 340)
+	theme = NiagaraTheme.build_workspace_theme()
+	size = Vector2i(480, 376)
 	add_theme_stylebox_override("panel", NiagaraTheme.flat_box(NiagaraTheme.BG_PANEL, 4, 1, NiagaraTheme.BORDER_NORMAL, 8.0, 8.0))
 
 	var root_box := VBoxContainer.new()
-	root_box.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	root_box.add_theme_constant_override("separation", 6)
+	root_box.name = "Content"
+	root_box.add_theme_constant_override("separation", 8)
 	add_child(root_box)
 
 	var top_row := HBoxContainer.new()
@@ -50,11 +52,12 @@ func _ready() -> void:
 	_search.clear_button_enabled = true
 	_search.text_changed.connect(func(_t: String): _apply_filter())
 	_search.text_submitted.connect(func(_t: String): _commit_selected_or_first())
+	_search.gui_input.connect(_search_input)
 	top_row.add_child(_search)
 
 	var refresh_btn := Button.new()
 	refresh_btn.icon = NiagaraTheme.icon("reset", NiagaraTheme.TEXT_PRIMARY, 13)
-	refresh_btn.tooltip_text = "Rescan project meshes"
+	refresh_btn.accessibility_name = "Rescan project meshes"
 	refresh_btn.pressed.connect(func():
 		invalidate_cache()
 		_ensure_index()
@@ -70,13 +73,28 @@ func _ready() -> void:
 	_list.add_theme_stylebox_override("panel", NiagaraTheme.flat_box(NiagaraTheme.BG_INPUT, 3, 1, NiagaraTheme.BORDER_SUBTLE, 4.0, 4.0))
 	_list.add_theme_color_override("font_color", NiagaraTheme.TEXT_PRIMARY)
 	_list.add_theme_color_override("font_selected_color", Color("#eef2f8"))
-	_list.add_theme_font_size_override("font_size", 11)
+	_list.add_theme_font_size_override("font_size", NiagaraTheme.BODY)
+	_list.add_theme_constant_override("v_separation", 8)
+	_list.item_selected.connect(_show_path)
+	_list.gui_input.connect(_list_input)
 	_list.item_activated.connect(_on_item_chosen)
 	_list.item_clicked.connect(func(idx: int, _pos: Vector2, btn: int):
 		if btn == MOUSE_BUTTON_LEFT:
 			_on_item_chosen(idx)
 	)
 	root_box.add_child(_list)
+
+	var path_scroll := ScrollContainer.new()
+	path_scroll.custom_minimum_size.y = 54
+	path_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	root_box.add_child(path_scroll)
+	_path = Label.new()
+	_path.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_path.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_path.custom_minimum_size.y = 36
+	_path.add_theme_color_override("font_color", NiagaraTheme.TEXT_SECONDARY)
+	NiagaraTheme.numeric(_path, NiagaraTheme.CAPTION)
+	path_scroll.add_child(_path)
 
 	var bottom_row := HBoxContainer.new()
 	bottom_row.add_theme_constant_override("separation", 6)
@@ -85,12 +103,14 @@ func _ready() -> void:
 	_count_label = Label.new()
 	_count_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_count_label.add_theme_color_override("font_color", NiagaraTheme.TEXT_MUTED)
-	_count_label.add_theme_font_size_override("font_size", 10)
+	_count_label.add_theme_font_size_override("font_size", NiagaraTheme.CAPTION)
+	_count_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_count_label.custom_minimum_size.x = 100
 	bottom_row.add_child(_count_label)
 
 	var clear_btn := Button.new()
 	clear_btn.text = "Clear"
-	clear_btn.add_theme_font_size_override("font_size", 11)
+	NiagaraTheme.apply_ghost_button(clear_btn)
 	clear_btn.pressed.connect(func():
 		hide()
 		mesh_selected.emit("")
@@ -99,7 +119,7 @@ func _ready() -> void:
 
 	var browse_btn := Button.new()
 	browse_btn.text = "Browse…"
-	browse_btn.add_theme_font_size_override("font_size", 11)
+	browse_btn.icon = NiagaraTheme.icon("open", NiagaraTheme.SELECT_ACCENT)
 	browse_btn.pressed.connect(func():
 		hide()
 		browse_requested.emit()
@@ -190,12 +210,46 @@ func open_for(anchor: Control, mode: String, current_path: String) -> void:
 	_search.text = ""
 	_apply_filter()
 
-	var rect := Rect2i(Vector2i(anchor.get_screen_position()), Vector2i(anchor.size))
-	var pop_w := maxi(rect.size.x, 380)
-	var pop_h := 320
-	var pop_pos := Vector2i(rect.position.x, rect.position.y + rect.size.y + 2)
-	popup(Rect2i(pop_pos, Vector2i(pop_w, pop_h)))
+	var viewport := anchor.get_viewport()
+	var embedded := viewport.gui_embed_subwindows and not force_native
+	var rect := Rect2i(anchor.get_global_rect()) if embedded else Rect2i(Vector2i(anchor.get_screen_position()), Vector2i(anchor.size))
+	var bounds := Rect2i(viewport.get_visible_rect())
+	if not embedded:
+		bounds = DisplayServer.screen_get_usable_rect(anchor.get_window().current_screen)
+	bounds = bounds.grow(-8)
+	var extent := Vector2i(mini(maxi(rect.size.x, 480), bounds.size.x), mini(376, bounds.size.y))
+	var start := Vector2i(rect.position.x, rect.end.y + 4)
+	if start.y + extent.y > bounds.end.y:
+		start.y = rect.position.y - extent.y - 4
+	start = start.clamp(bounds.position, bounds.end - extent)
+	popup(Rect2i(start, extent))
+	# A hidden PopupPanel measures wrapped text before the embedded window has a width.
+	# Fit it again using the final viewport so the action row can never end up below the list.
+	_fit_content.call_deferred()
 	_search.grab_focus()
+
+func _fit_content() -> void:
+	if visible:
+		$Content.position = Vector2(8, 8)
+		$Content.size = Vector2(size) - Vector2(16, 16)
+
+func _list_input(event: InputEvent) -> void:
+	if event is InputEventMouseMotion:
+		_show_path(_list.get_item_at_position(event.position, true))
+
+func _show_path(index: int) -> void:
+	if index >= 0 and index < _filtered.size():
+		_path.text = get_filtered_path(index)
+
+func _search_input(event: InputEvent) -> void:
+	if event is InputEventKey and event.pressed and event.keycode in [KEY_DOWN, KEY_UP] and not _filtered.is_empty():
+		var selected := _list.get_selected_items()
+		var index := selected[0] if not selected.is_empty() else -1
+		index = clampi(index + (1 if event.keycode == KEY_DOWN else -1), 0, _filtered.size() - 1)
+		_list.select(index)
+		_list.ensure_current_is_visible()
+		_show_path(index)
+		_search.accept_event()
 
 func set_search_query(query: String) -> void:
 	_search.text = query
@@ -227,13 +281,12 @@ func _apply_filter() -> void:
 		if not matched:
 			continue
 		_filtered.append(item)
-		var short_dir: String = str(item.path).trim_prefix("res://").get_base_dir()
-		var label: String = str(item.file) if short_dir.is_empty() else ("%s   ·   %s" % [item.file, short_dir])
-		var idx := _list.add_item(label, mesh_icon)
-		_list.set_item_tooltip(idx, str(item.path))
+		var idx := _list.add_item(str(item.file), mesh_icon)
+		_list.set_item_tooltip_enabled(idx, false)
 		if str(item.path) == _current_path:
 			selected_idx = idx
 
+	_path.text = "No matching meshes. Try a different search or browse the project." if _filtered.is_empty() else get_filtered_path(maxi(0, selected_idx))
 	if selected_idx >= 0:
 		_list.select(selected_idx)
 		_list.ensure_current_is_visible()

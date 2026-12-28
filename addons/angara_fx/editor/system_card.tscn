@@ -1,13 +1,16 @@
 [gd_scene format=3]
 
+[ext_resource type="Script" path="res://addons/angara_fx/editor/overview_card.gd" id="1"]
+
 [node name="SystemCard" type="PanelContainer"]
-custom_minimum_size = Vector2(256, 0)
+custom_minimum_size = Vector2(264, 0)
+script = ExtResource("1")
 layout_mode = 2
 size_flags_vertical = 0
 
 [node name="Content" type="VBoxContainer" parent="."]
 layout_mode = 2
-theme_override_constants/separation = 3
+theme_override_constants/separation = 4
 
 [node name="HeaderPanel" type="PanelContainer" parent="Content"]
 layout_mode = 2
@@ -16,14 +19,19 @@ layout_mode = 2
 layout_mode = 2
 theme_override_constants/separation = 5
 
+[node name="CollapseCard" type="Button" parent="Content/HeaderPanel/Header"]
+layout_mode = 2
+custom_minimum_size = Vector2(20, 24)
+accessibility_name = "Collapse or expand card"
+
 [node name="Title" type="Button" parent="Content/HeaderPanel/Header"]
 layout_mode = 2
 size_flags_horizontal = 3
 text = "System"
 alignment = 0
-clip_text = true
-text_overrun_behavior = 3
+autowrap_mode = 3
 flat = true
+theme_override_font_sizes/font_size = 14
 
 [node name="IssueBtn" type="Button" parent="Content/HeaderPanel/Header"]
 visible = false
@@ -31,31 +39,29 @@ layout_mode = 2
 text = "!"
 flat = true
 
-[node name="Body" type="MarginContainer" parent="Content"]
+[node name="Body" type="ScrollContainer" parent="Content"]
 layout_mode = 2
-theme_override_constants/margin_left = 6
-theme_override_constants/margin_right = 6
-theme_override_constants/margin_top = 2
-theme_override_constants/margin_bottom = 2
+size_flags_vertical = 3
+horizontal_scroll_mode = 0
+follow_focus = true
 
 [node name="Inner" type="VBoxContainer" parent="Content/Body"]
 layout_mode = 2
 theme_override_constants/separation = 4
+size_flags_horizontal = 3
 
 [node name="Properties" type="Button" parent="Content/Body/Inner"]
 layout_mode = 2
 text = "System Properties"
 alignment = 0
-clip_text = true
-text_overrun_behavior = 3
+autowrap_mode = 3
 flat = true
 
 [node name="Summary" type="Button" parent="Content/Body/Inner"]
 layout_mode = 2
 text = "User Parameters"
 alignment = 0
-clip_text = true
-text_overrun_behavior = 3
+autowrap_mode = 3
 flat = true
 
 [node name="Stages" type="VBoxContainer" parent="Content/Body/Inner"]

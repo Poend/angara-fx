@@ -1,59 +1,62 @@
 @tool
 extends RefCounted
-## Visual tokens, SVG icon cache, and Godot 4 dark graphite theme with minimal Niagara-only color indicators.
+## Common studio surfaces, text, controls and semantic icons for both editor plugins.
 
-# Godot 4 native dark graphite/slate palette
-const BG_DEEP := Color("#1a1e24")
-const BG_CANVAS := Color("#1d2229")
-const BG_RECESSED := Color("#21262e")
-const BG_PANEL := Color("#282d36")
-const BG_HEADER := Color("#252a33")
-const BG_ELEVATED := Color("#2e3440")
-const BG_HOVER := Color("#323842")
-const BG_PRESSED := Color("#263a4f")
-const BG_INPUT := Color("#1b2027")
+const SPACE_XS := 4
+const SPACE_SM := 8
+const SPACE_MD := 12
+const SPACE_LG := 16
+const RADIUS := 5
+const BODY := 13
+const CAPTION := 12
+const HEADING := 15
 
-const BORDER_SUBTLE := Color("#323844")
-const BORDER_NORMAL := Color("#3c434f")
-const BORDER_STRONG := Color("#4c5566")
-const BORDER_FOCUS := Color("#478cbf")
+const BG_DEEP := Color("#10141b")
+const BG_CANVAS := Color("#141922")
+const BG_RECESSED := Color("#1a202a")
+const BG_PANEL := Color("#1e2530")
+const BG_HEADER := Color("#232c39")
+const BG_ELEVATED := Color("#2a3544")
+const BG_INPUT := Color("#2b3645")
+const BG_HOVER := Color("#334255")
+const BG_PRESSED := Color("#263f59")
 
-const TEXT_PRIMARY := Color("#d8dee9")
-const TEXT_SECONDARY := Color("#8e98a8")
-const TEXT_MUTED := Color("#646e7e")
+const BORDER_SUBTLE := Color("#303b4b")
+const BORDER_NORMAL := Color("#3c4a5e")
+const BORDER_STRONG := Color("#53667f")
+const BORDER_FOCUS := Color("#7abeff")
+const TEXT_PRIMARY := Color("#edf2fa")
+const TEXT_SECONDARY := Color("#b9c6d9")
+const TEXT_MUTED := Color("#9baec6")
 
-# Muted UE5 Niagara stage section colors (used ONLY on System Overview stage headers)
-const CAT_SYSTEM := Color("#4b9fb8")
-const CAT_SYSTEM_BG := Color("#232d35")
-const CAT_SYSTEM_BORDER := Color("#3b6475")
+const CAT_SYSTEM := Color("#75c6ff")
+const CAT_SYSTEM_BG := Color("#20344b")
+const CAT_SYSTEM_BORDER := Color("#426488")
+const CAT_EMITTER := Color("#9cb6e7")
+const CAT_EMITTER_BG := Color("#222d41")
+const CAT_EMITTER_BORDER := Color("#465677")
+const CAT_PARTICLE := Color("#81cfbe")
+const CAT_PARTICLE_BG := Color("#1d3539")
+const CAT_PARTICLE_BORDER := Color("#34645e")
+const CAT_RENDER := Color("#c3aff5")
+const CAT_RENDER_BG := Color("#302d45")
+const CAT_RENDER_BORDER := Color("#635786")
 
-const CAT_EMITTER := Color("#c47842")
-const CAT_EMITTER_BG := Color("#2d2723")
-const CAT_EMITTER_BORDER := Color("#73523b")
+const SELECT_BG := Color("#25476b")
+const SELECT_BORDER := Color("#529fe9")
+const SELECT_ACCENT := Color("#7ac4ff")
+const PRIMARY := Color("#72baff")
+const ON_PRIMARY := Color("#0e2035")
+const ISOLATED := Color("#ffd18b")
+const STATUS_WARN := Color("#ffcc81")
+const STATUS_ERROR := Color("#ff939b")
+const STATUS_OK := Color("#78dfb3")
 
-const CAT_PARTICLE := Color("#78a65a")
-const CAT_PARTICLE_BG := Color("#252d24")
-const CAT_PARTICLE_BORDER := Color("#4e6640")
+const AXIS_X := Color("#f8999d")
+const AXIS_Y := Color("#8cd9af")
+const AXIS_Z := Color("#8ec7ff")
+const AXIS_W := TEXT_SECONDARY
 
-const CAT_RENDER := Color("#b8646a")
-const CAT_RENDER_BG := Color("#2e2426")
-const CAT_RENDER_BORDER := Color("#6e4548")
-
-# Godot 4 calm selection and semantic colors
-const SELECT_BG := Color("#2a4763")
-const SELECT_BORDER := Color("#478cbf")
-const SELECT_ACCENT := Color("#5a9fd4")
-const ISOLATED := Color("#c4a04e")
-const STATUS_WARN := Color("#c49a45")
-const STATUS_ERROR := Color("#c45c5c")
-const STATUS_OK := Color("#5f9e7a")
-
-const AXIS_X := Color("#c46262")
-const AXIS_Y := Color("#6ea862")
-const AXIS_Z := Color("#5a9fd4")
-const AXIS_W := Color("#8e98a8")
-
-# Muted UE5 Niagara parameter type pin colors (used ONLY on parameter type pin markers)
 const PIN_COLORS := {
 	"float": Color("#6ea862"),
 	"int": Color("#4aa896"),
@@ -74,6 +77,16 @@ const PIN_COLORS := {
 }
 
 const SVG_ICONS := {
+	"brand": '<path d="M1 13Q7 13 10.5 2.5M5 14Q10 14 13.5 6.5" fill="none" stroke="%COLOR%" stroke-width="1.5" stroke-linecap="round"/><path d="M4.5 1.5L5.4 4.2 8 5 5.4 5.9 4.5 8.5 3.7 5.9 1 5 3.7 4.2Z" fill="%COLOR%"/><circle cx="13.5" cy="2" r="1.35" fill="%COLOR%"/><circle cx="13.5" cy="12.5" r="1.2" fill="%COLOR%"/>',
+	"import": '<path d="M8 1.8v8.7m-3.5-3.4L8 10.6l3.5-3.5M2.3 10v3a1 1 0 0 0 1 1h9.4a1 1 0 0 0 1-1v-3" fill="none" stroke="%COLOR%" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>',
+	"step_back": '<rect x="10.8" y="3.2" width="2.2" height="9.6" rx="0.5" fill="%COLOR%"/><path d="M9.2 3.2v9.6L2.5 8z" fill="%COLOR%"/>',
+	"hidden": '<path d="M2 2l12 12M3.8 5.3A9 9 0 0 0 1.5 8s2.3 4.2 6.5 4.2c.9 0 1.7-.2 2.5-.5M6.5 4A8.1 8.1 0 0 1 14.5 8L13 10" fill="none" stroke="%COLOR%" stroke-width="1.5" stroke-linecap="round"/>',
+	"chevron_left": '<path d="M10 4L6 8l4 4" fill="none" stroke="%COLOR%" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>',
+	"more": '<g fill="%COLOR%"><circle cx="3" cy="8" r="1.4"/><circle cx="8" cy="8" r="1.4"/><circle cx="13" cy="8" r="1.4"/></g>',
+	"sliders": '<path d="M2 4.5h12M2 11.5h12" stroke="%COLOR%" stroke-width="1.4" stroke-linecap="round"/><circle cx="6" cy="4.5" r="2.3" fill="%COLOR%"/><circle cx="10" cy="11.5" r="2.3" fill="%COLOR%"/>',
+	"texture": '<rect x="1.5" y="2" width="13" height="12" rx="2" fill="none" stroke="%COLOR%" stroke-width="1.3"/><path d="M2 11l3-3 3 3 3-4 3 4" fill="none" stroke="%COLOR%" stroke-width="1.4"/><circle cx="6" cy="5.5" r="1.4" fill="%COLOR%"/>',
+	"check": '<rect x="1" y="1" width="14" height="14" rx="4" fill="%COLOR%" fill-opacity=".18"/><path d="m4.4 8 2.3 2.35L11.7 5.5" fill="none" stroke="%COLOR%" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>',
+	"unchecked": '<rect x="1.8" y="1.8" width="12.4" height="12.4" rx="3.3" fill="none" stroke="%COLOR%" stroke-width="1.25"/>',
 	"play": '<path d="M4.5 2.8v10.4l8.8-5.2z" fill="%COLOR%"/>',
 	"pause": '<rect x="3.5" y="3" width="3" height="10" rx="0.6" fill="%COLOR%"/><rect x="9.5" y="3" width="3" height="10" rx="0.6" fill="%COLOR%"/>',
 	"restart": '<path d="M3 4v4h4M3.8 7.5A5 5 0 1 1 5 11.7" fill="none" stroke="%COLOR%" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>',
@@ -154,7 +167,7 @@ static func category_color(stage_name: String) -> Color:
 
 static func flat_box(
 	bg: Color,
-	radius: int = 3,
+	radius: int = RADIUS,
 	border_w: int = 0,
 	border_col: Color = Color.TRANSPARENT,
 	pad_x: float = 6.0,
@@ -177,243 +190,187 @@ static func flat_box(
 	sb.content_margin_bottom = pad_y
 	return sb
 
-static func node_card_style(is_system: bool, is_selected: bool, is_isolated: bool, is_disabled: bool) -> StyleBoxFlat:
-	var sb := StyleBoxFlat.new()
-	sb.bg_color = BG_PANEL if not is_disabled else BG_RECESSED
-	sb.corner_radius_top_left = 4
-	sb.corner_radius_top_right = 4
-	sb.corner_radius_bottom_left = 4
-	sb.corner_radius_bottom_right = 4
-	sb.border_width_left = 1
-	sb.border_width_top = 1
-	sb.border_width_right = 1
-	sb.border_width_bottom = 1
-	if is_isolated:
-		sb.border_color = ISOLATED
-	elif is_selected:
-		sb.border_color = SELECT_BORDER
-	else:
-		sb.border_color = BORDER_SUBTLE if is_disabled else BORDER_NORMAL
-	sb.shadow_color = Color(0, 0, 0, 0.28)
-	sb.shadow_size = 4 if is_selected else 2
-	sb.shadow_offset = Vector2(0, 1)
-	sb.content_margin_left = 0.0
-	sb.content_margin_right = 0.0
-	sb.content_margin_top = 0.0
-	sb.content_margin_bottom = 6.0
+static var _numbers: SystemFont
+static var _heading: FontVariation
+
+static func numbers() -> Font:
+	if _numbers == null:
+		_numbers = SystemFont.new()
+		_numbers.font_names = PackedStringArray(["JetBrains Mono", "Cascadia Mono", "Consolas", "Menlo", "DejaVu Sans Mono", "monospace"])
+	return _numbers
+
+static func semibold() -> Font:
+	if _heading == null:
+		_heading = FontVariation.new()
+		_heading.base_font = ThemeDB.fallback_font
+		_heading.variation_embolden = 0.45
+	return _heading
+
+static func heading(control: Control, pixels: int = HEADING) -> void:
+	control.add_theme_font_override("font", semibold())
+	control.add_theme_font_size_override("font_size", pixels)
+
+static func numeric(control: Control, pixels: int = BODY) -> void:
+	var input: Control = control.get_line_edit() if control is SpinBox else control
+	input.add_theme_font_override("font", numbers())
+	input.add_theme_font_size_override("font_size", pixels)
+
+static func node_card_style(_is_system: bool, is_selected: bool, is_isolated: bool, is_disabled: bool) -> StyleBoxFlat:
+	var edge := ISOLATED if is_isolated else (SELECT_BORDER if is_selected else BORDER_NORMAL)
+	var sb := flat_box(BG_RECESSED if is_disabled else BG_PANEL, 6, 1, edge, 1, 1)
+	sb.content_margin_bottom = 5
+	sb.shadow_color = Color(0, 0, 0, 0.16)
+	sb.shadow_size = 4
+	sb.shadow_offset = Vector2(0, 2)
 	return sb
 
 static func node_header_style(is_system: bool, is_selected: bool, is_disabled: bool) -> StyleBoxFlat:
-	var sb := StyleBoxFlat.new()
-	if is_disabled:
-		sb.bg_color = BG_RECESSED
-	elif is_selected:
-		sb.bg_color = BG_ELEVATED
-	else:
-		sb.bg_color = BG_HEADER
-	sb.corner_radius_top_left = 3
-	sb.corner_radius_top_right = 3
-	sb.border_width_bottom = 2
-	sb.border_color = CAT_SYSTEM if is_system else (TEXT_MUTED if is_disabled else CAT_EMITTER)
-	sb.content_margin_left = 6.0
-	sb.content_margin_right = 6.0
-	sb.content_margin_top = 5.0
-	sb.content_margin_bottom = 5.0
+	var bg := BG_RECESSED if is_disabled else (CAT_SYSTEM_BG if is_system else BG_ELEVATED)
+	var sb := flat_box(SELECT_BG if is_selected else bg, RADIUS, 0, Color.TRANSPARENT, 8, 6)
+	sb.corner_radius_bottom_left = 0
+	sb.corner_radius_bottom_right = 0
 	return sb
 
-static func stage_header_style(accent: Color, selected: bool) -> StyleBoxFlat:
-	var sb := StyleBoxFlat.new()
-	sb.bg_color = SELECT_BG if selected else BG_HEADER
-	sb.border_width_left = 2
-	sb.border_color = accent
-	sb.corner_radius_top_left = 2
-	sb.corner_radius_top_right = 2
-	sb.corner_radius_bottom_left = 2
-	sb.corner_radius_bottom_right = 2
-	sb.content_margin_left = 6.0
-	sb.content_margin_right = 4.0
-	sb.content_margin_top = 3.0
-	sb.content_margin_bottom = 3.0
+static func stage_header_style(_accent: Color, selected: bool) -> StyleBoxFlat:
+	var sb := flat_box(SELECT_BG if selected else BG_HEADER, 4, 0, Color.TRANSPARENT, 4, 2)
+	sb.border_width_top = 1
+	sb.border_color = SELECT_BORDER if selected else BORDER_SUBTLE
 	return sb
 
 static func module_row_style(_accent: Color, selected: bool, hovered: bool = false) -> StyleBoxFlat:
-	var sb := StyleBoxFlat.new()
+	var bg := SELECT_BG if selected else (BG_HOVER if hovered else Color.TRANSPARENT)
+	var sb := flat_box(bg, 4, 0, Color.TRANSPARENT, 6, 2)
 	if selected:
-		sb.bg_color = SELECT_BG
-		sb.border_color = SELECT_BORDER
-		sb.border_width_left = 1
-		sb.border_width_right = 1
-		sb.border_width_top = 1
-		sb.border_width_bottom = 1
-	elif hovered:
-		sb.bg_color = BG_HOVER
-		sb.border_color = BORDER_NORMAL
-		sb.border_width_left = 1
-		sb.border_width_right = 1
-		sb.border_width_top = 1
-		sb.border_width_bottom = 1
-	else:
-		sb.bg_color = BG_RECESSED
-		sb.border_color = BORDER_SUBTLE
-		sb.border_width_left = 1
-		sb.border_width_right = 1
-		sb.border_width_top = 1
-		sb.border_width_bottom = 1
-	sb.corner_radius_top_left = 2
-	sb.corner_radius_top_right = 2
-	sb.corner_radius_bottom_left = 2
-	sb.corner_radius_bottom_right = 2
-	sb.content_margin_left = 6.0
-	sb.content_margin_right = 5.0
-	sb.content_margin_top = 2.0
-	sb.content_margin_bottom = 2.0
+		sb.border_width_left = 3
+		sb.border_color = SELECT_ACCENT
 	return sb
 
-static func badge_style(bg: Color, border_col: Color = Color.TRANSPARENT, radius: int = 3, pad_x: float = 6.0, pad_y: float = 2.0) -> StyleBoxFlat:
-	return flat_box(bg, radius, 1 if border_col.a > 0.0 else 0, border_col, pad_x, pad_y)
+static func badge_style(bg: Color, border_col: Color = Color.TRANSPARENT, radius: int = 4, pad_x: float = 8, pad_y: float = 3) -> StyleBoxFlat:
+	return flat_box(bg, radius, 1 if border_col.a > 0 else 0, border_col, pad_x, pad_y)
 
-static func apply_ghost_button(button: Button, hover_bg: Color = BG_HOVER, pad_x: float = 5.0, pad_y: float = 3.0) -> void:
-	button.add_theme_stylebox_override("normal", flat_box(Color.TRANSPARENT, 3, 0, Color.TRANSPARENT, pad_x, pad_y))
-	button.add_theme_stylebox_override("hover", flat_box(hover_bg, 3, 0, Color.TRANSPARENT, pad_x, pad_y))
-	button.add_theme_stylebox_override("pressed", flat_box(SELECT_BG, 3, 0, Color.TRANSPARENT, pad_x, pad_y))
-	button.add_theme_stylebox_override("disabled", flat_box(Color.TRANSPARENT, 3, 0, Color.TRANSPARENT, pad_x, pad_y))
-	button.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
+static func badge(label: Label, ink: Color = TEXT_SECONDARY, bg: Color = BG_ELEVATED) -> void:
+	label.add_theme_stylebox_override("normal", badge_style(bg))
+	label.add_theme_color_override("font_color", ink)
+	label.add_theme_font_size_override("font_size", CAPTION)
+	label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 
-static func apply_pill_button(button: Button, bg: Color, border_col: Color = BORDER_NORMAL, pad_x: float = 7.0, pad_y: float = 3.0) -> void:
-	button.add_theme_stylebox_override("normal", flat_box(bg, 3, 1, border_col, pad_x, pad_y))
-	button.add_theme_stylebox_override("hover", flat_box(bg.lightened(0.08), 3, 1, border_col.lightened(0.12), pad_x, pad_y))
-	button.add_theme_stylebox_override("pressed", flat_box(SELECT_BG, 3, 1, SELECT_BORDER, pad_x, pad_y))
-	button.add_theme_stylebox_override("disabled", flat_box(BG_RECESSED, 3, 1, BORDER_SUBTLE, pad_x, pad_y))
-	button.add_theme_stylebox_override("focus", flat_box(bg, 3, 1, BORDER_FOCUS, pad_x, pad_y))
+static func focus_ring() -> StyleBoxFlat:
+	return flat_box(Color.TRANSPARENT, RADIUS, 1, BORDER_FOCUS, 0, 0)
+
+static func apply_ghost_button(button: Button, hover_bg: Color = BG_HOVER, pad_x: float = 8, pad_y: float = 5) -> void:
+	for state in ["normal", "disabled", "hover", "pressed", "hover_pressed"]:
+		var fill := hover_bg if state == "hover" else (SELECT_BG if state.ends_with("pressed") else Color.TRANSPARENT)
+		button.add_theme_stylebox_override(state, flat_box(fill, RADIUS, 0, Color.TRANSPARENT, pad_x, pad_y))
+	button.add_theme_stylebox_override("focus", focus_ring())
+
+static func apply_pill_button(button: Button, bg: Color, border_col: Color = BORDER_NORMAL, pad_x: float = 8, pad_y: float = 4) -> void:
+	var edge := 0 if border_col.a == 0 else 1
+	button.add_theme_stylebox_override("normal", flat_box(bg, RADIUS, edge, border_col, pad_x, pad_y))
+	button.add_theme_stylebox_override("hover", flat_box(bg.lightened(0.055), RADIUS, edge, border_col.lightened(0.08), pad_x, pad_y))
+	button.add_theme_stylebox_override("pressed", flat_box(SELECT_BG, RADIUS, edge, SELECT_BORDER, pad_x, pad_y))
+	button.add_theme_stylebox_override("hover_pressed", flat_box(SELECT_BG.lightened(0.05), RADIUS, edge, SELECT_BORDER, pad_x, pad_y))
+	button.add_theme_stylebox_override("disabled", flat_box(BG_RECESSED, RADIUS, edge, BORDER_SUBTLE, pad_x, pad_y))
+	button.add_theme_stylebox_override("focus", focus_ring())
+
+static func apply_primary(button: Button, pad_x: float = 12, pad_y: float = 6) -> void:
+	button.flat = false
+	button.add_theme_font_override("font", semibold())
+	for state in ["normal", "hover", "pressed", "hover_pressed", "disabled"]:
+		var color := PRIMARY
+		if state == "hover":
+			color = PRIMARY.lightened(0.14)
+		elif state.ends_with("pressed"):
+			color = PRIMARY.darkened(0.12)
+		elif state == "disabled":
+			color = BG_ELEVATED
+		button.add_theme_stylebox_override(state, flat_box(color, RADIUS, 0, Color.TRANSPARENT, pad_x, pad_y))
+		var font_key: String = "font_color" if state == "normal" else "font_%s_color" % state
+		button.add_theme_color_override(font_key, TEXT_MUTED if state == "disabled" else ON_PRIMARY)
+	button.add_theme_color_override("font_focus_color", ON_PRIMARY)
+	button.add_theme_stylebox_override("focus", flat_box(Color.TRANSPARENT, RADIUS, 2, Color.WHITE, 0, 0))
 
 static func build_workspace_theme(editor_scale: float = 1.0) -> Theme:
 	var t := Theme.new()
 	var s := maxf(editor_scale, 1.0)
-	t.default_font_size = roundi(13.0 * s)
+	t.default_font_size = roundi(BODY * s)
+	t.default_base_scale = s
+	for type in ["Label", "LineEdit", "Button", "MenuButton", "OptionButton", "CheckBox", "CheckButton", "TextEdit", "TabContainer", "TabBar", "PopupMenu", "Tree", "ItemList"]:
+		t.set_font_size("font_size", type, roundi(BODY * s))
+		t.set_color("font_color", type, TEXT_PRIMARY)
+		t.set_color("font_hover_color", type, Color.WHITE)
+		t.set_color("font_focus_color", type, TEXT_PRIMARY)
+		t.set_color("font_pressed_color", type, Color.WHITE)
+		t.set_color("font_hover_pressed_color", type, Color.WHITE)
+		t.set_color("font_disabled_color", type, Color("#8192a8"))
+		t.set_color("font_selected_color", type, Color.WHITE)
+		t.set_color("selection_color", type, SELECT_BG)
+		t.set_stylebox("focus", type, focus_ring())
 
-	t.set_color("font_color", "Label", TEXT_PRIMARY)
-	t.set_font_size("font_size", "Label", roundi(12.5 * s))
+	for type in ["Button", "MenuButton", "OptionButton"]:
+		t.set_constant("h_separation", type, roundi(6 * s))
+		var px := 8 * s
+		var py := 5 * s
+		t.set_stylebox("normal", type, flat_box(BG_INPUT if type == "OptionButton" else BG_ELEVATED, RADIUS, 0, Color.TRANSPARENT, px, py))
+		t.set_stylebox("hover", type, flat_box(BG_HOVER, RADIUS, 0, Color.TRANSPARENT, px, py))
+		t.set_stylebox("pressed", type, flat_box(SELECT_BG, RADIUS, 0, Color.TRANSPARENT, px, py))
+		t.set_stylebox("hover_pressed", type, flat_box(SELECT_BG.lightened(0.05), RADIUS, 0, Color.TRANSPARENT, px, py))
+		t.set_stylebox("disabled", type, flat_box(BG_RECESSED, RADIUS, 0, Color.TRANSPARENT, px, py))
+	t.set_icon("arrow", "OptionButton", icon("chevron_down", TEXT_SECONDARY, roundi(14 * s)))
+	for type in ["CheckBox", "CheckButton"]:
+		for state in ["normal", "pressed", "disabled", "hover", "hover_pressed"]:
+			var fill := Color(1, 1, 1, 0.055) if state.begins_with("hover") else Color.TRANSPARENT
+			t.set_stylebox(state, type, flat_box(fill, 4, 0, Color.TRANSPARENT, 2, 2))
+		t.set_constant("h_separation", type, 6)
+	for key in ["checked", "unchecked", "checked_disabled", "unchecked_disabled"]:
+		var ink := TEXT_MUTED if key.ends_with("disabled") or key.begins_with("un") else SELECT_ACCENT
+		t.set_icon(key, "CheckBox", icon("unchecked" if key.begins_with("un") else "check", ink, roundi(16 * s)))
 
-	# Buttons
-	t.set_font_size("font_size", "Button", roundi(12.0 * s))
-	t.set_color("font_color", "Button", TEXT_PRIMARY)
-	t.set_color("font_hover_color", "Button", Color("#eef2f8"))
-	t.set_color("font_pressed_color", "Button", Color("#eef2f8"))
-	t.set_color("font_disabled_color", "Button", TEXT_MUTED)
-	t.set_stylebox("normal", "Button", flat_box(BG_ELEVATED, 3, 1, BORDER_NORMAL, 8.0 * s, 4.0 * s))
-	t.set_stylebox("hover", "Button", flat_box(BG_HOVER, 3, 1, BORDER_STRONG, 8.0 * s, 4.0 * s))
-	t.set_stylebox("pressed", "Button", flat_box(SELECT_BG, 3, 1, SELECT_BORDER, 8.0 * s, 4.0 * s))
-	t.set_stylebox("disabled", "Button", flat_box(BG_RECESSED, 3, 1, BORDER_SUBTLE, 8.0 * s, 4.0 * s))
-	t.set_stylebox("focus", "Button", flat_box(BG_ELEVATED, 3, 1, BORDER_FOCUS, 8.0 * s, 4.0 * s))
+	for type in ["LineEdit", "TextEdit"]:
+		t.set_color("font_placeholder_color", type, TEXT_MUTED)
+		t.set_color("font_readonly_color", type, TEXT_SECONDARY)
+		t.set_color("caret_color", type, SELECT_ACCENT)
+		t.set_color("background_color", type, Color.TRANSPARENT)
+		t.set_stylebox("normal", type, flat_box(BG_INPUT, RADIUS, 1, BORDER_NORMAL, 8 * s, 5 * s))
+		t.set_stylebox("read_only", type, flat_box(BG_RECESSED, RADIUS, 1, BORDER_SUBTLE, 8 * s, 5 * s))
+	for type in ["PanelContainer", "Panel"]:
+		t.set_stylebox("panel", type, flat_box(BG_PANEL, RADIUS, 0, Color.TRANSPARENT, 0, 0))
 
-	# OptionButton & MenuButton
-	t.set_font_size("font_size", "OptionButton", roundi(12.0 * s))
-	t.set_color("font_color", "OptionButton", TEXT_PRIMARY)
-	t.set_stylebox("normal", "OptionButton", flat_box(BG_INPUT, 3, 1, BORDER_NORMAL, 7.0 * s, 3.0 * s))
-	t.set_stylebox("hover", "OptionButton", flat_box(BG_HOVER, 3, 1, BORDER_STRONG, 7.0 * s, 3.0 * s))
-	t.set_stylebox("pressed", "OptionButton", flat_box(SELECT_BG, 3, 1, SELECT_BORDER, 7.0 * s, 3.0 * s))
-	t.set_stylebox("focus", "OptionButton", flat_box(BG_INPUT, 3, 1, BORDER_FOCUS, 7.0 * s, 3.0 * s))
+	for type in ["TabContainer", "TabBar"]:
+		t.set_color("font_unselected_color", type, TEXT_SECONDARY)
+		t.set_color("font_hovered_color", type, Color.WHITE)
+		t.set_stylebox("panel", type, flat_box(BG_PANEL, 4, 0, Color.TRANSPARENT, 8 * s, 8 * s))
+		t.set_stylebox("tabbar_background", type, flat_box(BG_RECESSED, 4, 0, Color.TRANSPARENT, 4, 0))
+		for state in ["tab_selected", "tab_unselected", "tab_hovered", "tab_disabled"]:
+			var fill := BG_HEADER if state == "tab_selected" else (BG_ELEVATED if state == "tab_hovered" else Color.TRANSPARENT)
+			var tab := flat_box(fill, 0, 0, Color.TRANSPARENT, 12 * s, 7 * s)
+			if state == "tab_selected":
+				tab.border_width_bottom = 2
+				tab.border_color = SELECT_ACCENT
+			t.set_stylebox(state, type, tab)
+		t.set_stylebox("tab_focus", type, focus_ring())
 
-	t.set_font_size("font_size", "MenuButton", roundi(12.0 * s))
-	t.set_color("font_color", "MenuButton", TEXT_PRIMARY)
-	t.set_stylebox("normal", "MenuButton", flat_box(BG_ELEVATED, 3, 1, BORDER_NORMAL, 8.0 * s, 4.0 * s))
-	t.set_stylebox("hover", "MenuButton", flat_box(BG_HOVER, 3, 1, BORDER_STRONG, 8.0 * s, 4.0 * s))
-	t.set_stylebox("pressed", "MenuButton", flat_box(SELECT_BG, 3, 1, SELECT_BORDER, 8.0 * s, 4.0 * s))
-
-	# LineEdit
-	t.set_font_size("font_size", "LineEdit", roundi(12.0 * s))
-	t.set_color("font_color", "LineEdit", TEXT_PRIMARY)
-	t.set_color("font_placeholder_color", "LineEdit", TEXT_MUTED)
-	t.set_color("caret_color", "LineEdit", TEXT_PRIMARY)
-	t.set_color("selection_color", "LineEdit", SELECT_BG)
-	t.set_stylebox("normal", "LineEdit", flat_box(BG_INPUT, 3, 1, BORDER_NORMAL, 6.0 * s, 3.0 * s))
-	t.set_stylebox("focus", "LineEdit", flat_box(BG_INPUT, 3, 1, BORDER_FOCUS, 6.0 * s, 3.0 * s))
-	t.set_stylebox("read_only", "LineEdit", flat_box(BG_RECESSED, 3, 1, BORDER_SUBTLE, 6.0 * s, 3.0 * s))
-
-	# CheckBox / CheckButton
-	t.set_font_size("font_size", "CheckBox", roundi(12.0 * s))
-	t.set_color("font_color", "CheckBox", TEXT_PRIMARY)
-	t.set_stylebox("normal", "CheckBox", StyleBoxEmpty.new())
-	t.set_stylebox("hover", "CheckBox", flat_box(Color(1, 1, 1, 0.04), 3, 0, Color.TRANSPARENT, 3.0, 2.0))
-	t.set_stylebox("pressed", "CheckBox", flat_box(Color(1, 1, 1, 0.06), 3, 0, Color.TRANSPARENT, 3.0, 2.0))
-	t.set_stylebox("hover_pressed", "CheckBox", flat_box(Color(1, 1, 1, 0.06), 3, 0, Color.TRANSPARENT, 3.0, 2.0))
-	t.set_stylebox("focus", "CheckBox", StyleBoxEmpty.new())
-
-	t.set_font_size("font_size", "CheckButton", roundi(12.0 * s))
-	t.set_color("font_color", "CheckButton", TEXT_PRIMARY)
-	t.set_stylebox("normal", "CheckButton", flat_box(BG_RECESSED, 3, 1, BORDER_SUBTLE, 6.0, 3.0))
-	t.set_stylebox("hover", "CheckButton", flat_box(BG_HOVER, 3, 1, BORDER_NORMAL, 6.0, 3.0))
-	t.set_stylebox("pressed", "CheckButton", flat_box(BG_RECESSED, 3, 1, BORDER_NORMAL, 6.0, 3.0))
-	t.set_stylebox("hover_pressed", "CheckButton", flat_box(BG_HOVER, 3, 1, BORDER_NORMAL, 6.0, 3.0))
-
-	# Panels
-	t.set_stylebox("panel", "PanelContainer", flat_box(BG_RECESSED, 3, 1, BORDER_SUBTLE, 0.0, 0.0))
-	t.set_stylebox("panel", "Panel", flat_box(BG_RECESSED, 3, 1, BORDER_SUBTLE, 4.0, 4.0))
-
-	# TabContainer & TabBar
-	t.set_font_size("font_size", "TabContainer", roundi(12.0 * s))
-	t.set_color("font_selected_color", "TabContainer", TEXT_PRIMARY)
-	t.set_color("font_unselected_color", "TabContainer", TEXT_SECONDARY)
-	t.set_color("font_hovered_color", "TabContainer", TEXT_PRIMARY)
-	t.set_stylebox("panel", "TabContainer", flat_box(BG_RECESSED, 0, 1, BORDER_SUBTLE, 6.0 * s, 6.0 * s))
-	t.set_stylebox("tabbar_background", "TabContainer", flat_box(BG_CANVAS, 0, 0, Color.TRANSPARENT, 4.0, 0.0))
-	var tab_active := flat_box(BG_RECESSED, 3, 0, Color.TRANSPARENT, 10.0 * s, 5.0 * s)
-	tab_active.corner_radius_bottom_left = 0
-	tab_active.corner_radius_bottom_right = 0
-	tab_active.border_width_top = 2
-	tab_active.border_color = SELECT_BORDER
-	var tab_inactive := flat_box(BG_DEEP, 3, 0, Color.TRANSPARENT, 10.0 * s, 5.0 * s)
-	tab_inactive.corner_radius_bottom_left = 0
-	tab_inactive.corner_radius_bottom_right = 0
-	var tab_hover := flat_box(BG_PANEL, 3, 0, Color.TRANSPARENT, 10.0 * s, 5.0 * s)
-	tab_hover.corner_radius_bottom_left = 0
-	tab_hover.corner_radius_bottom_right = 0
-	t.set_stylebox("tab_selected", "TabContainer", tab_active)
-	t.set_stylebox("tab_unselected", "TabContainer", tab_inactive)
-	t.set_stylebox("tab_hovered", "TabContainer", tab_hover)
-	t.set_stylebox("tab_focus", "TabContainer", tab_active)
-
-	# Scrollbars
-	var sb_track := flat_box(Color("#191d23"), 0, 0, Color.TRANSPARENT, 2.0, 2.0)
-	var sb_grab := flat_box(Color("#3b424f"), 4, 0, Color.TRANSPARENT, 3.0, 3.0)
-	var sb_grab_hl := flat_box(Color("#505a6b"), 4, 0, Color.TRANSPARENT, 3.0, 3.0)
-	for sb_type in ["VScrollBar", "HScrollBar"]:
-		t.set_stylebox("scroll", sb_type, sb_track)
-		t.set_stylebox("grabber", sb_type, sb_grab)
-		t.set_stylebox("grabber_highlight", sb_type, sb_grab_hl)
-		t.set_stylebox("grabber_pressed", sb_type, sb_grab_hl)
-
-	# Splitters
-	t.set_constant("separation", "HSplitContainer", 5)
-	t.set_constant("separation", "VSplitContainer", 5)
-
-	# PopupMenu
-	t.set_font_size("font_size", "PopupMenu", roundi(12.0 * s))
-	t.set_color("font_color", "PopupMenu", TEXT_PRIMARY)
-	t.set_color("font_hover_color", "PopupMenu", Color("#eef2f8"))
-	t.set_color("font_disabled_color", "PopupMenu", TEXT_MUTED)
-	t.set_color("font_separator_color", "PopupMenu", TEXT_SECONDARY)
-	t.set_stylebox("panel", "PopupMenu", flat_box(BG_PANEL, 4, 1, BORDER_NORMAL, 4.0, 4.0))
-	t.set_stylebox("hover", "PopupMenu", flat_box(SELECT_BG, 3, 0, Color.TRANSPARENT, 6.0, 4.0))
-
-	# Tooltip
-	t.set_font_size("font_size", "TooltipLabel", roundi(12.0 * s))
-	t.set_color("font_color", "TooltipLabel", TEXT_PRIMARY)
-	t.set_stylebox("panel", "TooltipPanel", flat_box(BG_HEADER, 4, 1, BORDER_STRONG, 8.0, 5.0))
-
-	# Separators
-	var hsep := StyleBoxLine.new()
-	hsep.color = BORDER_SUBTLE
-	hsep.thickness = 1
-	t.set_stylebox("separator", "HSeparator", hsep)
-	var vsep := StyleBoxLine.new()
-	vsep.color = BORDER_SUBTLE
-	vsep.thickness = 1
-	vsep.vertical = true
-	t.set_stylebox("separator", "VSeparator", vsep)
-
-	# Dialogs
-	t.set_stylebox("panel", "AcceptDialog", flat_box(BG_PANEL, 4, 1, BORDER_NORMAL, 10.0, 10.0))
-	t.set_stylebox("panel", "ConfirmationDialog", flat_box(BG_PANEL, 4, 1, BORDER_NORMAL, 10.0, 10.0))
-
+	for type in ["VScrollBar", "HScrollBar"]:
+		t.set_stylebox("scroll", type, flat_box(BG_RECESSED, 4, 0, Color.TRANSPARENT, 4, 4))
+		t.set_stylebox("grabber", type, flat_box(BORDER_STRONG, 4, 0, Color.TRANSPARENT, 4, 4))
+		t.set_stylebox("grabber_highlight", type, flat_box(TEXT_MUTED, 4))
+		t.set_stylebox("grabber_pressed", type, flat_box(SELECT_BORDER, 4))
+	for type in ["HSplitContainer", "VSplitContainer", "SplitContainer"]:
+		t.set_constant("separation", type, 6)
+	for type in ["ItemList", "Tree"]:
+		t.set_stylebox("panel", type, flat_box(BG_RECESSED, RADIUS, 0, Color.TRANSPARENT, 8, 8))
+		t.set_stylebox("selected", type, flat_box(SELECT_BG, RADIUS))
+		t.set_stylebox("selected_focus", type, flat_box(SELECT_BG, RADIUS))
+		t.set_constant("v_separation", type, 6)
+	t.set_color("font_separator_color", "PopupMenu", TEXT_MUTED)
+	t.set_stylebox("panel", "PopupMenu", flat_box(BG_HEADER, 6, 1, BORDER_NORMAL, 6, 6))
+	t.set_stylebox("hover", "PopupMenu", flat_box(SELECT_BG, 4, 0, Color.TRANSPARENT, 8, 4))
+	t.set_constant("v_separation", "PopupMenu", 8)
+	for type in ["HSeparator", "VSeparator"]:
+		var separator := StyleBoxLine.new()
+		separator.color = BORDER_NORMAL
+		separator.thickness = 1
+		separator.vertical = type == "VSeparator"
+		t.set_stylebox("separator", type, separator)
+	for type in ["AcceptDialog", "ConfirmationDialog"]:
+		t.set_stylebox("panel", type, flat_box(BG_PANEL, 6, 1, BORDER_NORMAL, 12, 12))
 	return t

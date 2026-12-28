@@ -18,13 +18,14 @@ text = "Mesh 0"
 
 [node name="Remove" type="Button" parent="Header"]
 layout_mode = 2
-text = "Remove"
+text = ""
+accessibility_name = "Remove this mesh entry"
 
 [node name="Resource" type="Label" parent="."]
 layout_mode = 2
 text = "none"
 autowrap_mode = 3
-theme_override_font_sizes/font_size = 12
+theme_override_font_sizes/font_size = 13
 
 [node name="Actions" type="HBoxContainer" parent="."]
 layout_mode = 2
@@ -38,9 +39,12 @@ text = "Choose Mesh .tres"
 layout_mode = 2
 text = "Clear"
 
-[node name="Expand" type="CheckButton" parent="."]
+[node name="Expand" type="Button" parent="."]
 layout_mode = 2
-text = "Transform / binding"
+text = "Transform & binding"
+toggle_mode = true
+alignment = 0
+autowrap_mode = 3
 
 [node name="Fields" type="VBoxContainer" parent="."]
 visible = false
@@ -91,6 +95,8 @@ popup/item_2/text = "World"
 popup/item_2/id = 2
 popup/item_3/text = "Local"
 popup/item_3/id = 3
+fit_to_longest_item = false
+autowrap_mode = 3
 
 [node name="LODLabel" type="Label" parent="Fields"]
 layout_mode = 2
@@ -108,14 +114,13 @@ allow_greater = true
 layout_mode = 2
 text = "Source: none"
 autowrap_mode = 3
-theme_override_font_sizes/font_size = 11
-
+theme_override_font_sizes/font_size = 12
 
 [node name="Hint" type="Label" parent="Fields"]
 layout_mode = 2
-text = "Apply commits these fields as one undoable edit. Runtime diagnostics report unsupported configurations."
+text = "Apply saves all fields as one undoable change."
 autowrap_mode = 3
-theme_override_font_sizes/font_size = 11
+theme_override_font_sizes/font_size = 12
 
 [node name="Error" type="Label" parent="Fields"]
 visible = false

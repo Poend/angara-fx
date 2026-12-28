@@ -2,6 +2,16 @@
 
 This file records user-visible changes to the Angara FX core. Planned work lives in the [roadmap](ROADMAP.md).
 
+## 0.3.0
+
+2026-12-28
+
+- Start from a welcome screen with shortcuts for creating and opening effects. The optional Niagara Bridge 0.4.0 extension adds import actions to the welcome screen and toolbar.
+- Arrange, search and fold emitter stacks. Separate preview visibility and solo controls from the undoable mute action. Switch between panels in small editor windows.
+- Edit grouped properties, colors, assets and curves in a two-column inspector. Source details open on demand. Large imported collections show one page at a time.
+- Frame the preview, switch backgrounds, inspect wireframes and bounds, and step in both directions. The timeline shows authored loop lengths and keeps the ruler visible while scrolling.
+- Existing effects, player APIs and the runtime are unchanged. Install the matching importer alongside the new workspace if you use Niagara Bridge.
+
 ## 0.2.119
 
 2026-12-26

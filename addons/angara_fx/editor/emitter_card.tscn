@@ -1,13 +1,16 @@
 [gd_scene format=3]
 
+[ext_resource type="Script" path="res://addons/angara_fx/editor/overview_card.gd" id="1"]
+
 [node name="EmitterCard" type="PanelContainer"]
-custom_minimum_size = Vector2(276, 0)
+custom_minimum_size = Vector2(264, 0)
+script = ExtResource("1")
 layout_mode = 2
 size_flags_vertical = 0
 
 [node name="Content" type="VBoxContainer" parent="."]
 layout_mode = 2
-theme_override_constants/separation = 3
+theme_override_constants/separation = 4
 
 [node name="HeaderPanel" type="PanelContainer" parent="Content"]
 layout_mode = 2
@@ -16,19 +19,19 @@ layout_mode = 2
 layout_mode = 2
 theme_override_constants/separation = 4
 
-[node name="Enabled" type="CheckBox" parent="Content/HeaderPanel/Header"]
+[node name="CollapseCard" type="Button" parent="Content/HeaderPanel/Header"]
 layout_mode = 2
-button_pressed = true
-tooltip_text = "Enable or disable this emitter"
+custom_minimum_size = Vector2(20, 24)
+accessibility_name = "Collapse or expand card"
 
 [node name="Title" type="Button" parent="Content/HeaderPanel/Header"]
 layout_mode = 2
 size_flags_horizontal = 3
 text = "Emitter"
 alignment = 0
-clip_text = true
-text_overrun_behavior = 3
+autowrap_mode = 3
 flat = true
+theme_override_font_sizes/font_size = 12
 
 [node name="IssueBtn" type="Button" parent="Content/HeaderPanel/Header"]
 visible = false
@@ -36,54 +39,64 @@ layout_mode = 2
 text = "!"
 flat = true
 
-[node name="IsolateBtn" type="Button" parent="Content/HeaderPanel/Header"]
+[node name="SimTargetToggle" type="Button" parent="Content/HeaderPanel/Header"]
 layout_mode = 2
-custom_minimum_size = Vector2(22, 20)
-toggle_mode = true
-text = "S"
-tooltip_text = "Isolate (solo) emitter in preview"
+text = "CPU"
+accessibility_name = "Toggle CPU / GPU Compute simulation target"
 
-[node name="Body" type="MarginContainer" parent="Content"]
+[node name="VisibleInPreview" type="Button" parent="Content/HeaderPanel/Header"]
 layout_mode = 2
-theme_override_constants/margin_left = 6
-theme_override_constants/margin_right = 6
-theme_override_constants/margin_top = 2
-theme_override_constants/margin_bottom = 2
+toggle_mode = true
+accessibility_name = "Hide this emitter in the preview"
+
+[node name="QuickBar" type="HBoxContainer" parent="Content"]
+layout_mode = 2
+theme_override_constants/separation = 4
+
+[node name="Properties" type="Button" parent="Content/QuickBar"]
+layout_mode = 2
+size_flags_horizontal = 3
+text = "Edit"
+accessibility_name = "Emitter properties"
+alignment = 0
+autowrap_mode = 3
+flat = true
+
+[node name="LocalSpaceToggle" type="Button" parent="Content/QuickBar"]
+layout_mode = 2
+text = "WLD"
+accessibility_name = "Toggle Local / World simulation space"
+
+[node name="CountLabel" type="Label" parent="Content/QuickBar"]
+layout_mode = 2
+custom_minimum_size = Vector2(28, 0)
+text = "0"
+horizontal_alignment = 1
+size_flags_horizontal = 3
+theme_override_font_sizes/font_size = 12
+
+[node name="Enabled" type="Button" parent="Content/QuickBar"]
+layout_mode = 2
+text = "Mute"
+toggle_mode = true
+accessibility_name = "Mute or enable this emitter in the effect"
+
+[node name="IsolateBtn" type="Button" parent="Content/QuickBar"]
+layout_mode = 2
+text = "Solo"
+toggle_mode = true
+accessibility_name = "Solo this emitter in the preview"
+
+[node name="Body" type="ScrollContainer" parent="Content"]
+layout_mode = 2
+size_flags_vertical = 3
+horizontal_scroll_mode = 0
+follow_focus = true
 
 [node name="Inner" type="VBoxContainer" parent="Content/Body"]
 layout_mode = 2
 theme_override_constants/separation = 4
-
-[node name="QuickBar" type="HBoxContainer" parent="Content/Body/Inner"]
-layout_mode = 2
-theme_override_constants/separation = 4
-
-[node name="Properties" type="Button" parent="Content/Body/Inner/QuickBar"]
-layout_mode = 2
 size_flags_horizontal = 3
-text = "Properties"
-alignment = 0
-clip_text = true
-text_overrun_behavior = 3
-flat = true
-
-[node name="LocalSpaceToggle" type="Button" parent="Content/Body/Inner/QuickBar"]
-layout_mode = 2
-text = "WLD"
-tooltip_text = "Toggle Local / World simulation space"
-
-[node name="SimTargetToggle" type="Button" parent="Content/Body/Inner/QuickBar"]
-layout_mode = 2
-text = "CPU"
-tooltip_text = "Toggle CPU / GPU Compute simulation target"
-
-[node name="CountLabel" type="Label" parent="Content/Body/Inner/QuickBar"]
-layout_mode = 2
-custom_minimum_size = Vector2(28, 0)
-text = "0"
-horizontal_alignment = 2
-theme_override_colors/font_color = Color(0.61, 0.65, 0.71, 1)
-theme_override_font_sizes/font_size = 11
 
 [node name="Stages" type="VBoxContainer" parent="Content/Body/Inner"]
 layout_mode = 2
@@ -102,21 +115,20 @@ theme_override_constants/separation = 4
 
 [node name="Collapse" type="Button" parent="Content/Body/Inner/RenderSection/RenderHeader/Row"]
 layout_mode = 2
-custom_minimum_size = Vector2(18, 18)
+custom_minimum_size = Vector2(20, 20)
 flat = true
 
 [node name="Title" type="Label" parent="Content/Body/Inner/RenderSection/RenderHeader/Row"]
 layout_mode = 2
 size_flags_horizontal = 3
 text = "Render"
-theme_override_colors/font_color = Color(0.847, 0.871, 0.914, 1)
-theme_override_font_sizes/font_size = 11
+theme_override_font_sizes/font_size = 12
 
 [node name="AddRendererMenu" type="MenuButton" parent="Content/Body/Inner/RenderSection/RenderHeader/Row"]
 layout_mode = 2
-text = "+"
+text = ""
 flat = false
-tooltip_text = "Add renderer to emitter"
+accessibility_name = "Add renderer to emitter"
 
 [node name="Renderers" type="VBoxContainer" parent="Content/Body/Inner/RenderSection"]
 layout_mode = 2

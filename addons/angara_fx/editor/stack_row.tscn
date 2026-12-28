@@ -11,16 +11,16 @@ theme_override_constants/separation = 4
 
 [node name="Enabled" type="CheckBox" parent="Row"]
 layout_mode = 2
+size_flags_vertical = 4
 
 [node name="Select" type="Button" parent="Row"]
 layout_mode = 2
 size_flags_horizontal = 3
 text = "Module"
 alignment = 0
-text_overrun_behavior = 3
-clip_text = true
 flat = true
 script = ExtResource("1")
+autowrap_mode = 3
 
 [node name="Badges" type="HBoxContainer" parent="Row"]
 layout_mode = 2

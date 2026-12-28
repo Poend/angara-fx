@@ -11,7 +11,7 @@ theme_override_constants/separation = 3
 
 [node name="Collapse" type="Button" parent="Row"]
 layout_mode = 2
-custom_minimum_size = Vector2(18, 18)
+custom_minimum_size = Vector2(20, 20)
 flat = true
 
 [node name="Title" type="Button" parent="Row"]
@@ -19,11 +19,10 @@ layout_mode = 2
 size_flags_horizontal = 3
 text = "STAGE"
 alignment = 0
-clip_text = true
 flat = true
-theme_override_colors/font_color = Color(0.847, 0.871, 0.914, 1)
-theme_override_font_sizes/font_size = 11
+theme_override_font_sizes/font_size = 12
 script = ExtResource("1")
+autowrap_mode = 3
 
 [node name="Paste" type="Button" parent="Row"]
 visible = false
@@ -33,4 +32,4 @@ text = "Paste"
 [node name="Add" type="Button" parent="Row"]
 layout_mode = 2
 text = "+"
-tooltip_text = "Add module to stage"
+accessibility_name = "Add module to stage"

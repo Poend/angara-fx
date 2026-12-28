@@ -31,17 +31,14 @@ const ResourceAssignment = preload("res://addons/angara_fx/editor/resource_assig
 const DetailsFoldout = preload("res://addons/angara_fx/editor/details_foldout.tscn")
 const NiagaraTheme = preload("res://addons/angara_fx/editor/niagara_theme.gd")
 const Metadata = preload("res://addons/angara_fx/editor/module_metadata.gd")
+const AssetField = preload("res://addons/angara_fx/editor/asset_field.gd")
 const DetailsBuilder = preload("res://addons/angara_fx/editor/details_builder.gd")
 const MeshPickerPopup = preload("res://addons/angara_fx/editor/mesh_picker_popup.gd")
 
 const DOCUMENT_SCHEMAS := {"effect": Effect, "emitter": Emitter, "stage": Stage, "renderer": Renderer, "input": InputResource, "mesh_entry": MeshEntry}
 const PARAMETER_TYPES := ["float", "int", "bool", "Vector2", "Vector3", "Vector4", "Color"]
 const PLAYBACK_SPEEDS := [0.1, 0.25, 0.5, 1.0, 2.0]
-const BG_PRESETS := [
-	{"bg": Color("#1d2229"), "ground": Color("#1d2229")},
-	{"bg": Color("#252b34"), "ground": Color("#21262e")},
-	{"bg": Color("#303742"), "ground": Color("#282d36")},
-]
+const BG_PRESETS := ["Dark", "Grid", "Checkerboard"]
 const SESSION_PATH := "res://.godot/angara_fx/session.cfg"
 const RECOVERY_PATH := "res://.godot/angara_fx/recovery.tres"
 const RECOVERY_MEMORY_KEY := "angara_fx_unsaved_document"
@@ -57,17 +54,16 @@ var _graph_module_rows: Array[Dictionary] = []
 var _emitter_count_labels: Dictionary = {}
 var selected_emitters: Array[Resource] = []
 var _isolated_emitters: Array[Resource] = []
+var _hidden_emitters: Array[Resource] = []
+var _graph_owners: Dictionary = {}
+var _stage_headers: Array[Dictionary] = []
 var _collapsed_stages: Dictionary = {}
 var _collapsed_sections: Dictionary = {}
 var _active_details_category: String = ""
 var _last_details_context: String = ""
 var _current_details_categories: Array[String] = []
 var _details_category_wrappers: Dictionary = {}
-var _details_category_chips: Dictionary = {}
-var _chip_style_active: StyleBoxFlat = null
-var _chip_style_inactive: StyleBoxFlat = null
-var _chip_style_hover: StyleBoxFlat = null
-var _chip_style_focus: StyleBoxFlat = null
+var _details_selection_id := 0
 var _bounds_material: StandardMaterial3D = null
 var _mesh_picker: PopupPanel = null
 var _mesh_picker_callback: Callable = Callable()
@@ -107,7 +103,9 @@ var _last_import_plan: String = ""
 var _editor_scale: float = 1.0
 var _timeline_rows: Array[Dictionary] = []
 var _preview_target := Vector3(0.0, 0.35, 0.0)
-var _bg_preset_idx: int = 0
+var _bg_preset_idx := 1
+var _checkerboard: TextureRect
+var _background_menu: PopupMenu
 var _picker_lists: Dictionary = {}
 var _picker_signatures: Dictionary = {}
 var _session_layout: Dictionary = {"columns": 0, "work": -30, "main": -40, "zoom": 1.0, "pan": Vector2(24, 24)}
@@ -136,13 +134,26 @@ var _dock_index: int = -1
 var _open_modals: Dictionary = {}
 
 func _ready() -> void:
+	minimum_size_changed.connect(_fit_window_bounds, CONNECT_DEFERRED)
 	_apply_niagara_theme()
 	_setup_preview_helpers()
 	_setup_menus()
 	_connect_signals()
+	%Layout.setup()
+	document_state_changed.connect(%Layout.refresh)
 	_restore_session()
 	_cache_session_layout()
 	_refresh_all()
+
+func _fit_window_bounds() -> void:
+	# A temporary minimum while the toolbar reflows can leave full-rect offsets
+	# outside an undocked window. A docked parent container handles its own sizing.
+	if not is_inside_tree() or not get_parent() is Window or anchor_right != 1.0 or anchor_bottom != 1.0:
+		return
+	var available := Vector2(get_window().size)
+	var required := get_combined_minimum_size()
+	if (size.x > available.x or size.y > available.y) and required.x <= available.x and required.y <= available.y:
+		set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 
 func _connect_signals() -> void:
 	%NewEffect.pressed.connect(_new_effect)
@@ -156,16 +167,30 @@ func _connect_signals() -> void:
 	%NewTabBtn.pressed.connect(_new_effect)
 	%UndoEdit.pressed.connect(func(): history.undo(); _refresh_all())
 	%RedoEdit.pressed.connect(func(): history.redo(); _refresh_all())
-	%CompileBadge.pressed.connect(func(): %BottomSplit.current_tab = 2)
+	%CompileBadge.pressed.connect(func(): %Layout._view_action(12))
 
-	%SelectSystem.pressed.connect(_select_emitter.bind(null))
+	%SelectSystem.pressed.connect(func():
+		_select_emitter(null)
+		%Overview.reveal("system")
+	)
 	%AddEmitter.pressed.connect(_add_emitter)
 	%AddSpriteEmitter.pressed.connect(_add_emitter.bind(true))
 	%StackSearch.text_changed.connect(func(_text): _build_overview())
 	%DetailsSearch.text_changed.connect(func(_text): _build_details())
 	%ToggleAllSections.pressed.connect(_toggle_all_details_sections)
+	%DetailsCategories.get_popup().id_pressed.connect(func(id: int):
+		_apply_details_category_filter("" if id == 0 else _current_details_categories[id - 1])
+		%DetailsScroll.scroll_vertical = 0
+	)
+	for button in [%ToggleAllSections, %DetailsCategories]:
+		NiagaraTheme.apply_ghost_button(button, NiagaraTheme.BG_HOVER, 6, 5)
+	%DetailsCategories.icon = NiagaraTheme.icon("sliders")
 	%AutoArrange.pressed.connect(%Overview.auto_arrange)
 	%FrameOverview.pressed.connect(%Overview.frame_all)
+	%Overview.page_changed.connect(func(previous: bool, following: bool):
+		%CardPrev.disabled = not previous
+		%CardNext.disabled = not following
+	)
 	%Overview.navigation_changed.connect(func(value): %OverviewZoom.text = "%d%%" % int(round(value * 100.0)))
 	%Overview.navigation_changed.connect(func(_value): _cache_session_layout())
 	%Overview.canvas_context_menu_requested.connect(_show_canvas_context_menu)
@@ -190,6 +215,9 @@ func _connect_signals() -> void:
 	%ResetCamera.pressed.connect(_reset_preview_camera)
 	%ToggleGrid.toggled.connect(func(on: bool):
 		%Ground.visible = on
+		if _bg_preset_idx != 2:
+			_bg_preset_idx = 1 if on else 0
+			%CycleBackground.text = BG_PRESETS[_bg_preset_idx]
 		_request_preview_redraw()
 	)
 	%ToggleAxes.toggled.connect(func(on: bool):
@@ -203,10 +231,10 @@ func _connect_signals() -> void:
 		_request_preview_redraw()
 	)
 	%ToggleTurntable.toggled.connect(func(_on: bool): _sync_preview_update_mode())
-	%CycleBackground.pressed.connect(_cycle_preview_background)
+	%CycleBackground.pressed.connect(_show_background_menu)
 
 	var timeline := %"Emitter Tracks".get_node("Scroll/Timeline")
-	timeline.emitter_selected.connect(_select_emitter)
+	timeline.emitter_selected.connect(_select_and_reveal)
 	timeline.emitter_toggle_requested.connect(func(em: Resource, on: bool): _edit_property(em, "enabled", on, "Toggle emitter"))
 	timeline.emitter_isolate_requested.connect(_toggle_isolate_emitter)
 	timeline.loop_duration_committed.connect(_commit_emitter_loop_duration)
@@ -275,16 +303,18 @@ func _connect_signals() -> void:
 func _apply_niagara_theme() -> void:
 	theme = NiagaraTheme.build_workspace_theme(_editor_scale)
 	add_theme_stylebox_override("panel", NiagaraTheme.flat_box(NiagaraTheme.BG_DEEP, 0, 0, Color.TRANSPARENT, 4.0, 4.0))
-	%ToolbarBar.add_theme_stylebox_override("panel", NiagaraTheme.flat_box(NiagaraTheme.BG_HEADER, 4, 1, NiagaraTheme.BORDER_SUBTLE, 8.0, 5.0))
-	%DocumentTabBar.add_theme_stylebox_override("panel", NiagaraTheme.flat_box(NiagaraTheme.BG_CANVAS, 3, 1, NiagaraTheme.BORDER_SUBTLE, 6.0, 3.0))
-	%OverviewHeaderBar.add_theme_stylebox_override("panel", NiagaraTheme.flat_box(NiagaraTheme.BG_HEADER, 0, 1, NiagaraTheme.BORDER_SUBTLE, 8.0, 5.0))
-	%TransportBar.add_theme_stylebox_override("panel", NiagaraTheme.flat_box(NiagaraTheme.BG_HEADER, 3, 1, NiagaraTheme.BORDER_SUBTLE, 6.0, 4.0))
-	%SelectionHeaderCard.add_theme_stylebox_override("panel", NiagaraTheme.flat_box(NiagaraTheme.BG_HEADER, 3, 1, NiagaraTheme.BORDER_SUBTLE, 8.0, 6.0))
-	%StatusBar.add_theme_stylebox_override("panel", NiagaraTheme.flat_box(NiagaraTheme.BG_RECESSED, 3, 1, NiagaraTheme.BORDER_SUBTLE, 8.0, 3.0))
-	%ParamCreatorWrap.add_theme_stylebox_override("panel", NiagaraTheme.flat_box(NiagaraTheme.BG_PANEL, 4, 1, NiagaraTheme.BORDER_NORMAL, 6.0, 6.0))
-	%PreviewPanel.add_theme_stylebox_override("panel", NiagaraTheme.flat_box(NiagaraTheme.BG_CANVAS, 4, 1, NiagaraTheme.BORDER_SUBTLE, 0.0, 0.0))
+	for bar: PanelContainer in [%ToolbarBar, %OverviewHeaderBar, %TransportBar, %SelectionHeaderCard, %StatusBar]:
+		var pad_y := 4 if bar == %StatusBar else 8
+		var bg := NiagaraTheme.BG_RECESSED if bar == %StatusBar else NiagaraTheme.BG_PANEL
+		bar.add_theme_stylebox_override("panel", NiagaraTheme.flat_box(bg, 5, 0, Color.TRANSPARENT, 12, pad_y))
+	%DocumentTabBar.add_theme_stylebox_override("panel", NiagaraTheme.flat_box(NiagaraTheme.BG_RECESSED, 4, 0, Color.TRANSPARENT, 8, 2))
+	%ParamCreatorWrap.add_theme_stylebox_override("panel", NiagaraTheme.flat_box(NiagaraTheme.BG_HEADER, 4, 0, Color.TRANSPARENT, 8, 8))
+	%Right.add_theme_stylebox_override("panel", NiagaraTheme.flat_box(NiagaraTheme.BG_PANEL, 5, 0, Color.TRANSPARENT, 8, 4))
+	%PreviewPanel.add_theme_stylebox_override("panel", NiagaraTheme.flat_box(NiagaraTheme.BG_CANVAS, 5, 0, Color.TRANSPARENT, 0, 0))
+	for overlay in [%PreviewToolbar, %PreviewHudTopLeft]:
+		overlay.add_theme_stylebox_override("panel", NiagaraTheme.flat_box(Color(NiagaraTheme.BG_DEEP, 0.84), 5, 1, Color(NiagaraTheme.BORDER_NORMAL, 0.65), 4, 3))
 
-	%BrandIcon.texture = NiagaraTheme.icon("system", NiagaraTheme.TEXT_SECONDARY, 16)
+	%BrandIcon.texture = NiagaraTheme.icon("brand", NiagaraTheme.SELECT_ACCENT, 22)
 	%NewEffect.icon = NiagaraTheme.icon("new", NiagaraTheme.TEXT_PRIMARY, 14)
 	%OpenEffect.icon = NiagaraTheme.icon("open", NiagaraTheme.TEXT_PRIMARY, 14)
 	%SaveEffect.icon = NiagaraTheme.icon("save", NiagaraTheme.TEXT_PRIMARY, 14)
@@ -305,14 +335,21 @@ func _apply_niagara_theme() -> void:
 	%ToggleAxes.icon = NiagaraTheme.icon("axis", NiagaraTheme.TEXT_PRIMARY, 13)
 	%ToggleBounds.icon = NiagaraTheme.icon("bounds", NiagaraTheme.TEXT_PRIMARY, 13)
 	%ToggleTurntable.icon = NiagaraTheme.icon("turntable", NiagaraTheme.TEXT_PRIMARY, 13)
-	%CycleBackground.icon = NiagaraTheme.icon("eye", NiagaraTheme.TEXT_PRIMARY, 13)
+	%CycleBackground.icon = NiagaraTheme.icon("chevron_down", NiagaraTheme.TEXT_SECONDARY, 14)
 
 	for btn: Button in [%FrameEffect, %ResetCamera, %ToggleGrid, %ToggleAxes, %ToggleBounds, %ToggleTurntable, %CycleBackground]:
 		btn.text = ""
-		btn.custom_minimum_size = Vector2(24, 22)
-		NiagaraTheme.apply_ghost_button(btn, Color(1, 1, 1, 0.10), 3.0, 2.0)
-
-	NiagaraTheme.apply_pill_button(%AddEmitterMenu, NiagaraTheme.BG_ELEVATED, NiagaraTheme.BORDER_NORMAL, 8.0, 3.0)
+		btn.flat = false
+		btn.custom_minimum_size = Vector2(28, 26)
+		NiagaraTheme.apply_ghost_button(btn, Color(1, 1, 1, 0.12), 5, 4)
+	%CycleBackground.text = BG_PRESETS[_bg_preset_idx]
+	%CycleBackground.accessibility_name = "Choose a preview background"
+	%CycleBackground.icon_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	%AddEmitterMenu.icon = NiagaraTheme.icon("plus", NiagaraTheme.SELECT_ACCENT, 15)
+	%AddEmitterMenu.add_theme_color_override("font_color", NiagaraTheme.SELECT_ACCENT)
+	NiagaraTheme.apply_pill_button(%AddEmitterMenu, NiagaraTheme.CAT_SYSTEM_BG, Color.TRANSPARENT, 8, 5)
+	NiagaraTheme.apply_ghost_button(%SelectSystem)
+	NiagaraTheme.apply_pill_button(%PlayPause, NiagaraTheme.SELECT_BG, Color.TRANSPARENT, 8, 5)
 
 func _setup_menus() -> void:
 	var add_popup: PopupMenu = %AddEmitterMenu.get_popup()
@@ -321,7 +358,6 @@ func _setup_menus() -> void:
 	for i in range(presets.size()):
 		var p: Dictionary = presets[i]
 		add_popup.add_icon_item(NiagaraTheme.icon("emitter", NiagaraTheme.TEXT_SECONDARY, 14), p.label, i)
-		add_popup.set_item_tooltip(i, p.description)
 	add_popup.add_separator()
 	add_popup.add_icon_item(NiagaraTheme.icon("open", NiagaraTheme.TEXT_PRIMARY, 14), "From File…", 1000)
 	add_popup.id_pressed.connect(func(id: int):
@@ -349,6 +385,37 @@ func _setup_menus() -> void:
 	)
 
 func _setup_preview_helpers() -> void:
+	# Composite the backdrop before 3D. Additive effects can produce RGB with zero alpha,
+	# which would vanish when blending a transparent viewport over a sibling texture.
+	var cells := Image.create(32, 32, false, Image.FORMAT_RGB8)
+	cells.fill(Color("#27313f"))
+	for origin in [Vector2i.ZERO, Vector2i(16, 16)]:
+		cells.fill_rect(Rect2i(origin, Vector2i(16, 16)), Color("#394455"))
+	_checkerboard = TextureRect.new()
+	_checkerboard.name = "Checkerboard"
+	_checkerboard.texture = ImageTexture.create_from_image(cells)
+	_checkerboard.stretch_mode = TextureRect.STRETCH_TILE
+	_checkerboard.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_checkerboard.hide()
+	var backdrop := CanvasLayer.new()
+	backdrop.name = "PreviewBackground"
+	backdrop.layer = %Environment.environment.background_canvas_max_layer
+	%PreviewViewport.add_child(backdrop)
+	backdrop.add_child(_checkerboard)
+	_checkerboard.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	%CycleBackground.reparent(%PreviewContainer.get_parent())
+	%CycleBackground.set_anchors_and_offsets_preset(Control.PRESET_TOP_RIGHT)
+	%CycleBackground.grow_horizontal = Control.GROW_DIRECTION_BEGIN
+	%CycleBackground.offset_right = -8
+	%CycleBackground.offset_left = -8
+	%CycleBackground.offset_top = 8
+	%CycleBackground.offset_bottom = 8
+	NiagaraTheme.apply_pill_button(%CycleBackground, Color(NiagaraTheme.BG_DEEP, 0.85), NiagaraTheme.BORDER_SUBTLE)
+	_background_menu = PopupMenu.new()
+	%CycleBackground.add_child(_background_menu)
+	for i in BG_PRESETS.size():
+		_background_menu.add_radio_check_item(BG_PRESETS[i], i)
+	_background_menu.id_pressed.connect(_set_preview_background)
 	# The scene materials draw the grid and axes before transparent VFX without writing depth.
 	var mesh := ImmediateMesh.new()
 	mesh.surface_begin(Mesh.PRIMITIVE_LINES)
@@ -416,7 +483,7 @@ func _notification(what: int) -> void:
 func _sync_preview_update_mode() -> void:
 	if not has_node("%PreviewViewport"):
 		return
-	if _is_any_modal_open() or not is_visible_in_tree():
+	if _is_any_modal_open() or effect == null or not %PreviewContainer.is_visible_in_tree():
 		%PreviewViewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
 		return
 	var continuous: bool = is_playing or (has_node("%ToggleTurntable") and bool(%ToggleTurntable.button_pressed))
@@ -425,7 +492,7 @@ func _sync_preview_update_mode() -> void:
 func _request_preview_redraw() -> void:
 	if not has_node("%PreviewViewport"):
 		return
-	if _is_any_modal_open() or not is_visible_in_tree():
+	if _is_any_modal_open() or effect == null or not %PreviewContainer.is_visible_in_tree():
 		%PreviewViewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
 		return
 	if is_playing or (has_node("%ToggleTurntable") and %ToggleTurntable.button_pressed):
@@ -466,14 +533,22 @@ func _reset_preview_camera() -> void:
 	%PreviewCamera.look_at(_preview_target, Vector3.UP)
 	_request_preview_redraw()
 
+func _show_background_menu() -> void:
+	for i in BG_PRESETS.size():
+		_background_menu.set_item_checked(i, _bg_preset_idx == i)
+	var rect: Rect2 = %CycleBackground.get_screen_transform() * Rect2(Vector2.ZERO, %CycleBackground.size)
+	_background_menu.popup(Rect2i(Vector2i(rect.position.x, rect.end.y + 4), Vector2i(rect.size.x, 0)))
+
 func _cycle_preview_background() -> void:
-	_bg_preset_idx = (_bg_preset_idx + 1) % BG_PRESETS.size()
-	var preset: Dictionary = BG_PRESETS[_bg_preset_idx]
-	if %Environment.environment != null:
-		%Environment.environment.background_color = preset.bg
-	var ground_mesh := %Ground.mesh as PlaneMesh
-	if ground_mesh != null and ground_mesh.material is ShaderMaterial:
-		ground_mesh.material.set_shader_parameter("ground_color", preset.ground)
+	_set_preview_background((_bg_preset_idx + 1) % BG_PRESETS.size())
+
+func _set_preview_background(index: int) -> void:
+	_bg_preset_idx = clampi(index, 0, BG_PRESETS.size() - 1)
+	%CycleBackground.text = BG_PRESETS[_bg_preset_idx]
+	_checkerboard.visible = _bg_preset_idx == 2
+	%Environment.environment.background_mode = Environment.BG_CANVAS if _checkerboard.visible else Environment.BG_COLOR
+	%ToggleGrid.set_pressed_no_signal(_bg_preset_idx == 1)
+	%Ground.visible = %ToggleGrid.button_pressed
 	_request_preview_redraw()
 
 func _exit_tree() -> void:
@@ -557,8 +632,8 @@ func undock_to_separate_window() -> bool:
 	visible = true
 	_floating_window = win
 	win.popup_centered(Vector2i(start_w, start_h))
-	%UndockWindow.text = "Dock Back"
-	%UndockWindow.tooltip_text = "Return Angara FX to the Godot editor main screen"
+	%Layout.refresh()
+	%UndockWindow.accessibility_name = "Return Angara FX to the Godot editor main screen"
 	%Status.text = "Detached to separate OS window (drag freely, maximize, or press F11 for fullscreen)."
 	return true
 
@@ -577,26 +652,28 @@ func dock_back_to_editor() -> bool:
 		visible = true
 	win.hide()
 	win.queue_free()
-	%UndockWindow.text = "Separate Window"
-	%UndockWindow.tooltip_text = "Move Angara FX into a separate resizable OS window (F11 toggles fullscreen)"
+	%Layout.refresh()
+	%UndockWindow.accessibility_name = "Move Angara FX into a separate resizable OS window (F11 toggles fullscreen)"
 	%Status.text = "Docked back to editor."
 	return true
 
 func set_editor_mode(value: bool) -> void:
 	editor_mode = value
-	%FocusWorkspace.visible = value
 	if value and Engine.is_editor_hint():
 		_editor_scale = maxf(EditorInterface.get_editor_scale(), 1.0)
 		_apply_niagara_theme()
+		_scale_control_tree(self)
 		_fit_graph_card_widths()
-		%FocusWorkspace.text = "Restore sidebars" if EditorInterface.is_distraction_free_mode_enabled() else "Focus workspace"
+	%Layout.refresh()
 
 func add_workspace_extension(extension: Control) -> void:
 	extension.workspace = self
 	_workspace_extensions.append(extension)
-	var toolbar := %OpenEffect.get_parent()
-	toolbar.add_child(extension)
-	toolbar.move_child(extension, %OpenEffect.get_index() + 1)
+	%ImportDock.add_child(extension)
+	%Layout.refresh()
+	if extension.has_method("get_modal_windows"):
+		for modal: Window in extension.get_modal_windows():
+			_register_modal_window(modal)
 	var picker_ids := PackedInt64Array()
 	for picker: FileDialog in extension.get_file_dialogs():
 		picker_ids.append(picker.get_instance_id())
@@ -605,7 +682,11 @@ func add_workspace_extension(extension: Control) -> void:
 	extension.tree_exiting.connect(_remove_workspace_extension.bind(extension, picker_ids), CONNECT_ONE_SHOT)
 
 func _remove_workspace_extension(extension: Control, picker_ids: PackedInt64Array) -> void:
+	if _reparenting_window:
+		return
 	_workspace_extensions.erase(extension)
+	if is_inside_tree() and not is_queued_for_deletion():
+		%Layout.refresh.call_deferred()
 	for id in picker_ids:
 		_picker_lists.erase(id)
 		_picker_signatures.erase(id)
@@ -614,7 +695,7 @@ func _toggle_workspace_focus() -> void:
 	if not editor_mode or not Engine.is_editor_hint():
 		return
 	EditorInterface.set_distraction_free_mode(not EditorInterface.is_distraction_free_mode_enabled())
-	%FocusWorkspace.text = "Restore sidebars" if EditorInterface.is_distraction_free_mode_enabled() else "Focus workspace"
+	%FocusWorkspace.accessibility_name = "Restore sidebars" if EditorInterface.is_distraction_free_mode_enabled() else "Focus workspace"
 
 func _scale_control_tree(node: Node) -> void:
 	if not editor_mode or is_equal_approx(_editor_scale, 1.0):
@@ -624,6 +705,9 @@ func _scale_control_tree(node: Node) -> void:
 			node.set_meta("niagara_base_font_size", node.get_theme_font_size("font_size"))
 		var base: int = maxi(11, int(node.get_meta("niagara_base_font_size")))
 		node.add_theme_font_size_override("font_size", roundi(base * _editor_scale))
+	if node is SpinBox:
+		# SpinBox's LineEdit is internal, so get_children() omits the numeric face.
+		_scale_control_tree(node.get_line_edit())
 	for child in node.get_children():
 		_scale_control_tree(child)
 
@@ -749,6 +833,7 @@ func _snapshot_active_tab() -> void:
 	tab.selected_renderer = selected_renderer
 	tab.selection_kind = _selection_kind
 	tab.isolated_emitters = _isolated_emitters.duplicate()
+	tab.hidden_emitters = _hidden_emitters.duplicate()
 	tab.collapsed_stages = _collapsed_stages.duplicate()
 	tab.collapsed_sections = _collapsed_sections.duplicate()
 	tab.active_details_category = _active_details_category
@@ -760,7 +845,7 @@ func _snapshot_active_tab() -> void:
 	if has_node("%Overview"):
 		tab.overview_zoom = %Overview.zoom
 		tab.overview_pan = %Overview.pan
-		tab.overview_positions = %Overview.node_positions.duplicate()
+		tab.overview_positions = %Overview.saved_positions()
 
 func _open_in_tab(resource: Resource, path: String, make_dirty: bool) -> void:
 	_snapshot_active_tab()
@@ -794,7 +879,7 @@ func _open_in_tab(resource: Resource, path: String, make_dirty: bool) -> void:
 		"camera_pos": Vector3(1.5, 0.95, 1.5),
 		"preview_target": Vector3(0.0, 0.35, 0.0),
 		"overview_zoom": 1.0,
-		"overview_pan": Vector2(24.0, 24.0),
+		"overview_pan": Vector2.ZERO,
 		"overview_positions": {},
 		"sim_ticks": 0,
 	}
@@ -827,6 +912,7 @@ func _activate_tab(index: int) -> void:
 	selected_renderer = tab.selected_renderer
 	_selection_kind = str(tab.selection_kind)
 	_isolated_emitters.clear()
+	_hidden_emitters.assign(tab.get("hidden_emitters", []))
 	for em in tab.isolated_emitters:
 		_isolated_emitters.append(em)
 	_collapsed_stages = tab.collapsed_stages.duplicate()
@@ -928,8 +1014,8 @@ func _rebuild_tab_bar() -> void:
 		var btn := Button.new()
 		btn.flat = true
 		btn.text = label_text
-		btn.tooltip_text = str(tab.document_path) if not str(tab.document_path).is_empty() else "Unsaved system"
-		btn.add_theme_font_size_override("font_size", 11)
+		btn.accessibility_name = str(tab.document_path) if not str(tab.document_path).is_empty() else "Unsaved system"
+		btn.add_theme_font_size_override("font_size", NiagaraTheme.CAPTION)
 		btn.add_theme_color_override("font_color", NiagaraTheme.TEXT_PRIMARY if is_active else NiagaraTheme.TEXT_SECONDARY)
 		NiagaraTheme.apply_ghost_button(btn, Color(1, 1, 1, 0.05), 3.0, 1.0)
 		btn.pressed.connect(_activate_tab.bind(i))
@@ -938,11 +1024,18 @@ func _rebuild_tab_bar() -> void:
 		var close_btn := Button.new()
 		close_btn.flat = true
 		close_btn.icon = NiagaraTheme.icon("close", NiagaraTheme.TEXT_MUTED, 11)
-		close_btn.tooltip_text = "Close tab"
+		close_btn.accessibility_name = "Close tab"
 		close_btn.custom_minimum_size = Vector2(18, 18)
 		NiagaraTheme.apply_ghost_button(close_btn, NiagaraTheme.BG_HOVER, 1.0, 1.0)
 		close_btn.pressed.connect(_request_close_tab.bind(i))
 		row.add_child(close_btn)
+		if is_active and %TabStrip.get_parent() is ScrollContainer:
+			_scroll_to_control.call_deferred(pill)
+
+func _scroll_to_control(control: Control) -> void:
+	# A second refresh in the same frame can already have rebuilt tabs or channels.
+	if is_instance_valid(control) and control.is_inside_tree() and control.get_parent().get_parent() is ScrollContainer:
+		control.get_parent().get_parent().ensure_control_visible(control)
 
 func _capture_selection() -> Dictionary:
 	return NBNativeEditorActions.capture_selection(selected_emitters, selected_emitter, selected_stage, selected_module)
@@ -973,6 +1066,7 @@ func _load_document(resource: Resource, path: String) -> void:
 	_mesh_entry_expanded.clear()
 	_renderer_advanced.clear()
 	_isolated_emitters.clear()
+	_hidden_emitters.clear()
 	_collapsed_stages.clear()
 	_active_curve_entry = null
 	_active_curve_path = []
@@ -1012,7 +1106,7 @@ func _load_document(resource: Resource, path: String) -> void:
 			"camera_pos": %PreviewCamera.position if has_node("%PreviewCamera") else Vector3(1.5, 0.95, 1.5),
 			"preview_target": _preview_target,
 			"overview_zoom": 1.0,
-			"overview_pan": Vector2(24.0, 24.0),
+			"overview_pan": Vector2.ZERO,
 			"overview_positions": {},
 			"sim_ticks": 0,
 		})
@@ -1117,14 +1211,21 @@ func _refresh_all() -> void:
 	_scale_control_tree(self)
 
 func _prune_isolation() -> void:
-	if effect == null:
-		_isolated_emitters.clear()
+	for group in [_isolated_emitters, _hidden_emitters]:
+		for index in range(group.size() - 1, -1, -1):
+			if effect == null or group[index] not in effect.emitters:
+				group.remove_at(index)
+
+func _toggle_preview_visibility(emitter: Resource) -> void:
+	if effect == null or emitter not in effect.emitters:
 		return
-	var next: Array[Resource] = []
-	for em in _isolated_emitters:
-		if em in effect.emitters:
-			next.append(em)
-	_isolated_emitters = next
+	if emitter in _hidden_emitters:
+		_hidden_emitters.erase(emitter)
+	else:
+		_hidden_emitters.append(emitter)
+	_apply_isolation_filter()
+	_refresh_selection_highlight()
+	_update_transport()
 
 func _toggle_isolate_emitter(emitter: Resource) -> void:
 	if emitter == null or effect == null:
@@ -1136,17 +1237,19 @@ func _toggle_isolate_emitter(emitter: Resource) -> void:
 	_apply_isolation_filter()
 	_refresh_selection_highlight()
 	_build_system_panel()
+	_update_transport()
 
 func _apply_isolation_filter() -> void:
 	if not is_instance_valid(player):
 		return
-	if _isolated_emitters.is_empty():
-		player.set_render_emitter_filter(PackedStringArray(), false)
-		return
 	var names := PackedStringArray()
-	for em in _isolated_emitters:
-		names.append(em.display_name)
-	player.set_render_emitter_filter(names, true)
+	var filtering := effect != null and (not _isolated_emitters.is_empty() or not _hidden_emitters.is_empty())
+	if filtering:
+		for em in effect.emitters:
+			if em not in _hidden_emitters and (_isolated_emitters.is_empty() or em in _isolated_emitters):
+				names.append(em.display_name)
+	player.set_render_emitter_filter(names, filtering)
+	_request_preview_redraw()
 
 func _collect_diagnostic_map() -> Dictionary:
 	# Returns {emitter_name: {worst: "error"|"warning", by_module: {module_name: "error"|"warning"}}}
@@ -1173,8 +1276,14 @@ func _collect_diagnostic_map() -> Dictionary:
 	return map
 
 func _build_overview() -> void:
+	var offsets := {}
+	for old in %EmitterCards.get_children():
+		if old.get_meta("owner_id", 0) == (effect.get_instance_id() if effect != null else 0):
+			offsets[old.get_meta("card_key")] = old.body.scroll_vertical
 	_clear(%EmitterCards)
 	_graph_module_rows.clear()
+	_graph_owners.clear()
+	_stage_headers.clear()
 	_emitter_count_labels.clear()
 	if effect == null:
 		return
@@ -1185,7 +1294,25 @@ func _build_overview() -> void:
 	_refresh_selection_highlight()
 	_scale_control_tree(%EmitterCards)
 	_fit_graph_card_widths()
-	%Overview.place_cards()
+	for card in %EmitterCards.get_children():
+		var key: String = card.get_meta("card_key")
+		if offsets.has(key) and %StackSearch.text.is_empty():
+			card.restore_scroll.call_deferred(offsets[key])
+	if not %StackSearch.text.strip_edges().is_empty():
+		%OverviewHint.visible = _graph_module_rows.is_empty()
+		%OverviewHint.text = "No modules found. Try a different name."
+		if not _graph_module_rows.is_empty():
+			_reveal_graph_row.call_deferred(_graph_module_rows[0])
+	else:
+		%OverviewHint.visible = false
+
+func _reveal_graph_row(item: Dictionary) -> void:
+	if not is_instance_valid(item.get("panel")) or not item.panel.is_inside_tree():
+		return
+	var card: Control = _graph_owners.get(item.owner)
+	if is_instance_valid(card):
+		%Overview.reveal(card.get_meta("card_key"))
+		card.reveal_row(item.panel)
 
 func _attach_card_drag_and_menu(btn: Button, card: Control, card_key: String, owner: Resource, is_system: bool) -> void:
 	var state := {"down": false, "start": Vector2.ZERO, "dragging": false}
@@ -1226,7 +1353,13 @@ func _append_graph_card(owner: Resource, is_system: bool, diag_map: Dictionary) 
 	var card = SystemCard.instantiate() if is_system else EmitterCard.instantiate()
 	%EmitterCards.add_child(card)
 	var card_key: String = "system" if is_system else owner.stable_id
+	if card_key.is_empty() or (not is_system and card_key == "system"):
+		card_key = "owner_%d" % owner.get_instance_id()
 	card.set_meta("card_key", card_key)
+	card.set_meta("owner_id", effect.get_instance_id())
+	_graph_owners[owner] = card
+	card.configure_fold(card_key + "|Card", _collapsed_stages, not %StackSearch.text.is_empty())
+	%Overview.watch_card(card)
 	if not is_system and owner != null:
 		card.set_meta("emitter", owner)
 	card.set_meta("system", is_system)
@@ -1234,7 +1367,7 @@ func _append_graph_card(owner: Resource, is_system: bool, diag_map: Dictionary) 
 
 	var title_btn: Button = card.get_node("Content/HeaderPanel/Header/Title")
 	title_btn.text = owner.display_name
-	title_btn.add_theme_font_size_override("font_size", 13)
+	title_btn.accessibility_name = "Select " + owner.display_name + ". Drag to move the card."
 	_attach_card_drag_and_menu(title_btn, card, card_key, owner, is_system)
 
 	var issue_btn: Button = card.get_node("Content/HeaderPanel/Header/IssueBtn")
@@ -1244,7 +1377,7 @@ func _append_graph_card(owner: Resource, is_system: bool, diag_map: Dictionary) 
 		issue_btn.visible = true
 		issue_btn.text = ""
 		issue_btn.icon = NiagaraTheme.icon("error" if worst == "error" else "warning", NiagaraTheme.STATUS_ERROR if worst == "error" else NiagaraTheme.STATUS_WARN, 14)
-		issue_btn.tooltip_text = "Click to open diagnostics log"
+		issue_btn.accessibility_name = "Click to open diagnostics log"
 		issue_btn.pressed.connect(func(): %BottomSplit.current_tab = 2)
 
 	var body_inner := card.get_node("Content/Body/Inner")
@@ -1263,33 +1396,32 @@ func _append_graph_card(owner: Resource, is_system: bool, diag_map: Dictionary) 
 		NiagaraTheme.apply_ghost_button(params_btn, NiagaraTheme.BG_HOVER, 5.0, 2.0)
 	else:
 		title_btn.pressed.connect(_card_selected.bind(owner))
-		var enabled_cb: CheckBox = card.get_node("Content/HeaderPanel/Header/Enabled")
-		enabled_cb.set_pressed_no_signal(owner.enabled)
-		enabled_cb.toggled.connect(func(value): _edit_property(owner, "enabled", value, "Toggle emitter"))
-
-		var isolate_btn: Button = card.get_node("Content/HeaderPanel/Header/IsolateBtn")
-		isolate_btn.set_pressed_no_signal(owner in _isolated_emitters)
-		isolate_btn.toggled.connect(func(_v): _toggle_isolate_emitter(owner))
-
-		var quick_bar := body_inner.get_node("QuickBar")
+		var quick_bar := card.get_node("Content/QuickBar")
+		var enabled_cb: Button = quick_bar.get_node("Enabled")
+		enabled_cb.toggled.connect(func(muted): _edit_property(owner, "enabled", not muted, "Toggle emitter"))
+		var isolate_btn: Button = quick_bar.get_node("IsolateBtn")
+		isolate_btn.pressed.connect(_toggle_isolate_emitter.bind(owner))
+		var eye: Button = card.get_node("Content/HeaderPanel/Header/VisibleInPreview")
+		eye.pressed.connect(_toggle_preview_visibility.bind(owner))
 		var props_btn: Button = quick_bar.get_node("Properties")
-		props_btn.pressed.connect(_select_emitter.bind(owner))
+		props_btn.pressed.connect(_select_and_reveal.bind(owner))
 		NiagaraTheme.apply_ghost_button(props_btn, NiagaraTheme.BG_HOVER, 5.0, 2.0)
 
 		var is_local: bool = bool(owner.get_input("LocalSpace", false))
 		var local_btn: Button = quick_bar.get_node("LocalSpaceToggle")
-		local_btn.text = "LOC" if is_local else "WLD"
+		local_btn.text = "Local" if is_local else "World"
 		NiagaraTheme.apply_pill_button(local_btn, NiagaraTheme.BG_ELEVATED if is_local else NiagaraTheme.BG_RECESSED, NiagaraTheme.BORDER_NORMAL if is_local else NiagaraTheme.BORDER_SUBTLE, 5.0, 1.0)
-		local_btn.add_theme_font_size_override("font_size", 10)
+		local_btn.add_theme_font_size_override("font_size", NiagaraTheme.CAPTION)
 		local_btn.pressed.connect(func(): _set_emitter_setting(owner, "LocalSpace", not is_local, "Toggle Local Space"))
 
 		var raw_target: Variant = owner.get_input("SimTarget", "CPU")
 		var target_name: String = str(raw_target.get("name", "CPU")) if raw_target is Dictionary else str(raw_target)
 		var is_gpu: bool = (target_name == "GPUComputeSim")
-		var target_btn: Button = quick_bar.get_node("SimTargetToggle")
+		var target_btn: Button = card.get_node("Content/HeaderPanel/Header/SimTargetToggle")
 		target_btn.text = "GPU" if is_gpu else "CPU"
-		NiagaraTheme.apply_pill_button(target_btn, NiagaraTheme.BG_ELEVATED if is_gpu else NiagaraTheme.BG_RECESSED, NiagaraTheme.BORDER_NORMAL if is_gpu else NiagaraTheme.BORDER_SUBTLE, 5.0, 1.0)
-		target_btn.add_theme_font_size_override("font_size", 10)
+		NiagaraTheme.apply_pill_button(target_btn, NiagaraTheme.CAT_PARTICLE_BG if is_gpu else NiagaraTheme.CAT_SYSTEM_BG, Color.TRANSPARENT, 6, 2)
+		target_btn.add_theme_color_override("font_color", NiagaraTheme.STATUS_OK if is_gpu else NiagaraTheme.SELECT_ACCENT)
+		target_btn.add_theme_font_size_override("font_size", NiagaraTheme.CAPTION)
 		target_btn.pressed.connect(func(): _set_emitter_setting(owner, "SimTarget", "CPU" if is_gpu else "GPUComputeSim", "Toggle Sim Target"))
 
 		var cnt_lbl: Label = quick_bar.get_node("CountLabel")
@@ -1305,10 +1437,12 @@ func _append_graph_card(owner: Resource, is_system: bool, diag_map: Dictionary) 
 	if not is_system:
 		var render_section := body_inner.get_node("RenderSection")
 		var render_header: PanelContainer = render_section.get_node("RenderHeader")
+		render_header.get_node("Row/Title").add_theme_color_override("font_color", NiagaraTheme.CAT_RENDER)
 		render_header.add_theme_stylebox_override("panel", NiagaraTheme.stage_header_style(NiagaraTheme.CAT_RENDER, false))
 		var render_key: String = owner.stable_id + "|Render"
 		var r_collapsed: bool = _collapsed_stages.get(render_key, false)
 		var r_collapse_btn: Button = render_header.get_node("Row/Collapse")
+		r_collapse_btn.accessibility_name = "Collapse or expand renderers"
 		r_collapse_btn.icon = NiagaraTheme.icon("chevron_right" if r_collapsed else "chevron_down", NiagaraTheme.TEXT_SECONDARY, 11)
 		NiagaraTheme.apply_ghost_button(r_collapse_btn, Color(1, 1, 1, 0.08), 1.0, 1.0)
 		var renderers_box: VBoxContainer = render_section.get_node("Renderers")
@@ -1321,6 +1455,7 @@ func _append_graph_card(owner: Resource, is_system: bool, diag_map: Dictionary) 
 
 		var add_menu: MenuButton = render_header.get_node("Row/AddRendererMenu")
 		NiagaraTheme.apply_ghost_button(add_menu, Color(1, 1, 1, 0.1), 5.0, 1.0)
+		add_menu.icon = NiagaraTheme.icon("plus", NiagaraTheme.TEXT_SECONDARY, 14)
 		var r_popup := add_menu.get_popup()
 		r_popup.clear()
 		r_popup.add_icon_item(NiagaraTheme.icon("sprite", NiagaraTheme.CAT_RENDER, 14), "Sprite Renderer", 0)
@@ -1332,7 +1467,12 @@ func _append_graph_card(owner: Resource, is_system: bool, diag_map: Dictionary) 
 				_graph_add_renderer(owner, types[id])
 		)
 
+		var query := str(%StackSearch.text).strip_edges().to_lower()
+		if not query.is_empty():
+			renderers_box.visible = true
 		for renderer in owner.renderers:
+			if not query.is_empty() and not renderer.renderer_type.to_lower().contains(query) and not Metadata.human_module_name(renderer.renderer_type).to_lower().contains(query):
+				continue
 			var r_panel := PanelContainer.new()
 			var r_sel: bool = (renderer == selected_renderer)
 			r_panel.add_theme_stylebox_override("panel", NiagaraTheme.module_row_style(NiagaraTheme.CAT_RENDER, r_sel))
@@ -1351,8 +1491,7 @@ func _append_graph_card(owner: Resource, is_system: bool, diag_map: Dictionary) 
 			r_btn.flat = true
 			r_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 			r_btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
-			r_btn.clip_text = true
-			r_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+			r_btn.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 			r_btn.text = Metadata.human_module_name(renderer.renderer_type)
 			var r_icon := "mesh" if renderer.renderer_type == "MeshRenderer" else ("ribbon" if renderer.renderer_type == "RibbonRenderer" else "sprite")
 			r_btn.icon = NiagaraTheme.icon(r_icon, NiagaraTheme.CAT_RENDER, 13)
@@ -1364,6 +1503,8 @@ func _append_graph_card(owner: Resource, is_system: bool, diag_map: Dictionary) 
 					r_btn.accept_event()
 			)
 			r_hbox.add_child(r_btn)
+			_graph_module_rows.append({"panel": r_panel, "button": r_btn, "module": renderer, "owner": owner, "accent": NiagaraTheme.CAT_RENDER})
+		render_section.visible = query.is_empty() or renderers_box.get_child_count() > 0
 
 func _append_graph_stage(parent: Node, owner: Resource, stage_name: String, module_diags: Dictionary) -> void:
 	var stage: Resource = owner.get_stage(stage_name)
@@ -1373,10 +1514,12 @@ func _append_graph_stage(parent: Node, owner: Resource, stage_name: String, modu
 	var accent: Color = NiagaraTheme.category_color(stage_name)
 	var is_stage_sel := (_selection_kind == "stage" and selected_stage == stage and stage != null)
 	header_panel.add_theme_stylebox_override("panel", NiagaraTheme.stage_header_style(accent, is_stage_sel))
+	_stage_headers.append({"panel": header_panel, "stage": stage, "accent": accent})
 
 	var stage_key: String = owner.stable_id + "|" + stage_name
-	var collapsed: bool = _collapsed_stages.get(stage_key, false)
+	var collapsed: bool = _collapsed_stages.get(stage_key, false) and %StackSearch.text.is_empty()
 	var collapse_btn: Button = header_panel.get_node("Row/Collapse")
+	collapse_btn.accessibility_name = "Collapse or expand " + _stage_title(stage_name)
 	collapse_btn.icon = NiagaraTheme.icon("chevron_right" if collapsed else "chevron_down", NiagaraTheme.TEXT_SECONDARY, 11)
 	NiagaraTheme.apply_ghost_button(collapse_btn, Color(1, 1, 1, 0.08), 1.0, 1.0)
 	var modules_box: VBoxContainer = group.get_node("Modules")
@@ -1392,7 +1535,8 @@ func _append_graph_stage(parent: Node, owner: Resource, stage_name: String, modu
 	title.text = _stage_title(stage_name)
 	title.workspace = self
 	title.stage = stage
-	title.add_theme_color_override("font_color", NiagaraTheme.TEXT_PRIMARY)
+	title.add_theme_color_override("font_color", accent)
+	NiagaraTheme.heading(title, NiagaraTheme.CAPTION)
 	NiagaraTheme.apply_ghost_button(title, Color(1, 1, 1, 0.06), 2.0, 1.0)
 	title.pressed.connect(_graph_stage_selected.bind(owner, stage_name))
 	title.gui_input.connect(func(ev: InputEvent):
@@ -1404,7 +1548,8 @@ func _append_graph_stage(parent: Node, owner: Resource, stage_name: String, modu
 	var add_btn: Button = header_panel.get_node("Row/Add")
 	add_btn.visible = not Registry.list_for_stage(stage_name).is_empty()
 	add_btn.text = ""
-	add_btn.icon = NiagaraTheme.icon("plus", NiagaraTheme.TEXT_SECONDARY, 12)
+	add_btn.icon = NiagaraTheme.icon("plus", NiagaraTheme.TEXT_SECONDARY, 14)
+	add_btn.accessibility_name = "Add a module to " + _stage_title(stage_name)
 	NiagaraTheme.apply_ghost_button(add_btn, Color(1, 1, 1, 0.12), 3.0, 2.0)
 	add_btn.pressed.connect(_graph_add_module.bind(owner, stage_name))
 
@@ -1414,9 +1559,10 @@ func _append_graph_stage(parent: Node, owner: Resource, stage_name: String, modu
 	NiagaraTheme.apply_ghost_button(paste_btn, Color(1, 1, 1, 0.1), 4.0, 1.0)
 	paste_btn.pressed.connect(_graph_paste_module.bind(owner, stage))
 
-	if stage == null:
-		return
 	var query: String = %StackSearch.text.to_lower().strip_edges()
+	if stage == null:
+		group.visible = query.is_empty()
+		return
 	for module in stage.operations:
 		var human := Metadata.human_module_name(module.module_name)
 		if not query.is_empty() and not module.module_name.to_lower().contains(query) and not human.to_lower().contains(query):
@@ -1427,7 +1573,7 @@ func _append_graph_stage(parent: Node, owner: Resource, stage_name: String, modu
 
 		var button = row.get_node("Row/Select")
 		button.text = human
-		button.tooltip_text = module.module_name
+		button.accessibility_name = module.module_name
 		button.workspace = self
 		button.stage = stage
 		button.module = module
@@ -1445,7 +1591,8 @@ func _append_graph_stage(parent: Node, owner: Resource, stage_name: String, modu
 		enabled_cb.toggled.connect(func(value): _edit_property(module, "enabled", value, "Toggle module"))
 
 		_populate_module_badges(row.get_node("Row/Badges"), module, module_diags.get(module.module_name, ""))
-		_graph_module_rows.append({"panel": row, "button": button, "module": module, "accent": accent})
+		_graph_module_rows.append({"panel": row, "button": button, "module": module, "owner": owner, "accent": accent})
+	group.visible = query.is_empty() or modules_box.get_child_count() > 0
 
 func _populate_module_badges(container: HBoxContainer, module: Resource, diag_sev: String) -> void:
 	var has_ref := false
@@ -1466,35 +1613,34 @@ func _populate_module_badges(container: HBoxContainer, module: Resource, diag_se
 		var r_ic := TextureRect.new()
 		r_ic.texture = NiagaraTheme.icon("link", NiagaraTheme.TEXT_SECONDARY, 12)
 		r_ic.stretch_mode = TextureRect.STRETCH_KEEP_CENTERED
-		r_ic.tooltip_text = "Uses parameter or attribute binding"
+		r_ic.accessibility_name = "Uses parameter or attribute binding"
 		container.add_child(r_ic)
 	if has_call:
 		var d_ic := TextureRect.new()
 		d_ic.texture = NiagaraTheme.icon("dynamic", NiagaraTheme.TEXT_SECONDARY, 12)
 		d_ic.stretch_mode = TextureRect.STRETCH_KEEP_CENTERED
-		d_ic.tooltip_text = "Uses dynamic input"
+		d_ic.accessibility_name = "Uses dynamic input"
 		container.add_child(d_ic)
 	if has_curve:
 		var c_ic := TextureRect.new()
 		c_ic.texture = NiagaraTheme.icon("curve", NiagaraTheme.TEXT_SECONDARY, 12)
 		c_ic.stretch_mode = TextureRect.STRETCH_KEEP_CENTERED
-		c_ic.tooltip_text = "Uses curve"
+		c_ic.accessibility_name = "Uses curve"
 		container.add_child(c_ic)
 	if not diag_sev.is_empty():
 		var s_ic := TextureRect.new()
 		s_ic.texture = NiagaraTheme.icon("error" if diag_sev == "error" else "warning", NiagaraTheme.STATUS_ERROR if diag_sev == "error" else NiagaraTheme.STATUS_WARN, 12)
 		s_ic.stretch_mode = TextureRect.STRETCH_KEEP_CENTERED
-		s_ic.tooltip_text = "Has %s in Log" % diag_sev
+		s_ic.accessibility_name = "Has %s in Log" % diag_sev
 		container.add_child(s_ic)
 
 func _human_title(value: String) -> String:
 	return Metadata.human_module_name(value)
 
 func _fit_graph_card_widths() -> void:
-	for card in %EmitterCards.get_children():
-		var is_system: bool = card.get_meta("system", false)
-		card.custom_minimum_size.x = (256.0 if is_system else 276.0) * _editor_scale
-		card.reset_size()
+	%Overview.ui_scale = _editor_scale
+	%Overview.place_cards()
+	%Overview.queue_layout()
 
 func _graph_owner_selected(owner: Resource) -> void:
 	selected_emitter = null if owner == effect else owner
@@ -1513,6 +1659,7 @@ func _graph_module_selected(owner: Resource, stage: Resource, module: Resource) 
 	selected_stage = stage
 	_select_module(module)
 	_refresh_selection_highlight()
+	_reveal_selected_row()
 
 func _graph_stage_selected(owner: Resource, stage_name: String) -> void:
 	_graph_owner_selected(owner)
@@ -1544,6 +1691,7 @@ func _graph_renderer_selected(owner: Resource, renderer: Resource) -> void:
 	_graph_owner_selected(owner)
 	_show_renderer(renderer)
 	_refresh_selection_highlight()
+	_reveal_selected_row()
 
 func _graph_add_renderer(owner: Resource, renderer_type: String = "SpriteRenderer") -> void:
 	_graph_owner_selected(owner)
@@ -1571,39 +1719,46 @@ func _card_selected(emitter: Resource) -> void:
 		_build_details()
 		_refresh_selection_highlight()
 	else:
-		_select_emitter(emitter)
+		_select_and_reveal(emitter)
 
 func _refresh_selection_highlight() -> void:
 	for card in %EmitterCards.get_children():
 		var system: bool = card.get_meta("system", false)
 		var em: Resource = card.get_meta("emitter") if card.has_meta("emitter") else null
 		var selected: bool = (selected_emitter == null) if system else (em in selected_emitters)
-		var isolated: bool = (not system) and (em in _isolated_emitters)
-		var disabled: bool = (not system) and (not em.enabled)
+		var isolated: bool = not system and em in _isolated_emitters
+		var disabled: bool = not system and not em.enabled
 		card.set_meta("selected", selected)
 		card.set_meta("isolated", isolated)
 		card.add_theme_stylebox_override("panel", NiagaraTheme.node_card_style(system, selected, isolated, disabled))
 		var hp: PanelContainer = card.get_node("Content/HeaderPanel")
 		hp.add_theme_stylebox_override("panel", NiagaraTheme.node_header_style(system, selected, disabled))
-		if not system:
-			var iso_btn: Button = card.get_node("Content/HeaderPanel/Header/IsolateBtn")
-			iso_btn.set_pressed_no_signal(isolated)
-			if isolated:
-				NiagaraTheme.apply_pill_button(iso_btn, NiagaraTheme.ISOLATED, Color("#ffe38a"), 4.0, 1.0)
-				iso_btn.add_theme_color_override("font_color", Color("#11141a"))
-				iso_btn.add_theme_color_override("font_pressed_color", Color("#11141a"))
-			else:
-				NiagaraTheme.apply_ghost_button(iso_btn, Color(1, 1, 1, 0.12), 4.0, 1.0)
-				iso_btn.add_theme_color_override("font_color", NiagaraTheme.TEXT_SECONDARY)
+		card.set_preview_state(disabled, isolated, em in _hidden_emitters)
+		card.reveal_row(null)
+
+	for item in _stage_headers:
+		if is_instance_valid(item.panel):
+			var active: bool = _selection_kind == "stage" and item.stage != null and selected_stage == item.stage
+			item.panel.add_theme_stylebox_override("panel", NiagaraTheme.stage_header_style(item.accent, active))
 
 	for item in _graph_module_rows:
 		if is_instance_valid(item.panel) and is_instance_valid(item.button):
-			var is_sel: bool = (item.module == selected_module)
+			var is_sel: bool = item.module == selected_module or item.module == selected_renderer
+			if is_sel and _graph_owners.has(item.owner):
+				_graph_owners[item.owner].reveal_row(item.panel)
 			item.panel.add_theme_stylebox_override("panel", NiagaraTheme.module_row_style(item.accent, is_sel))
 			item.button.add_theme_color_override("font_color", Color.WHITE if is_sel else (NiagaraTheme.TEXT_PRIMARY if item.module.enabled else NiagaraTheme.TEXT_MUTED))
 
 	%Overview.queue_redraw()
 	_update_timeline_selection()
+
+func _reveal_selected_row() -> void:
+	for item in _graph_module_rows:
+		if item.module == selected_module or item.module == selected_renderer:
+			_reveal_graph_row(item)
+			break
+	if %PanelSwitcher.visible and not %Right.visible:
+		%Layout.select_panel(2)
 
 func _validate_selection() -> void:
 	var state: Dictionary = NBNativeEditorActions.validate_selection(effect, {"emitters": selected_emitters, "primary": selected_emitter, "stage": selected_stage, "module": selected_module, "renderer": selected_renderer})
@@ -1649,7 +1804,7 @@ func _populate_selection_actions(kind: String) -> void:
 	if kind == "module" and selected_module != null:
 		var en := CheckBox.new()
 		en.button_pressed = selected_module.enabled
-		en.tooltip_text = "Enable/disable module"
+		en.accessibility_name = "Enable/disable module"
 		en.toggled.connect(func(v: bool): _edit_property(selected_module, "enabled", v, "Toggle module"))
 		%SelectionActions.add_child(en)
 
@@ -1660,7 +1815,7 @@ func _populate_selection_actions(kind: String) -> void:
 		]:
 			var b := Button.new()
 			b.icon = NiagaraTheme.icon(pair[0], NiagaraTheme.STATUS_ERROR if pair[0] == "trash" else NiagaraTheme.TEXT_PRIMARY, 14)
-			b.tooltip_text = pair[1]
+			b.accessibility_name = pair[1]
 			NiagaraTheme.apply_ghost_button(b, NiagaraTheme.BG_HOVER, 4.0, 3.0)
 			b.pressed.connect(pair[2])
 			%SelectionActions.add_child(b)
@@ -1673,181 +1828,170 @@ func _populate_selection_actions(kind: String) -> void:
 		]:
 			var b := Button.new()
 			b.icon = NiagaraTheme.icon(pair[0], NiagaraTheme.STATUS_ERROR if pair[0] == "trash" else NiagaraTheme.TEXT_PRIMARY, 14)
-			b.tooltip_text = pair[1]
+			b.accessibility_name = pair[1]
 			NiagaraTheme.apply_ghost_button(b, NiagaraTheme.BG_HOVER, 4.0, 3.0)
 			b.pressed.connect(pair[2])
 			%SelectionActions.add_child(b)
 	elif kind == "renderer" and selected_renderer != null:
 		var en := CheckBox.new()
 		en.button_pressed = selected_renderer.enabled
-		en.tooltip_text = "Enable/disable renderer"
+		en.accessibility_name = "Enable/disable renderer"
 		en.toggled.connect(func(v: bool): _edit_property(selected_renderer, "enabled", v, "Toggle renderer"))
 		%SelectionActions.add_child(en)
 
 		var rm := Button.new()
 		rm.icon = NiagaraTheme.icon("trash", NiagaraTheme.STATUS_ERROR, 14)
-		rm.tooltip_text = "Remove renderer"
+		rm.accessibility_name = "Remove renderer"
 		NiagaraTheme.apply_ghost_button(rm, NiagaraTheme.BG_HOVER, 4.0, 3.0)
 		rm.pressed.connect(func(): _remove_renderer(selected_emitter, selected_renderer))
 		%SelectionActions.add_child(rm)
 
 func _toggle_all_details_sections() -> void:
-	if _current_details_categories.is_empty():
-		return
-	var any_expanded := false
+	var open_all := not _any_section_open()
 	for cat in _current_details_categories:
-		if _collapsed_sections.get(_last_details_context + "|" + cat, true):
-			any_expanded = true
-			break
-	var next_state := not any_expanded
-	for cat in _current_details_categories:
-		_collapsed_sections[_last_details_context + "|" + cat] = next_state
-		var wrapper: Control = _details_category_wrappers.get(cat)
-		if is_instance_valid(wrapper):
-			var body: Control = wrapper.get_meta("section_body", null)
-			var btn: Button = wrapper.get_meta("section_btn", null)
-			if is_instance_valid(body):
-				body.visible = next_state
-			if is_instance_valid(btn):
-				btn.icon = NiagaraTheme.icon("chevron_down" if next_state else "chevron_right", NiagaraTheme.TEXT_SECONDARY, 12)
-	%ToggleAllSections.text = "▾" if next_state else "▸"
-	%ToggleAllSections.tooltip_text = "Collapse all categories" if next_state else "Expand all categories"
+		_collapsed_sections[_last_details_context + "|" + cat] = open_all
+		_set_section_open(cat, open_all)
+	_update_fold_button()
+
+func _any_section_open() -> bool:
+	for wrapper: Control in _details_category_wrappers.values():
+		if is_instance_valid(wrapper) and wrapper.get_meta("section_body").visible:
+			return true
+	return false
+
+func _update_fold_button() -> void:
+	var is_open := _any_section_open()
+	%ToggleAllSections.icon = NiagaraTheme.icon("chevron_down" if is_open else "chevron_right")
+	%ToggleAllSections.accessibility_name = "Collapse all sections" if is_open else "Expand all sections"
+
+func _set_section_open(category: String, expanded: bool) -> void:
+	var wrapper: Control = _details_category_wrappers[category]
+	wrapper.get_meta("section_body").visible = expanded
+	wrapper.get_meta("section_btn").icon = NiagaraTheme.icon("chevron_down" if expanded else "chevron_right", NiagaraTheme.TEXT_SECONDARY, 12)
+
+func _section_open(category: String) -> bool:
+	if not _active_details_category.is_empty() or not %DetailsSearch.text.strip_edges().is_empty():
+		return true
+	var primary := category not in ["Advanced", "Source info", "Randomness & Masking", "Mesh Attributes", "Ribbon Attributes"]
+	return _collapsed_sections.get(_last_details_context + "|" + category, primary)
 
 func _clear_details_categories() -> void:
-	_clear(%DetailsCategories)
+	%DetailsCategories.get_popup().clear()
 	_current_details_categories.clear()
 	_details_category_wrappers.clear()
-	_details_category_chips.clear()
-	%DetailsCategoryBar.visible = false
+	%DetailsCategories.visible = false
 	%ToggleAllSections.visible = false
 
-func _ensure_chip_styles() -> void:
-	if _chip_style_active == null:
-		_chip_style_active = NiagaraTheme.flat_box(NiagaraTheme.SELECT_BG, 3, 1, NiagaraTheme.SELECT_BORDER, 7.0, 2.0)
-		_chip_style_inactive = NiagaraTheme.flat_box(NiagaraTheme.BG_ELEVATED, 3, 1, NiagaraTheme.BORDER_SUBTLE, 7.0, 2.0)
-		_chip_style_hover = NiagaraTheme.flat_box(NiagaraTheme.BG_HOVER, 3, 1, NiagaraTheme.BORDER_NORMAL, 7.0, 2.0)
-		_chip_style_focus = NiagaraTheme.flat_box(NiagaraTheme.BG_ELEVATED, 3, 1, NiagaraTheme.BORDER_FOCUS, 7.0, 2.0)
+
 
 func _apply_details_category_filter(cat: String) -> void:
-	_active_details_category = cat
-	_ensure_chip_styles()
-	for key in _details_category_chips.keys():
-		var chip: Button = _details_category_chips[key]
-		if not is_instance_valid(chip):
-			continue
-		var sb := _chip_style_active if str(key) == _active_details_category else _chip_style_inactive
-		chip.add_theme_stylebox_override("normal", sb)
-		chip.add_theme_stylebox_override("hover", _chip_style_active if str(key) == _active_details_category else _chip_style_hover)
-		chip.add_theme_stylebox_override("pressed", _chip_style_active)
-		chip.add_theme_stylebox_override("focus", _chip_style_focus)
+	_active_details_category = cat if cat in _current_details_categories else ""
+	var menu: PopupMenu = %DetailsCategories.get_popup()
+	for i in menu.item_count:
+		menu.set_item_checked(i, i == _current_details_categories.find(_active_details_category) + 1)
 	for c in _current_details_categories:
-		var wrapper: Control = _details_category_wrappers.get(c)
-		if not is_instance_valid(wrapper):
-			continue
-		var visible_now := _active_details_category.is_empty() or _active_details_category == c
-		wrapper.visible = visible_now
-		if visible_now:
-			var body: Control = wrapper.get_meta("section_body", null)
-			var btn: Button = wrapper.get_meta("section_btn", null)
-			var should_open := true if not _active_details_category.is_empty() else bool(_collapsed_sections.get(_last_details_context + "|" + c, true))
-			if is_instance_valid(body):
-				body.visible = should_open
-			if is_instance_valid(btn):
-				btn.icon = NiagaraTheme.icon("chevron_down" if should_open else "chevron_right", NiagaraTheme.TEXT_SECONDARY, 12)
-	%ToggleAllSections.visible = not _current_details_categories.is_empty() and _active_details_category.is_empty()
+		var wrapper: Control = _details_category_wrappers[c]
+		wrapper.visible = _active_details_category.is_empty() or _active_details_category == c
+		_set_section_open(c, _section_open(c))
+	var filtered := not _active_details_category.is_empty()
+	%DetailsCategories.text = "1" if filtered else ""
+	%DetailsCategories.accessibility_name = "Filter sections" if not filtered else "Showing only " + _active_details_category
+	%ToggleAllSections.visible = not filtered and not _current_details_categories.is_empty()
+	_update_fold_button()
+
+func _source_fields() -> Dictionary:
+	var fields := {}
+	if _selection_kind == "parameters" or effect == null:
+		return fields
+	if selected_renderer != null:
+		fields["Renderer"] = selected_renderer.renderer_type
+		fields["Bindings"] = str(selected_renderer.bindings.size())
+	elif selected_module != null:
+		fields["Module"] = selected_module.module_name
+		fields["Alias"] = selected_module.alias_name
+		fields["ID"] = selected_module.stable_id
+		if selected_module.line > 0:
+			fields["Source line"] = str(selected_module.line)
+	elif selected_emitter != null:
+		fields["ID"] = selected_emitter.stable_id
+		fields["Parent"] = selected_emitter.parent_emitter_source
+		fields["Version"] = selected_emitter.parent_emitter_version
+	else:
+		fields["Effect"] = document_path
+		fields["ID"] = effect.stable_id
+		fields["Source"] = effect.source_path
+		fields["Exporter"] = effect.exporter_revision
+		fields["SHA-256"] = effect.source_hash
+	return fields
+
+func _matches_input(entry: Resource, query: String) -> bool:
+	return query.is_empty() or query in entry.input_name.to_lower() or query in Metadata.human_input_name(entry.input_name).to_lower()
 
 func _render_categorized_details(context_key: String, items: Array[Dictionary], row_builder: Callable) -> void:
 	if context_key != _last_details_context:
 		_last_details_context = context_key
 		_active_details_category = ""
-
-	var buckets: Dictionary = {}
-	var total_count := items.size()
+	var buckets := {}
+	var query := str(%DetailsSearch.text).strip_edges().to_lower()
 	for item in items:
-		var cat: String = str(item.get("category", "General"))
-		if cat.is_empty():
-			cat = "General"
-		if not buckets.has(cat):
-			buckets[cat] = []
-		buckets[cat].append(item)
-
-	var cats: Array[String] = []
-	for k in buckets.keys():
-		cats.append(str(k))
-	cats.sort_custom(func(a: String, b: String) -> bool:
+		var category := str(item.get("category", "General"))
+		if not buckets.has(category):
+			buckets[category] = []
+		buckets[category].append(item)
+	var source := _source_fields()
+	for field: String in source:
+		var value := str(source[field])
+		if value.is_empty() or (not query.is_empty() and not query in (field + " " + value).to_lower()):
+			continue
+		if not buckets.has("Source info"):
+			buckets["Source info"] = []
+		buckets["Source info"].append({"field": field, "value": value})
+	if buckets.is_empty():
+		_detail_note("No matching properties. Try a different name." if not query.is_empty() else "No editable inputs.")
+		return
+	_current_details_categories.assign(buckets.keys())
+	_current_details_categories.sort_custom(func(a: String, b: String) -> bool:
 		var ia := Metadata.category_sort_index(a)
 		var ib := Metadata.category_sort_index(b)
-		if ia != ib:
-			return ia < ib
-		return a.naturalnocasecmp_to(b) < 0
+		return ia < ib if ia != ib else a.naturalnocasecmp_to(b) < 0
 	)
-	_current_details_categories = cats
-
-	if not _active_details_category.is_empty() and _active_details_category not in cats:
+	if _active_details_category not in _current_details_categories or not query.is_empty():
 		_active_details_category = ""
-
-	_clear(%DetailsCategories)
-	_details_category_wrappers.clear()
-	_details_category_chips.clear()
-	var show_switcher := cats.size() > 1
-	%DetailsCategoryBar.visible = show_switcher
-	%ToggleAllSections.visible = not cats.is_empty() and _active_details_category.is_empty()
-	if %ToggleAllSections.visible:
-		var any_open := false
-		for cat in cats:
-			if _collapsed_sections.get(context_key + "|" + cat, true):
-				any_open = true
-				break
-		%ToggleAllSections.text = "▾" if any_open else "▸"
-		%ToggleAllSections.tooltip_text = "Collapse all categories" if any_open else "Expand all categories"
-
-	if show_switcher:
-		var all_btn := Button.new()
-		all_btn.text = "All (%d)" % total_count
-		all_btn.add_theme_font_size_override("font_size", 11)
-		all_btn.pressed.connect(_apply_details_category_filter.bind(""))
-		%DetailsCategories.add_child(all_btn)
-		_details_category_chips[""] = all_btn
-
-		for cat in cats:
-			var cat_btn := Button.new()
-			var c_items: Array = buckets[cat]
-			cat_btn.text = "%s (%d)" % [cat, c_items.size()]
-			cat_btn.add_theme_font_size_override("font_size", 11)
-			cat_btn.pressed.connect(_apply_details_category_filter.bind(cat))
-			%DetailsCategories.add_child(cat_btn)
-			_details_category_chips[cat] = cat_btn
-
-	for cat in cats:
-		var c_items: Array = buckets[cat]
-		var sec_key: String = context_key + "|" + cat
-		var expanded: bool = true if not _active_details_category.is_empty() else bool(_collapsed_sections.get(sec_key, true))
-		var body := DetailsBuilder.build_section_header(
-			%Details,
-			cat,
-			expanded,
-			func(on: bool):
-				_collapsed_sections[sec_key] = on
-				if %ToggleAllSections.visible:
-					var any_open := false
-					for c in _current_details_categories:
-						if _collapsed_sections.get(context_key + "|" + c, true):
-							any_open = true
-							break
-					%ToggleAllSections.text = "▾" if any_open else "▸",
-			c_items.size()
+	var menu: PopupMenu = %DetailsCategories.get_popup()
+	menu.add_radio_check_item("All sections", 0)
+	%DetailsCategories.visible = _current_details_categories.size() > 1
+	for category in _current_details_categories:
+		var rows: Array = buckets[category]
+		menu.add_radio_check_item("%s (%d)" % [category, rows.size()], menu.item_count)
+		var sec_key := context_key + "|" + category
+		var on_fold := func(open: bool):
+			_collapsed_sections[sec_key] = open
+			_update_fold_button()
+		var body := DetailsBuilder.build_section_header(%Details, category, _section_open(category), on_fold, rows.size())
+		_details_category_wrappers[category] = body.get_meta("section_wrapper")
+		var lazy := not body.is_visible_in_tree()
+		DetailsBuilder.build_on_show(body, func():
+			for item in rows:
+				if item.has("field"):
+					DetailsBuilder.add_setting_row(body, item.field, "string", AssetField.path_label(item.value))
+				else:
+					row_builder.call(body, item)
+			if lazy:
+				_scale_control_tree(body)
 		)
-		var wrapper: Control = body.get_meta("section_wrapper", null)
-		if wrapper != null:
-			_details_category_wrappers[cat] = wrapper
-		for item in c_items:
-			row_builder.call(body, item)
-
+	_scale_control_tree(%Details)
 	_apply_details_category_filter(_active_details_category)
+
+func _reset_inspector_scroll(subject: Resource) -> void:
+	var next_id := subject.get_instance_id() if subject != null else 0
+	if next_id != _details_selection_id:
+		_details_selection_id = next_id
+		%DetailsScroll.scroll_vertical = 0
 
 func _build_details() -> void:
 	_clear(%Details)
 	_clear_details_categories()
+	_reset_inspector_scroll(selected_module if selected_module != null else (selected_emitter if selected_emitter != null else effect))
 	_populate_selection_actions("")
 	if effect == null:
 		%SelectionTitle.text = "SELECTION"
@@ -1862,18 +2006,18 @@ func _build_details() -> void:
 	var filter_q: String = %DetailsSearch.text.to_lower().strip_edges()
 
 	if _selection_kind == "parameters":
-		%SelectionTitle.text = effect.display_name.to_upper()
+		%SelectionTitle.text = effect.display_name
 		%DetailsTitle.text = "User Parameters"
 		var items: Array[Dictionary] = []
 		for entry in _user_parameter_entries():
-			if not filter_q.is_empty() and not entry.input_name.to_lower().contains(filter_q):
+			if not _matches_input(entry, filter_q):
 				continue
 			items.append({
 				"entry": entry,
 				"category": Metadata.parameter_category("UserParameters", entry.input_name),
 			})
 		if items.is_empty():
-			_detail_note("No user parameters declared yet. Use + Add in the User Parameters tab.")
+			_detail_note("No matching parameters." if not filter_q.is_empty() else "Click Add in User Parameters to expose controls.")
 			return
 		_render_categorized_details("user_parameters", items, func(body: Node, item: Dictionary):
 			_add_user_parameter_card(body, item.entry)
@@ -1882,7 +2026,7 @@ func _build_details() -> void:
 
 	if _selection_kind == "stage":
 		var st_name: String = selected_stage.stage_name if selected_stage != null else "Stage"
-		%SelectionTitle.text = (selected_emitter.display_name if selected_emitter != null else effect.display_name).to_upper()
+		%SelectionTitle.text = selected_emitter.display_name if selected_emitter != null else effect.display_name
 		%DetailsTitle.text = _stage_title(st_name)
 		var count: int = selected_stage.operations.size() if selected_stage != null else 0
 		_detail_note("%d modules in execution order. Select a module card row to edit its inputs, or click + on the stage header." % count)
@@ -1891,12 +2035,13 @@ func _build_details() -> void:
 	if selected_module != null:
 		var owner: Resource = selected_emitter if selected_emitter != null else effect
 		var st_name: String = selected_stage.stage_name if selected_stage != null else ""
-		%SelectionTitle.text = "%s  ›  %s" % [owner.display_name.to_upper(), _stage_title(st_name).to_upper()]
+		%SelectionTitle.text = "%s  ›  %s" % [owner.display_name, _stage_title(st_name)]
 		%DetailsTitle.text = Metadata.human_module_name(selected_module.module_name)
 		_populate_selection_actions("module")
 
 		var info := Metadata.module_info(selected_module.module_name)
-		_detail_note(info.description)
+		if info.description != "Executes module logic during this stage.":
+			_detail_note(info.description)
 
 		var items: Array[Dictionary] = []
 		for entry in selected_module.inputs:
@@ -1920,11 +2065,11 @@ func _build_details() -> void:
 	# System or Emitter Properties
 	var owner: Resource = selected_emitter if selected_emitter != null else effect
 	if selected_emitter != null:
-		%SelectionTitle.text = effect.display_name.to_upper() + "  ›  EMITTER"
+		%SelectionTitle.text = effect.display_name + "  ›  Emitter"
 		%DetailsTitle.text = owner.display_name
 		_populate_selection_actions("emitter")
 	else:
-		%SelectionTitle.text = "SYSTEM"
+		%SelectionTitle.text = "System"
 		%DetailsTitle.text = owner.display_name
 
 	var name_edit := LineEdit.new()
@@ -1941,7 +2086,7 @@ func _build_details() -> void:
 		en_cb.button_pressed = owner.enabled
 		en_cb.text = "Enabled" if owner.enabled else "Disabled"
 		en_cb.toggled.connect(func(v: bool): _edit_property(owner, "enabled", v, "Toggle emitter"))
-		DetailsBuilder.add_setting_row(%Details, "Enabled", "bool", en_cb)
+		DetailsBuilder.add_setting_row(%Details, "State", "bool", en_cb)
 
 		var sim_target := OptionButton.new()
 		var raw_target: Variant = owner.get_input("SimTarget", "CPU")
@@ -1957,76 +2102,110 @@ func _build_details() -> void:
 		sim_target.item_selected.connect(func(idx: int):
 			_set_emitter_setting(owner, "SimTarget", str(sim_target.get_item_metadata(idx)), "Change Sim Target")
 		)
-		DetailsBuilder.add_setting_row(%Details, "Sim Target", "enum", sim_target)
+		DetailsBuilder.add_setting_row(%Details, "Simulation", "enum", sim_target)
 
 		var ls_cb := CheckBox.new()
 		var is_local: bool = bool(owner.get_input("LocalSpace", false))
 		ls_cb.button_pressed = is_local
 		ls_cb.text = "Local Space" if is_local else "World Space"
 		ls_cb.toggled.connect(func(v: bool): _set_emitter_setting(owner, "LocalSpace", v, "Toggle Local Space"))
-		DetailsBuilder.add_setting_row(%Details, "Local Space", "bool", ls_cb)
-
-		if not selected_emitter.parent_emitter_source.is_empty():
-			_detail_note("Inherited source: " + selected_emitter.parent_emitter_source)
+		DetailsBuilder.add_setting_row(%Details, "Space", "bool", ls_cb)
+	elif filter_q.is_empty():
+		_add_system_links()
 
 	var setting_items: Array[Dictionary] = []
 	for entry in owner.settings:
 		if selected_emitter != null and entry.input_name in ["SimTarget", "LocalSpace"]:
 			continue
-		if not filter_q.is_empty() and not entry.input_name.to_lower().contains(filter_q):
+		if not _matches_input(entry, filter_q):
 			continue
 		setting_items.append({
 			"entry": entry,
 			"category": Metadata.parameter_category("EmitterSettings", entry.input_name),
 		})
-	if not setting_items.is_empty():
-		var ctx: String = ("emitter:" + str(owner.stable_id)) if selected_emitter != null else "system:settings"
-		_render_categorized_details(ctx, setting_items, func(body: Node, item: Dictionary):
-			DetailsBuilder.add_value_control(body, item.entry, [], item.entry.input_name, item.entry.value, self)
-		)
+	var ctx: String = ("emitter:" + str(owner.stable_id)) if selected_emitter != null else "system:settings"
+	_render_categorized_details(ctx, setting_items, func(body: Node, item: Dictionary):
+		DetailsBuilder.add_value_control(body, item.entry, [], item.entry.input_name, item.entry.value, self)
+	)
+
+func _add_system_links() -> void:
+	var parameters := Button.new()
+	parameters.alignment = HORIZONTAL_ALIGNMENT_LEFT
+	parameters.icon = NiagaraTheme.icon("link", NiagaraTheme.SELECT_ACCENT)
+	parameters.text = "User parameters (%d)" % effect.user_parameters.size()
+	parameters.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	parameters.pressed.connect(_show_user_parameters)
+	NiagaraTheme.apply_ghost_button(parameters)
+	%Details.add_child(parameters)
+	if effect.emitters.is_empty():
+		_detail_note("Add an emitter in Overview to start the preview.")
+		return
+	var key := "system:settings|emitters"
+	var body := DetailsBuilder.build_section_header(%Details, "Emitters", _collapsed_sections.get(key, true), func(open: bool): _collapsed_sections[key] = open, effect.emitters.size())
+	for emitter in effect.emitters:
+		var b := Button.new()
+		b.text = emitter.display_name
+		b.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		b.icon = NiagaraTheme.icon("emitter", NiagaraTheme.CAT_EMITTER if emitter.enabled else NiagaraTheme.TEXT_MUTED)
+		b.alignment = HORIZONTAL_ALIGNMENT_LEFT
+		NiagaraTheme.apply_ghost_button(b, NiagaraTheme.BG_HOVER, 8, 4)
+		b.pressed.connect(_select_and_reveal.bind(emitter))
+		body.add_child(b)
+
+func _select_and_reveal(emitter: Resource) -> void:
+	_select_emitter(emitter)
+	if _graph_owners.has(emitter):
+		%Overview.reveal.call_deferred(_graph_owners[emitter].get_meta("card_key"))
 
 func _detail_note(text: String) -> void:
 	var note := Label.new()
 	note.text = text
 	note.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	note.add_theme_color_override("font_color", NiagaraTheme.TEXT_SECONDARY)
-	note.add_theme_font_size_override("font_size", 11)
+	note.add_theme_font_size_override("font_size", NiagaraTheme.CAPTION)
+	note.add_theme_stylebox_override("normal", NiagaraTheme.flat_box(Color.TRANSPARENT, 0, 0, Color.TRANSPARENT, 6, 2))
 	%Details.add_child(note)
+	_scale_control_tree(note)
 
 func _show_renderer(renderer: Resource) -> void:
+	_reset_inspector_scroll(renderer)
 	selected_renderer = renderer
 	_selection_kind = "renderer"
 	selected_module = null
 	_clear(%Details)
 	_clear_details_categories()
 	var owner: Resource = selected_emitter if selected_emitter != null else effect
-	%SelectionTitle.text = (owner.display_name.to_upper() if owner != null else "EMITTER") + "  ›  RENDER"
+	%SelectionTitle.text = (owner.display_name if owner != null else "Emitter") + "  ›  Render"
 	%DetailsTitle.text = Metadata.human_module_name(renderer.renderer_type)
 	_populate_selection_actions("renderer")
 
-	if renderer.renderer_type == "MeshRenderer" or not renderer.mesh_entries.is_empty():
+	var filter_q := str(%DetailsSearch.text).to_lower().strip_edges()
+	var has_mesh: bool = renderer.renderer_type == "MeshRenderer" or not renderer.mesh_entries.is_empty()
+	var show_assets := filter_q.is_empty() or filter_q in "mesh material user binding surface transform pivot rotation scale"
+	if has_mesh and show_assets:
 		_show_mesh_assets(renderer)
-	var assignment = ResourceAssignment.instantiate()
-	%Details.add_child(assignment)
-	assignment.get_node("Title").text = "All-surface override" if renderer.renderer_type == "MeshRenderer" else "Material"
-	assignment.get_node("Resource").text = _resource_label(renderer.material)
-	assignment.get_node("Actions/Choose").pressed.connect(_choose_material.bind(renderer, -1))
-	assignment.get_node("Actions/Clear").disabled = renderer.material == null
-	assignment.get_node("Actions/Clear").pressed.connect(_assign_material.bind(renderer, -1, null))
-	if not renderer.properties.is_empty():
-		var filter_q: String = %DetailsSearch.text.to_lower().strip_edges()
-		var prop_items: Array[Dictionary] = []
-		for entry in renderer.properties:
-			if not filter_q.is_empty() and not entry.input_name.to_lower().contains(filter_q):
-				continue
-			prop_items.append({
-				"entry": entry,
-				"category": Metadata.parameter_category("Renderer", entry.input_name),
-			})
-		if not prop_items.is_empty():
-			_render_categorized_details("renderer:" + renderer.renderer_type, prop_items, func(body: Node, item: Dictionary):
-				DetailsBuilder.add_value_control(body, item.entry, [], item.entry.input_name, item.entry.value, self)
-			)
+	if show_assets:
+		var target: Control = %Details
+		if has_mesh:
+			var key := renderer.get_instance_id()
+			var start_open: bool = _renderer_advanced.get(key, renderer.material != null)
+			target = DetailsBuilder.build_section_header(%Details, "All-surface override", start_open, func(open: bool): _renderer_advanced[key] = open)
+		var assignment = ResourceAssignment.instantiate()
+		target.add_child(assignment)
+		AssetField.style_assignment(assignment, "Material", renderer.material, _resource_label(renderer.material))
+		assignment.get_node("Actions/Choose").pressed.connect(_choose_material.bind(renderer, -1))
+		assignment.get_node("Actions/Clear").pressed.connect(_assign_material.bind(renderer, -1, null))
+	var prop_items: Array[Dictionary] = []
+	for entry in renderer.properties:
+		if not _matches_input(entry, filter_q):
+			continue
+		prop_items.append({
+			"entry": entry,
+			"category": Metadata.parameter_category("Renderer", entry.input_name),
+		})
+	_render_categorized_details("renderer:" + renderer.renderer_type, prop_items, func(body: Node, item: Dictionary):
+		DetailsBuilder.add_value_control(body, item.entry, [], item.entry.input_name, item.entry.value, self)
+	)
 
 func _remove_renderer(emitter: Resource, renderer: Resource) -> void:
 	if emitter == null or renderer == null or renderer not in emitter.renderers:
@@ -2064,8 +2243,16 @@ func _resource_label(resource: Resource) -> String:
 func _show_mesh_assets(renderer: Resource) -> void:
 	var assets = RendererAssets.instantiate()
 	%Details.add_child(assets)
-	assets.get_node("AddEntry").pressed.connect(_add_mesh_entry.bind(renderer))
-	assets.get_node("AddSlot").pressed.connect(_add_material_slot.bind(renderer))
+	for heading in ["MeshHeader/Title", "SlotHeader/SlotsTitle"]:
+		NiagaraTheme.heading(assets.get_node(heading), NiagaraTheme.BODY)
+		assets.get_node(heading).add_theme_color_override("font_color", NiagaraTheme.CAT_RENDER)
+	for path in ["MeshHeader/AddEntry", "SlotHeader/AddSlot"]:
+		var button: Button = assets.get_node(path)
+		button.icon = NiagaraTheme.icon("plus", NiagaraTheme.SELECT_ACCENT, 14)
+		NiagaraTheme.apply_ghost_button(button, NiagaraTheme.BG_HOVER, 6, 3)
+	assets.get_node("MeshHeader/AddEntry").pressed.connect(_add_mesh_entry.bind(renderer))
+	assets.get_node("SlotHeader/AddSlot").pressed.connect(_add_material_slot.bind(renderer))
+	assets.get_node("Note").add_theme_color_override("font_color", NiagaraTheme.TEXT_MUTED)
 	for index in range(renderer.mesh_entries.size()):
 		var entry: Resource = renderer.mesh_entries[index]
 		if entry == null:
@@ -2088,15 +2275,20 @@ func _show_mesh_assets(renderer: Resource) -> void:
 		assets.get_node("Slots").add_child(assignment)
 		var material: Material = renderer.surface_materials[index] if index < renderer.surface_materials.size() else null
 		var parameter: String = renderer.material_parameter_names[index] if index < renderer.material_parameter_names.size() else ""
-		assignment.get_node("Title").text = "Surface %s" % index
-		assignment.get_node("Resource").text = _resource_label(material)
+		AssetField.style_assignment(assignment, "Surface %s" % index, material, _resource_label(material))
 		assignment.get_node("Actions/Choose").pressed.connect(_choose_material.bind(renderer, index))
-		assignment.get_node("Actions/Clear").disabled = material == null
 		assignment.get_node("Actions/Clear").pressed.connect(_assign_material.bind(renderer, index, null))
-		assignment.get_node("ParameterLabel").show()
-		assignment.get_node("Parameter").show()
+		var binding: Button = assignment.get_node("ParameterLabel")
+		binding.show()
+		NiagaraTheme.apply_ghost_button(binding, NiagaraTheme.BG_HOVER, 4, 4)
 		assignment.get_node("Parameter").text = parameter
-		assignment.get_node("ApplyBinding").show()
+		var expand_binding := func(open: bool):
+			binding.icon = NiagaraTheme.icon("chevron_down" if open else "chevron_right", NiagaraTheme.TEXT_SECONDARY, 14)
+			assignment.get_node("Parameter").visible = open
+			assignment.get_node("ApplyBinding").visible = open
+		binding.toggled.connect(expand_binding)
+		binding.set_pressed_no_signal(not parameter.is_empty())
+		expand_binding.call(binding.button_pressed)
 		assignment.get_node("ApplyBinding").pressed.connect(func(): _set_material_binding(renderer, index, assignment.get_node("Parameter").text))
 	if renderer.mesh_entries.is_empty():
 		var summary = ResourceSummary.instantiate()
@@ -2241,7 +2433,7 @@ func _add_user_parameter_card(parent: Node, entry: Resource) -> void:
 		if top_hbox != null:
 			var rm := Button.new()
 			rm.icon = NiagaraTheme.icon("trash", NiagaraTheme.TEXT_MUTED, 12)
-			rm.tooltip_text = "Remove " + entry.input_name
+			rm.accessibility_name = "Remove " + entry.input_name
 			NiagaraTheme.apply_ghost_button(rm, NiagaraTheme.BG_HOVER, 3.0, 2.0)
 			rm.pressed.connect(func(): _remove_user_parameter(entry))
 			top_hbox.get_child(1).add_child(rm)
@@ -2252,10 +2444,10 @@ func _build_parameters() -> void:
 		return
 	if effect.user_parameters.is_empty():
 		var empty := Label.new()
-		empty.text = "No user parameters yet.\nClick + Add above to expose controls."
+		empty.text = "Use Add to expose a value for the whole system."
 		empty.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 		empty.add_theme_color_override("font_color", NiagaraTheme.TEXT_MUTED)
-		empty.add_theme_font_size_override("font_size", 11)
+		empty.add_theme_font_size_override("font_size", NiagaraTheme.CAPTION)
 		%Parameters.add_child(empty)
 		return
 	var buckets: Dictionary = {}
@@ -2296,25 +2488,19 @@ func _build_system_panel() -> void:
 	_clear(%SystemPanel)
 	if effect == null:
 		return
-	var sys_title := Label.new()
-	sys_title.text = "SYSTEM SETTINGS"
-	sys_title.add_theme_color_override("font_color", NiagaraTheme.TEXT_SECONDARY)
-	sys_title.add_theme_font_size_override("font_size", 11)
-	%SystemPanel.add_child(sys_title)
+	var key := "left|system"
+	var settings := DetailsBuilder.build_section_header(%SystemPanel, "System settings", _collapsed_sections.get(key, false), func(open: bool): _collapsed_sections[key] = open, effect.settings.size())
 	if effect.settings.is_empty():
 		var none := Label.new()
 		none.text = "No system settings authored."
 		none.add_theme_color_override("font_color", NiagaraTheme.TEXT_MUTED)
-		none.add_theme_font_size_override("font_size", 11)
-		%SystemPanel.add_child(none)
+		settings.add_child(none)
 	else:
 		for entry in effect.settings:
-			DetailsBuilder.add_value_control(%SystemPanel, entry, [], entry.input_name, entry.value, self)
-
+			DetailsBuilder.add_value_control(settings, entry, [], entry.input_name, entry.value, self)
 	var out_title := Label.new()
-	out_title.text = "EMITTERS OUTLINER"
-	out_title.add_theme_color_override("font_color", NiagaraTheme.TEXT_SECONDARY)
-	out_title.add_theme_font_size_override("font_size", 11)
+	out_title.text = "Emitters"
+	NiagaraTheme.heading(out_title, NiagaraTheme.BODY)
 	%SystemPanel.add_child(out_title)
 
 	for em in effect.emitters:
@@ -2332,29 +2518,28 @@ func _build_system_panel() -> void:
 		btn.flat = true
 		btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
-		btn.clip_text = true
+		btn.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 		btn.text = em.display_name
 		NiagaraTheme.apply_ghost_button(btn, NiagaraTheme.BG_HOVER, 3.0, 1.0)
-		btn.pressed.connect(_select_emitter.bind(em))
+		btn.pressed.connect(_select_and_reveal.bind(em))
 		hbox.add_child(btn)
 		var iso := Button.new()
-		iso.text = "S"
+		iso.text = "Solo"
 		iso.toggle_mode = true
 		iso.set_pressed_no_signal(em in _isolated_emitters)
-		if em in _isolated_emitters:
-			NiagaraTheme.apply_pill_button(iso, NiagaraTheme.ISOLATED, Color("#ffe38a"), 5.0, 1.0)
-			iso.add_theme_color_override("font_color", Color("#11141a"))
-		else:
-			NiagaraTheme.apply_ghost_button(iso, NiagaraTheme.BG_HOVER, 5.0, 1.0)
+		NiagaraTheme.apply_ghost_button(iso, NiagaraTheme.BG_HOVER, 6, 3)
+		iso.add_theme_color_override("font_pressed_color", NiagaraTheme.ISOLATED)
 		iso.toggled.connect(func(_v): _toggle_isolate_emitter(em))
 		hbox.add_child(iso)
 
 func focus_user_parameter(param_name: String) -> void:
+	%Layout.select_panel(0)
 	%LeftTabs.current_tab = 0
 	%Status.text = "Bound to " + param_name
 
 func _prompt_user_param_for_input(entry: Resource, pin_type: String) -> void:
 	_pending_bind_target = entry
+	%Layout.select_panel(0)
 	%LeftTabs.current_tab = 0
 	%ParamCreatorWrap.visible = true
 	var type_map := {"float": "float", "int": "int", "bool": "bool", "vec2": "Vector2", "vec3": "Vector3", "vec4": "Vector4", "color": "Color"}
@@ -2415,12 +2600,7 @@ func _edit_value_and_rebuild(entry: Resource, path: Array, new_value: Variant) -
 
 func _sync_parameter_default(entry: Resource) -> void:
 	for container: Node in [%Parameters, %Details]:
-		for card in container.get_children():
-			var row: Node = card
-			if not row.has_meta("parameter_default") and card.get_child_count() > 0:
-				var last_child := card.get_child(card.get_child_count() - 1)
-				if last_child.has_meta("parameter_default"):
-					row = last_child
+		for row in container.find_children("*", "PanelContainer", true, false):
 			if not row.has_meta("parameter_default") or row.get_meta("parameter_default") != entry:
 				continue
 			var value: Variant = entry.value
@@ -2432,8 +2612,9 @@ func _sync_parameter_default(entry: Resource) -> void:
 				cb.text = "Enabled" if value else "Disabled"
 			elif row.has_meta("color_picker") and value is Color:
 				row.get_meta("color_picker").color = value
+				row.get_meta("color_label").text = DetailsBuilder._color_label(value)
 			elif row.has_meta("vector_strip") and (value is Vector2 or value is Vector3 or value is Vector4):
-				var strip: HBoxContainer = row.get_meta("vector_strip")
+				var strip: GridContainer = row.get_meta("vector_strip")
 				var axis := 0
 				for child in strip.get_children():
 					if child is SpinBox:
@@ -2520,56 +2701,59 @@ func _collect_effect_curves() -> Array[Dictionary]:
 func _build_curves_list() -> void:
 	_clear(%CurveList)
 	var curves := _collect_effect_curves()
+	%CurveToolbar.visible = not curves.is_empty()
 	if curves.is_empty():
+		_active_curve_entry = null
+		_active_curve_path = []
 		var empty := Label.new()
-		empty.text = "No curves in effect.\nAdd Scale Sprite Size or bind a pin to Float from Curve."
+		empty.text = "Add a curve to a module to edit its keys here."
 		empty.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 		empty.add_theme_color_override("font_color", NiagaraTheme.TEXT_MUTED)
-		empty.add_theme_font_size_override("font_size", 11)
+		empty.add_theme_font_size_override("font_size", NiagaraTheme.CAPTION)
 		%CurveList.add_child(empty)
 		%CurveTargetLabel.text = "No curve selected"
 		%MainCurvePlot.set_curve({})
+		%MainCurvePlot.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		return
-	var matched := false
+	%MainCurvePlot.mouse_filter = Control.MOUSE_FILTER_STOP
+	var current: Dictionary = curves[0]
 	for item in curves:
-		var is_active: bool = (_active_curve_entry == item.entry and _active_curve_path == item.path)
-		if is_active:
-			matched = true
-		var b := Button.new()
-		b.flat = true
-		b.alignment = HORIZONTAL_ALIGNMENT_LEFT
-		b.clip_text = true
-		b.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
-		b.text = item.label
-		b.tooltip_text = item.label
-		b.icon = NiagaraTheme.icon("curve", NiagaraTheme.PIN_COLORS["curve"], 13)
-		if is_active:
-			NiagaraTheme.apply_pill_button(b, NiagaraTheme.SELECT_BG, NiagaraTheme.SELECT_BORDER, 6.0, 4.0)
-		else:
-			NiagaraTheme.apply_ghost_button(b, NiagaraTheme.BG_HOVER, 6.0, 4.0)
-		b.pressed.connect(func(): _select_curve(item.entry, item.path, item.label))
-		%CurveList.add_child(b)
-	if not matched:
-		var first: Dictionary = curves[0]
-		_select_curve(first.entry, first.path, first.label)
-	else:
-		_select_curve(_active_curve_entry, _active_curve_path, _active_curve_label)
+		if _active_curve_entry == item.entry and _active_curve_path == item.path:
+			current = item
+		var button := Button.new()
+		button.alignment = HORIZONTAL_ALIGNMENT_LEFT
+		button.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		button.text = str(item.label).replace(" › ", "\n")
+		button.accessibility_name = item.label
+		button.toggle_mode = true
+		button.add_theme_font_size_override("font_size", NiagaraTheme.CAPTION)
+		NiagaraTheme.apply_ghost_button(button, NiagaraTheme.BG_HOVER, 8, 6)
+		button.add_theme_stylebox_override("pressed", NiagaraTheme.flat_box(NiagaraTheme.SELECT_BG, 4, 0, Color.TRANSPARENT, 8, 6))
+		button.set_meta("channel", item)
+		button.pressed.connect(_select_curve.bind(item.entry, item.path, item.label))
+		%CurveList.add_child(button)
+	_select_curve(current.entry, current.path, current.label)
 
 func _select_curve(entry: Resource, path: Array, label: String) -> void:
 	_active_curve_entry = entry
 	_active_curve_path = path.duplicate()
 	_active_curve_label = label
 	%CurveTargetLabel.text = label
+	for button in %CurveList.get_children():
+		if button.has_meta("channel"):
+			var channel: Dictionary = button.get_meta("channel")
+			var selected: bool = channel.entry == entry and channel.path == path
+			button.set_pressed_no_signal(selected)
+			if selected and %CurveList.is_visible_in_tree():
+				_scroll_to_control.call_deferred(button)
 	var val: Variant = DetailsBuilder._value_at(entry.value, path) if entry != null else null
-	if val is Dictionary:
-		%MainCurvePlot.set_curve(val)
-	else:
-		%MainCurvePlot.set_curve({})
+	%MainCurvePlot.set_curve(val if val is Dictionary else {})
 
 func _open_curve_in_tab(entry: Resource, path: Array, label: String) -> void:
 	_active_curve_entry = entry
 	_active_curve_path = path.duplicate()
 	_active_curve_label = label
+	%Layout.select_panel(1)
 	%BottomSplit.current_tab = 1
 	_build_curves_list()
 
@@ -2664,7 +2848,7 @@ func _populate_module_menu() -> void:
 			btn.flat = true
 			btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
 			btn.text = info.title
-			btn.tooltip_text = "%s\n\n%s" % [desc.name, info.description]
+			btn.accessibility_name = "%s\n\n%s" % [desc.name, info.description]
 			btn.set_meta("module_name", desc.name)
 			btn.add_theme_stylebox_override("normal", btn_norm)
 			btn.add_theme_stylebox_override("hover", btn_hov)
@@ -3017,7 +3201,7 @@ func _add_preset_emitter(preset_id: String) -> void:
 	var emitters: Array[Resource] = effect.emitters.duplicate()
 	emitters.append(emitter)
 	_edit_property(effect, "emitters", emitters, "Add emitter")
-	_select_emitter(emitter)
+	_select_and_reveal(emitter)
 
 func _new_id() -> String:
 	return NBNativeWorkspaceDocument.new_id()
@@ -3041,12 +3225,14 @@ func _update_timeline_selection() -> void:
 	timeline.set_selection(selected_emitters)
 	timeline.set_isolated_emitters(_isolated_emitters)
 	var row: Dictionary = _selected_timeline_row()
-	%"Emitter Tracks".get_node("TopBar/DurationControls").visible = not row.is_empty()
+	var editable := not row.is_empty() and bool(row.editable)
+	%"Emitter Tracks".get_node("TopBar").visible = editable
+	%"Emitter Tracks".get_node("TopBar/DurationControls").visible = editable
 	var duration: SpinBox = %"Emitter Tracks".get_node("TopBar/DurationControls/LoopDuration")
-	duration.editable = not row.is_empty() and row.editable
+	duration.editable = editable
 	%"Emitter Tracks".get_node("TopBar/DurationControls/Apply").disabled = not duration.editable
 	if row.is_empty():
-		%"Emitter Tracks".get_node("TopBar/Lifecycle").text = "Select an emitter. Click ruler or bar to seek; drag bar edge to resize loop."
+		%"Emitter Tracks".get_node("TopBar/Lifecycle").text = "Click the ruler to seek. Drag the first bar edge to resize a loop."
 		return
 	var authored: Variant = row.state.get_input("LoopDuration", 1.0) if row.state != null else 1.0
 	if authored is int or authored is float:
@@ -3054,7 +3240,8 @@ func _update_timeline_selection() -> void:
 		_refreshing = true
 		duration.set_value_no_signal(float(authored))
 		_refreshing = prev_ref
-	%"Emitter Tracks".get_node("TopBar/Lifecycle").text = row.emitter.display_name + " · " + row.caption + (" · add Emitter State to edit" if row.state == null else "")
+	%"Emitter Tracks".get_node("TopBar/Lifecycle").text = row.emitter.display_name + " · " + row.caption
+	%"Emitter Tracks".get_node("TopBar/Lifecycle").add_theme_color_override("font_color", NiagaraTheme.TEXT_SECONDARY)
 
 func _commit_emitter_loop_duration(emitter: Resource, value: float) -> void:
 	_select_emitter(emitter)
@@ -3154,9 +3341,18 @@ func _restart() -> void:
 	_apply_preview_at_time(0.0, is_playing)
 
 func _toggle_play() -> void:
+	if effect == null:
+		return
 	is_playing = not is_playing
 	_sync_preview_update_mode()
 	_update_transport()
+
+func _step_back() -> void:
+	if effect == null or not is_instance_valid(player):
+		return
+	is_playing = false
+	_sync_preview_update_mode()
+	_seek(maxf(0.0, preview_time - maxf(player.fixed_step, 0.001)))
 
 func _step() -> void:
 	is_playing = false
@@ -3203,10 +3399,10 @@ func _process(delta: float) -> void:
 		_update_transport()
 
 func _update_transport() -> void:
-	%PlayPause.text = "Pause" if is_playing else "Play"
+	%Layout.update_transport_text()
+	%ToolbarPlay.icon = NiagaraTheme.icon("pause" if is_playing else "play", NiagaraTheme.SELECT_ACCENT, 15)
+	%StepBack.disabled = preview_time <= 0.0001
 	%PlayPause.icon = NiagaraTheme.icon("pause" if is_playing else "play", NiagaraTheme.TEXT_PRIMARY, 14)
-	var frame_idx := int(round(preview_time * 60.0))
-	%TimeLabel.text = "%.3f s · f%d" % [preview_time, frame_idx]
 	%TimeSlider.set_value_no_signal(preview_time)
 	var timeline := %"Emitter Tracks".get_node("Scroll/Timeline")
 	timeline.set_time(preview_time)
@@ -3220,8 +3416,17 @@ func _update_transport() -> void:
 				if _emitter_count_labels.has(em.stable_id) and is_instance_valid(_emitter_count_labels[em.stable_id]):
 					_emitter_count_labels[em.stable_id].text = str(c)
 		timeline.set_particle_counts(stable_counts)
-		var iso_note := (" · SOLO %d" % _isolated_emitters.size()) if not _isolated_emitters.is_empty() else ""
-		%PreviewStatus.text = "%d particles · %.2fs · %s%s" % [player.get_particle_count(), preview_time, _preview_backend_label(), iso_note]
+		var emitter_total: int = effect.emitters.size() if effect != null else 0
+		var particles: int = player.get_particle_count()
+		%EmitterCount.text = "%d emitter%s" % [emitter_total, "" if emitter_total == 1 else "s"]
+		%ParticleCount.text = "%d particle%s" % [particles, "" if particles == 1 else "s"]
+		%Backend.text = _preview_backend_label()
+		%PreviewStatus.text = "Playing" if is_playing else "Paused"
+		if not _isolated_emitters.is_empty():
+			%PreviewStatus.text += "   ·   Solo %d" % _isolated_emitters.size()
+		if not _hidden_emitters.is_empty():
+			%PreviewStatus.text += "   ·   Hidden %d" % _hidden_emitters.size()
+		%PreviewStatus.add_theme_color_override("font_color", NiagaraTheme.ISOLATED if not _isolated_emitters.is_empty() else NiagaraTheme.TEXT_SECONDARY)
 		_update_bounds_wireframe()
 
 func _preview_backend_label() -> String:
@@ -3237,7 +3442,7 @@ func _picker_opening(picker: FileDialog) -> void:
 	_picker_signatures.erase(picker.get_instance_id())
 	_picker_lists[picker.get_instance_id()] = []
 	_clear_picker_tooltips(picker, _picker_lists[picker.get_instance_id()])
-	%PickerTooltipTimer.stop()
+	%PickerTooltipTimer.start()
 
 func _owned_file_dialogs() -> Array[FileDialog]:
 	var pickers: Array[FileDialog] = [%OpenDialog, %SaveDialog, %PlayerSceneDialog, %MaterialDialog, %MeshDialog, %SaveEmitterDialog, %LoadEmitterDialog]
@@ -3336,7 +3541,7 @@ func _jump_to_diagnostic(emitter_name: String, module_name: String) -> void:
 					if mod.module_name == module_name:
 						_graph_module_selected(em, st, mod)
 						return
-			_select_emitter(em)
+			_select_and_reveal(em)
 			return
 
 func _update_diagnostics() -> void:
@@ -3385,42 +3590,43 @@ func _update_diagnostics() -> void:
 		shown_count += 1
 		var row := PanelContainer.new()
 		var col := NiagaraTheme.STATUS_ERROR if severity == "error" else (NiagaraTheme.STATUS_WARN if severity == "warning" else NiagaraTheme.TEXT_SECONDARY)
-		row.add_theme_stylebox_override("panel", NiagaraTheme.flat_box(NiagaraTheme.BG_PANEL, 3, 1, NiagaraTheme.BORDER_SUBTLE, 6.0, 4.0))
+		row.add_theme_stylebox_override("panel", NiagaraTheme.flat_box(NiagaraTheme.BG_RECESSED, 5, 0, Color.TRANSPARENT, 8, 4))
 		%LogRows.add_child(row)
 
 		var btn := Button.new()
 		btn.flat = true
 		btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
-		btn.clip_text = true
-		btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+		btn.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 		btn.icon = NiagaraTheme.icon("error" if severity == "error" else ("warning" if severity == "warning" else "ok"), col, 13)
-		btn.text = "%s%s — %s" % [("[%s] " % context) if not context.is_empty() else "", severity.to_upper(), message]
-		btn.tooltip_text = btn.text
+		btn.text = "%s%s\n%s" % [severity.capitalize(), ("   ·   " + context) if not context.is_empty() else "", message]
+		btn.add_theme_font_size_override("font_size", NiagaraTheme.CAPTION)
+		btn.accessibility_name = btn.text
 		NiagaraTheme.apply_ghost_button(btn, NiagaraTheme.BG_HOVER, 3.0, 2.0)
 		btn.pressed.connect(func(): _jump_to_diagnostic(emitter_name, module_name))
 		row.add_child(btn)
 
-	if entries.is_empty():
-		%Diagnostics.append_text("No reported diagnostics.")
+	if shown_count == 0:
+		if entries.is_empty():
+			%Diagnostics.append_text("No reported diagnostics.")
 		var ok_lbl := Label.new()
-		ok_lbl.text = "No compiler or runtime diagnostics."
+		ok_lbl.text = "No compiler or runtime diagnostics." if entries.is_empty() else "No messages match this filter."
 		ok_lbl.add_theme_color_override("font_color", NiagaraTheme.TEXT_SECONDARY)
 		ok_lbl.add_theme_font_size_override("font_size", 11)
 		%LogRows.add_child(ok_lbl)
 
 	var total := err_count + warn_count + info_count
-	%LogCountLabel.text = "%d shown (%d total)" % [shown_count, total]
+	%LogCountLabel.text = "%d of %d messages" % [shown_count, total]
 	if err_count > 0:
-		%CompileBadge.text = "%d Error%s" % [err_count, "s" if err_count > 1 else ""]
+		%Layout.set_diagnostic_status("%d error%s" % [err_count, "s" if err_count > 1 else ""], err_count)
 		%CompileBadge.icon = NiagaraTheme.icon("error", NiagaraTheme.STATUS_ERROR, 13)
 		NiagaraTheme.apply_pill_button(%CompileBadge, NiagaraTheme.BG_ELEVATED, NiagaraTheme.BORDER_NORMAL, 7.0, 2.0)
 	elif warn_count > 0:
-		%CompileBadge.text = "%d Warn" % warn_count
+		%Layout.set_diagnostic_status("%d warning%s" % [warn_count, "s" if warn_count != 1 else ""], warn_count)
 		%CompileBadge.icon = NiagaraTheme.icon("warning", NiagaraTheme.STATUS_WARN, 13)
 		NiagaraTheme.apply_pill_button(%CompileBadge, NiagaraTheme.BG_ELEVATED, NiagaraTheme.BORDER_NORMAL, 7.0, 2.0)
 	else:
-		%CompileBadge.text = "Ready"
-		%CompileBadge.icon = NiagaraTheme.icon("ok", NiagaraTheme.TEXT_SECONDARY, 13)
+		%Layout.set_diagnostic_status("Ready", 0)
+		%CompileBadge.icon = NiagaraTheme.icon("ok", NiagaraTheme.STATUS_OK, 14)
 		NiagaraTheme.apply_pill_button(%CompileBadge, NiagaraTheme.BG_ELEVATED, NiagaraTheme.BORDER_SUBTLE, 7.0, 2.0)
 
 	%BottomSplit.set_tab_title(2, "Log (%d)" % total if total > 0 else "Log")
@@ -3583,7 +3789,7 @@ func _restore_session() -> void:
 	_restoring = false
 
 func _unhandled_key_input(event: InputEvent) -> void:
-	if not is_visible_in_tree() or not event is InputEventKey or not event.pressed or event.echo:
+	if _is_any_modal_open() or not is_visible_in_tree() or not event is InputEventKey or not event.pressed or event.echo:
 		return
 	if event.keycode == KEY_F11 and is_floating_window():
 		if _floating_window.mode == Window.MODE_FULLSCREEN:
@@ -3591,6 +3797,8 @@ func _unhandled_key_input(event: InputEvent) -> void:
 		else:
 			_floating_window.mode = Window.MODE_FULLSCREEN
 		get_viewport().set_input_as_handled()
+		return
+	if effect == null:
 		return
 	var focus: Control = get_viewport().gui_get_focus_owner()
 	var typing := focus is LineEdit or focus is TextEdit or focus is SpinBox or (focus != null and focus.get_parent() is SpinBox)

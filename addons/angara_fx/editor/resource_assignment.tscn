@@ -13,7 +13,7 @@ autowrap_mode = 3
 layout_mode = 2
 text = "none"
 autowrap_mode = 3
-theme_override_font_sizes/font_size = 12
+theme_override_font_sizes/font_size = 13
 
 [node name="Actions" type="HBoxContainer" parent="."]
 layout_mode = 2
@@ -27,10 +27,13 @@ text = "Choose .tres"
 layout_mode = 2
 text = "Clear"
 
-[node name="ParameterLabel" type="Label" parent="."]
+[node name="ParameterLabel" type="Button" parent="."]
 visible = false
 layout_mode = 2
 text = "User material binding"
+toggle_mode = true
+alignment = 0
+autowrap_mode = 3
 
 [node name="Parameter" type="LineEdit" parent="."]
 visible = false

@@ -1,6 +1,6 @@
 @tool
 extends Control
-## Interactive UE5-style curve editor supporting compact inline preview and full Curves tab editing.
+## Shared interactive curve editor for inline inputs and the Curves panel.
 
 signal curve_committed(value: Dictionary)
 signal key_selected(index: int, key_data: Dictionary)
@@ -8,6 +8,8 @@ signal open_in_editor_requested
 
 @export var compact_mode: bool = true
 
+const Studio = preload("res://addons/angara_fx/editor/niagara_theme.gd")
+const Scale = preload("res://addons/angara_fx/editor/plot_scale.gd")
 const HANDLE_PX: float = 38.0
 
 var curve_value: Dictionary = {}
@@ -24,6 +26,7 @@ var _menu: PopupMenu
 var _menu_pos := Vector2.ZERO
 
 func _ready() -> void:
+	clip_contents = true
 	focus_mode = Control.FOCUS_CLICK
 	mouse_default_cursor_shape = Control.CURSOR_CROSS
 
@@ -66,20 +69,24 @@ func _update_range() -> void:
 		max_time = maxf(max_time, float(key.get("time", 0.0)))
 		min_value = minf(min_value, float(key.get("value", 0.0)))
 		max_value = maxf(max_value, float(key.get("value", 0.0)))
+	# The extrema of an authored cubic can extend beyond both endpoint values.
+	for i in keys.size() - 1:
+		if keys[i].get("interp") == "Cubic":
+			for index in range(1, 33):
+				var value := _sample_segment(keys[i], keys[i + 1], index / 33.0)
+				min_value = minf(min_value, value)
+				max_value = maxf(max_value, value)
 	min_time = minf(min_time, 0.0)
 	max_time = maxf(max_time, 1.0)
 	if is_equal_approx(min_value, max_value):
 		min_value -= 0.5
 		max_value += 0.5
-	var padding: float = maxf((max_value - min_value) * 0.16, 0.08)
+	var padding: float = maxf((max_value - min_value) * 0.14, 0.0001)
 	_range = Rect2(min_time, min_value - padding, maxf(max_time - min_time, 0.01), (max_value - min_value) + padding * 2.0)
 
 func _chart_rect() -> Rect2:
-	var left_pad: float = 42.0 if not compact_mode else 36.0
-	var right_pad: float = 12.0
-	var top_pad: float = 10.0
-	var bottom_pad: float = 22.0
-	return Rect2(left_pad, top_pad, maxf(size.x - left_pad - right_pad, 1.0), maxf(size.y - top_pad - bottom_pad, 1.0))
+	var left := minf(size.x * 0.32, 54.0 if compact_mode else 62.0)
+	return Rect2(left, 14, maxf(size.x - left - 18.0, 1.0), maxf(size.y - 40.0, 1.0))
 
 func _to_screen(time: float, value: float) -> Vector2:
 	var chart := _chart_rect()
@@ -115,51 +122,48 @@ func _tangent_handle_pos(key: Dictionary, is_leave: bool) -> Vector2:
 	var origin := _to_screen(float(key.get("time", 0.0)), float(key.get("value", 0.0)))
 	var slope: float = float(key.get("leave" if is_leave else "arrive", 0.0))
 	var dir := Vector2(chart.size.x / _range.size.x, -slope * chart.size.y / _range.size.y).normalized()
-	return origin + (dir * HANDLE_PX if is_leave else -dir * HANDLE_PX)
+	var handle := origin + dir * (HANDLE_PX if is_leave else -HANDLE_PX)
+	return handle.clamp(chart.position - Vector2(4, 6), chart.end + Vector2(4, 6))
 
-func _format_num(v: float) -> String:
-	if absf(v) >= 100.0:
-		return "%.0f" % v
-	if absf(v) >= 10.0:
-		return "%.1f" % v
-	return "%.2f" % v
+func _draw_grid(chart: Rect2) -> void:
+	var font := Studio.numbers()
+	var fs := Studio.CAPTION
+	var x_step := Scale.interval(_range.size.x, chart.size.x, 56.0)
+	var y_step := Scale.interval(_range.size.y, chart.size.y, 24.0)
+	var line := Studio.BG_CANVAS.lerp(Studio.BORDER_NORMAL, 0.65)
+	var x_min := ceili(_range.position.x / x_step - 0.00001)
+	var x_max := floori(_range.end.x / x_step + 0.00001)
+	var previous_end := 0.0
+	for i in range(x_min, x_max + 1):
+		var t := i * x_step
+		var x := roundf(_to_screen(t, 0.0).x)
+		draw_line(Vector2(x, chart.position.y), Vector2(x, chart.end.y + 4), line)
+		var tick := Scale.label(t, x_step)
+		var span := Scale.width(font, tick, fs)
+		var start := minf(x - span * 0.5, size.x - span - 4.0)
+		if start > previous_end:
+			draw_string(font, Vector2(start, size.y - 7), tick, HORIZONTAL_ALIGNMENT_LEFT, -1, fs, Studio.TEXT_SECONDARY)
+			previous_end = start + span + 8
+	var y_min := ceili(_range.position.y / y_step - 0.00001)
+	var y_max := floori(_range.end.y / y_step + 0.00001)
+	for i in range(y_min, y_max + 1):
+		var value := i * y_step
+		var y := roundf(_to_screen(0.0, value).y)
+		draw_line(Vector2(chart.position.x - 3, y), Vector2(chart.end.x, y), Studio.BORDER_STRONG if i == 0 else line)
+		var tick := Scale.label(value, y_step)
+		var pixels := fs
+		while pixels > 9 and Scale.width(font, tick, pixels) > chart.position.x - 10:
+			pixels -= 1
+		if Scale.width(font, tick, pixels) <= chart.position.x - 10:
+			draw_string(font, Vector2(4, y + 4), tick, HORIZONTAL_ALIGNMENT_RIGHT, chart.position.x - 12.0, pixels, Studio.TEXT_SECONDARY)
 
-func _draw() -> void:
-	draw_rect(Rect2(Vector2.ZERO, size), Color("#1d2229"))
-	var chart := _chart_rect()
-	draw_rect(chart, Color("#21262e"))
-
-	var font := get_theme_default_font()
-	var label_size: int = maxi(10, roundi(get_theme_default_font_size() * 0.82))
-
-	# Grid + axis labels
-	for i in 5:
-		var f: float = float(i) / 4.0
-		var gy: float = chart.position.y + chart.size.y * f
-		var gx: float = chart.position.x + chart.size.x * f
-		draw_line(Vector2(chart.position.x, gy), Vector2(chart.end.x, gy), Color("#2c323d"), 1.0)
-		draw_line(Vector2(gx, chart.position.y), Vector2(gx, chart.end.y), Color("#292f39"), 1.0)
-		var val_at: float = _range.end.y - f * _range.size.y
-		draw_string(font, Vector2(4.0, gy + 4.0), _format_num(val_at), HORIZONTAL_ALIGNMENT_RIGHT, chart.position.x - 8.0, label_size, Color("#8e98a8"))
-		var time_at: float = _range.position.x + f * _range.size.x
-		var tx: float = clampf(gx - 14.0, chart.position.x, chart.end.x - 28.0)
-		draw_string(font, Vector2(tx, size.y - 5.0), _format_num(time_at), HORIZONTAL_ALIGNMENT_LEFT, 36.0, label_size, Color("#8e98a8"))
-
-	# Zero axis line if inside range
-	if _range.position.y < 0.0 and _range.end.y > 0.0:
-		var zero_y := _to_screen(_range.position.x, 0.0).y
-		draw_line(Vector2(chart.position.x, zero_y), Vector2(chart.end.x, zero_y), Color("#4c5566"), 1.0)
-
-	draw_rect(chart, Color("#3c434f"), false, 1.0)
-
-	var keys: Array = curve_value.get("keys", [])
+func _curve_points(keys: Array, chart: Rect2) -> PackedVector2Array:
+	var points := PackedVector2Array()
 	if keys.is_empty():
-		draw_string(font, chart.position + Vector2(10.0, chart.size.y * 0.5), "Double-click to add keyframe", HORIZONTAL_ALIGNMENT_LEFT, chart.size.x - 20.0, label_size, Color("#646e7e"))
-		return
-
-	# Curve polyline + subtle fill
-	var curve_pts := PackedVector2Array()
-	var base_y := clampf(_to_screen(_range.position.x, 0.0).y, chart.position.y, chart.end.y)
+		return points
+	if keys.size() == 1:
+		var y := _to_screen(0.0, float(keys[0].get("value", 0.0))).y
+		return PackedVector2Array([Vector2(chart.position.x, y), Vector2(chart.end.x, y)])
 	for i in keys.size() - 1:
 		var a: Dictionary = keys[i]
 		var b: Dictionary = keys[i + 1]
@@ -167,71 +171,80 @@ func _draw() -> void:
 		var t1 := float(b.get("time", 0.0))
 		var v0 := float(a.get("value", 0.0))
 		if i == 0:
-			curve_pts.append(_to_screen(t0, v0))
-		for step in range(1, 33):
-			var frac: float = float(step) / 32.0
-			var tt: float = lerpf(t0, t1, frac)
-			var vv: float = _sample_segment(a, b, frac)
-			curve_pts.append(_to_screen(tt, vv))
-	if keys.size() == 1:
-		var only_y := _to_screen(0.0, float(keys[0].get("value", 0.0))).y
-		curve_pts.append(Vector2(chart.position.x, only_y))
-		curve_pts.append(Vector2(chart.end.x, only_y))
+			points.append(_to_screen(t0, v0))
+		if a.get("interp") == "Constant":
+			points.append(_to_screen(t1, v0))
+		elif a.get("interp") == "Cubic":
+			var samples := clampi(ceili(absf(t1 - t0) * chart.size.x / _range.size.x / 3.0), 8, 192)
+			for j in range(1, samples):
+				var fraction := float(j) / samples
+				var point := _to_screen(lerpf(t0, t1, fraction), _sample_segment(a, b, fraction))
+				points.append(point.clamp(chart.position, chart.end))
+		points.append(_to_screen(t1, float(b.get("value", 0.0))))
+	return points
 
-	if curve_pts.size() >= 2:
-		var fill_pts := PackedVector2Array()
-		fill_pts.append(Vector2(curve_pts[0].x, base_y))
-		fill_pts.append_array(curve_pts)
-		fill_pts.append(Vector2(curve_pts[curve_pts.size() - 1].x, base_y))
-		draw_colored_polygon(fill_pts, Color(0.28, 0.55, 0.75, 0.14))
-		draw_polyline(curve_pts, Color("#5a9fd4"), 2.0, true)
+func _draw_readout(keys: Array, chart: Rect2) -> void:
+	var index := _drag_key if _drag_key >= 0 else _hover_key
+	if not _hovering_chart and _drag_key < 0:
+		return
+	if index < 0 and not chart.has_point(_hover_pos):
+		return
+	var coords := _from_screen(_hover_pos)
+	if index >= 0 and index < keys.size():
+		coords = Vector2(keys[index].get("time", 0), keys[index].get("value", 0))
+	var font := Studio.numbers()
+	var fs := Studio.CAPTION
+	var text := "Time %s   Value %s" % [Scale.label(coords.x, 0.001), Scale.label(coords.y, 0.001)]
+	var width := Scale.width(font, text, fs) + 16.0
+	if width > size.x - 8:
+		text = "%s, %s" % [Scale.label(coords.x, 0.001), Scale.label(coords.y, 0.001)]
+		width = Scale.width(font, text, fs) + 16.0
+	var start := Vector2(chart.end.x - width - 4, chart.position.y + 4)
+	if _hover_pos.x > chart.get_center().x:
+		start.x = chart.position.x + 4
+	if _hover_pos.y < chart.get_center().y:
+		start.y = chart.end.y - 28
+	start.x = clampf(start.x, 4.0, maxf(4.0, size.x - width - 4.0))
+	var pill := Rect2(start, Vector2(width, 24))
+	draw_style_box(Studio.flat_box(Studio.BG_DEEP, 5, 1, Studio.SELECT_BORDER), pill)
+	draw_string(font, start + Vector2(8, 16), text, HORIZONTAL_ALIGNMENT_LEFT, -1, fs, Studio.TEXT_PRIMARY)
 
-	# Tangent handles for selected Cubic key
-	if _selected_key >= 0 and _selected_key < keys.size():
+func _draw() -> void:
+	var chart := _chart_rect()
+	draw_style_box(Studio.flat_box(Studio.BG_CANVAS, Studio.RADIUS), Rect2(Vector2.ZERO, size))
+	_draw_grid(chart)
+	var keys: Array = curve_value.get("keys", [])
+	if keys.is_empty():
+		var prompt := "Double-click to add a key" if not curve_value.is_empty() else "Select a curve"
+		draw_string(get_theme_default_font(), Vector2(8, chart.get_center().y), prompt, HORIZONTAL_ALIGNMENT_CENTER, size.x - 16, Studio.CAPTION, Studio.TEXT_SECONDARY)
+		return
+	if _hovering_chart and chart.has_point(_hover_pos):
+		draw_dashed_line(Vector2(_hover_pos.x, chart.position.y), Vector2(_hover_pos.x, chart.end.y), Studio.BORDER_STRONG, 1, 3)
+		draw_dashed_line(Vector2(chart.position.x, _hover_pos.y), Vector2(chart.end.x, _hover_pos.y), Studio.BORDER_STRONG, 1, 3)
+	var path := _curve_points(keys, chart)
+	if path.size() >= 2:
+		draw_polyline(path, Color(Studio.SELECT_ACCENT, 0.1), 5.0, true)
+		draw_polyline(path, Studio.SELECT_ACCENT, 2.0, true)
+	if _selected_key >= 0 and _selected_key < keys.size() and keys[_selected_key].get("interp") == "Cubic":
 		var sel: Dictionary = keys[_selected_key]
-		if str(sel.get("interp", "Linear")) == "Cubic":
-			var center := _to_screen(float(sel.get("time", 0.0)), float(sel.get("value", 0.0)))
-			if _selected_key > 0:
-				var arrive_pos := _tangent_handle_pos(sel, false)
-				draw_line(center, arrive_pos, Color("#4aa896"), 1.2, true)
-				draw_circle(arrive_pos, 4.2 if _hover_handle == "arrive" else 3.2, Color("#62bfa9"))
-			if _selected_key < keys.size() - 1:
-				var leave_pos := _tangent_handle_pos(sel, true)
-				draw_line(center, leave_pos, Color("#5a9fd4"), 1.2, true)
-				draw_circle(leave_pos, 4.2 if _hover_handle == "leave" else 3.2, Color("#7ab5e3"))
-
-	# Keyframe handles
-	for i in range(keys.size()):
-		var key: Dictionary = keys[i]
-		var pt := _to_screen(float(key.get("time", 0.0)), float(key.get("value", 0.0)))
-		var is_sel := (i == _selected_key)
-		var is_hov := (i == _hover_key)
-		if is_sel:
-			draw_circle(pt, 6.5, Color(0.28, 0.55, 0.75, 0.35))
-			draw_circle(pt, 4.5, Color("#d8dee9"))
-			draw_circle(pt, 2.8, Color("#478cbf"))
-		elif is_hov:
-			draw_circle(pt, 5.0, Color("#d8dee9"))
-		else:
-			draw_circle(pt, 4.0, Color("#8e98a8"))
-
-	# Live hover/drag coordinate pill
-	if (_drag_mode == "key" and _drag_key >= 0 and _drag_key < keys.size()) or (_hovering_chart and chart.has_point(_hover_pos)):
-		var info_t: float
-		var info_v: float
-		if _drag_mode == "key" and _drag_key >= 0 and _drag_key < keys.size():
-			info_t = float(keys[_drag_key].get("time", 0.0))
-			info_v = float(keys[_drag_key].get("value", 0.0))
-		else:
-			var coords := _from_screen(_hover_pos)
-			info_t = coords.x
-			info_v = coords.y
-		var text := "t %.2f  v %.2f" % [info_t, info_v]
-		var txt_w := font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, label_size).x + 10.0
-		var box := Rect2(chart.end.x - txt_w - 4.0, chart.position.y + 4.0, txt_w, 16.0)
-		draw_rect(box, Color(0.06, 0.08, 0.11, 0.85))
-		draw_rect(box, Color("#373f4e"), false, 1.0)
-		draw_string(font, box.position + Vector2(5.0, 12.0), text, HORIZONTAL_ALIGNMENT_LEFT, txt_w, label_size, Color("#d4dde8"))
+		var center := _to_screen(sel.get("time", 0.0), sel.get("value", 0.0))
+		for leave in [false, true]:
+			if (leave and _selected_key == keys.size() - 1) or (not leave and _selected_key == 0):
+				continue
+			var point := _tangent_handle_pos(sel, leave)
+			var hot := _hover_handle == ("leave" if leave else "arrive")
+			draw_line(center, point, Studio.CAT_PARTICLE, 1.2, true)
+			draw_circle(point, 4 if hot else 3, Studio.CAT_PARTICLE, true, -1, true)
+	for i in keys.size():
+		var pt := _to_screen(keys[i].get("time", 0.0), keys[i].get("value", 0.0))
+		var active := i == _selected_key or i == _hover_key
+		if active:
+			draw_circle(pt, 8, Color(Studio.SELECT_ACCENT, 0.28), true, -1, true)
+		draw_circle(pt, 5.0, Studio.BG_DEEP, true, -1, true)
+		draw_circle(pt, 4.0, Color.WHITE if active else Studio.SELECT_ACCENT, true, -1, true)
+		if i == _selected_key:
+			draw_circle(pt, 2.2, Studio.SELECT_BORDER, true, -1, true)
+	_draw_readout(keys, chart)
 
 func _hit_test(pos: Vector2) -> Dictionary:
 	var keys: Array = curve_value.get("keys", [])
