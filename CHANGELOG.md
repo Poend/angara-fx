@@ -2,6 +2,13 @@
 
 This file records user-visible changes to the Angara FX core. Planned work lives in the [roadmap](ROADMAP.md).
 
+## 0.2.119
+
+2026-12-26
+
+- Match Niagara's triangle diagonals on tubes, segmented planes and multi-plane ribbons. Twisting or bending adjacent slices now preserves the source surface, including the last face of a triangular tube. Accurate multi-plane ribbons draw each reverse face directly after its front face.
+- Preserve the current twist and width when choosing adaptive ribbon subdivisions. A cached straight centerline can no longer flatten a sharply twisting section into one segment.
+
 ## 0.2.118
 
 2026-12-25

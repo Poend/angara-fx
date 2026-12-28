@@ -261,8 +261,11 @@ int NBNativeRibbonGeometry::tessellation(const Dictionary &data, const Ref<Resou
     }
     if (curvature <= 1e-8)
         return 1;
-    double twist_angle = history.get("twist_angle", data.get("twist_angle", 0.));
-    double twist_curvature = history.get("twist_curvature", data.get("twist_curvature", 0.));
+    // The simulation prepass can cache centerline statistics before twist and
+    // width are bound. Smoothing can only raise the current frame's demand.
+    const double twist_angle = std::max(double(history.get("twist_angle", 0.)), double(data.get("twist_angle", 0.)));
+    const double twist_curvature =
+        std::max(double(history.get("twist_curvature", 0.)), double(data.get("twist_curvature", 0.)));
     double minimum = minimum_angle == 0. ? maximum : std::max(1., std::max(angle, twist_angle) / std::max(1e-8, minimum_angle));
     double displacement = std::max(.5, screen_percentage * distance_cm);
     double factor = angle / std::max(.002, acos_fast(curvature / (curvature + displacement)));
@@ -596,12 +599,18 @@ Dictionary build_from_samples(const std::vector<RibbonSample> &samples,
     PackedInt32Array indices;
     indices.resize((point_count - 1) * subdivisions * plane_count * ring_segments * 6);
     int32_t *out_indices = indices.ptrw();
+    // Niagara switches the diagonal halfway through the ordered slice edges.
+    // The choice affects the actual surface when consecutive slices twist.
+    const int first_half = (plane_count * ring_segments + 1) / 2;
     int at = 0;
     for (int order = 0; order < point_count - 1; ++order) {
         int segment = reverse ? int(point_count) - 2 - order : order;
         for (int sub = 0; sub < subdivisions; ++sub) {
             int slice_base = (segment * subdivisions + sub) * verts_per_slice;
-            for (int plane = 0; plane < plane_count; ++plane) {
+            for (int face = 0; face < plane_count; ++face) {
+                // Vertices store the reverse planes last. Indices pair each
+                // accurate front with its reverse before advancing to the next.
+                const int plane = accurate ? face / 2 + (face % 2) * front_planes : face;
                 int base = slice_base + plane * verts_per_plane;
                 for (int across = 0; across < ring_segments; ++across) {
                     int a = base + across, b = a + 1, c = a + verts_per_slice, d = c + 1;
@@ -609,8 +618,13 @@ Dictionary build_from_samples(const std::vector<RibbonSample> &samples,
                         std::swap(a, b);
                         std::swap(c, d);
                     }
-                    for (int index : {a, c, b, b, c, d})
-                        out_indices[at++] = index;
+                    if (face * ring_segments + across < first_half) {
+                        for (int index : {a, c, b, b, c, d})
+                            out_indices[at++] = index;
+                    } else {
+                        for (int index : {a, d, b, a, c, d})
+                            out_indices[at++] = index;
+                    }
                 }
             }
         }

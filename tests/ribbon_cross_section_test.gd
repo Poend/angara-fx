@@ -64,7 +64,6 @@ func inspect(shape: String, count: int, twist := 0.0, custom := false, accurate 
 	var normals_ok := true
 	var tangent_ok := true
 	var uv_ok := true
-	var winding_ok := true
 	for side in actual_sides:
 		var angle := PI * (side % planes) / planes
 		var reverse := side >= planes
@@ -88,17 +87,76 @@ func inspect(shape: String, count: int, twist := 0.0, custom := false, accurate 
 				uv_ok = uv_ok and uv[idx].is_equal_approx(coord) and uv2[idx].is_equal_approx(coord)
 				tangent_ok = tangent_ok and Vector3(tangents[4 * idx], tangents[4 * idx + 1],
 					tangents[4 * idx + 2]).is_equal_approx(Vector3.UP) and tangents[4 * idx + 3] == -1.0
-			if across < intervals:
-				var a := vertex + (1 if reverse else 0)
-				var b := vertex + (0 if reverse else 1)
-				var tri := 6 * (intervals * side + across)
-				winding_ok = winding_ok and indices.slice(tri, tri + 6) == PackedInt32Array(
-					[a, a + actual_stride, b, b, a + actual_stride, b + actual_stride])
+	# Assemble source edge pairs in draw order. Accurate sections place the
+	# reverse face immediately after each front in the index stream.
+	var edges := PackedInt32Array()
+	for plane in planes:
+		var first := plane * (intervals + 1)
+		for i in intervals:
+			edges.append_array(PackedInt32Array([first + i, first + i + 1]))
+		if multi and accurate:
+			var back := first + planes * (intervals + 1)
+			for i in intervals:
+				edges.append_array(PackedInt32Array([back + i + 1, back + i]))
+	var expected_indices := PackedInt32Array()
+	for i in range(0, edges.size(), 2):
+		var a := edges[i]
+		var b := edges[i + 1]
+		var c := a + stride
+		var d := b + stride
+		if i * 2 < edges.size():
+			expected_indices.append_array(PackedInt32Array([a, c, b, b, c, d]))
+		else:
+			expected_indices.append_array(PackedInt32Array([a, d, b, a, c, d]))
 	check(vertices_ok, label + "offsets including the seam")
 	check(normals_ok, label + "shading normals")
 	check(tangent_ok, label + "tangent axis and sign")
 	check(uv_ok, label + "both UV channels from zero through one")
-	check(winding_ok, label + "face winding")
+	check(indices == expected_indices, label + "face order, winding and diagonal")
+
+func inspect_twisted_triangle() -> void:
+	var source := Renderer.new()
+	source.renderer_type = "RibbonRenderer"
+	for pair in [["Shape", "Tube"], ["TubeSubdivisions", 3], ["TessellationMode", "Disabled"],
+			["bLinkOrderUseUniqueID", true]]:
+		var pin := EffectInput.new()
+		pin.input_name = pair[0]
+		pin.value = pair[1]
+		source.properties.append(pin)
+	var points := []
+	for i in 3:
+		points.append({"id":3 - i, "normalized_age":0.3 * i, "position":Vector3(0, 0, 100 * i),
+			"ribbon_width":100.0, "ribbon_twist":0.7 * i, "color":Color.WHITE,
+			"dynamic":Color.BLACK, "attributes":{}})
+	var data: Dictionary = NBNativeRibbonGeometry.build(points, source, Transform3D.IDENTITY, null, {}, false)
+	var arrays: Array = data.arrays
+	var p: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+	var indices: PackedInt32Array = arrays[Mesh.ARRAY_INDEX]
+	var valid := p.size() == 12 and indices.size() == 36
+	check(valid, "Twisted tube has three triangular slices with a duplicated seam")
+	if not valid:
+		return
+	check((p[2] + p[7]).distance_to(p[3] + p[6]) > 0.1, "Twisted tube diagonal midpoints are distinct")
+	check(indices == PackedInt32Array([
+		0, 4, 1, 1, 4, 5, 1, 5, 2, 2, 5, 6, 2, 7, 3, 2, 6, 7,
+		4, 8, 5, 5, 8, 9, 5, 9, 6, 6, 9, 10, 6, 11, 7, 6, 10, 11]),
+		"Three-sided tubes switch the last diagonal independently on every segment")
+
+	# Runtime playback caches the centerline before the renderer resolves twist
+	# and width. That prepass must not suppress the live subdivision requirement.
+	for pin in source.properties:
+		if pin.input_name == "TessellationMode":
+			pin.value = "Automatic"
+	var history := {}
+	NBNativeRibbonGeometry.update_history(NBNativeRibbonGeometry.topology(points, true, 0.0), history)
+	var fresh: Dictionary = NBNativeRibbonGeometry.build(points, source, Transform3D.IDENTITY, null, {}, false)
+	var cached: Dictionary = NBNativeRibbonGeometry.build(points, source, Transform3D.IDENTITY, null, history, false)
+	check(fresh.subdivisions == 7, "Twist and width determine tessellation on a straight centerline")
+	check(cached.subdivisions == fresh.subdivisions, "The centerline prepass preserves live twist tessellation")
+	history.twist_angle = PI
+	history.twist_curvature = 100.0
+	var smoothed: Dictionary = NBNativeRibbonGeometry.build(points, source, Transform3D.IDENTITY, null, history, false)
+	check(smoothed.subdivisions == 16, "Smoothing retains a larger prior twist requirement")
 
 func _initialize() -> void:
 	inspect("Plane", 1)
@@ -109,5 +167,6 @@ func _initialize() -> void:
 	inspect("MultiPlane", 3)
 	inspect("MultiPlane", 5, 0.32, true)
 	inspect("MultiPlane", 3, -0.14, false, true)
+	inspect_twisted_triangle()
 	print("Ribbon cross-section checks %d/%d" % [checks - failures, checks])
 	quit(1 if failures else 0)
